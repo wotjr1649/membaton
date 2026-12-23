@@ -1,7 +1,6 @@
-//! Quote evidence (0017 spec 5.1, plan table A): what the user typed in a bound session, read from that session's own
-//! transcript. A strict reader of complete lines that never uses a rendered summary: it returns the typed user input of
-//! both hosts as spans in source order with disjoint offsets (one helper for the quote check here and for the summary
-//! conflicts of P6), and checks one quote against them. Quote text, transcript fragments and digests never leave this module
+//! Quote evidence (0017 spec 5.1, plan table A): what the user typed or chose in a bound session, read from that session's own
+//! transcript. A strict reader of complete lines that never uses a rendered summary: it returns the user's inputs of
+//! both hosts as spans in source order, and checks one quote against them. Quote text, transcript fragments and digests never leave this module
 //! except as the digest a verified result carries to the transaction that stores it.
 
 use crate::redact::{self, Opts};
@@ -22,6 +21,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetDriveTypeW,
     GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
+
+/// Of a longer transcript only the last `REACH` bytes are read; a line over `WINDOW` gives nothing.
+const REACH: u64 = 256 * 1024 * 1024;
 
 /// A quote is 8 to 300 Unicode scalars after normalization.
 pub const QUOTE_MIN: usize = 8;
@@ -48,7 +50,7 @@ const CODEX_TYPES: [&str; 7] = ["event_msg", "response_item", "session_meta", "t
 const TEXT_TYPES: [&str; 4] = ["text", "Text", "input_text", "output_text"];
 const NON_TEXT_TYPES: [&str; 7] = ["image", "localImage", "input_image", "output_image", "skill", "mention", "document"];
 
-/// One contiguous piece of typed user text: no injected block, host record or tag inside. `start..end` are byte offsets in
+/// One contiguous piece of the text of an input: no injected block, host record or tag inside. `start..end` are byte offsets in
 /// the text block `block` of the input whose line begins at file offset `offset`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Span {
@@ -66,13 +68,16 @@ impl std::fmt::Debug for Span {
     }
 }
 
-/// One user input (one complete record): the scalars of all its text blocks before any cleaning, whether its origin is an
-/// interactive one, and its typed spans in order. A span never joins text around a removed block, record or line.
+/// One user input (a message, or one answer to the question tool): the scalars of all its text blocks before any cleaning, whether
+/// its origin is an interactive one, whether it is a chosen answer, and its typed spans in order. A span never joins text around a
+/// removed block, record or line.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Input {
     pub offset: u64,
     pub len: usize,
     pub interactive: bool,
+    /// An answer that may be an option offered (U247): a quote of it is verified, but it is no typed text and never strong.
+    pub chosen: bool,
     /// The raw text of every text block of the record in order, those left out of the spans included (a host record, an interruption
     /// notice): the source the byte offsets of the spans refer to. Never printed.
     pub blocks: Vec<String>,
@@ -82,17 +87,17 @@ pub struct Input {
 /// Debug output never carries the typed text.
 impl std::fmt::Debug for Input {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Input {{ offset: {}, len: {}, interactive: {}, blocks: {}, spans: {:?} }}", self.offset, self.len, self.interactive, self.blocks.len(), self.spans)
+        write!(f, "Input {{ offset: {}, len: {}, interactive: {}, chosen: {}, blocks: {}, spans: {:?} }}", self.offset, self.len, self.interactive, self.chosen, self.blocks.len(), self.spans)
     }
 }
 
-/// What a window of complete lines holds: the typed inputs in file order, and how many lines were recognized or not.
+/// What a run of complete lines holds: the user's inputs in file order, and how many lines were recognized or not.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Typed {
     pub inputs: Vec<Input>,
     pub known: usize,
     pub unknown: usize,
-    /// The ids the window's lineage records give to judge (U248), each once in file order: judged by the caller, never shown.
+    /// The ids the lineage records give to judge (U248), each once in file order: judged by the caller, never shown.
     pub lineage: Ids,
 }
 
@@ -258,7 +263,7 @@ fn input(offset: u64, interactive: bool, blocks: Vec<String>, alive: &dyn Fn() -
             }
         }
     }
-    Some(Input { offset, len, interactive, blocks, spans })
+    Some(Input { offset, len, interactive, chosen: false, blocks, spans })
 }
 
 /// The text blocks of a Claude user message: a string, or an array of text blocks beside images and documents. Any other
@@ -320,8 +325,7 @@ fn flag(r: &Value, k: &str) -> Option<bool> {
 /// A Claude user record that is typed input of `session`; None for anything else (metadata, compact summaries, side chains,
 /// tool results, another session's copied history, a malformed record).
 fn claude_input(r: &Value, session: &str, offset: u64, alive: &dyn Fn() -> bool) -> Option<Input> {
-    let flags = ["isSidechain", "isMeta", "isCompactSummary", "isApiErrorMessage"].map(|k| flag(r, k));
-    if flags.iter().any(|f| *f != Some(false)) || r["sessionId"].as_str() != Some(session) {
+    if !owns(Host::Claude, session, r, false) {
         return None;
     }
     if r.get("toolUseResult").is_some_and(|t| !t.is_null()) || r["message"]["role"].as_str() != Some("user") {
@@ -329,6 +333,77 @@ fn claude_input(r: &Value, session: &str, offset: u64, alive: &dyn Fn() -> bool)
     }
     let blocks = claude_blocks(&r["message"]["content"], alive)?;
     input(offset, r["entrypoint"].as_str() == Some("cli"), blocks, alive)
+}
+
+/// A message typed while the agent works (U247): a queued prompt a person sent, under the rules of a typed message.
+fn queued_input(r: &Value, session: &str, offset: u64, alive: &dyn Fn() -> bool) -> Option<Input> {
+    let a = &r["attachment"];
+    let sent = a["type"] == "queued_command" && a["commandMode"] == "prompt" && a["origin"]["kind"] == "human" && a["humanTurn"] == true;
+    if !sent || flag(a, "isMeta") != Some(false) || !owns(Host::Claude, session, r, false) {
+        return None;
+    }
+    let blocks = claude_blocks(&a["prompt"], alive)?;
+    input(offset, r["entrypoint"].as_str() == Some("cli"), blocks, alive)
+}
+
+/// A question of a call of the question tool: its text and, when it takes one of named options, their labels. Only an answer to
+/// such a question that is none of them can be the user's own text.
+struct Asked {
+    text: String,
+    labels: Option<Vec<String>>,
+}
+
+/// The questions of each call of the question tool that `r`, an assistant record of the session, holds. A call whose input already
+/// has answers is none: a caller could have filled them in. An open call whose id another call takes is none either.
+fn calls(r: &Value, session: &str, open: &mut HashMap<String, Vec<Asked>>) {
+    if !owns(Host::Claude, session, r, false) {
+        return;
+    }
+    for b in r["message"]["content"].as_array().into_iter().flatten() {
+        let Some(id) = b["id"].as_str().filter(|_| b["type"] == "tool_use") else { continue };
+        // an id two calls share says nothing of which one a result answers
+        if open.remove(id).is_some() || b["name"] != "AskUserQuestion" {
+            continue;
+        }
+        let input = &b["input"];
+        let Some(questions) = input["questions"].as_array().filter(|_| input.get("answers").is_none()) else { continue };
+        let mut asked: Vec<Asked> = Vec::new();
+        for q in questions {
+            let Some(text) = q["question"].as_str() else { continue };
+            // two questions of one text share one answer, which is then nobody's own text
+            if let Some(twice) = asked.iter_mut().find(|a| a.text == text) {
+                twice.labels = None;
+                continue;
+            }
+            let single = matches!(q.get("multiSelect"), None | Some(Value::Bool(false)));
+            let labels = q["options"].as_array().filter(|_| single).and_then(|o| o.iter().map(|o| o["label"].as_str().map(String::from)).collect());
+            asked.push(Asked { text: text.to_string(), labels });
+        }
+        open.insert(id.to_string(), asked);
+    }
+}
+
+/// The inputs of a Claude user record that answers an open call of the question tool (U247), one per answer: a record with one
+/// result that is no error, that the host says a person accepted. Only the answer strings are read; the questions, labels and
+/// `multiSelect` are the call's. None when `alive` says the time is up.
+fn answers(r: &Value, session: &str, offset: u64, open: &mut HashMap<String, Vec<Asked>>, alive: &dyn Fn() -> bool, out: &mut Vec<Input>) -> Option<()> {
+    if !owns(Host::Claude, session, r, false) || r["message"]["role"] != "user" {
+        return Some(());
+    }
+    let mut results = r["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result");
+    let (Some(result), None) = (results.next(), results.next()) else { return Some(()) };
+    let Some(asked) = result["tool_use_id"].as_str().and_then(|id| open.remove(id)) else { return Some(()) };
+    let by = &r["permissionDecision"];
+    if flag(result, "is_error") != Some(false) || by["decision"] != "accept" || by["source"] != "user_temporary" {
+        return Some(());
+    }
+    for q in asked {
+        let Some(answer) = r["toolUseResult"]["answers"][&q.text].as_str() else { continue };
+        let mut i = input(offset, r["entrypoint"].as_str() == Some("cli"), vec![answer.to_string()], alive)?;
+        i.chosen = q.labels.is_none_or(|l| l.iter().any(|l| l == answer));
+        out.push(i);
+    }
+    Some(())
 }
 
 fn origin(p: &Value) -> Option<&'static str> {
@@ -351,137 +426,165 @@ pub fn codex_head(first: Option<&[u8]>, session: &str) -> Head {
     }
 }
 
-/// The typed inputs of the complete lines in `text` (which ends just after an LF; `base` is the file offset of its first
-/// byte) for the bound `session` (its conversation id: `payload.id` of `session_meta`, never the root's `session_id`). A line that is no JSON object, or a type the host does not write, counts as unknown;
-/// a record that is malformed or ambiguous provides no evidence but never hides its neighbors.
-pub fn scan(host: Host, session: &str, head: Head, text: &[u8], base: u64) -> Typed {
-    scan_within(host, session, head, text, base, &|| true).unwrap_or_default()
+/// What a line leaves for the ones after it: the lineage ids met, the question tool's calls not yet answered and what Codex
+/// attribution needs.
+struct Lines<'a> {
+    host: Host,
+    session: &'a str,
+    head: Head,
+    current: bool,
+    /// Two origins, or one in doubt: no input of the file is an interactive one, those before the line that showed it too.
+    conflict: bool,
+    open: HashMap<String, Vec<Asked>>,
+    seen: HashSet<String>,
+    lineage: Ids,
+    known: usize,
+    unknown: usize,
 }
 
-/// `scan` that stops, with None, as soon as `alive` says the time is up (looked at every few records).
-pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64, alive: &dyn Fn() -> bool) -> Option<Typed> {
-    let mut out = Typed::default();
-    // a window that starts inside the file cannot tell whose history it begins in: no Codex input counts until the session's own
-    // record shows in the window (never copied history of another session across the window's edge)
-    let (mut at, mut current, mut conflict) = (base, host == Host::Claude || base == 0, false);
-    for (n, line) in text.split_inclusive(|&b| b == b'\n').enumerate() {
-        if n % 32 == 0 && !alive() {
-            return None;
-        }
-        let offset = at;
-        at += line.len() as u64;
+impl<'a> Lines<'a> {
+    /// `base`: the file offset of the first byte read.
+    fn new(host: Host, session: &'a str, head: Head, base: u64) -> Lines<'a> {
+        // a read that starts inside the file cannot tell whose history it begins in: no Codex input counts until the session's own
+        // record shows (never copied history of another session across the cut)
+        let current = host == Host::Claude || base == 0;
+        Lines { host, session, head, current, conflict: false, open: HashMap::new(), seen: HashSet::new(), lineage: Ids::default(), known: 0, unknown: 0 }
+    }
+
+    /// Adds the inputs of the complete line at file offset `offset` to `out`. None when `alive` says the time is up.
+    fn read(&mut self, line: &[u8], offset: u64, alive: &dyn Fn() -> bool, out: &mut Vec<Input>) -> Option<()> {
+        let (host, session, head) = (self.host, self.session, self.head);
         let parsed = std::str::from_utf8(line).ok().and_then(|s| parse_line_within(s, alive).ok().map(|l| (s, l))).filter(|(_, l)| l.value.is_object());
         let Some((raw, parsed)) = parsed else {
-            out.unknown += 1;
+            self.unknown += 1;
             // a record cut off by the time limit is no malformed one: the work ends here
-            if !alive() {
-                return None;
-            }
-            continue;
+            return alive().then_some(());
         };
         // a lineage record of any shape is judged before anything else is concluded from its line
         if host == Host::Claude
             && let Some(record) = lineage_record(raw, &parsed, session)
         {
-            out.lineage.0.extend(record.ids.0);
+            self.lineage.0.extend(record.ids.0.into_iter().filter(|id| self.seen.insert(id.clone())));
         }
         let Line { value: r, ambiguous, boundary, .. } = parsed;
         // a line with a repeated key beside a new record's discriminator is ambiguous: no evidence, as a malformed one, and no neighbor
         // hidden. Codex only: one that may be a session_meta is still a possible boundary of unknown owner and origin, so what follows is
         // no longer attributed (until the session's own clean record) and the origin is in doubt; nothing it says is read
         if ambiguous {
-            out.unknown += 1;
+            self.unknown += 1;
             if host == Host::Codex && boundary {
-                (current, conflict) = (false, true);
+                (self.current, self.conflict) = (false, true);
             }
-            continue;
+            return Some(());
         }
         let Some(t) = r["type"].as_str() else {
-            out.unknown += 1;
-            continue;
+            self.unknown += 1;
+            return Some(());
         };
-        match host {
-            Host::Claude => {
-                if CLAUDE_TYPES.contains(&t) {
-                    out.known += 1;
-                } else {
-                    out.unknown += 1;
-                }
-                if t == "user" {
-                    out.inputs.extend(claude_input(&r, session, offset, alive));
-                }
+        let types: &[&str] = match host {
+            Host::Claude => &CLAUDE_TYPES,
+            Host::Codex => &CODEX_TYPES,
+        };
+        if types.contains(&t) {
+            self.known += 1;
+        } else {
+            self.unknown += 1;
+        }
+        match (host, t) {
+            (Host::Claude, "user") => {
+                out.extend(claude_input(&r, session, offset, alive));
+                answers(&r, session, offset, &mut self.open, alive, out)?;
             }
-            Host::Codex => {
-                if CODEX_TYPES.contains(&t) {
-                    out.known += 1;
-                } else {
-                    out.unknown += 1;
-                }
+            (Host::Claude, "assistant") => calls(&r, session, &mut self.open),
+            (Host::Claude, "attachment") => out.extend(queued_input(&r, session, offset, alive)),
+            (Host::Codex, "session_meta") => {
                 let p = &r["payload"];
-                if t == "session_meta" {
-                    // a record of another session starts copied history, until the session itself speaks again
-                    current = p["id"].as_str() == Some(session);
-                    // two different originators, even two interactive ones, leave the origin in doubt
-                    if current && let Head::Meta { origin: first } = head {
-                        conflict |= origin(p) != first;
-                    }
-                } else if t == "event_msg" && p["type"] == "item_completed" && p["item"]["type"] == "UserMessage" {
-                    // an explicit `thread_id` of the event decides alone: the bound conversation's own item counts wherever the window
-                    // starts, any other or malformed value (null and non-strings too) never does; without one the item is the session's
-                    // only while the attribution is unambiguous (the legacy shape; never in a copied section)
-                    let mine = match p.get("thread_id") {
-                        None => current,
-                        Some(Value::String(id)) => id == session,
-                        Some(_) => false,
-                    };
-                    if mine && let Some(blocks) = codex_blocks(&p["item"]["content"], alive) {
-                        out.inputs.extend(input(offset, matches!(head, Head::Meta { origin: Some(_) }), blocks, alive));
-                    }
+                // a record of another session starts copied history, until the session itself speaks again
+                self.current = p["id"].as_str() == Some(session);
+                // two different originators, even two interactive ones, leave the origin in doubt
+                if self.current && let Head::Meta { origin: first } = head {
+                    self.conflict |= origin(p) != first;
                 }
             }
+            (Host::Codex, "event_msg") if r["payload"]["type"] == "item_completed" && r["payload"]["item"]["type"] == "UserMessage" => {
+                let p = &r["payload"];
+                // an explicit `thread_id` of the event decides alone: the bound conversation's own item counts wherever the read
+                // starts, any other or malformed value (null and non-strings too) never does; without one the item is the session's
+                // only while the attribution is unambiguous (the legacy shape; never in a copied section)
+                let mine = match p.get("thread_id") {
+                    None => self.current,
+                    Some(Value::String(id)) => id == session,
+                    Some(_) => false,
+                };
+                if mine && let Some(blocks) = codex_blocks(&p["item"]["content"], alive) {
+                    out.extend(input(offset, matches!(head, Head::Meta { origin: Some(_) }), blocks, alive));
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+}
+
+/// The inputs of the complete lines in `text` (which ends just after an LF; `base` is the file offset of its first
+/// byte) for the bound `session` (its conversation id: `payload.id` of `session_meta`, never the root's `session_id`). A line that is no JSON object, or a type the host does not write, counts as unknown;
+/// a record that is malformed or ambiguous provides no evidence but never hides its neighbors. For the tests: `verify_judged` reads
+/// through `Lines` itself.
+pub fn scan(host: Host, session: &str, head: Head, text: &[u8], base: u64) -> Typed {
+    scan_within(host, session, head, text, base, &|| true).unwrap_or_default()
+}
+
+/// `scan` that stops, with None, as soon as `alive` says the time is up (looked at every few records).
+pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64, alive: &dyn Fn() -> bool) -> Option<Typed> {
+    let mut lines = Lines::new(host, session, head, base);
+    let (mut inputs, mut at) = (Vec::new(), base);
+    for (n, line) in text.split_inclusive(|&b| b == b'\n').enumerate() {
+        if n % 32 == 0 && !alive() {
+            return None;
+        }
+        lines.read(line, at, alive, &mut inputs)?;
+        at += line.len() as u64;
+    }
+    if lines.conflict {
+        inputs.iter_mut().for_each(|i| i.interactive = false);
+    }
+    // the last record may have been cut off by the time limit inside one of its blocks
+    alive().then_some(Typed { inputs, known: lines.known, unknown: lines.unknown, lineage: lines.lineage })
+}
+
+/// Calls `each` with every complete line of the first `len` bytes of `f` (its length when it was opened) and the line's file
+/// offset, one line in memory at a time. Of a longer file only the last `REACH` bytes are read, less a partial first line; a line
+/// over `WINDOW` and a partial last line are left out.
+fn each_line(f: &mut std::fs::File, len: u64, mut each: impl FnMut(&[u8], u64)) -> io::Result<()> {
+    let start = len.saturating_sub(REACH);
+    // one byte early, so that a line which begins exactly at `start` is whole
+    let mut at = start.saturating_sub(1);
+    f.seek(SeekFrom::Start(at))?;
+    let mut r = io::BufReader::new(f.take(len - at));
+    if start != 0 {
+        at += r.skip_until(b'\n')? as u64;
+    }
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = (&mut r).take(WINDOW + 1).read_until(b'\n', &mut line)? as u64;
+        if line.ends_with(b"\n") {
+            each(&line, at);
+            at += n;
+        } else if n > WINDOW {
+            at += n + r.skip_until(b'\n')? as u64;
+        } else {
+            return Ok(());
         }
     }
-    if conflict {
-        out.inputs.iter_mut().for_each(|i| i.interactive = false);
-    }
-    let mut seen = HashSet::new();
-    out.lineage.0.retain(|id| seen.insert(id.clone()));
-    // the last record may have been cut off by the time limit inside one of its blocks
-    alive().then_some(out)
 }
 
-/// The complete lines of the last `WINDOW` bytes of the file: the file offset of the first and the bytes, ending just after
-/// the last LF. A first line that began before the window is discarded.
-fn tail(f: &mut std::fs::File) -> io::Result<(u64, Vec<u8>)> {
-    let len = f.metadata()?.len();
-    let start = len.saturating_sub(WINDOW);
-    let from = start.saturating_sub(1);
-    let mut buf = vec![0u8; (len - from) as usize];
-    f.seek(SeekFrom::Start(from))?;
-    f.read_exact(&mut buf)?;
-    let skip = if start == 0 || buf[0] == b'\n' { usize::from(start != 0) } else { buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1) };
-    let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    Ok((from + skip as u64, if end > skip { buf[skip..end].to_vec() } else { Vec::new() }))
-}
-
-/// The first complete line, when it ends within the read window.
+/// The first complete line, when it ends within `WINDOW`.
 fn first_line(f: &mut std::fs::File) -> io::Result<Option<Vec<u8>>> {
     f.seek(SeekFrom::Start(0))?;
     let mut buf = Vec::new();
     f.take(WINDOW).read_to_end(&mut buf)?;
     Ok(buf.iter().position(|&b| b == b'\n').map(|i| buf[..i].to_vec()))
-}
-
-/// The head of the transcript at `path` for `host`: Claude has none; a Codex rollout's first complete line says whose it is. None when the
-/// file cannot be read (no evidence). The summarizer's conflict evidence (0017 P6) uses it with `scan`, as the quote check does.
-pub fn head_of(host: Host, path: &Path, session: &str) -> Option<Head> {
-    match host {
-        Host::Claude => Some(Head::Missing),
-        Host::Codex => {
-            let mut f = std::fs::File::open(path).ok()?;
-            first_line(&mut f).ok().map(|l| codex_head(l.as_deref(), session))
-        }
-    }
 }
 
 /// What the first record of a Codex rollout proves about where its session came from (U120).
@@ -562,11 +665,13 @@ pub struct Bound {
     pub cand: Option<Cand>,
 }
 
-/// A quote found as typed text of the bound session (`strong`: an identified interactive source and a whole input within the
-/// configured limit, so it may promote or count as a repeat) and the digest of that input.
+/// A quote found in the user's words of the bound session (`strong`: an identified interactive source and a whole input within
+/// the configured limit, so it may promote or count as a repeat; `chosen`: found only in a chosen answer, which is never strong and
+/// restores nothing) and the digest of that input.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Verified {
     pub strong: bool,
+    pub chosen: bool,
     pub attest: String,
     pub bound: Bound,
 }
@@ -574,7 +679,7 @@ pub struct Verified {
 /// Debug output never carries the digest.
 impl std::fmt::Debug for Verified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Verified {{ strong: {} }}", self.strong)
+        write!(f, "Verified {{ strong: {}, chosen: {} }}", self.strong, self.chosen)
     }
 }
 
@@ -626,6 +731,47 @@ pub fn piece_ranges(text: &str, token: Option<&str>) -> (String, Vec<(usize, usi
         at = at.max(m.1);
     }
     (s, out)
+}
+
+/// The newest inputs that hold the quote: a strong one, a weaker one that came after it and is no chosen answer, and a chosen
+/// answer. Nothing else of the inputs read is kept.
+#[derive(Default)]
+struct Matches {
+    strong: Option<Input>,
+    weak: Option<Input>,
+    chosen: Option<Input>,
+    redacted: bool,
+}
+
+impl Matches {
+    fn look(&mut self, i: Input, nq: &str, max_input: usize, token: Option<&str>) {
+        let mut hit = false;
+        for s in &i.spans {
+            if pieces(&s.text, token).iter().any(|p| p.contains(nq)) {
+                hit = true;
+            } else if normalize(&s.text).contains(nq) {
+                // it reads there only through a secret or text redaction would change
+                self.redacted = true;
+            }
+        }
+        if !hit {
+        } else if i.chosen {
+            self.chosen = Some(i);
+        } else if i.interactive && i.len <= max_input {
+            (self.strong, self.weak) = (Some(i), None);
+        } else {
+            self.weak = Some(i);
+        }
+    }
+
+    /// The newest strong match, else the newest that is no chosen answer, else the newest chosen answer; and whether it is strong.
+    /// Under `conflict` no input is an interactive one.
+    fn best(self, conflict: bool) -> Option<(bool, Input)> {
+        match (self.strong, self.weak) {
+            (Some(s), _) if !conflict => Some((true, s)),
+            (s, w) => w.or(s).or(self.chosen).map(|i| (false, i)),
+        }
+    }
 }
 
 /// The digest of one input: its host and session and every typed span, redacted as written and then normalized, each with its length.
@@ -859,7 +1005,7 @@ pub fn head_at(host: Host, path: &Path, session: &str) -> Option<Head> {
     own_head(host, &mut open_plain(path)?, session)
 }
 
-/// Whether a record that is no typed input (an assistant's) is the bound session's own, by the bindings a typed input stands on (P8d3):
+/// Whether a record is the bound session's own, by the bindings an input stands on (P8d3):
 /// Claude's `sessionId` and no side chain or meta record; Codex's explicit `thread_id`, else `current` (the position is in the session's
 /// own section of the file).
 pub fn owns(host: Host, session: &str, r: &Value, current: bool) -> bool {
@@ -873,18 +1019,19 @@ pub fn owns(host: Host, session: &str, r: &Value, current: bool) -> bool {
     }
 }
 
-/// Checks `q` against the typed text of the transcript at `b.path`, with no database held. `max_input` is
-/// `limits.standing_quote_text_max`. The newest strong match is preferred, else the newest match. A candidate path
+/// Checks `q` against the user's words in the transcript at `b.path`, read forward on one handle, with no database held.
+/// `max_input` is `limits.standing_quote_text_max`; `Matches` says which match is preferred. A candidate path
 /// (`b.cand`, U116) must also be a plain local file with only plain folders above it, a Codex one must open with its own session's
 /// metadata record, and the file read must still be the one at the path afterwards.
 pub fn verify(b: Bound, q: &str, max_input: usize, token: Option<&str>) -> Proof {
-    // no database here to judge a lineage record with: a window that holds one gives no evidence
+    // no database here to judge a lineage record with: a transcript that holds one gives no evidence
     verify_judged(b, q, max_input, token, &|_| State::Unsure)
 }
 
-/// `verify` where `judge` judges the ids that the window's lineage records give (U248), called once with all of
-/// them, with no database held by this reader: an excluded one gives no evidence (`unbound`; the caller's judgment also switches the session
-/// off) and an unreadable marker gives none either (`unreadable`). A window without such a record never asks.
+/// `verify` where `judge` judges the ids that the lineage records read give (U248), called once with all of
+/// them before any match counts, with no database held by this reader: an excluded one gives no evidence (`unbound`; the caller's
+/// judgment also switches the session off) and an unreadable marker gives none either (`unreadable`). A transcript without such a
+/// record never asks.
 pub fn verify_judged(b: Bound, q: &str, max_input: usize, token: Option<&str>, judge: &dyn Fn(&[String]) -> State) -> Proof {
     let nq = match quote(q, token) {
         Ok(n) => n,
@@ -897,7 +1044,7 @@ pub fn verify_judged(b: Bound, q: &str, max_input: usize, token: Option<&str>, j
     if cand && let Err(c) = plain_ancestors(Path::new(&b.path)) {
         return Proof::Failed(c);
     }
-    // one handle for the first line and the tail, and a file that got shorter meanwhile is not the file the first line came from; a
+    // one handle for the first line and the rest, and a file that got shorter meanwhile is not the file the first line came from; a
     // candidate's is opened without following a final link and judged by what the handle is
     let opened = if cand { OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&b.path) } else { std::fs::File::open(Path::new(&b.path)) };
     let mut f = match opened {
@@ -908,47 +1055,41 @@ pub fn verify_judged(b: Bound, q: &str, max_input: usize, token: Option<&str>, j
     if cand && let Err(c) = plain_handle(&f, Path::new(&b.path)) {
         return Proof::Failed(c);
     }
-    let before = f.metadata().map_or(0, |m| m.len());
+    let Ok(before) = f.metadata().map(|m| m.len()) else { return Proof::Failed("unreadable") };
     let head = match b.host {
         Host::Claude => Ok(Head::Missing),
         Host::Codex => first_line(&mut f).map(|l| codex_head(l.as_deref(), &b.session)),
     };
-    let (Ok(head), Ok((base, text))) = (head, tail(&mut f)) else { return Proof::Failed("unreadable") };
+    let Ok(head) = head else { return Proof::Failed("unreadable") };
+    let mut lines = Lines::new(b.host, &b.session, head, before.saturating_sub(REACH));
+    let (mut matches, mut inputs) = (Matches::default(), Vec::new());
+    let read = each_line(&mut f, before, |line, offset| {
+        // with no time limit a line is always read
+        let _ = lines.read(line, offset, &|| true, &mut inputs);
+        inputs.drain(..).for_each(|i| matches.look(i, &nq, max_input, token));
+    });
+    if read.is_err() {
+        return Proof::Failed("unreadable");
+    }
     if f.metadata().map_or(0, |m| m.len()) < before || (cand && !(plain_ancestors(Path::new(&b.path)).is_ok() && plain_handle(&f, Path::new(&b.path)).is_ok() && same_file(&f, Path::new(&b.path)))) {
         return Proof::Failed("unreadable");
     }
     if head == Head::Foreign || (cand && b.host == Host::Codex && !matches!(head, Head::Meta { .. })) {
         return Proof::Failed("unbound");
     }
-    let typed = scan(b.host, &b.session, head, &text, base);
-    if !typed.lineage.0.is_empty() {
-        match judge(&typed.lineage.0) {
+    if !lines.lineage.0.is_empty() {
+        match judge(&lines.lineage.0) {
             State::Normal => {}
             State::Off => return Proof::Failed("unbound"),
             State::Unsure => return Proof::Failed("unreadable"),
         }
     }
-    if typed.known == 0 && typed.unknown > 0 {
+    if lines.known == 0 && lines.unknown > 0 {
         return Proof::Failed("format_unknown");
     }
-    let (mut found, mut redacted): (Option<(bool, &Input)>, bool) = (None, false);
-    for i in &typed.inputs {
-        let mut hit = false;
-        for s in &i.spans {
-            if pieces(&s.text, token).iter().any(|p| p.contains(&nq)) {
-                hit = true;
-            } else if normalize(&s.text).contains(&nq) {
-                // it reads there only through a secret or text redaction would change
-                redacted = true;
-            }
-        }
-        let strong = i.interactive && i.len <= max_input;
-        if hit && (strong || found.is_none_or(|(s, _)| !s)) {
-            found = Some((strong, i));
-        }
-    }
-    match found {
-        Some((strong, i)) => Proof::Verified(Verified { strong, attest: attest(&b, i, token), bound: b }),
+    let redacted = matches.redacted;
+    match matches.best(lines.conflict) {
+        Some((strong, i)) => Proof::Verified(Verified { strong, chosen: i.chosen, attest: attest(&b, &i, token), bound: b }),
         None if redacted => Proof::Failed("redacted"),
         None => Proof::Failed("not_found"),
     }

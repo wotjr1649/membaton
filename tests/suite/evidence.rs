@@ -51,6 +51,46 @@ fn codex(texts: &[&str]) -> Value {
     json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": content}}})
 }
 
+// ---- 0036 (U247): synthetic records in the shapes the host writes; the other suite modules use them too ----
+
+/// One question of the question tool, its options by label.
+pub(crate) fn question(text: &str, labels: &[&str], multi: bool) -> Value {
+    let options: Vec<Value> = labels.iter().map(|l| json!({"label": l, "description": format!("what {l} would mean")})).collect();
+    json!({"question": text, "header": "Header marker words", "multiSelect": multi, "options": options})
+}
+
+/// An assistant record that calls the question tool.
+pub(crate) fn asked(sid: &str, id: &str, questions: &[Value]) -> Value {
+    json!({"type": "assistant", "sessionId": sid, "isSidechain": false, "entrypoint": "cli",
+           "message": {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "AskUserQuestion", "input": {"questions": questions}}]}})
+}
+
+/// The record of an answered call: `answers` is question text to answer string.
+pub(crate) fn answered(sid: &str, id: &str, questions: &[Value], answers: Value) -> Value {
+    json!({"type": "user", "sessionId": sid, "isSidechain": false, "entrypoint": "cli",
+           "permissionDecision": {"decision": "accept", "source": "user_temporary", "grantScope": "g", "reasonCode": "r"},
+           "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "the result text of the tool call"}]},
+           "toolUseResult": {"questions": questions, "answers": answers, "annotations": {}}})
+}
+
+/// The members a call made from inside another tool carries, on a call or an answer record.
+pub(crate) fn virtually(mut r: Value) -> Value {
+    for (k, v) in [("isVirtual", json!(true)), ("madeBy", json!("other")), ("turnCompanion", json!(true)), ("toolResultScreened", json!(true)), ("visibleToRemoteClients", json!(true))] {
+        r[k] = v;
+    }
+    if r["type"] == "assistant" {
+        r["message"]["content"][0]["caller"] = json!({"type": "direct"});
+    }
+    r
+}
+
+/// A message typed while the agent works.
+pub(crate) fn queued(sid: &str, prompt: Value) -> Value {
+    json!({"type": "attachment", "sessionId": sid, "isSidechain": false, "entrypoint": "cli",
+           "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"}, "humanTurn": true,
+                          "prompt": prompt, "delivery_id": "d1", "source_uuid": "u1", "timestamp": "2000-01-01T00:00:00Z"}})
+}
+
 /// "strong", "weak" or the failure code.
 fn verdict(p: &Proof) -> String {
     match p {
@@ -300,7 +340,7 @@ fn conflicting_codex_origins_make_every_input_weak_even_between_two_allowed_ones
     assert_eq!(codex_check(&[meta("s1", "codex-tui"), meta("other", "Codex Desktop"), copied, meta("s1", "codex-tui"), t], q), "strong");
 }
 
-/// A rollout of more than the 8 MiB window: padding lines of a known type, with the typed input where the test puts it.
+/// A transcript with more than 8 MiB of padding lines of a known type between `head` and `tail`.
 fn padded(dir: &Path, host: Host, head: &[Value], tail: &[Value], middle_mib: usize) -> String {
     let p = dir.join("big.jsonl");
     let mut b = Vec::new();
@@ -323,29 +363,28 @@ fn padded(dir: &Path, host: Host, head: &[Value], tail: &[Value], middle_mib: us
 }
 
 #[test]
-fn the_window_reads_the_tail_and_gives_copied_history_nothing_across_its_edge() {
+fn the_whole_transcript_is_read_and_copied_history_still_counts_for_nothing() {
     let d = TempDir::new("ev");
     let q = "keep the report order stable";
     let t = claude("s1", json!("Please keep the report order stable, always."));
-    // Claude: the tail is read, the early input is out of the window
+    // Claude: the whole file is read, so an input far before the end is found
     let p = padded(d.path(), Host::Claude, std::slice::from_ref(&t), &[claude("s1", json!("a different later input"))], 9);
-    assert_eq!(check(Host::Claude, "s1", &p, q), "not_found");
+    assert_eq!(check(Host::Claude, "s1", &p, q), "strong");
     let p = padded(d.path(), Host::Claude, &[], std::slice::from_ref(&t), 9);
     assert_eq!(check(Host::Claude, "s1", &p, q), "strong");
-    // Codex: the first line decides the origin; a window that starts inside the file cannot tell whose history it begins in,
-    // so inputs count only after the session's own record shows in the window
+    // Codex: the first line decides the origin, and everything after it is attributed from there
     let c = codex(&["Please keep the report order stable, always."]);
     let p = padded(d.path(), Host::Codex, &[meta("s1", "codex-tui")], std::slice::from_ref(&c), 9);
-    assert_eq!(check(Host::Codex, "s1", &p, q), "not_found", "no own record in the window: nothing counts");
+    assert_eq!(check(Host::Codex, "s1", &p, q), "strong");
     let p = padded(d.path(), Host::Codex, &[meta("s1", "codex-tui")], &[meta("s1", "codex-tui"), c.clone()], 9);
     assert_eq!(check(Host::Codex, "s1", &p, q), "strong");
-    // a record of the same session naming another originator inside the window is a conflict with the first line
+    // a later record of the same session naming another originator is a conflict with the first line
     let p = padded(d.path(), Host::Codex, &[meta("s1", "codex-tui")], &[meta("s1", "Codex Desktop"), c.clone()], 9);
     assert_eq!(check(Host::Codex, "s1", &p, q), "weak");
-    // another session's record at the window edge starts copied history
+    // another session's record starts copied history
     let p = padded(d.path(), Host::Codex, &[meta("s1", "codex-tui")], &[meta("other", "codex-tui"), c.clone()], 9);
     assert_eq!(check(Host::Codex, "s1", &p, q), "not_found");
-    // the first line of a foreign file is unbound however far the tail is
+    // the first line of a foreign file is unbound however long the file is
     let p = padded(d.path(), Host::Codex, &[meta("other", "codex-tui")], &[meta("s1", "codex-tui"), c], 9);
     assert_eq!(check(Host::Codex, "s1", &p, q), "unbound");
 }
@@ -482,23 +521,23 @@ fn explicit_threads_identify_own_inputs_in_a_long_rollout() {
     let d = TempDir::new("ev");
     let head = [meta("s1", "codex-tui")];
     let said = codex_in(json!("s1"), &[SAID]);
-    // the window starts inside the file and holds no record of the session: an explicit own item counts, an id-less one does not
+    // far from the session's own record, an explicit own item counts and so does an id-less one
     let p = padded(d.path(), Host::Codex, &head, std::slice::from_ref(&said), 9);
     assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "strong");
     let p = padded(d.path(), Host::Codex, &head, &[codex(&[SAID])], 9);
-    assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "not_found");
+    assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "strong");
     // another conversation's item and a malformed id never count there
     for bad in [json!("other"), json!(null), json!(7)] {
         let p = padded(d.path(), Host::Codex, &head, &[codex_in(bad.clone(), &[SAID])], 9);
         assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "not_found", "{bad}");
     }
-    // copied history at the window edge: the foreign section is out, the explicit own item after it counts
+    // copied history: the foreign section is out, the explicit own item after it counts
     let tail = [meta("parent", "Codex Desktop"), codex_in(json!("parent"), &["copied: keep the gadgets red"]), codex(&["copied too: keep the gadgets red"]), codex_in(json!("s1"), &["own: keep the widgets blue"])];
     let p = padded(d.path(), Host::Codex, &head, &tail, 9);
     assert_eq!(check(Host::Codex, "s1", &p, "keep the widgets blue"), "strong");
     assert_eq!(check(Host::Codex, "s1", &p, "keep the gadgets red"), "not_found");
-    // the first line is still checked on its own: a foreign one is unbound whatever the tail names, a weak origin stays weak,
-    // and the same conversation naming another originator in the window is a conflict
+    // the first line is still checked on its own: a foreign one is unbound whatever follows names, a weak origin stays weak,
+    // and the same conversation naming another originator later is a conflict
     let p = padded(d.path(), Host::Codex, &[meta("other", "codex-tui")], std::slice::from_ref(&said), 9);
     assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "unbound");
     let p = padded(d.path(), Host::Codex, &[meta("s1", "codex_exec")], std::slice::from_ref(&said), 9);
@@ -780,13 +819,13 @@ fn p7ar_an_ambiguous_codex_first_line_that_may_be_a_session_meta_never_makes_the
             for (n, input) in [&said, &own].into_iter().enumerate() {
                 assert_eq!(p7ar_check(d.path(), "h.jsonl", &[head.clone(), input.clone()], QUOTE), "unbound", "{tag}: input {n}");
             }
-            // the first line is read on its own: far before the tail window it still names the file
+            // the first line is read on its own: far before the input it still names the file
             let p = d.path().join("big.jsonl");
             let big = padded(d.path(), Host::Codex, &[], &[codex(&[SAID])], 9);
             let mut b = format!("{head}\n").into_bytes();
             b.extend(std::fs::read(&big).unwrap());
             std::fs::write(&p, b).unwrap();
-            assert_eq!(check(Host::Codex, "s1", &p.to_string_lossy(), QUOTE), "unbound", "{tag}: first line outside the tail window");
+            assert_eq!(check(Host::Codex, "s1", &p.to_string_lossy(), QUOTE), "unbound", "{tag}: first line far before the input");
         }
     }
     // a first line that is ambiguous but cannot be a session_meta stays what a missing head always was: weak, never strong
@@ -819,12 +858,13 @@ fn p7ar_an_ambiguous_codex_boundary_cuts_copied_history_and_keeps_the_origin_in_
             for bad in [json!("other"), json!(null), json!(7)] {
                 assert_eq!(p7ar_check(d.path(), "f.jsonl", &[head.clone(), amb.clone(), s(codex_in(bad.clone(), &[SAID]))], QUOTE), "not_found", "{tag}: {bad}");
             }
-            // the same at the edge of the tail window
+            // the same far into the file: the input before the boundary is the session's, its origin in doubt
             let p = padded(d.path(), Host::Codex, &[meta("s1", "codex-tui")], &[codex(&[copied_text])], 9);
             let mut b = std::fs::read(&p).unwrap();
             b.extend(format!("{amb}\n{said}\n").into_bytes());
             std::fs::write(&p, b).unwrap();
-            assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "not_found", "{tag}: window edge");
+            assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "weak", "{tag}: before a boundary far into the file");
+            assert_eq!(check(Host::Codex, "s1", &p, "Please keep the report"), "not_found", "{tag}: after it nothing is attributed");
         }
     }
 }
@@ -1223,4 +1263,243 @@ fn the_two_new_claude_kinds_are_known_records_that_hold_no_text() {
     .collect::<String>();
     let t = scan(Host::Claude, "s1", Head::Missing, text.as_bytes(), 0);
     assert_eq!((t.known, t.unknown, t.inputs.len()), (2, 0, 0));
+}
+
+// ---- 0036 (U247) words: the four places a quote may stand ----
+
+const TIES: &str = "How should the report break ties?";
+const LABEL: &str = "Break ties by the name column";
+const OWN: &str = "Always break ties by the creation date";
+
+fn ties() -> Vec<Value> {
+    vec![question(TIES, &[LABEL, "Keep the input order"], false)]
+}
+
+/// The call and its answer `text`.
+fn exchange(text: &str) -> [Value; 2] {
+    [asked("s1", "toolu_1", &ties()), answered("s1", "toolu_1", &ties(), json!({TIES: text}))]
+}
+
+#[test]
+fn w36_a_message_typed_while_the_agent_works_is_typed_text() {
+    let q = "keep the report order stable";
+    let text = "Please keep the report order stable, always.";
+    assert_eq!(claude_check(&[queued("s1", json!(text))], q), "strong");
+    let blocks = json!([{"type": "text", "text": text}, {"type": "image", "source": {}}]);
+    let mut r = queued("s1", blocks);
+    r["attachment"]["typed"] = json!("x");
+    r["attachment"]["imagePasteIds"] = json!([1]);
+    assert_eq!(claude_check(&[r], q), "strong");
+    let mut r = queued("s1", json!(text));
+    r["entrypoint"] = json!("sdk-cli");
+    assert_eq!(claude_check(&[r], q), "weak");
+    // nothing but a person's own queued prompt
+    type Change = fn(&mut Value);
+    let cases: [(&str, Change); 13] = [
+        ("notification", |r| {
+            r["attachment"]["commandMode"] = json!("task-notification");
+            r["attachment"]["origin"] = json!({"kind": "task-notification", "producer": "x"});
+        }),
+        ("notification as a prompt", |r| r["attachment"]["origin"] = json!({"kind": "task-notification"})),
+        ("peer", |r| r["attachment"]["origin"] = json!({"kind": "peer", "from": "x"})),
+        ("no origin", |r| drop(r["attachment"].as_object_mut().unwrap().remove("origin"))),
+        ("no humanTurn", |r| drop(r["attachment"].as_object_mut().unwrap().remove("humanTurn"))),
+        ("humanTurn false", |r| r["attachment"]["humanTurn"] = json!(false)),
+        ("humanTurn text", |r| r["attachment"]["humanTurn"] = json!("true")),
+        ("isMeta", |r| r["attachment"]["isMeta"] = json!(true)),
+        ("isMeta text", |r| r["attachment"]["isMeta"] = json!("false")),
+        ("side chain", |r| r["isSidechain"] = json!(true)),
+        ("another session", |r| r["sessionId"] = json!("other")),
+        ("another attachment", |r| r["attachment"]["type"] = json!("hook_additional_context")),
+        ("host tag", |r| r["attachment"]["prompt"] = json!("<task-notification>Please keep the report order stable, always.</task-notification>")),
+    ];
+    for (what, change) in cases {
+        let mut r = queued("s1", json!(text));
+        change(&mut r);
+        assert_eq!(claude_check(&[r], q), "not_found", "{what}");
+    }
+    // the redaction rules hold for it
+    let secret = queued("s1", json!(format!("the key is {KEY} for the report")));
+    assert_eq!(claude_check(&[secret], &format!("the key is {KEY}")), "redacted");
+}
+
+#[test]
+fn w36_the_users_own_words_and_a_chosen_option_in_an_answer_are_quotes() {
+    assert_eq!(claude_check(&exchange(OWN), OWN), "strong");
+    assert_eq!(claude_check(&exchange(LABEL), LABEL), "weak", "a chosen option is never strong");
+    // calls made from inside another tool verify like plain ones
+    for (text, expected) in [(OWN, "strong"), (LABEL, "weak")] {
+        let recs: Vec<Value> = exchange(text).into_iter().map(virtually).collect();
+        assert_eq!(claude_check(&recs, text), expected);
+    }
+    let mut recs = exchange(OWN);
+    recs[1]["entrypoint"] = json!("sdk-cli");
+    assert_eq!(claude_check(&recs, OWN), "weak");
+    // a multiSelect answer joins labels and own text: a chosen answer
+    let many = vec![question(TIES, &[LABEL], true)];
+    let recs = [asked("s1", "toolu_1", &many), answered("s1", "toolu_1", &many, json!({TIES: OWN}))];
+    assert_eq!(claude_check(&recs, OWN), "weak");
+    // the labels and multiSelect are the call's, never the result's
+    let claims_own = vec![question(TIES, &["something else"], false)];
+    let recs = [asked("s1", "toolu_1", &ties()), answered("s1", "toolu_1", &claims_own, json!({TIES: LABEL}))];
+    assert_eq!(claude_check(&recs, LABEL), "weak");
+    let claims_label = vec![question(TIES, &[OWN], true)];
+    let recs = [asked("s1", "toolu_1", &ties()), answered("s1", "toolu_1", &claims_label, json!({TIES: OWN}))];
+    assert_eq!(claude_check(&recs, OWN), "strong");
+    // where the call leaves it open whether the text was an offered option, it is a chosen answer
+    type Change = fn(&mut Vec<Value>);
+    let unclear: [(&str, Change); 3] = [
+        ("the question twice", |q| q.push(question(TIES, &["something else"], false))),
+        ("multiSelect no boolean", |q| q[0]["multiSelect"] = json!(null)),
+        ("an option without a label", |q| q[0]["options"] = json!([{"description": "d"}])),
+    ];
+    for (what, change) in unclear {
+        let mut q = ties();
+        change(&mut q);
+        let recs = [asked("s1", "toolu_1", &q), answered("s1", "toolu_1", &q, json!({TIES: OWN}))];
+        assert_eq!(claude_check(&recs, OWN), "weak", "{what}");
+    }
+    // two answers of one record are two inputs, each with its own length
+    let two = vec![question(TIES, &[LABEL], false), question("Which date counts?", &["Newest"], false)];
+    let long = "Sort by the creation date and then by the name, in every report";
+    let short = "count the first date";
+    let recs = [asked("s1", "toolu_1", &two), answered("s1", "toolu_1", &two, json!({TIES: long, "Which date counts?": short}))];
+    assert_eq!(claude_check(&recs, long), "strong");
+    assert_eq!(claude_check(&recs, short), "strong");
+    assert_eq!(claude_check(&recs, "in every report count the first"), "not_found", "nothing joins two answers");
+    let d = TempDir::new("ev");
+    let p = lines(d.path(), "t.jsonl", &recs);
+    let limited = |q: &str| verdict(&evidence::verify(bound(Host::Claude, "s1", &p), q, 30, None));
+    assert_eq!((limited(long), limited(short)), ("weak".to_string(), "strong".to_string()));
+}
+
+#[test]
+fn w36_nothing_else_around_an_answer_is_evidence() {
+    let base = exchange(OWN);
+    assert_eq!(claude_check(&base, OWN), "strong", "the control");
+    let none = |what: &str, recs: &[Value]| assert_eq!(claude_check(recs, OWN), "not_found", "{what}");
+    type Change = fn(&mut Value, &mut Value);
+    let cases: [(&str, Change); 16] = [
+        ("another tool", |c, _| c["message"]["content"][0]["name"] = json!("OtherTool")),
+        ("an MCP tool", |c, _| c["message"]["content"][0]["name"] = json!("mcp__x__AskUserQuestion")),
+        ("another call id", |_, a| a["message"]["content"][0]["tool_use_id"] = json!("toolu_9")),
+        ("a call of another session", |c, _| c["sessionId"] = json!("other")),
+        ("a call in a side chain", |c, _| c["isSidechain"] = json!(true)),
+        ("answers in the call input", |c, _| c["message"]["content"][0]["input"]["answers"] = json!({})),
+        ("another source", |_, a| a["permissionDecision"]["source"] = json!("hook")),
+        ("another decision", |_, a| a["permissionDecision"]["decision"] = json!("reject")),
+        ("no decision", |_, a| drop(a.as_object_mut().unwrap().remove("permissionDecision"))),
+        ("an error", |_, a| a["message"]["content"][0]["is_error"] = json!(true)),
+        ("two results", |_, a| {
+            let other = json!({"type": "tool_result", "tool_use_id": "toolu_2", "content": "x"});
+            a["message"]["content"].as_array_mut().unwrap().push(other);
+        }),
+        ("another session's answer", |_, a| a["sessionId"] = json!("other")),
+        ("a meta record", |_, a| a["isMeta"] = json!(true)),
+        ("a key that is no question", |_, a| a["toolUseResult"]["answers"] = json!({"Another question?": OWN})),
+        ("no string", |_, a| a["toolUseResult"]["answers"] = json!({TIES: [OWN]})),
+        ("a host tag", |_, a| a["toolUseResult"]["answers"] = json!({TIES: format!("<system-reminder>{OWN}</system-reminder>")})),
+    ];
+    for (what, change) in cases {
+        let [mut call, mut answer] = base.clone();
+        change(&mut call, &mut answer);
+        none(what, &[call, answer]);
+    }
+    // an id that a second call shares says nothing of which call a result answers
+    let [call, answer] = base.clone();
+    let mut other = call.clone();
+    other["message"]["content"][0]["name"] = json!("mcp__x__tool");
+    none("then another tool's call of the same id", &[call.clone(), other, answer.clone()]);
+    none("then a second question call of the same id", &[call.clone(), call, answer]);
+    none("no call", &base[1..]);
+    none("the answer before its call", &[base[1].clone(), base[0].clone()]);
+    // the question, its header, an option's description, a note and the result text are never the user's words
+    let [call, mut answer] = base.clone();
+    answer["toolUseResult"]["annotations"] = json!({TIES: {"notes": "a note marker of the result"}});
+    answer["toolUseResult"]["answers"] = json!({TIES: "something unrelated entirely"});
+    for quote in [TIES, "Header marker words", "would mean", "a note marker of the result", "the result text of the tool"] {
+        assert_eq!(claude_check(&[call.clone(), answer.clone()], quote), "not_found", "{quote}");
+    }
+}
+
+// ---- 0036 reach: the whole transcript, the last 256 MiB of a larger one ----
+
+/// More than 9 MiB of lines of a known type.
+fn bulk() -> String {
+    format!("{}\n", json!({"type": "progress", "x": "p".repeat(100_000)})).repeat(95)
+}
+
+/// One line of more than 8 MiB.
+fn huge() -> String {
+    format!("{}\n", json!({"type": "assistant", "sessionId": "s1", "x": "p".repeat(9 * 1024 * 1024)}))
+}
+
+fn raw(dir: &Path, name: &str, parts: &[&str]) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, parts.concat()).unwrap();
+    p.to_string_lossy().into_owned()
+}
+
+fn line(r: &Value) -> String {
+    format!("{r}\n")
+}
+
+#[test]
+fn w36_a_quote_is_looked_for_in_the_whole_transcript() {
+    let d = TempDir::new("ev");
+    let [call, answer] = exchange(OWN).map(|r| line(&r));
+    let typed = line(&claude("s1", json!(SAID)));
+    let sent = line(&queued("s1", json!("And keep the gadgets red, please.")));
+    let p = raw(d.path(), "a.jsonl", &[&typed, &sent, &call, &bulk(), &answer]);
+    assert_eq!(check(Host::Claude, "s1", &p, QUOTE), "strong");
+    assert_eq!(check(Host::Claude, "s1", &p, "keep the gadgets red"), "strong");
+    assert_eq!(check(Host::Claude, "s1", &p, OWN), "strong", "the call and its answer in different parts");
+    let p = raw(d.path(), "b.jsonl", &[&typed, &call, &huge(), &answer]);
+    assert_eq!(check(Host::Claude, "s1", &p, QUOTE), "strong");
+    assert_eq!(check(Host::Claude, "s1", &p, OWN), "strong");
+    // a line over 8 MiB gives nothing, whatever it holds
+    let long = line(&claude("s1", json!(format!("{} keep the widgets blue", "p".repeat(9 * 1024 * 1024)))));
+    let p = raw(d.path(), "c.jsonl", &[&long, &typed]);
+    assert_eq!(check(Host::Claude, "s1", &p, "keep the widgets blue"), "not_found");
+    assert_eq!(check(Host::Claude, "s1", &p, QUOTE), "strong");
+    // Codex: the same reach, the same attribution
+    let p = padded(d.path(), Host::Codex, &[meta("s1", "codex-tui"), codex_in(json!("s1"), &[SAID])], &[], 9);
+    assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "strong");
+    let p = padded(d.path(), Host::Codex, &[meta("s1", "codex-tui"), codex_in(json!("other"), &[SAID])], &[], 9);
+    assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "not_found");
+}
+
+#[test]
+fn w36_nothing_beyond_the_last_256_mib_is_read() {
+    use std::io::Write;
+    let d = TempDir::new("ev");
+    let path = d.path().join("big.jsonl");
+    let mut f = std::fs::File::create(&path).unwrap();
+    // over-long lines, so that the reader skips them without parsing
+    let mut filler = vec![b'p'; 9 * 1024 * 1024];
+    filler.push(b'\n');
+    let mut put = |r: &Value, after: usize| {
+        f.write_all(line(r).as_bytes()).unwrap();
+        for _ in 0..after {
+            f.write_all(&filler).unwrap();
+        }
+    };
+    put(&claude("s1", json!("Please keep the oldest words out.")), 2);
+    put(&claude("s1", json!(SAID)), 27);
+    drop(f);
+    let p = path.to_string_lossy().into_owned();
+    assert_eq!(check(Host::Claude, "s1", &p, QUOTE), "strong", "within the last 256 MiB");
+    assert_eq!(check(Host::Claude, "s1", &p, "keep the oldest words out"), "not_found", "beyond them");
+}
+
+#[test]
+fn w36_an_excluded_lineage_anywhere_in_what_is_read_refuses_the_quote() {
+    let d = TempDir::new("ev");
+    let typed = line(&claude("s1", json!(SAID)));
+    let lineage = format!("{}\n", w36_lineage("excluded-parent")[0]);
+    let judge = |ids: &[String]| if ids.iter().any(|i| i == "excluded-parent") { State::Off } else { State::Normal };
+    for (name, parts) in [("before.jsonl", [&lineage, &bulk(), &typed]), ("after.jsonl", [&typed, &bulk(), &lineage])] {
+        let p = raw(d.path(), name, &parts.map(String::as_str));
+        assert_eq!(verdict(&evidence::verify_judged(bound(Host::Claude, "s1", &p), QUOTE, MAX, None, &judge)), "unbound", "{name}");
+    }
 }

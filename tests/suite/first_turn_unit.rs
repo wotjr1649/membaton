@@ -123,7 +123,7 @@ impl Rig {
     }
 
     fn proof(&self) -> Proof {
-        Proof::Verified(Verified { strong: true, attest: "a".repeat(64), bound: Bound { cand: Some(Cand { seq: 5, reg: self.reg.clone() }), ..candidate(&self.reg, "s1", 5, Path::new(PATH)) } })
+        Proof::Verified(Verified { chosen: false, strong: true, attest: "a".repeat(64), bound: Bound { cand: Some(Cand { seq: 5, reg: self.reg.clone() }), ..candidate(&self.reg, "s1", 5, Path::new(PATH)) } })
     }
 
     /// Whether a strong promotion of a fresh topic is accepted now.

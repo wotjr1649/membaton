@@ -408,3 +408,98 @@ fn a_verified_weak_source_changes_retires_restores_demotes_and_forgets_but_never
         assert_eq!(env.db().query_row("SELECT group_concat(state) FROM memory WHERE topic_key=?1", [&b], |r| r.get::<_, String>(0)).unwrap(), "forgotten");
     }
 }
+
+// ---- 0036 (U247): a chosen answer of the question tool, over the daemon ----
+
+#[test]
+fn w36_a_chosen_answer_verifies_but_never_makes_or_restores_a_standing_decision() {
+    use crate::evidence::{answered, asked, question, queued};
+    let env = Env::start();
+    let (t, r) = repo("w36a");
+    const SIZE: &str = "Sort the archive by the file size";
+    const TIES: &str = "Break ties by the name column";
+    const OWN: &str = "Always sort by the creation date first";
+    let first = vec![question("How should ties break?", &[TIES, "Keep the input order"], false), question("Which date counts?", &["The newest one"], false)];
+    let second = vec![question("How is the archive sorted?", &[SIZE, "By name"], false)];
+    // the same words as the option chosen later, typed first from a source that is weak
+    let mut typed = queued("cl", json!(SIZE));
+    typed["entrypoint"] = json!("sdk-cli");
+    let records = [
+        typed,
+        asked("cl", "toolu_1", &first),
+        answered("cl", "toolu_1", &first, json!({"How should ties break?": TIES, "Which date counts?": OWN})),
+        asked("cl", "toolu_2", &second),
+        answered("cl", "toolu_2", &second, json!({"How is the archive sorted?": SIZE})),
+    ];
+    let tp = t.path().join("cl.jsonl");
+    std::fs::write(&tp, records.map(|r| format!("{r}\n")).concat()).unwrap();
+    let p = Fake::start();
+    let mut b = claude_start("cl", &r, &p);
+    b["transcript_path"] = json!(tp.to_string_lossy());
+    env.hook_ok("session-start", &b);
+    let pair = p.pair();
+    let raw = |tool: &str, args: Value| env.call(Era::Init, tool, args, Some(&pair), None);
+    let ok = |tool: &str, args: Value| env.call_ok(Era::Init, tool, args, Some(&pair), None);
+    let with_pair = |topic: &str, quote: &str, rev: i64, state: &str| {
+        let mut a = upsert(topic, "Total descending, ties by name.");
+        a["user_quote"] = json!(quote);
+        a["expected_revision"] = json!(rev);
+        a["expected_state"] = json!(state);
+        a
+    };
+    let events = || env.db().query_row("SELECT coalesce(group_concat(kind), '') FROM (SELECT kind FROM standing_event ORDER BY seq)", [], |r| r.get::<_, String>(0)).unwrap();
+
+    // it makes nothing standing
+    let a = ok("decision_upsert", promote_args("ties", TIES));
+    assert_eq!((&a["standing"], &a["reason"]), (&json!(false), &json!("weak_source")), "{a}");
+    let mut pref = upsert("pref", "Ties by name.");
+    pref["kind"] = json!("preference");
+    pref["user_quote"] = json!(TIES);
+    let (err, text) = raw("decision_upsert", pref);
+    assert!(err && text.contains("weak_source"), "{text}");
+    // it verifies an ordinary item
+    let note = upsert("note", "A note about ties.");
+    let n = ok("decision_upsert", note.clone());
+    let mut confirmed = note;
+    confirmed["user_quote"] = json!(TIES);
+    let c = ok("decision_upsert", confirmed);
+    let g = ok("memory_get", json!({"id": c["id"]}));
+    assert_eq!(g["verification"], json!("confirmed"), "{n} {c} {g}");
+
+    // the user's own text in an answer makes one standing
+    let a = ok("decision_upsert", promote_args("order", OWN));
+    assert_eq!(a["standing"], json!(true), "{a}");
+    let id = a["id"].as_i64().unwrap();
+    // and a chosen answer changes, demotes and retires it, with the pair
+    let mut change = with_pair("order", TIES, 1, "active");
+    change["body"] = json!("Total ascending now.");
+    let c = ok("decision_upsert", change);
+    assert_eq!((&c["revision"], &c["standing"]), (&json!(2), &json!(true)), "{c}");
+    let demoted = ok("decision_upsert", promote_args("demote", OWN));
+    assert_eq!(demoted["standing"], json!(true), "{demoted}");
+    let mut plain = with_pair("demote", TIES, 1, "active");
+    plain["standing"] = json!(false);
+    let d = ok("decision_upsert", plain);
+    assert_eq!(d["standing"], json!(false), "{d}");
+    let gone = ok("memory_forget", json!({"topic_key": "order", "retire": true, "user_quote": TIES, "expected_revision": 2, "expected_state": "active"}));
+    assert!(gone["retired"].as_i64().is_some(), "{gone}");
+
+    // but it restores nothing, as a decision or as a preference
+    let before = events();
+    for kind in ["decision", "preference"] {
+        let mut back = with_pair("order", TIES, 2, "retired");
+        back["kind"] = json!(kind);
+        let (err, text) = raw("decision_upsert", back);
+        assert!(err && text.contains("weak_source") && text.contains("chosen option") && text.contains("typed"), "{kind}: {text}");
+        assert!(!text.contains("was not verified"), "{kind}: the quote is verified: {text}");
+    }
+    let v = ok("memory_get", json!({"id": gone["retired"]}));
+    assert_eq!((&v["state"], &v["current_state"], events()), (&json!("retired"), &json!("retired"), before.clone()), "{v} {id}");
+    // words the user typed restore, and so do words that also stand in an older weak typed message
+    let back = ok("decision_upsert", with_pair("order", SIZE, 2, "retired"));
+    assert_eq!((&back["standing"], &back["revision"]), (&json!(true), &json!(3)), "{back}");
+    ok("memory_forget", json!({"topic_key": "order", "retire": true, "user_quote": TIES, "expected_revision": 3, "expected_state": "active"}));
+    let back = ok("decision_upsert", with_pair("order", OWN, 3, "retired"));
+    assert_eq!(back["standing"], json!(true), "{back}");
+    assert_eq!(events(), format!("{before},restored,retired,restored"));
+}

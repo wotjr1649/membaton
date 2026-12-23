@@ -558,7 +558,7 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     assert_eq!(doc("decision_upsert", "title"), format!("{shown} shown"));
     assert_eq!(doc("decision_upsert", "body"), format!("{preview} shown"));
     assert_eq!(doc("decision_upsert", "evidence"), format!("JSON ≤{}", membaton::sanitize::EVIDENCE_MAX));
-    assert_eq!(doc("decision_upsert", "user_quote"), "Exact typed chars. Never ask.");
+    assert_eq!(doc("decision_upsert", "user_quote"), "Exact typed/chosen chars. Never ask.");
     // the bounds the schema can carry are there, not in the prose
     let prop = |n: &str, k: &str| tool(n)["inputSchema"]["properties"][k].clone();
     assert_eq!(prop("decision_upsert", "title")["maxLength"], json!(stored));

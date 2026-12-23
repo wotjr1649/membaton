@@ -31,14 +31,14 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 
 | Verification | Meaning | Search | Injection |
 | --- | --- | --- | --- |
-| `confirmed` | The user's typed words or CLI command support it | yes | yes |
+| `confirmed` | The user's words, typed or chosen, or CLI command support it | yes | yes |
 | `anchored` | The cited lines were read and matched | yes | yes |
 | `unverified` | Neither | with its label | yes |
 | `drifted` | A cited run of lines is gone or changed | with its label | no |
 | `conflicted` | Another item says otherwise and neither replaces the other ([below](#writing-and-correcting)) | with its label and the other id | no |
 
 - Until T4 a session start and the prompt delta carry `decision` items as they carry decisions today, and `preference` items with the standing decisions. `fact`, `lesson` and `reference` are found by search only, also after T4.
-- Only two things verify: [typed user text](transcript.md#typed-user-text) or a CLI command, and a record written again whose anchors the daemon finds in place at that moment.
+- Only two things verify: the user's words, as [typed user text](transcript.md#typed-user-text) or a chosen answer, or a CLI command; and a record written again whose anchors the daemon finds in place at that moment. A chosen option verifies and renews and never makes or restores a standing item ([U247](decisions.md#u247), [storage](storage.md#standing-decisions)).
 - Reading, injection, an agent's assurance, an edit of another item and a new commit alone never verify.
 - A read may find an `anchored` item `drifted`. That is judged for the worktree that reads, since another branch can still hold the lines, and the label goes when the lines are back there. The check is bounded, and an item not checked in time is shown as `anchored`. Nothing a read does extends an item.
 - A new revision has only the verification and the anchors its own write earns, else it is `unverified`; nothing is carried over from the one before.
@@ -83,7 +83,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 - An item belongs to one project; `work` also to one worktree. Injection and an ordinary search cover the session's project only.
 - **Another project, on request (T3).** `memory_recall` may name one other project when the user typed that project's name in the current session. The answer carries the project's name and each entry's date. It is read-only: nothing is copied, renewed or changed.
   - A project's name is the final folder name of its main worktree, or of the folder that holds its `.membaton` marker, compared after NFC and without case; a name of one character never matches.
-  - It must stand in the spans that count as [typed user text](transcript.md#typed-user-text), without the length limit of a quote. The character before it and the one after it must not be a letter, a digit, `_` or `-`, except that Hangul may directly follow a name that does not itself end in Hangul, as a particle does. A name in pasted text, a tool result or only in the call does not count.
+  - It must stand in the spans that count as [typed user text](transcript.md#typed-user-text), without the length limit of a quote. The character before it and the one after it must not be a letter, a digit, `_` or `-`, except that Hangul may directly follow a name that does not itself end in Hangul, as a particle does. A name in pasted text, a tool result other than [typed user text](transcript.md#typed-user-text) or only in the call does not count.
   - The detail of an entry by id passes the same checks in the same session. Any other id of another project stays "not found".
 - A name that is not confirmed, or that fits several projects, returns a request to ask the user and names no project the user did not type. The user can close a project to such reads, and a session with memory off has none.
 - **Personal items (T5)** apply to every project. They are made only by promoting an item on the user's words, keep its origin, and can be withdrawn. Nothing is promoted automatically.

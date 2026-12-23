@@ -1456,8 +1456,11 @@ fn resolve_quote<'a>(tx: &Connection, who: &Who, p: Option<&'a Proof>) -> rusqli
     })
 }
 
+/// The quote was verified, so this names what it cannot do, not a failed check (U247).
+const CHOSEN_RESTORE: &str = "not restored (weak_source): a chosen option does not restore a retired standing decision; words the user typed do";
+
 fn quote_refusal(code: &str) -> String {
-    format!("the user's quote was not verified ({code}); give 8 to 300 exact characters the user typed in this session")
+    format!("the user's quote was not verified ({code}); give 8 to 300 exact characters the user typed or chose in this session")
 }
 
 /// The clock of the admission window and the repeat gap: the earlier of the wall clock and the high-water mark while a jump is pending.
@@ -1724,6 +1727,10 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
             }
             let restore = t.active.is_none();
             if it.standing != Some(false) {
+                // a restoration makes the decision standing again, which a chosen option never does
+                if restore && v.chosen {
+                    return Ok(Outcome::Rejected(CHOSEN_RESTORE.into()));
+                }
                 if restore && let Some(code) = admission(&tx, o, s, &n, w, true)? {
                     return Ok(Outcome::Rejected(format!("standing limit reached ({code}); the decision stays retired")));
                 }

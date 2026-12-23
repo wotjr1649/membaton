@@ -940,6 +940,7 @@ fn the_last_true_standing_decision_is_deleted_at_its_exact_grace_and_its_pending
     let wt = r.worktree(Host::Codex, "s0");
     r.core.conn().execute("UPDATE session SET transcript_path='T-s0' WHERE session_id='s0'", []).unwrap();
     let proof = Proof::Verified(Verified {
+        chosen: false,
         strong: true,
         attest: "a".repeat(64),
         bound: Bound { host: Host::Codex, session: "s0".into(), project: p.clone(), worktree: wt.clone(), pid: None, ctime: None, path: "T-s0".into(), cand: None },

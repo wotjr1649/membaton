@@ -813,6 +813,7 @@ fn a_real_same_topic_standing_revision_during_the_probe_supersedes_the_checked_r
     r.core.conn().execute("UPDATE session SET transcript_path = 'T-s0' WHERE session_id = 's0'", []).unwrap();
     // a verified quote bound to this project's session, as the production writer takes it
     let proof = Proof::Verified(Verified {
+        chosen: false,
         strong: true,
         attest: "a".repeat(64),
         bound: Bound { host: Host::Codex, session: "s0".into(), project: p.clone(), worktree: wt.clone(), pid: None, ctime: None, path: "T-s0".into(), cand: None },

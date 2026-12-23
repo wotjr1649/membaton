@@ -25,6 +25,7 @@ fn sessions(c: &Connection) {
 
 fn proof(sid: &str, strong: bool, attest: char) -> Proof {
     Proof::Verified(Verified {
+        chosen: false,
         strong,
         attest: attest.to_string().repeat(64),
         bound: Bound { host: Host::Codex, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: format!("T-{sid}"), cand: None },
@@ -687,6 +688,7 @@ fn claude_session_at(c: &Connection, sid: &str, hook_seq: i64) {
 
 fn claude_proof(sid: &str, attest: char) -> Proof {
     Proof::Verified(Verified {
+        chosen: false,
         strong: true,
         attest: attest.to_string().repeat(64),
         bound: Bound { host: Host::Claude, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: Some(100), ctime: Some(7), path: format!("T-{sid}"), cand: None },
@@ -977,7 +979,7 @@ fn a_proof_of_a_claude_session_that_lost_the_binding_is_unbound() {
     d.conn.execute("UPDATE session SET hook_seq=12 WHERE session_id='a'", []).unwrap();
     assert!(matches!(put_claude(&mut d.conn, "a", &W { rev: Some(2), state: Some("active"), proof: Some(&pa), body: "by a again", ..w("rule") }, T0 + 4, &s), Outcome::Written { .. }));
     // a Claude proof without the process pair cannot name a winner: unbound
-    let nopid = Proof::Verified(Verified { strong: true, attest: "c".repeat(64), bound: Bound { host: Host::Claude, session: "a".into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: "T-a".into(), cand: None } });
+    let nopid = Proof::Verified(Verified { chosen: false, strong: true, attest: "c".repeat(64), bound: Bound { host: Host::Claude, session: "a".into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: "T-a".into(), cand: None } });
     let (y, _) = written(put_claude(&mut d.conn, "a", &W { rev: Some(0), state: Some("none"), standing: Some(true), proof: Some(&nopid), ..w("other") }, T0 + 5, &s));
     assert_eq!(reason(&d.conn, y, T0 + 5, &s).as_deref(), Some("unbound"));
 }
@@ -1578,4 +1580,40 @@ fn a_chain_forgotten_in_conflict_comes_back_with_both_rows() {
     back.sort_unstable();
     assert_eq!(back, vec![a, b]);
     assert_eq!((other(&d, a, T0 + 4), other(&d, b, T0 + 4)), (Some(b), Some(a)));
+}
+
+// ---- 0036 (U247): a chosen answer is no repeat evidence ----
+
+#[test]
+fn w36_a_chosen_answer_is_no_repeat_evidence() {
+    use crate::evidence::{answered, asked, question};
+    let t = TempDir::new("w36r");
+    let s = repeat_settings();
+    const LABEL: &str = "Break ties by the name column";
+    const OWN: &str = "Always break ties by the creation date";
+    let questions = vec![question("How should ties break?", &[LABEL], false)];
+    for (answer, promotes) in [(LABEL, false), (OWN, true)] {
+        let mut d = db();
+        let mut standing = false;
+        for (n, sid) in ["a", "b"].into_iter().enumerate() {
+            let path = t.path().join(format!("{promotes}-{sid}.jsonl"));
+            let recs = [asked(sid, "toolu_1", &questions), answered(sid, "toolu_1", &questions, json!({"How should ties break?": answer}))];
+            std::fs::write(&path, recs.map(|r| format!("{r}\n")).concat()).unwrap();
+            let path = path.to_string_lossy().into_owned();
+            // one process at a time is bound: the later session is its latest
+            claude_session_at(&d.conn, sid, n as i64 + 1);
+            d.conn.execute("UPDATE session SET transcript_path=?2 WHERE session_id=?1", rusqlite::params![sid, path]).unwrap();
+            let bound = Bound { host: Host::Claude, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: Some(100), ctime: Some(7), path, cand: None };
+            let p = membaton::evidence::verify(bound, answer, 2000, None);
+            assert!(matches!(p, Proof::Verified(_)), "{answer}: {p:?}");
+            let at = T0 + 1 + n as i64 * 2 * policy::DAY;
+            walk(&d.conn, at);
+            let out = put_claude(&mut d.conn, sid, &W { proof: Some(&p), ..w("ties") }, at, &s);
+            if let Outcome::Written { id, .. } | Outcome::Unchanged { id, .. } = out {
+                standing = row(&d.conn, id).standing;
+            }
+        }
+        // the control promotes by repetition, which clears the set; the chosen answer collected no vote at all
+        assert_eq!((standing, votes(&d.conn), kinds(&d.conn).len()), (promotes, 0, usize::from(promotes)), "{answer}");
+    }
 }
