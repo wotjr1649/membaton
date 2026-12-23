@@ -1,6 +1,10 @@
 # 0040 Release 0.19.0: Status
 
-- State: open; opened on 2026-12-24 on the owner's word ([U255](../../specs/decisions.md#u255)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- State: **closed** on 2026-12-24; opened the same day on the owner's word ([U255](../../specs/decisions.md#u255)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - P0: the owner approved the version, the publication and the update of the installed copy on the condition that 0039's paid marks are met; they are ([0039 status](../0039-handoff-corrections/status.md)).
 - P0 done: the independent [U15](../../specs/decisions.md#u15) spec audit gave PASS on the first round (eight minor findings, corrected before this line).
-- Next: P1, commit A.
+- P1 done: no direct dependency moved; the API level stays; commit A `2391e00` sets 0.19.0 in the six files; at it `release.py --check`, `cargo test` and `cargo clippy --all-targets` without warnings pass. No host was updated since 0039's c8, so c8 did not run again. Commit A, the notes and the whole change were reviewed together: ACCEPT on the first round (three minor findings, corrected).
+- P2 done: `audit.yml` passed on A; the release workflow built A; `release.py` verified the hash, the installer and the build attestation and made commit B `aeeb19a`; [v0.19.0](https://github.com/wotjr1649/membaton/releases/tag/v0.19.0) was published on B with its notes, its files checked again after the publication, and both [catalogs](https://github.com/wotjr1649/marketplace/commit/7e2ed4c) pin it at B (Claude's validator passed).
+- P3 done: a backup passed its integrity check with the counts of the original; `membaton update`, run where breakaway is allowed, updated both plugins and the exe with the attestation verified, on the first run. Doctor: 0.19.0, API 3, schema 14, integrity ok; sessions, turns, memory rows and documents unchanged in number.
+- Not run: the load tests, the breakaway tests and c8, which passed in 0039 on the same product code; the re-measurement of [U86](../../specs/decisions.md#u86) after a release, a paid run without approval here; and the plugin's own line for the new hook on a real host, which ran only in tests with synthetic input (0039's live check called the exe directly).
+- Next: the next change of stage T2 of [0032's plan](../0032-general-memory/plan.md#stages-after-this-change), the summarizer's items.
