@@ -217,6 +217,30 @@ fn a_newer_registration_stop_or_restart_ends_the_candidate() {
 }
 
 #[test]
+fn an_answer_of_the_question_tool_keeps_the_candidate() {
+    // a listed backend, so that the answers are captured; none is called within the idle time
+    let r = Rig { env: Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}})), ..Rig::new(H::Claude, "p8a-cl") };
+    let (p, other) = (r.path("kept.jsonl"), r.path("other.jsonl"));
+    let send = |event: &str, path: Option<&Path>, text: &str| {
+        let mut b = claude_start(&r.sid, &r.repo, &r.parent);
+        (b["event"], b["rid"], b["prompt"]) = (json!(event), json!("0123456789abcdef0123456789abcdef"), json!(text));
+        if let Some(p) = path {
+            b["transcript_path"] = json!(p.to_string_lossy());
+        }
+        r.env.hook_ok(event, &b);
+    };
+    r.hook("session-start", Some(&p));
+    send("prompt", Some(&p), "typed");
+    // neither a path of its own nor none ends it: an answer registers nothing
+    send("answer", Some(&other), "Question: One?\nAnswer: Yes");
+    send("answer", None, "Question: Two?\nAnswer: No");
+    assert_eq!(count(&r.env.db(), "SELECT count(*) FROM turn WHERE prompt LIKE 'Question:%'"), 2);
+    r.write(&p);
+    let a = r.send("t-answer", SAID);
+    assert_eq!(a["standing"], json!(true), "{a}");
+}
+
+#[test]
 fn a_daemon_restart_ends_the_candidate() {
     for (h, sid) in [(H::Claude, "p8a-cl"), (H::Codex, "p8a-cx")] {
         let mut r = Rig::new(h, sid);

@@ -36,7 +36,7 @@ impl From<String> for HookText {
 }
 
 /// The route events: `/hook/<event>`.
-pub const EVENTS: [&str; 4] = ["session-start", "prompt", "stop", "ack"];
+pub const EVENTS: [&str; 5] = ["session-start", "prompt", "stop", "ack", "answer"];
 
 /// What the hook process knows. Required: `host` ("claude" or "codex"), `event` (the route's),
 /// `session_id`, `cwd`, and `seq` for ack; the rest is optional.
@@ -80,7 +80,8 @@ pub struct HookRequest {
     /// The digest of the host's own identity of a main prompt and of its closing event (`prompt_id` or `turn_id`); never the id itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rid: Option<String>,
-    /// prompt only, main session only: the raw text of the prompt, which the daemon cuts, filters and redacts before anything is stored.
+    /// prompt and answer, main session only: the raw text of the prompt, or of the question tool's answered questions, which the daemon cuts,
+    /// filters and redacts before anything is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<HookText>,
     /// stop only, main session only, Stop alone (never StopFailure or Interrupt): the host's final answer when it is a string.

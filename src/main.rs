@@ -233,6 +233,7 @@ enum EventArg {
     SessionStart,
     Prompt,
     Stop,
+    Answer,
 }
 
 impl HostArg {
@@ -296,7 +297,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Cmd::Hook { host, event } => {
-            hookcli::run(host.host(), ["session-start", "prompt", "stop"][event as usize]);
+            hookcli::run(host.host(), ["session-start", "prompt", "stop", "answer"][event as usize]);
             return ExitCode::SUCCESS;
         }
         Cmd::Upgrade {

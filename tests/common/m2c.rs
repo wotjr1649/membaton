@@ -365,6 +365,8 @@ pub enum Mode {
     Knows { api: u64 },
     /// Knows the token like `Knows`; a hook POST is answered 200 with `body` after `delay_ms` (a slow daemon).
     Hook { api: u64, delay_ms: u64, body: String },
+    /// Knows the token like `Knows`; a hook POST is answered 404 (a daemon without the route).
+    NoRoute { api: u64 },
 }
 
 pub struct Listener {
@@ -407,7 +409,8 @@ impl Listener {
                         std::thread::sleep(Duration::from_millis(*delay_ms));
                         (200, body.clone())
                     }
-                    Mode::Hook { api, .. } | Mode::Knows { api } if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0.0.1", "api": api, "proof": auth::health_proof(TOKEN, &c)}).to_string()),
+                    Mode::NoRoute { .. } if first.starts_with("POST /hook/") => (404, String::new()),
+                    Mode::Hook { api, .. } | Mode::Knows { api } | Mode::NoRoute { api } if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0.0.1", "api": api, "proof": auth::health_proof(TOKEN, &c)}).to_string()),
                     Mode::Knows { .. } if first.starts_with("POST /admin/shutdown") && req.contains(&format!("Bearer {TOKEN}")) => {
                         write_response(&mut s, 200, "{\"ok\":true}");
                         return; // the listener closes

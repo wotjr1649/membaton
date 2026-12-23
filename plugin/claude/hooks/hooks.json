@@ -44,6 +44,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "m=\"$LOCALAPPDATA/membaton/bin/membaton.exe\"; if [ -f \"$m\" ]; then \"$m\" hook claude answer || true; fi",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

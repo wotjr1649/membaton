@@ -359,8 +359,8 @@ UPDATE meta SET v='12' WHERE k='schema_version';
 ///   `stop_worktree`, `stop_branch` and `stop_head` are the attribution read for that close (NULL until read), and `anchor` the transcript
 ///   byte from which the structure-only turn-end check looks (0 for a file the host had not created yet) on `anchor_path`, the transcript it
 ///   was taken on. `malformed` and `retry_unit` are the malformed-answer retry state the next step uses.
-/// - `session.turn_gen`: the `hook_seq` of the hook that opened the session's newest turn row. It outlives the row (consumed or dropped), so a prompt
-///   older than it opens nothing, checked and set in the capture transaction.
+/// - `session.turn_gen`: the generation of what opened the session's newest turn row: a prompt hook's `hook_seq`, or the one a question-tool answer
+///   took when it arrived. It outlives the row (consumed or dropped), so an older prompt or answer opens nothing, checked and set in the capture transaction.
 /// - `turn_mark`: the content-free identity mark of a consumed or dropped turn, until its expiry.
 /// - `summary_log.dropped_turns`: the number of turns a `dropped_old` row (the retention drop of one session at one look) removed; NULL on every
 ///   other row, existing ones included.

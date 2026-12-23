@@ -138,6 +138,17 @@ impl Core {
                 _ => Ok(HookResponse::default()),
             };
         }
+        // 0039: an answer of the question tool is no prompt: like an ack it registers nothing and serves nothing
+        if r.event == "answer" {
+            // its generation for the order guard is taken as it arrives, before anything that can wait
+            let arrived = policy::next_seq(&self.conn())?;
+            self.summarizer.probe("capture");
+            match summarizer::turn::on_answer(self, host, r, arrived, w) {
+                Ok(false) => return Err(HookFail::Log("answer for an unknown session; nothing captured".into())),
+                done => self.capture(host, "answer", done.map(drop)),
+            }
+            return Ok(HookResponse::default());
+        }
         let known = scope::load_session(&self.conn(), host, &r.session_id)?.is_some();
         if r.event == "stop" && !known {
             return Err(HookFail::Log("stop for an unknown session; not registered".into()));

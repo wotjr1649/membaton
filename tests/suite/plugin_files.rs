@@ -65,6 +65,7 @@ fn claude_hooks_are_the_spec_lines() {
         "UserPromptSubmit": claude("prompt", 5),
         "Stop": claude("stop", 5),
         "StopFailure": claude("stop", 5),
+        "PostToolUse": [{"matcher": "AskUserQuestion", "hooks": claude("answer", 5)[0]["hooks"]}],
     }});
     assert_eq!(json_of("claude/hooks/hooks.json"), want);
 }

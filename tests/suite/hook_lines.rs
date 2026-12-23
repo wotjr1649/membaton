@@ -67,6 +67,7 @@ fn lines(host: &str, key: &str) -> Vec<(String, String, String)> {
             let arg = match ev.as_str() {
                 "SessionStart" => "session-start",
                 "UserPromptSubmit" => "prompt",
+                "PostToolUse" => "answer",
                 _ => "stop",
             };
             (ev.clone(), arg.to_string(), groups[0]["hooks"][0][key].as_str().unwrap().to_string())
@@ -123,6 +124,21 @@ fn check_lines(host: &str, shell: &Path, args: &[&str], key: &str, wrap: &dyn Fn
             crate::common::remove_dir(&bin).unwrap();
         }
     }
+}
+
+#[test]
+fn the_answer_line_ends_with_exit_0_and_shows_nothing_under_an_exe_without_the_event() {
+    let Some(bash) = bash() else { return skip("Git Bash") };
+    let line = lines("claude", "command").into_iter().find(|l| l.0 == "PostToolUse").expect("the answer hook").2;
+    // an exe of an earlier release refuses `answer` as this one refuses a word it does not know
+    let line = line.replace("hook claude answer", "hook claude no-such-event");
+    let t = Tmp::new("old-exe");
+    let bin = t.0.join(r"membaton\bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_membaton"), bin.join("membaton.exe")).unwrap();
+    let o = run(&bash, &["-c"], &line, &t.0, &t.0, INPUT.as_bytes());
+    assert_eq!((o.status.code(), o.stdout.as_slice()), (Some(0), &b""[..]), "{}", String::from_utf8_lossy(&o.stderr));
+    crate::common::remove_dir(&bin).unwrap();
 }
 
 #[test]

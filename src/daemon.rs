@@ -475,6 +475,7 @@ async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: 
         .route("/hook/prompt", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "prompt", b)))
         .route("/hook/stop", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "stop", b)))
         .route("/hook/ack", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "ack", b)))
+        .route("/hook/answer", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "answer", b)))
         .layer(DefaultBodyLimit::max(hook::HOOK_BODY_MAX));
     let router = axum::Router::new()
         .route("/health", get(health))
@@ -572,7 +573,7 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
         // the scheduler checks after every hook; after a Stop the branch is read off the hook's path
         core.summarizer.wake();
         // the branch and HEAD of each turn this hook closed, read off the hook's path (0022)
-        if matches!(event, "prompt" | "stop") {
+        if matches!(event, "prompt" | "stop" | "answer") {
             let c = core.clone();
             tokio::task::spawn_blocking(move || {
                 if let Err(e) = summarizer::turn::attribute(&c) {

@@ -1,4 +1,4 @@
-//! The hook CLI `membaton hook <claude|codex> <session-start|prompt|stop>` (spec section 3 "Common to
+//! The hook CLI `membaton hook <claude|codex> <session-start|prompt|stop|answer>` (spec section 3 "Common to
 //! hook processes"). Errors are logged when possible. A timed-out hook exits without waiting for I/O.
 
 use crate::client;
@@ -10,6 +10,7 @@ use crate::scope::Host;
 use crate::{auth, hooklog, inject, proc, upgrade};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -73,6 +74,32 @@ fn is_hook_shell(image: &str) -> bool {
 /// Claude's host process: the hook's nearest ancestor that is not a hook shell (0003 spec section 3).
 pub fn claude_host(ancestors: &[proc::Ancestor]) -> Option<&proc::Ancestor> {
     ancestors.iter().find(|a| !is_hook_shell(&a.image))
+}
+
+const ANSWER_SHAPE: &str = "the question tool's input has another shape; nothing sent";
+
+/// The text an answer of Claude's question tool is captured as (0039 spec 3.2): each answered question in the input's order, once, with its
+/// answer; a single-choice answer that is exactly a label carries that option's description. Empty when nothing was answered; an input of
+/// another shape gives a fixed line for hook.log.
+pub fn answer_text(input: &Value) -> Result<String, &'static str> {
+    let (Some(questions), Some(answers)) = (input["tool_input"]["questions"].as_array(), input["tool_response"]["answers"].as_object()) else {
+        return Err(ANSWER_SHAPE);
+    };
+    let mut sent = HashSet::new();
+    let mut pairs = Vec::new();
+    for q in questions {
+        let question = q["question"].as_str().ok_or(ANSWER_SHAPE)?;
+        let Some(answer) = answers.get(question) else { continue };
+        let answer = answer.as_str().ok_or(ANSWER_SHAPE)?;
+        if answer.trim().is_empty() || !sent.insert(question) {
+            continue;
+        }
+        // several choices come as one joined string, which names no one option
+        let chosen = q["options"].as_array().filter(|_| q["multiSelect"] != true).and_then(|o| o.iter().find(|o| o["label"] == answer));
+        let note = chosen.and_then(|o| o["description"].as_str()).filter(|d| !d.trim().is_empty()).map_or_else(String::new, |d| format!(" ({d})"));
+        pairs.push(format!("Question: {question}\nAnswer: {answer}{note}"));
+    }
+    Ok(pairs.join("\n"))
 }
 
 /// The image name begins with `codex`.
@@ -142,10 +169,10 @@ pub fn run(host: Host, event: &str) {
         Ok(v) => v,
         Err(e) => return log(&format!("standard input is not JSON: {e}")),
     };
-    // a Claude subagent's start (its compaction) or Stop/StopFailure carries the parent's session and main transcript
+    // a Claude subagent's start (its compaction), Stop/StopFailure or answer carries the parent's session and main transcript
     // (0014 spec 6.3): nothing goes to the daemon, so no block is checked against, or sent again into, the main session
     if host == Host::Claude
-        && matches!(event, "session-start" | "stop")
+        && matches!(event, "session-start" | "stop" | "answer")
         && input["agent_id"].as_str().is_some_and(|a| !a.is_empty())
     {
         return log(&format!("subagent {event}: not handled"));
@@ -186,6 +213,16 @@ pub fn run(host: Host, event: &str) {
     // (never StopFailure's error string or an interrupt); nothing of a subagent, and nothing of a session that is switched off or marked
     let main = !subagent && !off;
     let text = |key: &str| input[key].as_str().map(HookText::from);
+    // 0039: an answer of the question tool is only a capture, so where nothing would be captured nothing is sent
+    let answered = match event {
+        "answer" if !main || input["tool_name"] != "AskUserQuestion" => return,
+        "answer" => match answer_text(&input) {
+            Ok(t) if t.is_empty() => return,
+            Ok(t) => Some(HookText(t)),
+            Err(cause) => return log(cause),
+        },
+        _ => None,
+    };
     let mut req = HookRequest {
         host: host.as_str().into(),
         event: event.into(),
@@ -195,7 +232,7 @@ pub fn run(host: Host, event: &str) {
         transcript_path: input["transcript_path"].as_str().filter(|p| !p.is_empty()).map(String::from),
         off,
         rid: if main && event != "session-start" { request_digest(host, &input) } else { None },
-        prompt: if main && event == "prompt" { text("prompt") } else { None },
+        prompt: if main && event == "prompt" { text("prompt") } else { answered },
         answer: if main && event == "stop" && input["hook_event_name"].as_str() == Some("Stop") { text("last_assistant_message") } else { None },
         sub: event == "prompt" && subagent,
         ..Default::default()

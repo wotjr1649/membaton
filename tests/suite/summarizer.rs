@@ -5937,6 +5937,30 @@ fn p6_a_conflict_quote_verified_in_a_sent_typed_span_flags_the_listed_decision_a
     assert_eq!(sources, 0, "a reference is no source and no cascade link");
 }
 
+#[test]
+fn an_answer_is_in_the_input_in_order_and_no_conflict_quote_rests_on_it() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", "MARK-TYPED please go on"), ca("Understood.")]);
+    lab.hook(Host::Claude, "session-start", "A", Some(&tp), t);
+    lab.hook(Host::Claude, "prompt", "A", Some(&tp), t);
+    let mut r = lab.req(Host::Claude, "answer", "A", Some(&tp));
+    r.rid = lab.core.conn().query_row("SELECT rid FROM turn WHERE session_id='A'", [], |x| x.get(0)).unwrap();
+    // the label is the agent's wording: chosen, it is still no quote of the user
+    r.prompt = Some(format!("Question: which indentation\nAnswer: {PHRASE}").into());
+    lab.core.hook_at(Host::Claude, &r, t + 1000);
+    lab.stop(Host::Claude, "A", &tp, t + 2000);
+    lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}])));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+    let sent = &lab.fake.inputs()[0];
+    let (typed, answered) = (sent.find("User: MARK-TYPED").unwrap(), sent.find(&format!("User: Question: which indentation\nAnswer: {PHRASE}")).expect("the answer is a turn of the input"));
+    assert!(typed < answered, "{sent}");
+    assert!(flags_of(&lab).is_empty(), "{:?}", flags_of(&lab));
+}
+
 /// Text of `n` characters or a little more, made of words that hold no part of the phrases the provenance tests look for.
 fn filler(n: usize) -> String {
     "lorem ipsum dolor sit amet ".repeat(n / 27 + 1)

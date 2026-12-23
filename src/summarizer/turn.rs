@@ -360,10 +360,10 @@ fn release_hold(tx: &Connection, host: &str, sid: &str) -> rusqlite::Result<()> 
 
 /// The session's transcript (the hook's own path, else the stored one) and the end of its last complete line, when it can be read. A file the
 /// host has not created yet ends at 0: all it will hold is newer than this hook, and the position holds for that path alone.
-fn transcript_end(core: &Core, ses: &Session, r: &HookRequest) -> Option<(String, i64)> {
+fn transcript_end(core: &Core, host: Host, sid: &str, r: &HookRequest) -> Option<(String, i64)> {
     let given = r.transcript_path.as_deref().and_then(transcript::path_form).map(String::from);
     let path = given.or_else(|| {
-        core.conn().query_row("SELECT transcript_path FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |x| x.get::<_, Option<String>>(0)).ok().flatten()
+        core.conn().query_row("SELECT transcript_path FROM session WHERE host=?1 AND session_id=?2", params![host.as_str(), sid], |x| x.get::<_, Option<String>>(0)).ok().flatten()
     })?;
     match transcript::last_lf_end(Path::new(&path)) {
         Ok(e) => Some((path, e as i64)),
@@ -383,50 +383,85 @@ fn marked(conn: &Connection, host: &str, sid: &str, rid: &str) -> rusqlite::Resu
     conn.query_row("SELECT EXISTS(SELECT 1 FROM turn_mark WHERE host=?1 AND session_id=?2 AND rid=?3)", params![host, sid, rid], |x| x.get(0))
 }
 
-/// A main prompt (spec sections 1 and 2): closes the turn that is still open as a stand-in, then opens its own row. The caller has judged the
-/// exclusion gate and the copy judgment; the row takes the worktree and hook generation this hook was registered with, and the exclusion is judged again
-/// under the write lock. A prompt older than the
-/// newest row of its session (its hook registered before that row's) opens nothing and closes nothing. A prompt whose identity is already known
-/// is the same one again (nothing is left of its text, no row of it is held, or a held row of it has this text), and otherwise a further
-/// message of its turn, which takes the same path as a new one.
+/// What a row is opened for: a main prompt, with the session as its hook registered it, or an answer of the question tool (0039 spec 3),
+/// which registered nothing and brings only the order generation it took when it arrived.
+enum Opened<'a> {
+    Prompt(&'a Session),
+    Answer(i64),
+}
+
+/// A main prompt's row, in the worktree and at the hook generation its hook registered.
 pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
-    if r.sub || r.off {
-        return Ok(());
-    }
-    let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
-    if paused(core) {
-        return Ok(());
+    open_row(core, ses.host, &ses.session_id, r, Opened::Prompt(ses), w).map(drop)
+}
+
+/// An answer of the question tool: the row of a message typed while the agent works, without preserved spans. A row or a mark of the session
+/// must have its identity. False: the session is not known.
+pub fn on_answer(core: &Core, host: Host, r: &HookRequest, arrived: i64, w: i64) -> rusqlite::Result<bool> {
+    open_row(core, host, &r.session_id, r, Opened::Answer(arrived), w)
+}
+
+/// A main prompt (spec sections 1 and 2) or an answer: closes the turn that is still open as a stand-in, then opens its own row. For a prompt the
+/// caller has judged the exclusion gate and the copy judgment; the exclusion is judged again under the write lock. A prompt or answer older than the
+/// newest row of its session (its generation is before that row's) opens nothing and closes nothing. A prompt whose identity is already known
+/// is the same one again (nothing is left of its text, no row of it is held, or a held row of it has this text), and otherwise a further
+/// message of its turn, which takes the same path as a new one. False only for an answer of a session that is not known.
+fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: i64) -> rusqlite::Result<bool> {
+    let answer = matches!(of, Opened::Answer(_));
+    if r.sub || r.off || (answer && r.rid.is_none()) || paused(core) {
+        return Ok(true);
     }
     // a harness record is no typed prompt; every other line, a former first-line control included, is ordinary prompt text (0028 spec 5)
     let raw = r.prompt.as_ref().map(|t| t.0.as_str());
-    let d = match raw {
+    let mut d = match raw {
         Some(p) if !transcript::is_host_record(p) => digest(core, p),
         _ => Digest::default(),
     };
+    // a chosen label is the agent's wording: no conflict quote may rest on an answer
+    if answer {
+        d.spans = None;
+    }
     let quiet = false;
-    let (path, end) = transcript_end(core, ses, r).unzip();
+    let (path, end) = transcript_end(core, host, sid, r).unzip();
+    let host = host.as_str();
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if exclusion::is_off(&tx, &core.summarizer.home, host, sid)? {
-        return Ok(());
+        return Ok(true);
     }
+    let (worktree, generation) = match of {
+        Opened::Prompt(ses) => (ses.worktree_id.clone(), ses.hook_seq),
+        Opened::Answer(arrived) => {
+            let stored: Option<String> = tx.query_row("SELECT worktree_id FROM session WHERE host=?1 AND session_id=?2", params![host, sid], |x| x.get(0)).optional()?;
+            let Some(worktree) = stored else { return Ok(false) };
+            (worktree, arrived)
+        }
+    };
     if let Some(rid) = r.rid.as_deref() {
         let (held, same): (bool, bool) = tx.query_row(
             "SELECT count(*)>0, coalesce(max(prompt IS ?4), 0) FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3",
             params![host, sid, rid, d.text],
             |x| Ok((x.get(0)?, x.get(1)?)),
         )?;
-        // nothing left of the text is a host record inside the running turn, not a message; a mark alone holds no text to tell one by
-        if if held { d.text.is_none() || same } else { marked(&tx, host, sid, rid)? } {
-            return Ok(());
+        // nothing left of the text is a host record inside the running turn, not a message; a mark alone holds no text to tell one by,
+        // and is all an answer needs where no row is held
+        let known = if held {
+            d.text.is_none() || same
+        } else if answer {
+            !marked(&tx, host, sid, rid)?
+        } else {
+            marked(&tx, host, sid, rid)?
+        };
+        if known {
+            return Ok(true);
         }
     }
     // a prompt whose hook registered before the hook that opened the session's newest row was overtaken: it neither opens a row out of order nor
     // closes the newer one, and the barrier outlives that row (consumed or dropped)
-    if tx.query_row("SELECT turn_gen >= ?3 FROM session WHERE host=?1 AND session_id=?2", params![host, sid, ses.hook_seq], |x| x.get::<_, bool>(0))? {
-        return Ok(());
+    if tx.query_row("SELECT turn_gen >= ?3 FROM session WHERE host=?1 AND session_id=?2", params![host, sid, generation], |x| x.get::<_, bool>(0))? {
+        return Ok(true);
     }
-    tx.execute("UPDATE session SET turn_gen=?3 WHERE host=?1 AND session_id=?2", params![host, sid, ses.hook_seq])?;
+    tx.execute("UPDATE session SET turn_gen=?3 WHERE host=?1 AND session_id=?2", params![host, sid, generation])?;
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)", params![host, sid], |x| x.get::<_, bool>(0))? {
         let cg = policy::next_seq(&tx)?;
         tx.execute(
@@ -446,9 +481,10 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlit
     tx.execute(
         "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, quiet, captured_ms, worktree_id, anchor, anchor_path)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![host, sid, turn, r.rid, d.text, d.spans, quiet, w, ses.worktree_id, anchor, anchor.and(path)],
+        params![host, sid, turn, r.rid, d.text, d.spans, quiet, w, worktree, anchor, anchor.and(path)],
     )?;
-    tx.commit()
+    tx.commit()?;
+    Ok(true)
 }
 
 /// A closing event (Stop, Claude StopFailure, Codex Interrupt; the hook process sends one as `stop`): it applies to the newest held row of its
@@ -463,7 +499,7 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
     let Some(rid) = r.rid.as_deref() else { return Ok(()) };
     // an absent or null answer changes nothing; a string that is empty once digested replaces the answer with none
     let answer = r.answer.as_ref().map(|t| digest(core, &t.0));
-    let end = transcript_end(core, ses, r).map(|e| e.1);
+    let end = transcript_end(core, ses.host, sid, r).map(|e| e.1);
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if exclusion::is_off(&tx, &core.summarizer.home, host, sid)? {

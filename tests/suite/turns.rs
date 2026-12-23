@@ -1661,3 +1661,370 @@ fn no_log_line_or_debug_output_of_a_further_message_or_a_late_answer_holds_text(
     // the failed late answer left both rows as they were
     assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", None), ("MARK-M2", Some("MARK-A1"))]));
 }
+
+// ---- 0039: answers of Claude's question tool (spec 3) ----
+
+const ASKED: &str = "Question: which order\nAnswer: by name (A to Z)";
+
+/// What the hook process sends for an answer: the shape of a prompt's request.
+fn answer_req(lab: &Lab, host: Host, sid: &str, id: Option<&str>, text: &str) -> HookRequest {
+    let mut r = lab.req(host, "answer", sid, None);
+    r.rid = id.and_then(|i| rid(host, i));
+    r.prompt = Some(text.into());
+    r
+}
+
+fn answer(lab: &Lab, host: Host, sid: &str, id: Option<&str>, text: &str, w: i64) -> HookResponse {
+    lab.core.hook_at(host, &answer_req(lab, host, sid, id, text), w)
+}
+
+/// Everything stored but the turns, the counter and the two columns a capture may move: the order guard and the pending mark.
+fn all_but_the_capture(lab: &Lab) -> Vec<String> {
+    let c = lab.core.conn();
+    let tables: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('turn') ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut out = Vec::new();
+    for t in tables {
+        let mut st = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+        let names: Vec<String> = st.column_names().map(String::from).collect();
+        let rows = st.query_map([], |r| {
+            let mut row = t.clone();
+            let first: rusqlite::types::Value = r.get(0)?;
+            for (i, n) in names.iter().enumerate() {
+                let moved = (t == "session" && (n == "turn_gen" || n == "pending_ms")) || (t == "meta" && n == "v" && first == rusqlite::types::Value::Text("next_seq".into()));
+                if !moved {
+                    row += &format!(" {n}={:?}", r.get::<_, rusqlite::types::Value>(i)?);
+                }
+            }
+            Ok(row)
+        });
+        out.extend(rows.unwrap().map(Result::unwrap));
+    }
+    out
+}
+
+#[test]
+fn an_answer_during_a_turn_has_a_row_of_its_own_and_the_final_answer_stands_on_the_newest() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    lab.start(host, "S", None, t);
+    lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 1000);
+    let r = answer(&lab, host, "S", Some("p1"), ASKED, t + 2000);
+    assert_eq!((r.output.as_str(), r.seq, r.doc, r.log, r.notice), ("", None, None, None, None), "it serves nothing");
+    let rows = lab.rows(host, "S");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].closed, rows[1].closed, rows[1].captured), (Some(t + 2000), None, t + 2000), "the row before is closed as a stand-in");
+    assert_eq!((rows[1].rid.clone(), rows[1].prompt.as_deref(), rows[1].spans.clone()), (rid(host, "p1"), Some(ASKED), None), "the same identity, and no preserved span");
+    assert!(rows[0].spans.is_some(), "a typed message keeps its spans");
+    assert_eq!(lab.n("SELECT count(*) FROM session WHERE pending_ms IS NOT NULL"), 1, "the closed row is unsent work");
+    // the same text once in a turn; another answer and a typed message have rows of their own
+    answer(&lab, host, "S", Some("p1"), ASKED, t + 2500);
+    assert_eq!(lab.rows(host, "S"), rows);
+    answer(&lab, host, "S", Some("p1"), "Question: which name\nAnswer: tally", t + 3000);
+    lab.prompt(host, "S", Some("p1"), "MARK-M2", t + 4000);
+    lab.stop(host, "S", Some("p1"), Some("MARK-ANSWER"), None, t + 5000);
+    assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", None), (ASKED, None), ("Question: which name\nAnswer: tally", None), ("MARK-M2", Some("MARK-ANSWER"))]));
+    // with no typed message after it, the answer's row is the newest and takes the turn's answer
+    lab.start(host, "T", None, t);
+    lab.prompt(host, "T", Some("p1"), "MARK-M1", t + 1000);
+    answer(&lab, host, "T", Some("p1"), ASKED, t + 2000);
+    lab.stop(host, "T", Some("p1"), Some("MARK-ANSWER"), None, t + 3000);
+    assert_eq!(lab.said(host, "T"), said(&[("MARK-M1", None), (ASKED, Some("MARK-ANSWER"))]));
+    // a Stop under an identity no prompt announced takes such a turn for one with several messages
+    lab.stop(host, "T", Some("p2"), Some("MARK-LATE"), None, t + 4000);
+    assert_eq!(lab.said(host, "T"), said(&[("MARK-M1", Some("MARK-ANSWER")), (ASKED, Some("MARK-LATE"))]));
+}
+
+#[test]
+fn an_answer_registers_nothing_and_moves_no_session_state() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    let tp = lab.dir.path().join("a.jsonl");
+    append(&tp, &[cu("MARK-M1")]);
+    // another session of the worktree with closed work: a prompt of this one would mark its handoff
+    lab.start(host, "OTHER", None, t);
+    lab.prompt(host, "OTHER", Some("o1"), "MARK-O", t + 100);
+    lab.stop(host, "OTHER", Some("o1"), None, None, t + 200);
+    lab.start(host, "S", Some(&tp), t + 300);
+    lab.prompt_at(host, "S", Some("p1"), "MARK-M1", Some(&tp), &lab.repo, t + 1000);
+    lab.core.conn().execute("UPDATE session SET handoff=0", []).unwrap();
+    let before = all_but_the_capture(&lab);
+    let generation = lab.n("SELECT turn_gen FROM session WHERE session_id='S'");
+    // from another folder, with another path: neither is taken over
+    let elsewhere = lab.dir.path().join("elsewhere");
+    new_repo(&elsewhere);
+    let mut r = answer_req(&lab, host, "S", Some("p1"), ASKED);
+    r.cwd = elsewhere.to_string_lossy().into_owned();
+    r.claude_project_dir = Some(r.cwd.clone());
+    r.transcript_path = Some(lab.dir.path().join("b.jsonl").to_string_lossy().into_owned());
+    r.host_pid = Some(4242);
+    r.host_ctime = Some(1);
+    lab.core.hook_at(host, &r, t + 9000);
+    assert_eq!(lab.rows(host, "S").len(), 2, "the answer is captured");
+    assert_eq!(all_but_the_capture(&lab), before);
+    assert!(lab.n("SELECT turn_gen FROM session WHERE session_id='S'") > generation, "the order guard holds the answer's own generation");
+    // a session nothing registered stays unknown
+    let r = answer(&lab, host, "NEW", Some("p1"), ASKED, t + 9000);
+    assert!(r.log.as_deref().is_some_and(|l| l.contains("unknown session") && !l.contains("which order")), "{r:?}");
+    assert_eq!(lab.n("SELECT count(*) FROM session WHERE session_id='NEW'") + lab.n("SELECT count(*) FROM turn WHERE session_id='NEW'"), 0);
+}
+
+#[test]
+fn an_answer_needs_a_row_or_a_mark_of_its_turn() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    lab.start(host, "S", None, t);
+    lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 1000);
+    let one = lab.rows(host, "S");
+    answer(&lab, host, "S", None, ASKED, t + 2000);
+    answer(&lab, host, "S", Some("p9"), ASKED, t + 2000);
+    assert_eq!(lab.rows(host, "S"), one, "no identity, or one no row or mark has");
+    // every row consumed: the mark alone suffices for an answer, where it stops a prompt
+    lab.consume(host, "S", one[0].turn);
+    lab.prompt(host, "S", Some("p1"), "MARK-M2", t + 3000);
+    assert!(lab.rows(host, "S").is_empty());
+    answer(&lab, host, "S", Some("p1"), ASKED, t + 4000);
+    assert_eq!(lab.said(host, "S"), said(&[(ASKED, None)]));
+}
+
+#[test]
+fn an_answer_is_dropped_by_memory_off_an_exclusion_the_pause_and_a_newer_prompt() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    for sid in ["X", "S", "P"] {
+        lab.start(host, sid, None, t);
+        lab.prompt(host, sid, Some("p1"), "MARK-M1", t + 1000);
+    }
+    exclusion::turn_off(&lab.core, host.as_str(), "X").unwrap();
+    answer(&lab, host, "X", Some("p1"), ASKED, t + 2000);
+    assert!(lab.rows(host, "X").is_empty());
+    // the next prompt registers while the answer waits for its capture: the answer is the older one
+    let (core, next) = (lab.core.clone(), prompt_req(&lab, host, "S", "p2", "MARK-NEXT"));
+    let fired = Arc::new(AtomicBool::new(false));
+    let f = fired.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+        if what == "capture" && !f.swap(true, SeqCst) {
+            core.hook_at(host, &next, t + 3000);
+        }
+    }));
+    answer(&lab, host, "S", Some("p1"), ASKED, t + 2000);
+    lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
+    assert!(fired.load(SeqCst), "the answer's capture was reached");
+    assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", None), ("MARK-NEXT", None)]));
+    assert_eq!(lab.rows(host, "S")[1].closed, None, "and it closes nothing");
+    let held = lab.rows(host, "P");
+    lab.set(json!({"backends": []}));
+    answer(&lab, host, "P", Some("p1"), ASKED, t + 4000);
+    assert_eq!(lab.rows(host, "P"), held, "the pause captures nothing");
+}
+
+#[test]
+fn an_answers_row_takes_the_sessions_worktree_at_the_capture_and_a_session_gone_by_then_captures_nothing() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    for sid in ["MOVED", "GONE"] {
+        lab.start(host, sid, None, t);
+        lab.prompt(host, sid, Some("p1"), "MARK-M1", t + 1000);
+    }
+    let other = lab.dir.path().join("other");
+    new_repo(&other);
+    lab.prompt_at(host, "THERE", Some("p1"), "MARK-M1", None, &other, t + 1000);
+    let there = lab.rows(host, "THERE")[0].worktree.clone();
+    let probe = |sql: String| {
+        let core = Arc::downgrade(&lab.core);
+        lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+            if what == "capture" {
+                core.upgrade().unwrap().conn().execute_batch(&sql).unwrap();
+            }
+        }));
+    };
+    probe(format!("UPDATE session SET worktree_id='{there}' WHERE session_id='MOVED'"));
+    answer(&lab, host, "MOVED", Some("p1"), ASKED, t + 2000);
+    assert_eq!(lab.rows(host, "MOVED")[1].worktree, there);
+    probe("DELETE FROM session WHERE session_id='GONE'".into());
+    let r = answer(&lab, host, "GONE", Some("p1"), ASKED, t + 2000);
+    assert!(r.log.as_deref().is_some_and(|l| l.contains("unknown session") && !l.contains("which order")), "{r:?}");
+    assert_eq!(lab.n("SELECT count(*) FROM turn WHERE session_id='GONE' AND prompt LIKE 'Question:%'"), 0);
+    lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
+    assert!(!lab.home().join("logs").exists() || hits(&lab.home().join("logs"), "hook.log", "turn not captured") == 0);
+}
+
+#[test]
+fn an_answers_text_is_redacted_and_cut_like_a_message() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    lab.start(host, "S", None, t);
+    lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 1000);
+    answer(&lab, host, "S", Some("p1"), &format!("Question: q {SECRET}\nAnswer: a {SECRET} ({SECRET})"), t + 2000);
+    assert_eq!(lab.rows(host, "S")[1].prompt.as_deref(), Some("Question: q [REDACTED]\nAnswer: a [REDACTED] ([REDACTED])"));
+    // the request's Debug output withholds the text
+    assert!(!format!("{:?}", answer_req(&lab, host, "S", Some("p1"), ASKED)).contains("which order"));
+    answer(&lab, host, "S", Some("p1"), &format!("Question: q\nAnswer: {}", "word ".repeat(1000)), t + 3000);
+    let cut = lab.rows(host, "S")[2].prompt.clone().unwrap();
+    assert!(cut.chars().count() <= transcript::TEXT_MAX && cut.contains("characters left out"), "{}", cut.len());
+}
+
+#[test]
+fn the_recent_turns_show_an_answer_also_to_the_other_host() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.dir.path().join("a.jsonl");
+    append(&tp, &[cu("MARK-M1")]);
+    lab.start(Host::Claude, "A", Some(&tp), t);
+    lab.prompt_at(Host::Claude, "A", Some("p1"), "MARK-M1", Some(&tp), &lab.repo, t + 1000);
+    answer(&lab, Host::Claude, "A", Some("p1"), ASKED, t + 2000);
+    append(&tp, &[ca("MARK-ASSISTANT"), cend()]);
+    lab.stop(Host::Claude, "A", Some("p1"), Some("MARK-ASSISTANT"), Some(&tp), t + 3000);
+    summarizer::turn::attribute(&lab.core).unwrap();
+    summarizer::judge_session(&lab.core, Host::Claude, "A").unwrap();
+    let out = lab.core.hook_at(Host::Codex, &lab.req(Host::Codex, "session-start", "B", None), t + 4000).output;
+    assert!(out.contains("User: Question: which order\n  Answer: by name (A to Z)"), "{out}");
+}
+
+#[test]
+fn the_daemon_takes_the_answer_route_and_reads_the_branch_of_the_row_it_closed() {
+    let env = Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}}));
+    let t = TempDir::new("turns-answer");
+    let r = t.path().join("repo");
+    new_repo(&r);
+    let parent = Fake::start();
+    env.hook_ok("session-start", &claude_start("A", &r, &parent));
+    for (event, text) in [("prompt", "MARK-M1"), ("answer", ASKED)] {
+        let mut body = claude_start("A", &r, &parent);
+        body["event"] = json!(event);
+        body["prompt"] = json!(text);
+        body["rid"] = json!(rid(Host::Claude, "p1"));
+        let got = env.hook_ok(event, &body);
+        if event == "answer" {
+            assert_eq!(got["output"], json!(""), "{got}");
+        }
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let branch: Option<String> = env.db().query_row("SELECT stop_branch FROM turn WHERE session_id='A' ORDER BY turn LIMIT 1", [], |x| x.get(0)).unwrap();
+        if branch.as_deref() == Some("main") {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "no branch read for the closed row: {branch:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM turn WHERE session_id='A'"), 2);
+}
+
+/// A question's text, whether it takes several choices, and its options as label and description.
+type Question<'a> = (&'a str, bool, &'a [(&'a str, &'a str)]);
+
+/// The hook input of the question tool.
+fn asked(questions: &[Question], answers: Value) -> Value {
+    let q: Vec<Value> = questions
+        .iter()
+        .map(|(text, multi, options)| {
+            let options: Vec<Value> = options.iter().map(|(label, d)| json!({"label": label, "description": d})).collect();
+            json!({"question": text, "header": "MARK-HEADER", "options": options, "multiSelect": multi})
+        })
+        .collect();
+    json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": q}, "tool_response": {"questions": q, "answers": answers, "annotations": {"x": {"notes": "MARK-NOTE"}}}})
+}
+
+const ORDER: &[(&str, &str)] = &[("by name", "A to Z"), ("by date", "newest first"), ("as is", "")];
+
+#[test]
+fn the_text_of_an_answer_holds_each_answered_question_once_with_the_chosen_options_description() {
+    let text = |v: Value| hookcli::answer_text(&v);
+    assert_eq!(text(asked(&[("which order", false, ORDER)], json!({"which order": "by name"}))).as_deref(), Ok("Question: which order\nAnswer: by name (A to Z)"));
+    // in the input's order, whatever the answers' order; the labels not chosen, headers and annotations stay out
+    let two = asked(&[("z first", false, ORDER), ("a second", false, &[])], json!({"a second": "own words", "z first": "by date"}));
+    assert_eq!(text(two).as_deref(), Ok("Question: z first\nAnswer: by date (newest first)\nQuestion: a second\nAnswer: own words"));
+    for (multi, answer) in [(false, "as is"), (false, "by name please"), (true, "by name"), (true, "by name, by date")] {
+        let v = asked(&[("q", multi, ORDER)], json!({"q": answer}));
+        assert_eq!(text(v), Ok(format!("Question: q\nAnswer: {answer}")), "{multi} {answer}");
+    }
+    // a blank or missing answer leaves its question out; a question asked twice is sent once
+    let v = asked(&[("a", false, ORDER), ("b", false, ORDER), ("c", false, ORDER), ("a", false, ORDER)], json!({"a": "x", "b": "  "}));
+    assert_eq!(text(v).as_deref(), Ok("Question: a\nAnswer: x"));
+    assert_eq!(text(asked(&[("a", false, ORDER)], json!({"a": ""}))).as_deref(), Ok(""), "nothing is left");
+    assert_eq!(text(asked(&[("a", false, ORDER)], json!({}))).as_deref(), Ok(""));
+}
+
+#[test]
+fn another_shape_of_the_question_tools_input_gives_no_text() {
+    let good = asked(&[("q", false, ORDER)], json!({"q": "by name"}));
+    let broken: [(&str, Value); 7] = [
+        ("/tool_response", json!("by name")),
+        ("/tool_response/answers", Value::Null),
+        ("/tool_response/answers", json!([["q", "by name"]])),
+        ("/tool_response/answers/q", json!(["by name"])),
+        ("/tool_input", json!({})),
+        ("/tool_input/questions", json!("q")),
+        ("/tool_input/questions/0/question", json!(7)),
+    ];
+    for (at, v) in broken {
+        let mut bad = good.clone();
+        *bad.pointer_mut(at).unwrap() = v;
+        let got = hookcli::answer_text(&bad);
+        assert!(got.is_err_and(|e| !e.contains("by name")), "{at}");
+    }
+}
+
+#[test]
+fn the_hook_process_sends_an_answer_for_the_main_session_only_and_prints_nothing() {
+    let (fake, h) = listener();
+    let t = TempDir::new("turns-cli-answer");
+    let r = t.path().join("repo");
+    new_repo(&r);
+    let dir = r.to_string_lossy().into_owned();
+    let env = [("CLAUDE_PROJECT_DIR", dir.as_str())];
+    let send = |sid: &str, extra: Value| {
+        let mut v = input(sid, &r, asked(&[("MARK-Q", false, &[("MARK-LABEL", "MARK-DESC")])], json!({"MARK-Q": "MARK-LABEL"})));
+        v["prompt_id"] = json!("t1");
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        let out = cli(&h, "claude", "answer", v, &env);
+        assert_eq!((out.code, out.stdout.as_str()), (Some(0), ""), "{}", out.stderr);
+    };
+    send("S", json!({}));
+    let b = sent(&fake, "answer").remove(0);
+    assert_eq!((b["prompt"].as_str(), b["rid"].as_str().map(String::from), b.get("answer")), (Some("Question: MARK-Q\nAnswer: MARK-LABEL (MARK-DESC)"), rid(Host::Claude, "t1"), None));
+    // nothing at all is sent for a subagent, another tool, an answer that is blank or of another shape, or a session with memory off
+    let before = fake.requests().len();
+    send("S", json!({"agent_id": "ag-1"}));
+    send("S", json!({"tool_name": "Bash"}));
+    send("S", json!({"tool_response": {"answers": {"MARK-Q": " "}}}));
+    send("S", json!({"tool_response": "MARK-SHAPE"}));
+    cli(&h, "claude", "prompt", input("OFF", &r, json!({"prompt": "memory off", "prompt_id": "t1"})), &env);
+    let asked_off = fake.requests().len();
+    send("OFF", json!({}));
+    assert_eq!(fake.requests().len(), asked_off);
+    assert_eq!(sent(&fake, "answer").len(), 1, "{before}");
+    let log = read_log(h.path());
+    assert_eq!(log.matches("question tool").count(), 1, "one line for the other shape: {log}");
+    assert!(log.contains("subagent answer: not handled") && !log.contains("MARK-"), "{log}");
+}
+
+#[test]
+fn a_daemon_without_the_answer_route_leaves_one_line_and_nothing_shown() {
+    let fake = Listener::start(Mode::NoRoute { api: membaton::daemon::API });
+    let h = TestHome::on_port(fake.port, true);
+    let t = TempDir::new("turns-cli-old");
+    let r = t.path().join("repo");
+    new_repo(&r);
+    let mut v = input("S", &r, asked(&[("MARK-Q", false, &[])], json!({"MARK-Q": "MARK-A"})));
+    v["prompt_id"] = json!("t1");
+    let out = cli(&h, "claude", "answer", v, &[]);
+    assert_eq!((out.code, out.stdout.as_str()), (Some(0), ""), "{}", out.stderr);
+    assert_eq!(sent(&fake, "answer").len(), 1);
+    let log = read_log(h.path());
+    assert!(log.contains("/hook/answer answered HTTP 404") && !log.contains("MARK-"), "{log}");
+}
