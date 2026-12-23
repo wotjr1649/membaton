@@ -313,6 +313,12 @@ fn the_summarizers_event_id_prefix_is_refused_by_handoff_edit_over_mcp() {
         assert!(err && text.contains("may not begin with sum-"), "{text}");
     }
     assert_eq!(handoff_state(&env), (0, 0, 0), "nothing stored");
+    // an item write cannot use it either (0041)
+    for era in ERAS {
+        let (err, text) = env.call(era, "decision_upsert", json!({"topic_key": "p", "title": "t", "body": "b", "event_id": "sum-0123456789abcdef01234567-1"}), None, Some("ms"));
+        assert!(err && text.contains("may not begin with sum-"), "{text}");
+    }
+    assert_eq!(env.db().query_row("SELECT count(*) FROM memory", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "no item stored");
     // another prefix, and sum- inside an id, are fine
     env.call_ok(Era::Init, "handoff_edit", json!({"goal": "x", "event_id": "mine-1"}), None, Some("ms"));
     env.call_ok(Era::Init, "handoff_edit", json!({"goal": "y", "event_id": "a-sum-1"}), None, Some("ms"));
@@ -684,12 +690,13 @@ fn secret_event_ids_are_rejected_on_both_writes_and_nothing_is_stored() {
     assert!(err && text == fixed, "a sum- id holding a key");
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0, "nothing stored");
     assert_eq!(handoff_state(&env), (0, 0, 0), "nothing of the document stored either");
-    // a plain id passes on both writes, a summarizer-form id on decision_upsert (handoff_edit reserves sum-)
+    // a plain id passes on both writes; a summarizer-form id on neither (0041 spec 5)
     let summarizer = membaton::summarizer::event_id(membaton::scope::Host::Codex, "s", "input");
     env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "t", "title": "x", "body": "b", "event_id": "evt-1"}), None, Some("w"));
-    env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "u", "title": "x", "body": "b", "event_id": summarizer}), None, Some("w"));
+    let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": "u", "title": "x", "body": "b", "event_id": summarizer}), None, Some("w"));
+    assert!(err && text.contains("may not begin with sum-"), "{text}");
     env.call_ok(Era::Init, "handoff_edit", json!({"goal": "g", "event_id": "evt-2"}), None, Some("w"));
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 2);
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 1);
     assert_eq!(handoff_state(&env).2, 1);
 }
 

@@ -7,6 +7,9 @@ use super::*;
 
 /// The session part of an input: its labels, separators, marker and turns (Unicode scalar values).
 const TURNS_MAX: usize = 24_000;
+/// The group's newest prompts that search the known items, and the characters of each.
+const WORDINGS: usize = 4;
+const WORDING_CHARS: usize = 200;
 /// What a look found to do.
 pub(super) enum Work {
     /// A session whose pending state is that of before 0022: consumed without a call (D3).
@@ -176,7 +179,7 @@ fn bound_ok(core: &Core, conn: &Connection, p: &Pending) -> rusqlite::Result<boo
     Ok(same && bind_of(conn, h, sid)? == p.bind && !exclusion::is_off(conn, &core.summarizer.home, h, sid)?)
 }
 
-fn forget_gen(conn: &Connection, project: &str) -> rusqlite::Result<i64> {
+pub(super) fn forget_gen(conn: &Connection, project: &str) -> rusqlite::Result<i64> {
     Ok(conn.query_row("SELECT forget_gen FROM scope WHERE id=?1", [project], |r| r.get(0)).optional()?.unwrap_or(0))
 }
 
@@ -862,6 +865,8 @@ pub(super) fn legacy(core: &Core, host: Host, sid: &str, w: i64) -> rusqlite::Re
 struct Rendered {
     text: String,
     sent: Vec<SentLine>,
+    /// The newest sent prompts, newest first, each cut to one search wording (0041 spec 3).
+    prompts: Vec<String>,
 }
 
 fn marker(answers: usize, prompts: usize) -> String {
@@ -909,6 +914,7 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
         lines.push(marker(na, np));
     }
     let mut sent = Vec::new();
+    let mut prompts = Vec::new();
     let conn = core.conn();
     let mut st = conn.prepare_cached("SELECT prompt, answer, prompt_spans FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND closed_ms IS NOT NULL")?;
     for (i, r) in c.rows.iter().enumerate() {
@@ -923,6 +929,7 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
         };
         if let Some(text) = prompt.filter(|_| keep_p[i]) {
             lines.push(format!("User: {text}"));
+            prompts.push(text.chars().take(WORDING_CHARS).collect::<String>());
             // a quote counts only inside one preserved span of a prompt that is sent (never across a seam or an omission)
             let spans: Vec<(usize, usize)> = spans.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             let runs: Vec<String> = spans.iter().filter_map(|&(a, b)| text.get(a..b)).map(evidence::normalize).filter(|r| !r.is_empty()).collect();
@@ -934,7 +941,9 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
             lines.push(format!("Assistant: {text}"));
         }
     }
-    Ok(Some(Rendered { text: lines.join("\n"), sent }))
+    prompts.reverse();
+    prompts.truncate(WORDINGS);
+    Ok(Some(Rendered { text: lines.join("\n"), sent, prompts }))
 }
 
 // ---- the run ----
@@ -995,7 +1004,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
     let facts = git_facts(core, p, wt.as_deref().map(Path::new));
     let facts_text = facts.render();
     let standing = if listing.is_empty() { String::new() } else { format!("\n\nStanding decisions:\n{listing}") };
-    let input = format!("{doc_text}\n\nSession turns since then:\n{}{standing}\n\nGit facts:\n{facts_text}", turns.text);
+    let (known, known_part) = items::known(core, p, &turns.prompts, w)?;
+    let input = format!("{doc_text}\n\nSession turns since then:\n{}{standing}{known_part}\n\nGit facts:\n{facts_text}", turns.text);
     let eid = event_id(p.host, &p.session_id, &input);
     // the rule skip's verdict, once per run: a digest holds none of its observations, so it records "no" and the switch stays off
     let failed = rule_failed(core, p, wt.as_deref(), &Part::default(), &facts, w)?;
@@ -1148,7 +1158,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 // only beside a goal the model left blank, or the one the input showed: a goal the checks emptied keeps the document's (0039 spec 1.1)
                 answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal;
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
-                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), left_out, refs };
+                let group: Vec<(i64, i64)> = c.rows.iter().map(|r| (r.turn, r.closed_ms)).collect();
+                let items = items::prepare(core, p, &answer.items, &known, &listed, &group, &turns.sent, paths.as_ref());
+                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), left_out, refs, items };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, void, ..consumed(rows) }
             }
             // a malformed answer: retried once on exactly the same turns, then skipped and counted. It is no failure of the provider
@@ -1282,7 +1294,6 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         // accounting of a reached call: nothing is applied (the safe side) and a fixed line says so
         Some(x)
             if !f.void
-                && forget_gen(&tx, &p.project_id)? == c.forget_gen
                 && snapshot_ok(&tx, h, sid, &c.rows)?
                 && !turn::expired_known(core, &tx, w, c.rows.iter().map(|r| r.closed_ms)).unwrap_or_else(|_| {
                     log(core, h, RECHECK_FAILED);
@@ -1290,7 +1301,10 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                 })
                 && f.shown.as_ref().or(f.write.as_ref().map(|wr| &wr.shown)).map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))?
                 // the read of the document's authors can adopt this session's own marker: judged once more after it
-                && !exclusion::is_off(&tx, &core.summarizer.home, h, sid)? =>
+                && !exclusion::is_off(&tx, &core.summarizer.home, h, sid)?
+                // and after it too: an adopted exclusion that deletes items moves it, as a forget does (0041 spec 6). The order is defensive: the
+                // adopted session authored the document the input showed, so `document_holds` drops that run already.
+                && forget_gen(&tx, &p.project_id)? == c.forget_gen =>
         {
             Some(x)
         }
@@ -1306,12 +1320,19 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
     if let Some(fails) = cur.as_ref().map(|c| c.1) {
         // a refusal of the edit path (a conflicting event key or a limit the fitting should have kept: no real run reaches it): the rows are
         // kept and the call backs off like a failed one
-        let refused = match &f.write {
-            Some(wr) => apply_edit(core, &tx, p, wr, w)?,
-            None => false,
+        let edited = match &f.write {
+            Some(wr) => Some((wr, apply_edit(core, &tx, p, wr, w)?)),
+            None => None,
         };
+        let refused = matches!(edited, Some((_, Edited::Refused)));
         if refused {
             rows[f.fin_row].outcome = "rejected";
+        }
+        // the items apply only with an edit that applied or changed nothing (0041 spec 5)
+        if let Some((wr, Edited::Applied)) = edited
+            && let Some(all) = &wr.items
+        {
+            rows[f.fin_row].items = Some(items::apply(core, &tx, p, all, &wr.event_id, w)?);
         }
         let take = if refused { Take::Keep } else { f.take.clone() };
         let progress = matches!(take, Take::Consume) || matches!(take, Take::Malformed) && c.unit;
@@ -1394,9 +1415,11 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
     breaker_apply(&tx, b, &f.seen, w)?;
     for r in &rows {
         tx.execute(
-            "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![r.at_ms.unwrap_or(w), h, sid, b, s.model(b), r.outcome, r.in_chars, r.in_tokens, r.out_tokens, r.latency_ms, r.prompt_sha],
+            "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha,
+                                     items_stored, items_corrected, items_unchanged, items_refused)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![r.at_ms.unwrap_or(w), h, sid, b, s.model(b), r.outcome, r.in_chars, r.in_tokens, r.out_tokens, r.latency_ms, r.prompt_sha,
+                    r.items.map(|i| i[0]), r.items.map(|i| i[1]), r.items.map(|i| i[2]), r.items.map(|i| i[3])],
         )?;
     }
     tx.commit()
@@ -1463,11 +1486,19 @@ fn document_holds(core: &Core, tx: &Connection, p: &Pending, shown: &Shown, w: i
     }
 }
 
+/// What the edit path did with a summary's edit.
+#[derive(Clone, Copy)]
+enum Edited {
+    Applied,
+    /// The same event: nothing applies again.
+    Replayed,
+    Refused,
+}
+
 /// Applies a summary's edit to the document of the group's worktree inside the outcome transaction. `remove` acts only on the ids the input
 /// showed (any other is ignored and counted `fit:unknown_id`); an added item equal to one of its section is not added (`fit:duplicate`);
 /// a section over its count or characters after the edit drops its oldest items (`fit:dropped`). Conflicts are verified and flagged as ever.
-/// True: the edit path refused the edit.
-fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> rusqlite::Result<bool> {
+fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> rusqlite::Result<Edited> {
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     let now = policy::clock(tx, w)?.now;
     let tok = Some(core.token.as_str());
@@ -1517,9 +1548,9 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
     let ctx = handoff::Ctx { token: Some(&core.token), language: None, retention_ms: keep };
     let out = handoff::edit_in(tx, &p.project_id, &p.stop_worktree, &who, &e, &ctx, w)?;
     match out.outcome {
-        handoff::Outcome::Replayed => return Ok(false),
+        handoff::Outcome::Replayed => return Ok(Edited::Replayed),
         handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged => {}
-        _ => return Ok(true),
+        _ => return Ok(Edited::Refused),
     }
     let live = |id: i64| -> rusqlite::Result<bool> { Ok(!policy::live_standing_titles(tx, &p.project_id, now, &[id])?.is_empty()) };
     let mut flagged = 0;
@@ -1548,5 +1579,5 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
             }
         }
     }
-    Ok(false)
+    Ok(Edited::Applied)
 }

@@ -72,6 +72,17 @@ fn promote_args(topic: &str, quote: &str) -> Value {
     a
 }
 
+#[test]
+fn a_quote_from_pasted_text_makes_no_standing_decision() {
+    let env = Env::start();
+    let (t, r) = repo("p4paste");
+    let said = format!("see this\n\n<pasted_content id=\"90ee\">\n{SAID}\n</pasted_content id=\"90ee\">\n");
+    let tp = rollout(t.path(), "cx", "codex-tui", &[&said]);
+    session(&env, "cx", &r, &tp);
+    let a = env.call_ok(Era::Init, "decision_upsert", promote_args("order", QUOTE), None, Some("cx"));
+    assert_eq!((&a["standing"], &a["reason"]), (&json!(false), &json!("not_found")), "{a}");
+}
+
 fn call(env: &Env, tool: &str, args: Value, sid: &str) -> (bool, String) {
     env.call(Era::Init, tool, args, None, Some(sid))
 }

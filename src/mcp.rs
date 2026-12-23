@@ -620,7 +620,7 @@ fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String>
     let mid = crate::exclusion::mid_kind(&core.conn(), ses.host.as_str(), &ses.session_id).map_err(db_err)?;
     let proof = match row {
         Some(_) if matches!(mid.as_deref(), Some("fork" | "copy")) => Proof::Failed("unbound"),
-        Some((Some(path), _)) => evidence::verify_judged(bound(path, None), quote, max, Some(&core.token), &judge),
+        Some((Some(path), _)) => evidence::verify_judged(bound(path, None), quote, max, 0, Some(&core.token), &judge),
         // U116: nothing stored. Only the path offered by the very registration this call is bound to (never a newer or older one), when no other
         // session stores or offers it; the write transaction confirms the same facts again
         Some((None, seq)) if seq == ses.hook_seq => match core.summarizer.candidates.get(ses.host.as_str(), &ses.session_id, seq) {
@@ -633,7 +633,7 @@ fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String>
                     Proof::Failed("unbound")
                 } else {
                     let cand = evidence::Cand { seq, reg: core.summarizer.candidates.clone() };
-                    evidence::verify_judged(bound(path, Some(cand)), quote, max, Some(&core.token), &judge)
+                    evidence::verify_judged(bound(path, Some(cand)), quote, max, 0, Some(&core.token), &judge)
                 }
             }
         },
@@ -743,6 +743,11 @@ impl Mcp {
     )]
     async fn decision_upsert(&self, Parameters(Strict(a)): Parameters<Strict<UpsertArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("decision_upsert", ctx, move |core, ses| {
+            // the summarizer's event ids (0041 spec 5), as `handoff_edit` refuses them
+            // a key-shaped one gets the secret message of the write path first
+            if a.event_id.as_deref().is_some_and(|e| e.starts_with("sum-") && policy::event_id_problem(e, Some(&core.token)).is_none()) {
+                return Err("event_id may not begin with sum-; that prefix is the summarizer's".into());
+            }
             if let Some(m) = policy::state_problem(a.expected_state.as_deref(), a.expected_revision) {
                 return Err(m.into());
             }

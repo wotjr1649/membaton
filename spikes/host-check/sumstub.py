@@ -13,7 +13,7 @@ class H(BaseHTTPRequestHandler):
         calls[0] += 1
         answer = {"skip": False, "goal": f"H11 synthetic handoff {calls[0]}", "goal_done": False,
                   "add": {"changed": ["synthetic change"], "agreed": [], "tried": [], "open": [], "next": ["synthetic next step"]},
-                  "remove": [], "conflicts": []}
+                  "remove": [], "items": [], "conflicts": []}
         body = json.dumps({"type": "message", "content": [{"type": "text", "text": json.dumps(answer)}], "stop_reason": "end_turn",
                            "usage": {"input_tokens": 100, "output_tokens": 50}}).encode()
         self.send_response(200)

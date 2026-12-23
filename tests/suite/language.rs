@@ -78,7 +78,7 @@ fn the_shared_fixture_is_judged_on_the_stored_form() {
             let a = json!({
                 "skip": false, "goal": f.get("goal").cloned().unwrap_or(json!("")), "goal_done": false,
                 "add": {"changed": list("changed"), "agreed": why, "tried": list("verified"), "open": list("open"), "next": list("next")},
-                "remove": [], "conflicts": []
+                "remove": [], "items": [], "conflicts": []
             });
             let (a, _) = summarizer::fit(&summarizer::parse_answer(&a.to_string()).unwrap());
             let parts = std::iter::once(a.goal.as_str()).chain(Section::ALL.iter().flat_map(|s| a.add.of(*s).iter().map(String::as_str)));

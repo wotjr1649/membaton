@@ -2863,3 +2863,184 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
     done("P8 big backlog", t0);
 }
+
+// ---- 0041 spec 9: the items of summaries under load ----
+
+/// A project's ordinary items inserted as rows, their search rows with them: `n` live ones of the four kinds.
+fn seed_items(c: &Connection, project: &str, n: usize) {
+    let now = policy::wall_ms();
+    let tx = c.unchecked_transaction().unwrap();
+    let base: i64 = tx.query_row("SELECT CAST(v AS INTEGER) FROM meta WHERE k='next_seq'", [], |r| r.get(0)).unwrap();
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, words, norm_text, fts_text, trust, revision, chain_created_ms,
+                   host, occurred_ms, verified_ms, created_ms, expires_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'agent', 1, ?10, 'codex', ?10, ?10, ?10, ?11)",
+            )
+            .unwrap();
+        for i in 0..n {
+            let kind = ["decision", "fact", "lesson", "reference"][i % 4];
+            let topic = (kind == "decision").then(|| format!("seed-{i}"));
+            let (title, body, words) = (format!("report order {}", word(i)), format!("the report order stays total descending in run {}", word(i)), "보고 순서 sorting");
+            let (norm, fts) = msearch::index_row(&title, &format!("{body}\n{words}"));
+            insert.execute(params![base + i as i64, project, kind, topic, title, body, words, norm, fts, now, now + 90 * policy::DAY]).unwrap();
+        }
+    }
+    tx.execute("UPDATE meta SET v = ?1 WHERE k='next_seq'", [base + n as i64]).unwrap();
+    tx.commit().unwrap();
+}
+
+/// The fake behind a clock: when the call was dispatched.
+#[cfg(debug_assertions)]
+struct Dispatched(Arc<membaton::summarizer::backend::fake::Fake>, Mutex<Option<Instant>>);
+
+#[cfg(debug_assertions)]
+impl membaton::summarizer::backend::Backend for Dispatched {
+    fn call(&self, req: &membaton::summarizer::backend::Request) -> membaton::summarizer::backend::Reply {
+        *self.1.lock().unwrap() = Some(Instant::now());
+        membaton::summarizer::backend::Backend::call(&*self.0, req)
+    }
+}
+
+/// The known items of an input in a project of 10,000: the time from the check to the dispatch holds all of the input's assembly, the
+/// document, the git facts and the part, so the part alone is within it.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "0041 load test: cargo test --test concurrency known_items -- --ignored --nocapture"]
+fn known_items_of_ten_thousand_are_listed_within_a_second() {
+    use membaton::summarizer::{self, backend::fake::Fake};
+    let _g = serial();
+    let t0 = Instant::now();
+    let home = TempDir::new("k10");
+    let (_repo_dir, r) = repo("k10");
+    let mut file_json = limits();
+    file_json["summarizer"] = json!({"backends": ["anthropic"]});
+    std::fs::write(home.path().join("settings.json"), file_json.to_string()).unwrap();
+    let core = Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap();
+    let fake = Fake::new([]);
+    let backend = Arc::new(Dispatched(fake.clone(), Mutex::new(None)));
+    core.summarizer.set_test_backend("anthropic", backend.clone());
+    let tp = home.path().join("k.jsonl");
+    std::fs::write(&tp, "").unwrap();
+    let w = policy::wall_ms();
+    let req = |sid: &str, ev: &str, text: &str, id: usize| HookRequest {
+        host: "codex".into(),
+        event: ev.into(),
+        session_id: sid.into(),
+        cwd: r.to_string_lossy().into(),
+        transcript_path: Some(tp.to_string_lossy().into_owned()),
+        source: (ev == "session-start").then(|| "startup".into()),
+        rid: membaton::hookcli::request_digest(Host::Codex, &json!({"turn_id": format!("{sid}-{id}")})),
+        prompt: (ev == "prompt").then(|| text.to_string().into()),
+        answer: (ev == "stop").then(|| "done".to_string().into()),
+        ..HookRequest::default()
+    };
+    core.hook_at(Host::Codex, &req("S", "session-start", "", 0), w);
+    let project = core.bind(None, Some("S")).unwrap().project_id.clone();
+    seed_items(&core.conn(), &project, 10_000);
+    for (i, text) in ["the report order total descending", "보고 순서 sorting in the report", "which run keeps the order", "report order again"].iter().enumerate() {
+        core.hook_at(Host::Codex, &req("S", "prompt", text, i), w);
+        core.hook_at(Host::Codex, &req("S", "stop", "", i), w);
+    }
+    // another session of the worktree: the pending work of S is due
+    core.hook_at(Host::Codex, &req("M", "session-start", "", 0), w);
+    core.hook_at(Host::Codex, &req("M", "prompt", "next", 0), w);
+    summarizer::turn::attribute(&core).unwrap();
+    let start = Instant::now();
+    summarizer::check(&core, &policy::wall_ms);
+    let took = backend.1.lock().unwrap().expect("one call") - start;
+    let input = fake.inputs()[0].clone();
+    let part = input.split_once("\n\nKnown items:\n").expect("the known items").1.split("\n\nGit facts:").next().unwrap();
+    eprintln!("0041 load: input assembled with {} known items in {took:?}", part.lines().count());
+    assert!((10..=20).contains(&part.lines().count()), "{part}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    done("known items", t0);
+}
+
+/// Memory off of a session whose summaries stored 1,000 items, half of them over an agent's row that comes back, beside hook clients.
+#[test]
+#[ignore = "0041 load test: cargo test --test concurrency memory_off_of -- --ignored --nocapture"]
+fn memory_off_of_a_thousand_summary_items_ends_within_a_second_beside_hook_clients() {
+    const ITEMS: usize = 1000;
+    let _g = serial();
+    let t0 = Instant::now();
+    let home = TempDir::new("off");
+    let (_repo_dir, r) = repo("off");
+    let core = Core::open(home.path(), "t".repeat(64), Settings::default(), common::loaded_git("git"), home.path().join("user")).unwrap();
+    let req = |sid: &str, ev: &str| HookRequest { host: "codex".into(), event: ev.into(), session_id: sid.into(), cwd: r.to_string_lossy().into(), ..HookRequest::default() };
+    let hook = |sid: &str, ev: &str| {
+        let t = Instant::now();
+        let resp = core.hook(Host::Codex, &req(sid, ev));
+        assert!(resp.log.is_none(), "{ev} by {sid}: {:?}", resp.log);
+        t.elapsed()
+    };
+    hook("X", "session-start");
+    for c in 0..CLIENTS {
+        hook(&format!("t{c:02}"), "session-start");
+    }
+    let project = core.bind(None, Some("X")).unwrap().project_id.clone();
+    // the older half: agent rows that the summary items superseded
+    seed_items(&core.conn(), &project, ITEMS / 2);
+    {
+        let c = core.conn();
+        let now = policy::wall_ms();
+        let tx = c.unchecked_transaction().unwrap();
+        tx.execute("UPDATE memory SET state = 'superseded', state_changed_ms = ?1", [now]).unwrap();
+        let base: i64 = tx.query_row("SELECT CAST(v AS INTEGER) FROM meta WHERE k='next_seq'", [], |r| r.get(0)).unwrap();
+        let older: Vec<i64> = tx.prepare("SELECT id FROM memory ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        for i in 0..ITEMS {
+            let (title, body) = (format!("summary item {}", word(i)), format!("stored by a summary in run {}", word(i)));
+            let (norm, fts) = msearch::index_row(&title, &body);
+            let thread = older.get(i);
+            tx.execute(
+                "INSERT INTO memory(seq, project_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id, occurred_ms,
+                   verified_ms, created_ms, expires_ms, thread, by_summary, source_turn, source_ms)
+                 VALUES (?1, ?2, 'fact', ?3, ?4, ?5, ?6, 'agent', ?7, ?8, 'codex', 'X', ?8, ?8, ?8, ?9, ?10, 1, ?1, ?8)",
+                params![base + i as i64, project, title, body, norm, fts, if thread.is_some() { 2 } else { 1 }, now, now + 90 * policy::DAY, thread],
+            )
+            .unwrap();
+        }
+        tx.execute("UPDATE meta SET v = ?1 WHERE k='next_seq'", [base + ITEMS as i64]).unwrap();
+        tx.commit().unwrap();
+    }
+    let n = |sql: &str| -> i64 { core.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM memory WHERE by_summary=1 AND state='active'"), ITEMS as i64);
+    let (stop, hooks) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let (off, slowest_hook) = std::thread::scope(|sc| {
+        let workers: Vec<_> = (0..CLIENTS)
+            .map(|c| {
+                let (hook, stop, hooks) = (&hook, &stop, &hooks);
+                sc.spawn(move || {
+                    let _stop = OnPanic(stop);
+                    let (sid, mut slowest) = (format!("t{c:02}"), Duration::ZERO);
+                    while !stop.load(Ordering::SeqCst) {
+                        slowest = slowest.max(hook(&sid, "prompt"));
+                        hooks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    slowest
+                })
+            })
+            .collect();
+        let _stop = SetOnDrop(&stop);
+        let until = Instant::now() + Duration::from_secs(60);
+        while hooks.load(Ordering::SeqCst) < CLIENTS {
+            assert!(Instant::now() < until && !stop.load(Ordering::SeqCst), "the clients did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let t = Instant::now();
+        membaton::exclusion::turn_off(&core, "codex", "X").unwrap();
+        let off = t.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        (off, workers.into_iter().map(|h| h.join().unwrap()).max().unwrap())
+    });
+    assert_eq!(n("SELECT count(*) FROM memory WHERE by_summary=1"), 0, "every summary item is gone");
+    assert_eq!(n("SELECT count(*) FROM memory WHERE state='active' AND aside=0"), (ITEMS / 2) as i64, "and what they replaced is back");
+    let ic: String = core.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ic, "ok");
+    eprintln!("0041 load: memory off of {ITEMS} items {off:?}, slowest of {} hooks {slowest_hook:?}", hooks.load(Ordering::SeqCst));
+    assert!(off < Duration::from_secs(1), "{off:?}");
+    // the shortest limit the plugins give a prompt hook
+    assert!(slowest_hook < Duration::from_secs(5), "a hook waited {slowest_hook:?}");
+    done("memory off", t0);
+}

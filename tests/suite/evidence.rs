@@ -665,6 +665,76 @@ fn a_wrapper_that_nests_repeats_a_nonce_or_hides_behind_an_interruption_notice_i
     assert_eq!(both(&p, q), ("strong".into(), "strong".into()));
 }
 
+/// The wrapper Claude Code writes around a longer paste.
+fn pasted(id: &str, inner: &str) -> String {
+    format!("<pasted_content id=\"{id}\">\n{inner}\n</pasted_content id=\"{id}\">")
+}
+
+#[test]
+fn pasted_text_is_no_evidence_and_a_malformed_wrapper_makes_the_input_ambiguous_on_both_hosts() {
+    let q = "keep the report order stable";
+    let none = || ("not_found".to_string(), "not_found".to_string());
+    let strong = || ("strong".to_string(), "strong".to_string());
+    // the paste is removed; what was typed before and after it stays, and nothing joins across
+    let t = format!("alpha beta\n\n{}\ngamma delta", pasted("90ee", q));
+    assert_eq!(both(&[&t], q), none());
+    assert_eq!(both(&[&t], "alpha beta"), strong());
+    assert_eq!(both(&[&t], "gamma delta"), strong());
+    assert_eq!(both(&[&t], "beta gamma"), none());
+    assert_eq!(both(&[&t], "beta <pasted_content"), none(), "across the edge");
+    assert_eq!(claude_check(&[queued("s1", json!(t.clone()))], q), "not_found", "a queued message");
+    assert_eq!(claude_check(&[queued("s1", json!(t))], "alpha beta"), "strong");
+    // the paste ends at its own id alone; what stands inside it does not matter
+    for inner in [format!("</pasted_content id=\"0000\">\n{q}\n<pasted_content id=\"0000\">"), format!("<system-reminder> {q} <membaton-data nonce={NONCE}>")] {
+        let t = format!("alpha beta {}", pasted("90ee", &inner));
+        assert_eq!(both(&[&t], q), none(), "{t}");
+        assert_eq!(both(&[&t], "alpha beta"), strong(), "{t}");
+    }
+    // a paste that holds its own close and reopen: the id opens twice, so nothing of the input is evidence
+    let t = pasted("90ee", &format!("a</pasted_content id=\"90ee\">{q}<pasted_content id=\"90ee\">b"));
+    assert_eq!(both(&[&t], q), none(), "{t}");
+    // so do two pastes of one id, in one block or two; two ids are two pastes
+    let two = |a, b| format!("{} {q} {}", pasted(a, "x"), pasted(b, "y"));
+    assert_eq!(both(&[&two("a", "a")], q), none());
+    assert_eq!(both(&[&two("a", "b")], q), strong());
+    assert_eq!(both(&[&pasted("a", "x"), q, &pasted("a", "y")], q), none());
+    // a closed injected block that names the tag is cut as a whole
+    assert_eq!(both(&[&format!("{q} {}", injected("<pasted_content id=\"a\">"))], q), strong());
+    // unclosed, closed by another id, a stray close, another spelling, a repeated opening
+    for bad in [
+        "<pasted_content id=\"a\">\nx".to_string(),
+        "<pasted_content id=\"a\">\nx\n</pasted_content id=\"b\">".to_string(),
+        "x\n</pasted_content id=\"a\">".to_string(),
+        "<pasted_content>\nx\n</pasted_content>".to_string(),
+        "<pasted_content id=\"\">\nx\n</pasted_content id=\"\">".to_string(),
+        pasted("a", "<pasted_content id=\"a\">"),
+        format!("{}\n</pasted_content id=\"a\">", pasted("a", "x")),
+    ] {
+        assert_eq!(both(&[&format!("{q}\n{bad}")], q), none(), "{bad}");
+        assert_eq!(both(&[q, &bad], q), none(), "a sibling block: {bad}");
+    }
+    // a wrapper over sibling blocks, one cut inside its tag name, and one behind an interruption notice
+    for parts in [
+        ["<pasted_content id=\"a\">", q, "</pasted_content id=\"a\">"],
+        ["<pasted_", "content id=\"a\">", q],
+        ["[Request interrupted by user] <pasted_content id=\"a\">", q, ""],
+    ] {
+        assert_eq!(both(&parts, q), none(), "{parts:?}");
+    }
+}
+
+#[test]
+fn many_removed_spans_of_one_kind_are_read_in_one_pass() {
+    // a few MB of wrappers with no injected block, and the reverse: searching the rest of the block for the absent kind at every span takes minutes
+    let pastes: String = (0..70_000).map(|i| pasted(&format!("{i:x}"), "x")).collect();
+    for spans in [pastes, injected("x").repeat(50_000)] {
+        let (data, head) = record_of(Host::Claude, &[&format!("{spans} typed words")]);
+        let started = std::time::Instant::now();
+        let typed = scan(Host::Claude, "A", head, data.as_bytes(), 0);
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+        assert_eq!(typed.inputs[0].spans.len(), 1);
+    }
+}
 
 // ---- 0017 P7a: the two new summary exclusions and the typed-evidence safeguards ----
 // evidence.rs counts a type name only as known or unknown: it never reads the new records for anything. "repl-mode" joins its Claude
@@ -1089,7 +1159,7 @@ fn skipping_the_counts_of_zero_or_one_block_and_of_absent_patterns_changes_no_de
 // ---- 0019 P1 (U218): a lineage record in the window ----
 
 fn verify_judged(b: Bound, q: &str, judge: &dyn Fn(&[String]) -> State) -> Proof {
-    evidence::verify_judged(b, q, MAX, None, judge)
+    evidence::verify_judged(b, q, MAX, 0, None, judge)
 }
 
 fn derived(sid: &str, ids: &[&str]) -> Value {
@@ -1500,6 +1570,6 @@ fn w36_an_excluded_lineage_anywhere_in_what_is_read_refuses_the_quote() {
     let judge = |ids: &[String]| if ids.iter().any(|i| i == "excluded-parent") { State::Off } else { State::Normal };
     for (name, parts) in [("before.jsonl", [&lineage, &bulk(), &typed]), ("after.jsonl", [&typed, &bulk(), &lineage])] {
         let p = raw(d.path(), name, &parts.map(String::as_str));
-        assert_eq!(verdict(&evidence::verify_judged(bound(Host::Claude, "s1", &p), QUOTE, MAX, None, &judge)), "unbound", "{name}");
+        assert_eq!(verdict(&evidence::verify_judged(bound(Host::Claude, "s1", &p), QUOTE, MAX, 0, None, &judge)), "unbound", "{name}");
     }
 }

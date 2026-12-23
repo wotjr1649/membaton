@@ -2,7 +2,7 @@
 
 The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U246](decisions.md#u246).
 
-**Status: T1 is built; T2 to T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds but `work`, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
+**Status: T1 is built, and of T2 the [summarizer's items](summarizer-runs.md#items); the rest of T2 and T3 to T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds but `work`, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
 
 ## Units
 
@@ -41,6 +41,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 - Only two things verify: the user's words, as [typed user text](transcript.md#typed-user-text) or a chosen answer, or a CLI command; and a record written again whose anchors the daemon finds in place at that moment. A chosen option verifies and renews and never makes or restores a standing item ([U247](decisions.md#u247), [storage](storage.md#standing-decisions)).
 - Reading, injection, an agent's assurance, an edit of another item and a new commit alone never verify.
 - A read may find an `anchored` item `drifted`. That is judged for the worktree that reads, since another branch can still hold the lines, and the label goes when the lines are back there. The check is bounded, and an item not checked in time is shown as `anchored`. Nothing a read does extends an item.
+- An item of the summarizer is `unverified`, save a correction of a `confirmed` one on the user's typed words ([items](summarizer-runs.md#items)).
 - A new revision has only the verification and the anchors its own write earns, else it is `unverified`; nothing is carried over from the one before.
 - `conflicted` ends with a `confirmed` write, by topic or by the id of either side, which replaces both ([U246](decisions.md#u246)), or when the other item expires or is no longer active.
 
@@ -60,12 +61,12 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 
 ## Writing and correcting
 
-- Items come from an agent's direct record, the CLI and, from T2, the summarizer. All pass today's sanitization, redaction and [memory language](storage.md#memory-language) rules.
+- Items come from an agent's direct record, the CLI and, from T2, the summarizer ([its items](summarizer-runs.md#items)). All pass today's sanitization, redaction and [memory language](storage.md#memory-language) rules.
 - A correction supersedes the old item in the transaction that writes the new one, by topic or by id. A write that names an id or revision other than the active item's is refused with the current one, as today. Any other write on the topic of an active item supersedes it, with these exceptions, looked at in this order:
   1. The active item is standing or was entered through the CLI: today's protection holds ([storage](storage.md#standing-decisions)).
-  2. The new claim's source is older than the active item's: nothing is stored. A late turn never undoes newer knowledge. The time of a source is the write for a direct record and the turn's close for an excerpt.
+  2. The new claim's source is older than the active item's: nothing is stored. A late turn never undoes newer knowledge. The time of a source is the write for a direct record and the turn's close for an excerpt; for a summary it is the close of the group's last turn, and its proposal counts as unchanged.
   3. The topic already holds two items in conflict and the write is not `confirmed`: it is refused, and the answer names both.
-  4. The active item is `confirmed` and the write is not: the active item stays as it is, and the new one is stored `conflicted`.
+  4. The active item is `confirmed` and the write is not: the active item stays as it is, and the new one is stored `conflicted`. A summary's write stores nothing aside: it replaces a `confirmed` item only on the user's typed words and is else refused ([items](summarizer-runs.md#items)). Rule 5 does not arise for it, since it replaces only what its input listed.
   5. The write names neither the active item's id nor its revision, and comes from another session that began before the active item was recorded and was never given it, so it did not know it, and the write is not `confirmed`: both become `conflicted`.
 - A write that says what the active item says stores nothing when it verifies nothing, or when the active item is `confirmed` and the write is not.
 - The writer supplies **search words**: one line of at most 160 characters, in English and the user's language, with the names, synonyms and terms someone would search by. They pass redaction, are indexed, and are never shown, injected or used as evidence. An item without them is stored; [doctor](distribution.md#doctor) shows the share that lacks them, and from T2 the summarizer adds them when it next handles that project, in a call it makes anyway.
@@ -93,7 +94,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 - Who may forget, and how a forget is restored, stay as the forget rules of [storage](storage.md#lifetime-rules) say: an agent forgets only what agents wrote, and a forget can be restored within grace. A restore brings back neither removed handoff entries nor consumed excerpts.
 - One transaction hides the item, its chain, every item derived from it, and their search words and index rows, with today's plan and confirmation when others are affected. These keep the item from being written back:
   - Today's topic and event tombstones stay, and the summarizer's writes respect them as an agent's do. Forgetting an item without a topic leaves one on the digest of the normalized title and body of each row of its chain, which every write checks in the same way.
-  - A generation number is raised, so a summary already running is refused.
+  - A generation number is raised, so a summary already running is refused, and so are the items of a later summary that holds a turn from before it ([items](summarizer-runs.md#items)).
   - Waiting excerpts of every session that wrote the item or was shown it are consumed without a summary, as a clear does today, and the answer says how many. Other sessions' excerpts go on.
 - Handoff entries that record the item go in the same transaction (next section).
 - Purge deletes the same set at once. The answer names what can remain: host transcripts, and backups until their own expiry.

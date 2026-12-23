@@ -82,7 +82,7 @@ fn answer(ch: &str, over: Option<Section>, chars: usize) -> Answer {
     if let Some(s) = over {
         add.of_mut(s).push(ch.repeat(chars));
     }
-    Answer { skip: false, goal: if over.is_none() { ch.repeat(chars) } else { String::new() }, goal_done: false, add, remove: vec![], conflicts: vec![] }
+    Answer { skip: false, goal: if over.is_none() { ch.repeat(chars) } else { String::new() }, goal_done: false, add, remove: vec![], conflicts: vec![], items: vec![] }
 }
 
 /// The agent's edit (`handoff::edit`) and the summarizer's fitting (`fit`) read one table: at every boundary of every field they agree.

@@ -41,7 +41,7 @@ The number of stored memories is not a success criterion. The scenarios and mark
 - Do not use ChromaDB.
 - Do not use OpenRouter (user-specified).
 - LLM calls go only through the [summarizer backends](summarizer-backends.md).
-- A separate summarizer model edits the handoff document from [turn digests](summarizer-runs.md#capture) and git facts ([U27](decisions.md#u27), [U226](decisions.md#u226)). Without a configured backend MemBaton edits nothing by itself.
+- A separate summarizer model edits the handoff document and stores [knowledge items](summarizer-runs.md#items) from [turn digests](summarizer-runs.md#capture) and git facts ([U27](decisions.md#u27), [U226](decisions.md#u226)). Without a configured backend MemBaton edits nothing by itself.
 - Do not keep full conversations permanently.
 - MemBaton never writes the configuration files of Claude Code or Codex; it may run their official commands after the user's consent ([U42](decisions.md#u42)).
 - MemBaton installs, runs, tests and releases without any other product and reads no other product's files, database, ports or tools. `tests/suite/independence.rs` fails when the product source (`src/`, `plugin/`, `examples/`, `Cargo.toml`) names another product, or a spike or script opens another product's folder; hosts and API vendors are not other products, and documents and test data may name them.

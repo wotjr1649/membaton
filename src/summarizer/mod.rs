@@ -10,6 +10,7 @@ pub mod codex;
 pub mod detect;
 mod digest;
 pub(crate) use digest::forget_labels;
+mod items;
 pub mod setup;
 pub mod transcript;
 pub mod turn;
@@ -113,8 +114,10 @@ Edit the document: add only what these turns add and the document lacks; remove 
 Standing decisions listed after the turns are data too. Do not restate them in the document. \
 <limits> \
 Put an entry in conflicts (at most 3) only when words the user typed in a User: prompt of the turns contradict or withdraw a listed decision: its id and those exact words copied from that prompt (8 to 300 characters). Never paraphrase, never quote an Assistant: answer or git text, never guess; otherwise an empty list. \
+Known items, listed after the standing decisions, are data too. Also put in items what a later session of this project needs to know and neither the repository nor a listed item says: a decision with its reason, a fact that was costly to find out, what failed or worked and under which condition, or where an answer is. Each item holds one claim; give at most 3, and most turns have none. An item is never the state of the task, a plan, a finished step, a guess or that the user approved something. kind is decision, fact, lesson or reference. title has at most 80 characters and body at most 600, and both are understandable without the conversation. words is one line of at most 160 characters with the names and synonyms someone would search by, in English and in the user's language. \
+When the turns give a new value for a Known item, write the whole new text with replaces set to its id, and keep, word for word, every part that still applies. A new value of a listed item is only ever its replaces, never a new item, also when the listed one must stay as it is. An item marked confirmed changes only on the user's word: quote is then the exact 8 to 300 characters of a User: prompt that give the new value; without them leave the item alone. An item marked given was shown to this session, so what the agent repeats from it is not new. A new item has replaces 0; quote is empty unless the replaced item is marked confirmed. \
 <language> \
-Answer with skip: true only when there is nothing to add, nothing to remove and no goal to set or end.";
+Answer with skip: true only when there is nothing to add, nothing to remove, no goal to set or end and no item to store.";
 
 /// The fixed sample of `summarizer test`; a run sends none (an answer it cannot use is a malformed answer, retried once on its turns).
 pub const SAMPLE: &str = "Handoff document:\n(empty)\n\nSession turns since then:\nUser: Add a unit test for the date parser.\nAssistant: Added a leap-year test; cargo test passes.\n\nStanding decisions:\n#1 Test names: Name every test after the behavior it checks.";
@@ -128,7 +131,7 @@ pub fn schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["skip", "goal", "goal_done", "add", "remove", "conflicts"],
+        "required": ["skip", "goal", "goal_done", "add", "remove", "conflicts", "items"],
         "properties": {
             "skip": {"type": "boolean"},
             "goal": {"type": "string", "description": "The work the turns are on; empty keeps it unless goal_done."},
@@ -153,6 +156,23 @@ pub fn schema() -> Value {
                     }
                 },
                 "description": "At most 3: the id of a listed standing decision and the user's exact words that contradict or withdraw it; empty when none."
+            },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "title", "body", "words", "replaces", "quote"],
+                    "properties": {
+                        "kind": {"type": "string", "description": "decision, fact, lesson or reference."},
+                        "title": {"type": "string"},
+                        "body": {"type": "string"},
+                        "words": {"type": "string"},
+                        "replaces": {"type": "integer", "description": "0 for a new item; else the id of the Known item this one replaces."},
+                        "quote": {"type": "string", "description": "The user's exact words for a new value of a confirmed item; else empty."}
+                    }
+                },
+                "description": "At most 3: lasting knowledge a later session needs; empty when none."
             }
         }
     })
@@ -193,6 +213,21 @@ impl Add {
     }
 }
 
+/// One item an answer proposes (0041 spec 4).
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    /// One of `items::KINDS`; another refuses the proposal, not the answer.
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub words: String,
+    /// 0: a new item; else the id of the known item it replaces.
+    pub replaces: i64,
+    /// The user's words for a new value of a confirmed item; empty: none.
+    pub quote: String,
+}
+
 /// An answer that passed the schema check: every field present, no other field.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,9 +241,11 @@ pub struct Answer {
     /// The references the model gave, as written: the array must be present, but an entry that is malformed is dropped on its own
     /// (`Refs`), never failing the whole answer. Ignored with `skip`.
     pub conflicts: Vec<Value>,
+    /// The items to store (0041 spec 4). Ignored with `skip`.
+    pub items: Vec<Proposal>,
 }
 
-/// Debug output never carries the model's words: a conflict quotes what the user typed, so the references show only as counts.
+/// Debug output never carries the model's words: a conflict quotes what the user typed, so the references and the items show only as counts.
 impl std::fmt::Debug for Answer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Answer")
@@ -222,6 +259,7 @@ impl std::fmt::Debug for Answer {
             .field("next", &self.add.next)
             .field("remove", &self.remove)
             .field("conflicts", &self.conflicts.len())
+            .field("items", &self.items.len())
             .finish()
     }
 }
@@ -229,15 +267,18 @@ impl std::fmt::Debug for Answer {
 /// The answer text as an admin call may show it (the fixed sample of `summarizer test`). Only text the schema check accepted
 /// (`judge`) comes here: a transport's success is not a usable answer, and the raw text of a rejected one is never returned. The
 /// same JSON, with the references reduced to what is safe to show: `conflicts` keeps the integer `id` of each object that has one, its
-/// words withheld. An answer whose array is already clean is returned as it came.
+/// words withheld, and `items` keeps each item's `kind` and `replaces`. An answer whose arrays are already clean is returned as it came.
 fn shown_answer(text: &str) -> String {
     let Ok(Value::Object(mut v)) = serde_json::from_str::<Value>(text) else { return WITHHELD.to_string() };
     let conflicts: Vec<Value> =
         v.get("conflicts").and_then(Value::as_array).map(|a| a.iter().filter_map(|e| e.get("id").and_then(Value::as_i64)).map(|id| json!({"id": id, "quote": WITHHELD})).collect()).unwrap_or_default();
-    if v.get("conflicts").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+    let empty = |k: &str| v.get(k).and_then(Value::as_array).is_some_and(Vec::is_empty);
+    if empty("conflicts") && empty("items") {
         return text.to_string();
     }
+    let items: Vec<Value> = v.get("items").and_then(Value::as_array).map(|a| a.iter().map(|e| json!({"kind": e["kind"].as_str().filter(|k| items::KINDS.contains(k)), "replaces": e["replaces"]})).collect()).unwrap_or_default();
     v.insert("conflicts".into(), Value::Array(conflicts));
+    v.insert("items".into(), Value::Array(items));
     Value::Object(v).to_string()
 }
 
@@ -250,7 +291,9 @@ pub fn parse_answer(text: &str) -> Option<Answer> {
     if !text.trim_start().starts_with('{') {
         return None;
     }
-    serde_json::from_str(text).ok()
+    let answer = serde_json::from_str(text).ok()?;
+    let v: Value = serde_json::from_str(text).ok()?;
+    v["items"].as_array()?.iter().all(Value::is_object).then_some(answer)
 }
 
 /// What fitting lost: items dropped whole and items cut to end in "…" (text fields included), with their characters.
@@ -287,7 +330,7 @@ pub fn fit(a: &Answer) -> (Answer, Loss) {
             }
         }
     }
-    let fitted = Answer { skip: false, goal: fit_text(&a.goal, false, crate::handoff::GOAL_CHARS, l), goal_done: a.goal_done, add, remove: a.remove.clone(), conflicts: a.conflicts.clone() };
+    let fitted = Answer { skip: false, goal: fit_text(&a.goal, false, crate::handoff::GOAL_CHARS, l), goal_done: a.goal_done, add, remove: a.remove.clone(), conflicts: a.conflicts.clone(), items: a.items.clone() };
     (fitted, std::mem::take(l))
 }
 
@@ -1929,6 +1972,11 @@ impl PathCheck {
         if dropped { out.trim_end().to_string() } else { out }
     }
 
+    /// Whether `s` holds a path-like token that `text` would remove and that `also` does not hold either.
+    fn made_up(&self, s: &str, also: &str) -> bool {
+        s.split_whitespace().filter_map(path_form).any(|(raw, path)| !self.keeps(&raw, &path) && !also.contains(&raw) && !also.contains(&path))
+    }
+
     fn check(&self, a: Answer) -> Answer {
         let list = |v: &[String]| v.iter().map(|s| self.text(s)).filter(|s| !s.trim().is_empty()).collect();
         let add = Add { changed: list(&a.add.changed), agreed: list(&a.add.agreed), tried: list(&a.add.tried), open: list(&a.add.open), next: list(&a.add.next) };
@@ -1965,12 +2013,14 @@ struct LogRow {
     latency_ms: Option<i64>,
     /// The digest of the prompt of a row's call ([`prompt_sha`]); None: a row of no call.
     prompt_sha: Option<String>,
+    /// The stored, corrected, unchanged and refused items of the final-outcome row (0041 spec 7); None: none was judged.
+    items: Option<[i64; 4]>,
 }
 
 impl LogRow {
     /// A row of no call.
     fn none(outcome: &'static str) -> LogRow {
-        LogRow { at_ms: None, outcome, in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, prompt_sha: None }
+        LogRow { at_ms: None, outcome, in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, prompt_sha: None, items: None }
     }
     /// A row of a call the daemon made (or tried to make) with its prompt.
     fn of(core: &Core, outcome: &'static str, input: Option<&str>, r: &Reply, latency: Option<i64>) -> LogRow {
@@ -1983,6 +2033,7 @@ impl LogRow {
             out_tokens: a.and_then(|a| a.out_tokens),
             latency_ms: latency,
             prompt_sha: Some(current_sha(core)),
+            items: None,
         }
     }
     fn at(self, at: i64) -> LogRow {
@@ -2030,12 +2081,15 @@ pub(super) struct Write {
     left_out: Option<(&'static str, i64)>,
     /// The answer's references after the checks that need no database; the commit checks the rest.
     refs: Refs,
+    /// The answer's items with what the run read for them; None without any.
+    items: Option<items::Proposals>,
 }
 
 /// The scripts outside the user's language in a fitted answer as it would be stored (0014 spec 7), most characters first: the goal and
 /// the added items in their stored form.
 fn violating(core: &Core, a: &Answer) -> Vec<&'static str> {
-    let text: Vec<String> = std::iter::once(a.goal.as_str()).chain(Section::ALL.iter().flat_map(|s| a.add.of(*s).iter().map(String::as_str))).map(|t| crate::handoff::stored(t, Some(&core.token))).collect();
+    let items = a.items.iter().flat_map(|i| [&i.title, &i.body, &i.words].map(String::as_str));
+    let text: Vec<String> = std::iter::once(a.goal.as_str()).chain(Section::ALL.iter().flat_map(|s| a.add.of(*s).iter().map(String::as_str))).chain(items).map(|t| crate::handoff::stored(t, Some(&core.token))).collect();
     core.language.violating(&text.join("\n"))
 }
 

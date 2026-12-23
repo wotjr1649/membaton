@@ -129,6 +129,28 @@ fn marked_membaton(t: &str) -> bool {
     t.contains("<membaton-data") || t.contains("</membaton-data")
 }
 
+/// The tag Claude Code writes around a longer paste.
+const PASTE: &str = "pasted_content";
+
+fn marked_paste(t: &str) -> bool {
+    t.contains("<pasted_content") || t.contains("</pasted_content")
+}
+
+/// The start of a wrapper's opening tag, up to the id.
+const PASTE_OPEN: &str = "<pasted_content id=\"";
+
+/// The bytes of a well-formed pasted wrapper that `s` starts with: `<pasted_content id="X">`, anything, and the first closing tag with the same
+/// id. None when there is none. That the id opens nowhere else in the input is `input`'s check.
+fn pasted(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix(PASTE_OPEN)?;
+    let id = &rest[..rest.find('"')?];
+    if id.is_empty() || id.contains(['<', '>', '\r', '\n']) || !rest[id.len()..].starts_with("\">") {
+        return None;
+    }
+    let close = format!("</pasted_content id=\"{id}\">");
+    Some(s.find(&close)? + close.len())
+}
+
 /// What one text block is.
 enum Block {
     /// Typed text: the ranges between its well-formed injected blocks.
@@ -153,11 +175,27 @@ fn block(s: &str) -> Block {
     const OPEN: &str = "<membaton-data nonce=";
     if s.trim_start().starts_with(INTERRUPTED) {
         // a notice is a whole record, but a tag after its prefix may be an unclosed wrapper over the sibling blocks
-        return if marked(s) { Block::Ambiguous } else { Block::Left };
+        return if marked(s) || marked_paste(s) { Block::Ambiguous } else { Block::Left };
     }
     let (mut cut, mut from, mut at) = (Vec::new(), 0, 0);
-    while let Some(i) = s[at..].find(OPEN) {
-        let i = at + i;
+    // removed spans, the earliest first: an injected block, or a paste; what stands inside one is not looked at again
+    let next = |pat: &str, at: usize| s[at..].find(pat).map(|i| at + i);
+    let (mut block, mut paste) = (next(OPEN, 0), next("<pasted_content", 0));
+    loop {
+        // one found behind `at` stood inside a removed span: only then is the rest searched for that kind again, so the loop stays linear
+        if block.is_some_and(|i| i < at) {
+            block = next(OPEN, at);
+        }
+        if paste.is_some_and(|i| i < at) {
+            paste = next("<pasted_content", at);
+        }
+        if let Some(i) = paste.filter(|&p| block.is_none_or(|b| p < b)) {
+            let Some(len) = pasted(&s[i..]) else { return Block::Ambiguous };
+            cut.push((from, i));
+            (from, at) = (i + len, i + len);
+            continue;
+        }
+        let Some(i) = block else { break };
         let after = &s[i + OPEN.len()..];
         let nonce = after.get(..16).filter(|n| n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && after[16..].starts_with('>'));
         let Some(nonce) = nonce else { return Block::Ambiguous };
@@ -177,6 +215,10 @@ fn block(s: &str) -> Block {
     let mut left = false;
     for &(a, b) in &kept {
         let t = s[a..b].trim();
+        // a paste's tag outside a well-formed wrapper: a stray close
+        if marked_paste(t) {
+            return Block::Ambiguous;
+        }
         if marked(t) {
             // a complete envelope is a host record; anything else with a tag is ambiguous
             if !(balanced(t) && t.starts_with('<') && t.ends_with('>')) {
@@ -206,7 +248,7 @@ fn split_across(blocks: &[String], bytes: usize, alive: &dyn Fn() -> bool) -> Op
         interrupted |= b.trim_start().starts_with(INTERRUPTED);
         joined.push_str(b);
     }
-    for g in HOST_TAGS {
+    for g in HOST_TAGS.into_iter().chain([PASTE]) {
         for p in ["<", "</"] {
             let pat = format!("{p}{g}");
             if !alive() {
@@ -239,6 +281,7 @@ const POLL: usize = 64;
 fn input(offset: u64, interactive: bool, blocks: Vec<String>, alive: &dyn Fn() -> bool) -> Option<Input> {
     let (mut len, mut bytes, mut ambiguous) = (0, 0, false);
     let mut kinds: Vec<Block> = Vec::with_capacity(blocks.len());
+    let mut pastes = HashSet::new();
     for b in &blocks {
         if !alive() {
             return None;
@@ -246,7 +289,12 @@ fn input(offset: u64, interactive: bool, blocks: Vec<String>, alive: &dyn Fn() -
         len += b.chars().count();
         bytes += b.len();
         let k = block(b);
-        ambiguous |= matches!(k, Block::Ambiguous);
+        // an id that opens twice in one input: a paste that holds its own close and reopen would leave the text between them looking typed
+        ambiguous |= matches!(k, Block::Ambiguous)
+            || b.match_indices(PASTE_OPEN).any(|(i, _)| {
+                let id = &b[i + PASTE_OPEN.len()..];
+                !pastes.insert(&id[..id.find('"').unwrap_or(id.len())])
+            });
         kinds.push(k);
     }
     let mut spans = Vec::new();
@@ -1025,14 +1073,14 @@ pub fn owns(host: Host, session: &str, r: &Value, current: bool) -> bool {
 /// metadata record, and the file read must still be the one at the path afterwards.
 pub fn verify(b: Bound, q: &str, max_input: usize, token: Option<&str>) -> Proof {
     // no database here to judge a lineage record with: a transcript that holds one gives no evidence
-    verify_judged(b, q, max_input, token, &|_| State::Unsure)
+    verify_judged(b, q, max_input, 0, token, &|_| State::Unsure)
 }
 
 /// `verify` where `judge` judges the ids that the lineage records read give (U248), called once with all of
 /// them before any match counts, with no database held by this reader: an excluded one gives no evidence (`unbound`; the caller's
 /// judgment also switches the session off) and an unreadable marker gives none either (`unreadable`). A transcript without such a
-/// record never asks.
-pub fn verify_judged(b: Bound, q: &str, max_input: usize, token: Option<&str>, judge: &dyn Fn(&[String]) -> State) -> Proof {
+/// record never asks. Only a record that begins at or after the file offset `from` can hold the quote; the file is judged whole either way.
+pub fn verify_judged(b: Bound, q: &str, max_input: usize, from: u64, token: Option<&str>, judge: &dyn Fn(&[String]) -> State) -> Proof {
     let nq = match quote(q, token) {
         Ok(n) => n,
         Err(c) => return Proof::Failed(c),
@@ -1066,7 +1114,7 @@ pub fn verify_judged(b: Bound, q: &str, max_input: usize, token: Option<&str>, j
     let read = each_line(&mut f, before, |line, offset| {
         // with no time limit a line is always read
         let _ = lines.read(line, offset, &|| true, &mut inputs);
-        inputs.drain(..).for_each(|i| matches.look(i, &nq, max_input, token));
+        inputs.drain(..).filter(|i| i.offset >= from).for_each(|i| matches.look(i, &nq, max_input, token));
     });
     if read.is_err() {
         return Proof::Failed("unreadable");

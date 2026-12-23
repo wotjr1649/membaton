@@ -10,6 +10,34 @@ const PARTICLES: &[&str] = &[
 ];
 const MAX_QUERY_WORDS: usize = 32; // shortcut: later words are ignored, raise if long queries matter
 
+/// Punctuation that a word loses at its ends (0041 spec 5.2).
+const PUNCTUATION: &str = ".,;:!?'\"`()[]{}<>*_~…·-–—“”‘’「」『』《》〈〉。、，．！？：；（）";
+
+/// The closing quotes and brackets that a particle may directly follow (0041 spec 5.2).
+const CLOSING: &str = "`'\")]}」』》〉”’";
+
+/// The words of a claim (0041 spec 5.2): runs without white space, NFC and lowercase, without punctuation at their ends (a minus sign before a
+/// digit stays), and in Hangul without the particle that search strips from a query word.
+pub fn words(text: &str) -> Vec<String> {
+    normalize(text).split_whitespace().filter_map(word).collect()
+}
+
+fn word(run: &str) -> Option<String> {
+    let punct = |c: char| PUNCTUATION.contains(c);
+    let mut start = run.find(|c| !punct(c))?;
+    if run[..start].ends_with('-') && run[start..].starts_with(|c: char| c.is_ascii_digit()) {
+        start -= 1;
+    }
+    let chars: Vec<char> = run[start..].trim_end_matches(punct).chars().collect();
+    let hangul = chars.len() - chars.iter().rev().take_while(|c| is_hangul(**c)).count();
+    // a particle also follows a closing quote or bracket (`8080`으로, 「설정」을), which then ends the word; after other punctuation (e2e-결과)
+    // the run is a stem
+    let attached = hangul > 0 && (chars[hangul - 1].is_alphanumeric() || CLOSING.contains(chars[hangul - 1]));
+    let rest = strip_forms(&chars[hangul..], if attached { 0 } else { 2 }).pop().unwrap_or_default();
+    let word: String = chars[..hangul].iter().chain(&rest).collect();
+    Some(word.trim_end_matches(punct).to_string())
+}
+
 /// NFC, then lowercase. Used for `norm_text` (instr search) and for the instr query.
 pub fn normalize(s: &str) -> String {
     s.nfc().collect::<String>().to_lowercase().nfc().collect()

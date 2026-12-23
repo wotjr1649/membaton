@@ -1025,7 +1025,7 @@ struct NewRow<'a> {
     note: Option<&'a str>,
 }
 
-fn insert(tx: &Transaction, o: &Origin, r: &NewRow, now: i64) -> rusqlite::Result<(i64, i64)> {
+fn insert(tx: &Connection, o: &Origin, r: &NewRow, now: i64) -> rusqlite::Result<(i64, i64)> {
     let seq = next_seq(tx)?;
     let (norm, fts) = search::index_row(r.title, &indexed_body(r.index_body, r.words));
     tx.execute(
@@ -1094,7 +1094,7 @@ fn tombstone_live(tx: &Connection, project: &str, key_type: &str, key: &str, at:
 }
 
 /// The retransmission check, done before every other check. `guard` is `hw` (section 6 item 3.2).
-fn replay(tx: &Transaction, project: &str, event_id: Option<&str>, payload: &str, guard: i64) -> rusqlite::Result<Option<Outcome>> {
+fn replay(tx: &Connection, project: &str, event_id: Option<&str>, payload: &str, guard: i64) -> rusqlite::Result<Option<Outcome>> {
     let Some(e) = event_id else { return Ok(None) };
     if tombstone_live(tx, project, "event", &event_key(e), guard)? {
         return Ok(Some(Outcome::Forgotten));
@@ -1488,8 +1488,11 @@ fn session_sha(host: &str, session: &str) -> String {
 pub const STANDING_LIVE_SQL: &str = "SELECT count(*) FROM memory INDEXED BY standing_order WHERE project_id=?1 AND state='active' AND standing=1";
 
 /// The two halves of the live-count limit of agent decisions and preferences, the very text of the write and of its capacity plan check:
-/// the decisions through the decision index, the preferences, standing every one, through `standing_order`.
+/// the decisions through the decision index, the preferences, standing every one, through `standing_order`. An agent's write counts the
+/// decisions of agents; a summary's proposal counts those of summaries with them (0041 spec 5.4).
 pub const AGENT_DECISIONS_LIVE_SQL: &str =
+    "SELECT count(*) FROM memory INDEXED BY memory_dec_trust WHERE project_id=?1 AND kind='decision' AND trust='agent' AND state='active' AND expires_ms > ?2 AND by_summary=0";
+const AGENT_AND_SUMMARY_DECISIONS_LIVE_SQL: &str =
     "SELECT count(*) FROM memory INDEXED BY memory_dec_trust WHERE project_id=?1 AND kind='decision' AND trust='agent' AND state='active' AND expires_ms > ?2";
 pub const AGENT_PREFERENCES_LIVE_SQL: &str =
     "SELECT count(*) FROM memory INDEXED BY standing_order WHERE project_id=?1 AND kind='preference' AND trust='agent' AND state='active' AND standing=1 AND expires_ms > ?2";
@@ -1571,8 +1574,24 @@ fn in_conflict(a: i64, b: i64) -> Outcome {
     Outcome::Rejected(format!("conflict: ids {a} and {b} disagree; only a write with the user's words or the CLI replaces both"))
 }
 
+/// An item that a summary writes (0041 spec 5): its source, and whether the run checked the user's words for it.
+pub(crate) struct Summary {
+    pub source_turn: i64,
+    pub source_ms: i64,
+    pub confirmed: bool,
+}
+
 /// The one write path of items (0034 spec 2): one transaction after git ran, the quote was checked and the anchors were read.
 pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let out = write_in(&tx, o, d, it, s, w, None)?;
+    tx.commit()?; // also keeps the clock state of a rejected call
+    Ok(out)
+}
+
+/// [`write_item`] inside the caller's transaction, which a summary also writes through (0041 spec 5).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_in(tx: &Connection, o: &Origin, d: &ItemInput, it: &Intent, s: &Settings, w: i64, by: Option<&Summary>) -> rusqlite::Result<Outcome> {
     let given_topic = match d.topic_key {
         Some(t) => match stored_topic(t, o.daemon_token) {
             Some(t) => Some(t),
@@ -1634,13 +1653,12 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
     }
     let payload = sha256_hex(Value::Array(parts).to_string().as_bytes());
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let n = clock(&tx, w)?;
+    let n = clock(tx, w)?;
     let out = (|| -> rusqlite::Result<Outcome> {
-        if let Some(r) = replay(&tx, o.project_id, d.event_id, &payload, n.hw)? {
+        if let Some(r) = replay(tx, o.project_id, d.event_id, &payload, n.hw)? {
             return Ok(r);
         }
-        let Some((t, own_topic)) = chain_for(&tx, o.project_id, d.id, given_topic.as_deref(), n.now, s)? else {
+        let Some((t, own_topic)) = chain_for(tx, o.project_id, d.id, given_topic.as_deref(), n.now, s)? else {
             return Ok(Outcome::Rejected("not found".into()));
         };
         // a write by id keeps the item's topic; an item without one takes only a topic no retained row holds
@@ -1679,16 +1697,16 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
                 return Ok(Outcome::Rejected(USER_DECISION.into()));
             }
             if let Some(topic) = &topic
-                && tombstone_live(&tx, o.project_id, "topic", topic, n.hw)?
+                && tombstone_live(tx, o.project_id, "topic", topic, n.hw)?
             {
                 return Ok(Outcome::Rejected(FORGOTTEN_TOPIC.into()));
             }
-            if tombstone_live(&tx, o.project_id, "text", &text_key(&title, &body), n.hw)? {
+            if tombstone_live(tx, o.project_id, "text", &text_key(&title, &body), n.hw)? {
                 return Ok(Outcome::Forgotten);
             }
         }
-        let q = resolve_quote(&tx, &who(o), it.proof)?;
-        let confirmed = o.trust == Trust::User || matches!(q, Q::Ok(_));
+        let q = resolve_quote(tx, &who(o), it.proof)?;
+        let confirmed = o.trust == Trust::User || matches!(q, Q::Ok(_)) || by.is_some_and(|b| b.confirmed);
         let anchored = !d.anchors.is_empty();
         // an omitted kind is that of the active item
         let kind = d.kind.unwrap_or_else(|| live_head.map_or("decision", |h| h.kind.as_str()));
@@ -1731,7 +1749,7 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
                 if restore && v.chosen {
                     return Ok(Outcome::Rejected(CHOSEN_RESTORE.into()));
                 }
-                if restore && let Some(code) = admission(&tx, o, s, &n, w, true)? {
+                if restore && let Some(code) = admission(tx, o, s, &n, w, true)? {
                     return Ok(Outcome::Rejected(format!("standing limit reached ({code}); the decision stays retired")));
                 }
                 standing_row = Some((h.chain_created_ms, v.attest.clone(), if restore { "restored" } else { "changed" }));
@@ -1772,7 +1790,7 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
                     (_, Some(v)) => {
                         let (Some(er), Some(es)) = (d.expected_revision, it.expected_state) else { return Ok(Outcome::Rejected(PROMOTE_NEEDS.into())) };
                         debug_assert_eq!(es, pair.1, "{er}");
-                        match admission(&tx, o, s, &n, w, false)? {
+                        match admission(tx, o, s, &n, w, false)? {
                             None => promote = Some(v),
                             Some(c) => note = Some(c),
                         }
@@ -1794,7 +1812,7 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
                         if it.observed.is_some_and(|b| b != head_now) {
                             return Ok(stale());
                         }
-                        match admission(&tx, o, s, &n, w, false)? {
+                        match admission(tx, o, s, &n, w, false)? {
                             None => promote = Some(v),
                             Some(c) => note = Some(c),
                         }
@@ -1852,7 +1870,9 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
                 Cap::Limit(limit) => {
                     // Reading: "active" counts live rows; an expired row awaiting prune no longer counts.
                     let live = |sql: &str| tx.prepare_cached(sql)?.query_row(params![o.project_id, n.now], |r| r.get::<_, i64>(0));
-                    let count = live(AGENT_DECISIONS_LIVE_SQL)? + live(AGENT_PREFERENCES_LIVE_SQL)?;
+                    // a summary's proposal counts those of agents and summaries together, an agent's write those of agents (0041 spec 5.4)
+                    let decisions = if by.is_some() { AGENT_AND_SUMMARY_DECISIONS_LIVE_SQL } else { AGENT_DECISIONS_LIVE_SQL };
+                    let count = live(decisions)? + live(AGENT_PREFERENCES_LIVE_SQL)?;
                     if count >= i64::from(limit) {
                         return Ok(Outcome::Rejected(format!("agent decision and preference limit reached ({limit}); raise or turn off `limits.decisions_per_project` in settings.json")));
                     }
@@ -1860,7 +1880,7 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
             }
         }
         if let Some(thread) = t.thread {
-            settle(&tx, thread, n.now)?;
+            settle(tx, thread, n.now)?;
         }
         // the next revision follows the highest retained one of the chain that was not forgotten: a head gone from view (a pruned successor, a
         // retired head past its grace) never becomes current, and never lets a number repeat
@@ -1893,7 +1913,7 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
         // a new row replaces every live row of the chain and ends a retirement's marker
         if !aside {
             for h in t.head().into_iter().chain(&t.beside) {
-                supersede(&tx, h, n.now)?;
+                supersede(tx, h, n.now)?;
             }
             // a marker left on an older row (hidden past its grace, or older than the head) goes: only a current retirement is explicit
             if let Some(thread) = t.thread {
@@ -1923,11 +1943,14 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
             attest: digest,
             note: note.filter(|c| *c != "demoted"),
         };
-        let (id, seq) = insert(&tx, o, &new, n.now)?;
-        if !aside && let Some(thread) = t.thread {
-            follow_entries(&tx, o, s, thread, (id, &title, &body), w)?;
+        let (id, seq) = insert(tx, o, &new, n.now)?;
+        if let Some(b) = by {
+            tx.execute("UPDATE memory SET by_summary = 1, source_turn = ?2, source_ms = ?3 WHERE id = ?1", params![id, b.source_turn, b.source_ms])?;
         }
-        crate::handoff::link_item(&tx, o.project_id, id, &title, &body)?;
+        if !aside && let Some(thread) = t.thread {
+            follow_entries(tx, o, by.is_some(), s, thread, (id, &title, &body), w)?;
+        }
+        crate::handoff::link_item(tx, o.project_id, id, &title, &body)?;
         for (i, a) in d.anchors.iter().enumerate() {
             tx.execute("INSERT INTO item_anchor(memory_id, n, path, lines, sha, first_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, i as i64 + 1, a.path, a.lines, a.sha, a.first_sha])?;
         }
@@ -1941,20 +1964,19 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
             tx.execute("INSERT INTO decision_attest(memory_id, session_sha, first_ms, attest_sha) VALUES (?1, ?2, ?3, ?4)", params![id, sha, first, attest])?;
         }
         if let Some(event) = event {
-            standing_event(&tx, o.project_id, id, event, n.now)?;
+            standing_event(tx, o.project_id, id, event, n.now)?;
         }
         if event == Some("added") && it.standing != Some(false) && o.trust == Trust::Agent {
             tx.execute("UPDATE session SET standing_promotions = standing_promotions + 1 WHERE host=?1 AND session_id=?2", params![o.host, o.session_id])?;
         }
         Ok(Outcome::Written { id, revision, seq, replayed: false })
     })()?;
-    tx.commit()?; // also keeps the clock state of a rejected call
     Ok(out)
 }
 
 /// The handoff entries that record an earlier row of the chain follow the row that replaced it (0034 spec 7): the same title and body take
 /// them over, other words remove them, one revision to a document.
-fn follow_entries(tx: &Connection, o: &Origin, s: &Settings, thread: i64, (new, title, body): (i64, &str, &str), w: i64) -> rusqlite::Result<()> {
+fn follow_entries(tx: &Connection, o: &Origin, summary: bool, s: &Settings, thread: i64, (new, title, body): (i64, &str, &str), w: i64) -> rusqlite::Result<()> {
     let old: Vec<(i64, bool)> = tx
         .prepare_cached(
             "SELECT m.id, m.title = ?3 AND m.body = ?4 FROM memory m INDEXED BY chain_history
@@ -1969,9 +1991,46 @@ fn follow_entries(tx: &Connection, o: &Origin, s: &Settings, thread: i64, (new, 
     if !gone.is_empty() {
         let who = match o.trust {
             Trust::User => crate::handoff::Who::USER,
-            Trust::Agent => crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: o.host, session: o.session_id },
+            Trust::Agent => {
+                let actor = if summary { crate::handoff::Actor::Summarizer } else { crate::handoff::Actor::Agent };
+                crate::handoff::Who { actor, host: o.host, session: o.session_id }
+            }
         };
         crate::handoff::cut(tx, &crate::handoff::Within::Project(o.project_id), &crate::handoff::Cut::Sources(&gone), &who, ms(s.retention_checkpoint), w)?;
+    }
+    Ok(())
+}
+
+/// Memory off (0041 spec 6): every item that the session's summaries stored goes, in any state, with its index rows and the document
+/// entries that record it, and each project that lost one gets a new `forget_gen`. A chain left without a live row gets its newest remaining
+/// row back when that was superseded and has not expired. There is no restore and no tombstone.
+pub(crate) fn leave_summaries(conn: &Connection, host: &str, session: &str, retention_ms: i64, w: i64) -> rusqlite::Result<()> {
+    let gone: Vec<(i64, String, Option<i64>)> = conn
+        .prepare_cached("SELECT id, project_id, thread FROM memory INDEXED BY memory_summary WHERE host = ?1 AND session_id = ?2 AND by_summary = 1")?
+        .query_map(params![host, session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = gone.iter().map(|g| g.0).collect();
+    let now = clock(conn, w)?.now;
+    crate::handoff::cut(conn, &crate::handoff::Within::Everywhere, &crate::handoff::Cut::Sources(&ids), &crate::handoff::Who::USER, retention_ms, w)?;
+    let list = id_list(&ids);
+    conn.execute(&format!("DELETE FROM memory_source WHERE source_id IN ({list})"), [])?;
+    conn.execute(&format!("UPDATE memory SET conflict_id = NULL WHERE aside = 0 AND conflict_id IN ({list})"), [])?;
+    conn.execute(&format!("DELETE FROM memory WHERE id IN ({list})"), [])?;
+    for thread in gone.iter().filter_map(|g| g.2).collect::<std::collections::BTreeSet<_>>() {
+        settle(conn, thread, now)?;
+        conn.execute(
+            "UPDATE memory SET state = 'active', aside = 0, conflict_id = NULL, state_changed_ms = ?2
+              WHERE id = (SELECT id FROM memory WHERE thread = ?1 ORDER BY revision DESC, seq DESC LIMIT 1)
+                AND state = 'superseded' AND standing = 0 AND decision_retired = 0 AND expires_ms > ?2
+                AND NOT EXISTS (SELECT 1 FROM memory WHERE thread = ?1 AND state = 'active')",
+            params![thread, now],
+        )?;
+    }
+    for project in gone.iter().map(|g| g.1.as_str()).collect::<std::collections::BTreeSet<_>>() {
+        forgotten_now(conn, project)?;
     }
     Ok(())
 }

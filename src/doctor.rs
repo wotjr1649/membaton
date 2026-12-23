@@ -533,6 +533,7 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     usage(&conn, &days, &basis, r);
     waits(&conn, now, zone, r);
     turns(&conn, now, r);
+    items(&conn, now, r);
     let week = now - 7 * 86_400_000;
     let last: Option<(i64, String, String)> = conn
         .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome IN ('failed','setup_error','limited') ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -653,6 +654,20 @@ fn turns(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
             r.ok("summarizer turns", format!("In the last 7 days, {dropped} {turns} expired and {malformed} {summaries} skipped after repeated input or response errors."))
         }
         Err(_) => r.warn("summarizer turns", "unknown: the call ledger cannot be read"),
+    }
+}
+
+/// What became of the items that summaries proposed in the last 7 days (0041 spec 7): counts alone, over the final-outcome rows that judged any.
+fn items(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
+    let got: rusqlite::Result<[i64; 5]> = conn.query_row(
+        "SELECT coalesce(sum(items_stored), 0), coalesce(sum(items_corrected), 0), coalesce(sum(items_unchanged), 0), coalesce(sum(items_refused), 0), count(items_stored)
+         FROM summary_log WHERE at_ms > ?1",
+        [now - 7 * 86_400_000],
+        |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?]),
+    );
+    match got {
+        Ok([stored, corrected, unchanged, refused, calls]) => r.ok("items from summaries", format!("{stored} stored, {corrected} corrected, {unchanged} nothing new, {refused} refused, in {calls} calls")),
+        Err(_) => r.warn("items from summaries", "unknown: the call ledger cannot be read"),
     }
 }
 

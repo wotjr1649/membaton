@@ -254,7 +254,7 @@ pub mod fake {
 
     /// An edit answer with this goal and one added item in each section.
     pub fn checkpoint(goal: &str) -> Step {
-        Step::Answer(serde_json::json!({"skip": false, "goal": goal, "goal_done": false, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []}).to_string())
+        Step::Answer(serde_json::json!({"skip": false, "goal": goal, "goal_done": false, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": [], "items": []}).to_string())
     }
 
     /// Answers from its script, then with `checkpoint("fake")`; records each input.
@@ -293,7 +293,7 @@ pub mod fake {
             let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached };
             match step {
                 Step::Answer(t) => answer(t),
-                Step::Skip => answer(r#"{"skip":true,"goal":"","goal_done":false,"add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[]}"#.into()),
+                Step::Skip => answer(r#"{"skip":true,"goal":"","goal_done":false,"add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[],"items":[]}"#.into()),
                 Step::BadSchema => answer(r#"{"skip":false,"conflicts":[],"goal":"g"}"#.into()),
                 Step::InputFault => fail(Failure::InputFault, true),
                 Step::Unusable => fail(Failure::Unusable, true),

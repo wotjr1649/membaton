@@ -530,6 +530,26 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
     assert_eq!(r.errors, 0, "{}", r.text());
 }
 
+/// 0041 spec 7: the items of summaries over seven days, counts only.
+#[test]
+fn the_items_line_sums_the_counts_of_the_last_7_days() {
+    let lab = Lab::good();
+    let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let (now, d) = (membaton::auth::now_ms(), 86_400_000);
+    for (at, counts) in [(now - d, Some((2, 1, 0, 3))), (now - 6 * d, Some((1, 0, 4, 0))), (now - 8 * d, Some((9, 9, 9, 9))), (now - d, None)] {
+        let v = |i: fn((i64, i64, i64, i64)) -> i64| counts.map(i);
+        c.execute(
+            "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, items_stored, items_corrected, items_unchanged, items_refused)
+             VALUES (?1, 'claude', 's', 'anthropic', 'm', 'written', ?2, ?3, ?4, ?5)",
+            rusqlite::params![at, v(|c| c.0), v(|c| c.1), v(|c| c.2), v(|c| c.3)],
+        )
+        .unwrap();
+    }
+    drop(c);
+    let r = lab.run();
+    assert!(has(&r, "[ok] items from summaries:", "3 stored, 1 corrected, 4 nothing new, 3 refused, in 2 calls"), "{}", r.text());
+}
+
 /// 0028 spec 4 (Codes): the starts that carried no handoff document, by host and closed code (`handoff_none:*`) for the last 7 days, as event counts; a note when metrics are off.
 #[test]
 fn the_injection_line_counts_the_outcome_codes_per_host_for_the_last_7_days_and_notes_metrics_off() {

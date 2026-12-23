@@ -841,7 +841,7 @@ pub fn cut(conn: &Connection, within: &Within, what: &Cut, who: &Who, retention_
 /// a hook): `Core::open` records it here; a database nobody recorded it in (a test, the CLI) gets the default of 30 days.
 pub const RETENTION_KEY: &str = "handoff_retention_ms";
 
-fn recorded_retention(conn: &Connection) -> rusqlite::Result<i64> {
+pub(crate) fn recorded_retention(conn: &Connection) -> rusqlite::Result<i64> {
     Ok(crate::db::meta_get(conn, RETENTION_KEY)?.and_then(|v| v.parse().ok()).unwrap_or(30 * policy::DAY))
 }
 

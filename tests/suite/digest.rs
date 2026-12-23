@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const MIN: i64 = 60_000;
+pub(crate) const MIN: i64 = 60_000;
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
 const HOSTS: [Host; 2] = [Host::Claude, Host::Codex];
 
@@ -73,11 +73,11 @@ impl Backend for Tap {
     }
 }
 
-struct Lab {
-    core: Arc<Core>,
-    fake: Arc<Fake>,
-    repo: PathBuf,
-    t: i64,
+pub(crate) struct Lab {
+    pub(crate) core: Arc<Core>,
+    pub(crate) fake: Arc<Fake>,
+    pub(crate) repo: PathBuf,
+    pub(crate) t: i64,
     dir: TempDir,
 }
 
@@ -92,7 +92,7 @@ fn open(dir: &Path, fake: &Arc<Fake>) -> Arc<Core> {
 }
 
 impl Lab {
-    fn new(extra: Value) -> Lab {
+    pub(crate) fn new(extra: Value) -> Lab {
         let dir = TempDir::new("digest");
         let repo = dir.path().join("repo");
         new_repo(&repo);
@@ -107,15 +107,15 @@ impl Lab {
         Lab { core, fake, repo, t: policy::wall_ms(), dir }
     }
 
-    fn home(&self) -> PathBuf {
+    pub(crate) fn home(&self) -> PathBuf {
         self.dir.path().join("home")
     }
 
-    fn reopen(&mut self) {
+    pub(crate) fn reopen(&mut self) {
         self.core = open(self.dir.path(), &self.fake);
     }
 
-    fn transcript(&self, name: &str) -> PathBuf {
+    pub(crate) fn transcript(&self, name: &str) -> PathBuf {
         let p = self.dir.path().join(format!("{name}.jsonl"));
         if !p.exists() {
             std::fs::write(&p, "").unwrap();
@@ -136,18 +136,18 @@ impl Lab {
         }
     }
 
-    fn start(&self, host: Host, sid: &str, tp: &Path, w: i64) {
+    pub(crate) fn start(&self, host: Host, sid: &str, tp: &Path, w: i64) {
         self.core.hook_at(host, &self.req(host, "session-start", sid, tp), w);
     }
 
-    fn prompt(&self, host: Host, sid: &str, tp: &Path, id: &str, text: &str, w: i64) {
+    pub(crate) fn prompt(&self, host: Host, sid: &str, tp: &Path, id: &str, text: &str, w: i64) {
         let mut r = self.req(host, "prompt", sid, tp);
         r.rid = rid(host, id);
         r.prompt = Some(text.into());
         self.core.hook_at(host, &r, w);
     }
 
-    fn stop(&self, host: Host, sid: &str, tp: &Path, id: &str, answer: Option<&str>, w: i64) {
+    pub(crate) fn stop(&self, host: Host, sid: &str, tp: &Path, id: &str, answer: Option<&str>, w: i64) {
         let mut r = self.req(host, "stop", sid, tp);
         r.rid = rid(host, id);
         r.answer = answer.map(Into::into);
@@ -157,20 +157,20 @@ impl Lab {
 
     /// A session start, one prompt and its Stop with the answer: one closed, attributed turn.
     #[allow(clippy::too_many_arguments)]
-    fn turn(&self, host: Host, sid: &str, tp: &Path, id: &str, prompt: &str, answer: &str, w: i64) {
+    pub(crate) fn turn(&self, host: Host, sid: &str, tp: &Path, id: &str, prompt: &str, answer: &str, w: i64) {
         self.prompt(host, sid, tp, id, prompt, w);
         self.stop(host, sid, tp, id, Some(answer), w + 1000);
     }
 
-    fn check(&self, w: i64) {
+    pub(crate) fn check(&self, w: i64) {
         summarizer::check(&self.core, &|| w);
     }
 
-    fn n(&self, sql: &str) -> i64 {
+    pub(crate) fn n(&self, sql: &str) -> i64 {
         self.core.conn().query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
-    fn sql(&self, q: &str) {
+    pub(crate) fn sql(&self, q: &str) {
         self.core.conn().execute_batch(q).unwrap();
     }
 
@@ -189,16 +189,16 @@ impl Lab {
         self.n("SELECT count(*) FROM handoff_event")
     }
 
-    fn rows(&self, sid: &str) -> i64 {
+    pub(crate) fn rows(&self, sid: &str) -> i64 {
         self.core.conn().query_row("SELECT count(*) FROM turn WHERE session_id=?1", [sid], |r| r.get(0)).unwrap()
     }
 
-    fn tap(&self, f: impl FnOnce() + Send + 'static) {
+    pub(crate) fn tap(&self, f: impl FnOnce() + Send + 'static) {
         let t = Arc::new(Tap { inner: self.fake.clone(), once: Mutex::new(Some(Box::new(f))) });
         self.core.summarizer.set_test_backend("anthropic", t);
     }
 
-    fn log_text(&self) -> String {
+    pub(crate) fn log_text(&self) -> String {
         let mut out = String::new();
         if let Ok(rd) = std::fs::read_dir(self.home().join("logs")) {
             for e in rd.flatten() {
@@ -214,7 +214,7 @@ fn rid(host: Host, id: &str) -> Option<String> {
     hookcli::request_digest(host, &v)
 }
 
-fn append(p: &Path, records: &[Value]) {
+pub(crate) fn append(p: &Path, records: &[Value]) {
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
     for r in records {
         writeln!(f, "{r}").unwrap();
@@ -589,7 +589,7 @@ fn transient_provider_setup_and_limit_failures_never_count_as_malformed() {
 
 fn conflict_answer(id: i64, quote: &str) -> Step {
     Step::Answer(
-        json!({"skip": false, "decisions": [], "conflicts": [{"id": id, "quote": quote}], "goal": "g", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string(),
+        json!({"skip": false, "decisions": [], "items": [], "conflicts": [{"id": id, "quote": quote}], "goal": "g", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string(),
     )
 }
 

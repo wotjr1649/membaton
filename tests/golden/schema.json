@@ -74,6 +74,45 @@
       "description": "Ends the document's goal.",
       "type": "boolean"
     },
+    "items": {
+      "description": "At most 3: lasting knowledge a later session needs; empty when none.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "decision, fact, lesson or reference.",
+            "type": "string"
+          },
+          "quote": {
+            "description": "The user's exact words for a new value of a confirmed item; else empty.",
+            "type": "string"
+          },
+          "replaces": {
+            "description": "0 for a new item; else the id of the Known item this one replaces.",
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "words": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "title",
+          "body",
+          "words",
+          "replaces",
+          "quote"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
     "remove": {
       "description": "Ids of document items to remove: done, committed, wrong or abandoned, answered by the user, or replaced by an added item's new value; empty when none.",
       "items": {
@@ -91,7 +130,8 @@
     "goal_done",
     "add",
     "remove",
-    "conflicts"
+    "conflicts",
+    "items"
   ],
   "type": "object"
 }

@@ -4,4 +4,6 @@
 - P0: the owner ruled on the backups ([U256](../../specs/decisions.md#u256)), on confirmed decisions ([U257](../../specs/decisions.md#u257)) and on memory off ([U258](../../specs/decisions.md#u258)).
 - P0 done: the independent [U15](../../specs/decisions.md#u15) spec audit is PASS in its third round; the first two were HOLD (3 major and 9 minor, then 1 major and 6 minor), and the last had 3 minor, all taken into the spec.
 - P1 done: the backup rule and schema 15 (spec 1 and 2), tests seen failing first. Tests and Clippy pass; the step review is ACCEPT (3 minor, fixed).
-- Next: P2, the summarizer's items.
+- P2 done: the summarizer's items (spec 3 to 7), tests seen failing first. The step review is ACCEPT (5 minor, fixed), and again for what came after it (4 minor: 3 fixed, 1 settled by a probe of the host). It also corrects a defect of the released version: text inside Claude Code's paste wrapper no longer counts as the user's typed words.
+- P3 done on the integrated tree: tests, Clippy and all load tests pass, the two new ones included. No start-path file changed.
+- Next: P4, the review of the whole change, then the questions of the paid run and a release.
