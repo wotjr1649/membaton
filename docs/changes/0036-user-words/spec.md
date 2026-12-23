@@ -105,7 +105,7 @@ New lines in `decisions.md`:
 | U121 | "a target of 180 or less" becomes the limit in force, at most 300, by link to [mcp-tools](../../specs/mcp-tools.md) |
 | U145 | General development has resumed (U238), so the policy is due and still open; nothing authorizes deleting existing copies |
 | U64 | Keying by origin URL stays undecided; it no longer waits for 0006 |
-| U93, U45, U60 | Validation and per-item origin came with T1 (0034); U39's rest stays undecided; the order lives in [0032's plan](../0032-general-memory/plan.md#stages-after-this-change) |
+| U93, U45, U60 | Validation and per-item origin came with T1 (0034); the rest of U39 and U45 stays undecided; the order lives in [0032's plan](../0032-general-memory/plan.md#stages-after-this-change) |
 | U72, U75 | Links to [knowledge](../../specs/knowledge.md); the rule stays |
 | U237, U245 | What 0033 did is done; the rest is named with its stage: corrections at T2, the switch scenario as E10 at T4 |
 | Open judgments | Unmarked targets are declared before the run that judges them, as [evaluation](../../specs/evaluation.md) says, not after 0006 |

@@ -13,7 +13,7 @@ use std::path::Path;
 pub const WINDOW: u64 = 8 * 1024 * 1024;
 /// The session part's limit.
 pub const SESSION_PART_MAX: usize = 24_000;
-/// The parser's version: a blocked unknown format or missing source is read again after it changes (0018 spec 3).
+/// The parser's version, raised with each change listed here. Since schema 13 nothing stored depends on it.
 /// 2: Claude request and state records, and tool references in Claude tool results.
 /// 3: mixed assistant request copies (tool uses beside text and reasoning).
 /// 4: Codex world state, token usage and thread settings records.
