@@ -2476,7 +2476,7 @@ fn a_schema_13_migration_that_fails_at_the_drops_rolls_back_the_release_and_the_
 
 // ---- 0034 P1: schema 14 ----
 
-/// A schema 13 store with rows in every table the migration builds again or fills, the id sequence ahead of the last row, and a settings
+/// A schema 13 store with rows in every table the migration builds again or fills, values other than the default in the columns it copies, the id sequence ahead of the last row, and a settings
 /// file beside it asking for ten days of handoff retention and two of grace. Returns (the home folder, the wall clock the rows are relative to).
 fn store_13(dir: &TempDir) -> (std::path::PathBuf, i64) {
     let home = dir.path().join("home");
@@ -2498,6 +2498,15 @@ fn store_13(dir: &TempDir) -> (std::path::PathBuf, i64) {
     c.execute("INSERT INTO decision_attest(memory_id, session_sha, first_ms, attest_sha) VALUES (?1, 'h', 1, 'd')", [a2]).unwrap();
     c.execute("INSERT INTO decision_flag(memory_id, kind, at_ms) VALUES (?1, 'age', 1)", [s]).unwrap();
     c.execute("INSERT INTO tombstone(project_id, key_type, key, at_ms, until_ms) VALUES ('p', 'topic', 'gone', 5, ?1)", [at + D]).unwrap();
+    // an event key in its stored form, which the scrub at open leaves as it is
+    c.execute("INSERT INTO tombstone(project_id, key_type, key, at_ms, until_ms) VALUES ('p', 'event', ?1, 6, ?2)", params![format!("sha256:{}", "a".repeat(64)), at + 2 * D]).unwrap();
+    let forgotten = insert_decision(&c, "p", 107, "f", "forgotten", "seven", at + 90 * D);
+    c.execute("UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=id, state_changed_ms=2 WHERE id=?1", [forgotten]).unwrap();
+    let retired = insert_decision(&c, "p", 108, "r", "retired", "eight", at + 90 * D);
+    c.execute("UPDATE memory SET state='superseded', state_changed_ms=3, retired_ms=4, decision_retired=1 WHERE id=?1", [retired]).unwrap();
+    c.execute("UPDATE memory SET event_id='event-of-a', payload_sha='payload', evidence='{\"file\":\"a.txt\"}' WHERE id=?1", [a2]).unwrap();
+    c.execute("UPDATE memory SET head_sha='0123abc' WHERE id=?1", [cp]).unwrap();
+    c.execute("UPDATE memory SET standing_note='weak_source' WHERE id=?1", [s]).unwrap();
     let gone = insert_decision(&c, "p", 106, "z", "deleted", "six", at + D);
     assert!(gone > cp);
     c.execute("DELETE FROM memory WHERE id=?1", [gone]).unwrap();
@@ -2517,7 +2526,11 @@ fn store_13(dir: &TempDir) -> (std::path::PathBuf, i64) {
     (home, at)
 }
 
-const ROWS_13: &str = "SELECT json_array(id, seq, project_id, worktree_id, kind, topic_key, title, body, trust, state, revision, chain_created_ms, host, session_id, verified_ms, created_ms, expires_ms, standing) FROM memory ORDER BY id";
+/// Every column of schema 13's `memory`.
+const ROWS_13: &str = "SELECT json_array(id, seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust, state, forgotten_from,
+  forget_root_id, revision, chain_created_ms, host, session_id, event_id, payload_sha, branch, head_sha, evidence, occurred_ms, verified_ms,
+  created_ms, expires_ms, state_changed_ms, retired_ms, standing, attest_sha, standing_note, decision_retired) FROM memory ORDER BY id";
+const TOMBSTONES_13: &str = "SELECT json_array(project_id, key_type, key, at_ms, until_ms) FROM tombstone ORDER BY project_id, key_type, key";
 const CHILDREN_13: &str = "SELECT json_array((SELECT count(*) FROM memory_source), (SELECT count(*) FROM decision_attest), (SELECT count(*) FROM decision_flag), (SELECT count(*) FROM tombstone))";
 
 #[test]
@@ -2525,11 +2538,11 @@ fn schema_13_migrates_to_14_keeping_rows_ids_the_sequence_children_and_the_index
     let dir = TempDir::new("m14");
     let (home, at) = store_13(&dir);
     let p = home.join("membaton.db");
-    let (rows, children, sequence) = {
+    let (rows, tombstones, children, sequence) = {
         let c = Connection::open(&p).unwrap();
-        (strings(&c, ROWS_13), strings(&c, CHILDREN_13), count(&c, "SELECT seq FROM sqlite_sequence WHERE name='memory'"))
+        (strings(&c, ROWS_13), strings(&c, TOMBSTONES_13), strings(&c, CHILDREN_13), count(&c, "SELECT seq FROM sqlite_sequence WHERE name='memory'"))
     };
-    assert_eq!(children, ["[1,1,1,1]"]);
+    assert_eq!(children, ["[1,1,1,2]"]);
     let lo = policy::wall_ms();
     let c = db::open(&p).unwrap();
     let hi = policy::wall_ms();
@@ -2538,6 +2551,7 @@ fn schema_13_migrates_to_14_keeping_rows_ids_the_sequence_children_and_the_index
     assert_eq!(pragma(&c, "foreign_keys"), "1");
     assert_eq!(pragma(&fresh, "foreign_keys"), "1");
     assert_eq!(strings(&c, ROWS_13), rows);
+    assert_eq!(strings(&c, TOMBSTONES_13), tombstones);
     assert_eq!(strings(&c, CHILDREN_13), children);
     assert_eq!(count(&c, "SELECT seq FROM sqlite_sequence WHERE name='memory'"), sequence, "no id is ever used again");
     assert_eq!(insert_decision(&c, "p", 200, "next", "after the migration", "seven", at + D), sequence + 1);
@@ -2579,11 +2593,15 @@ fn a_failed_migration_to_14_rolls_back_and_the_older_schema_stays_usable() {
         let c = Connection::open(&p).unwrap();
         c.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO decision_flag(memory_id, kind, at_ms) VALUES (999999, 'age', 1);").unwrap();
     }
-    let rows = strings(&Connection::open(&p).unwrap(), ROWS_13);
+    let (rows, tombstones) = {
+        let c = Connection::open(&p).unwrap();
+        (strings(&c, ROWS_13), strings(&c, TOMBSTONES_13))
+    };
     assert!(db::open(&p).is_err());
     let c = Connection::open(&p).unwrap();
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("13"));
     assert_eq!(strings(&c, ROWS_13), rows);
+    assert_eq!(strings(&c, TOMBSTONES_13), tombstones);
     assert_eq!(count(&c, "SELECT count(*) FROM sqlite_master WHERE name IN ('item_anchor', 'item_shown', 'memory_14', 'tombstone_14')"), 0);
     c.execute("DELETE FROM decision_flag WHERE memory_id=999999", []).unwrap();
     drop(c);
@@ -2595,7 +2613,10 @@ fn many_openers_of_a_schema_13_database_migrate_to_14_once() {
     let dir = TempDir::new("race14");
     let (home, _) = store_13(&dir);
     let p = home.join("membaton.db");
-    let rows = strings(&Connection::open(&p).unwrap(), ROWS_13);
+    let (rows, tombstones) = {
+        let c = Connection::open(&p).unwrap();
+        (strings(&c, ROWS_13), strings(&c, TOMBSTONES_13))
+    };
     let gate = std::sync::Barrier::new(4);
     std::thread::scope(|s| {
         let hs: Vec<_> = (0..4)
@@ -2613,5 +2634,6 @@ fn many_openers_of_a_schema_13_database_migrate_to_14_once() {
     let c = db::open(&p).unwrap();
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("14"));
     assert_eq!(strings(&c, ROWS_13), rows);
+    assert_eq!(strings(&c, TOMBSTONES_13), tombstones);
     assert_eq!(backups(&home).len(), 1, "one migration, one backup: a loser removes the backup it made");
 }
