@@ -612,7 +612,7 @@ fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String>
         .map_err(db_err)?;
     let bound = |path: String, cand: Option<evidence::Cand>| Bound { host: ses.host, session: ses.session_id.clone(), project: ses.project_id.clone(), worktree: ses.worktree_id.clone(), pid: ses.host_pid, ctime: ses.host_ctime, path, cand };
     let max = core.settings.standing_quote_text_max as usize;
-    // U218: the sessions a lineage record of the window lists; an excluded one switches this session off, and a database error is as unsure as an
+    // U248: the ids the lineage records of the window give; an excluded one switches this session off, and a database error is as unsure as an
     // unreadable marker
     let judge = |ids: &[String]| crate::exclusion::inherit(core, ses.host, &ses.session_id, ids).unwrap_or(crate::exclusion::State::Unsure);
     // the file of a host-identified fork may hold the parent's history under any provenance: no quote of it is checked, whenever its

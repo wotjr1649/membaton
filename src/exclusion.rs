@@ -151,7 +151,7 @@ fn marker_state(home: &Path, host: &str, id: &str) -> State {
     }
 }
 
-/// U218: the judgment of a Claude session whose transcript holds a whole `derived-from` record that lists `ids`. A listed session that is switched
+/// U218, U248: the judgment of a Claude session whose transcript holds a lineage record that gives `ids`. A listed session that is switched
 /// off (its digest, else its local marker) switches this one off for good at once, whatever the `via`, and that is all that is recorded: the
 /// ids are compared with markers only, never stored, logged or queried elsewhere. `Unsure` when a marker cannot be looked at and none of the
 /// others is off: nothing is recorded. Each id costs one digest lookup under a short lock of its own and at most one `stat` outside it, so a very

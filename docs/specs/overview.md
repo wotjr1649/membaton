@@ -102,7 +102,7 @@ Measured read-only on this PC from recent Claude and Codex transcripts and the c
 - Skill descriptions add a fixed cost to every Codex session: 31 skills, about 2,775 tokens.
 - claude-mem summary lengths were the reference for the size limits of the handoff document ([storage.md](storage.md#handoff-documents), [U234](decisions.md#u234)).
 - The user's claude-mem settings keep injection small: `CONTEXT_OBSERVATIONS=10` (default 50), `SESSION_COUNT=3` (default 10), `SHOW_LAST_SUMMARY=false`, `SEMANTIC_INJECT=false`, `PROVIDER=codex`.
-- Measurement method: from Claude transcripts, `attachment.hookEvent`, `stdout` and `durationMs`; from Codex transcripts, the developer messages; from the database, `observations` and `session_summaries`. M6 compares MemBaton with the same method.
+- Measurement method: from Claude transcripts, `attachment.hookEvent`, `stdout` and `durationMs`; from Codex transcripts, the developer messages; from the database, `observations` and `session_summaries`. T5 compares MemBaton and claude-mem with the same method ([U249](decisions.md#u249)).
 
 ### Host connection (D14, U4, U6)
 

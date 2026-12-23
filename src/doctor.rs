@@ -1142,8 +1142,11 @@ fn log_items(c: &Ctx, r: &mut Report) {
     if !quotes.is_empty() {
         r.warn("standing decisions", format!("quote checks failed in the recent log: {}", quotes.join(", ")));
     }
-    let unknown = lines.iter().filter(|l| crate::summarizer::consumed_unknown_entry(l)).count();
-    if unknown > 0 {
-        r.warn("summarizer", format!("The parser consumed unknown records without stopping summaries. Recent format_unknown entries (one per session and label) = {unknown}."));
+    let unknown: Vec<&&str> = lines.iter().filter(|l| crate::summarizer::consumed_unknown_entry(l)).collect();
+    if !unknown.is_empty() {
+        // a lineage record that is not whole may hold the only link to a session with memory off (U248)
+        let lineage = format!("{}derived-from ", crate::summarizer::CONSUMED_UNKNOWN);
+        let off = if unknown.iter().any(|l| l.contains(&lineage)) { " A session that continues one with memory off may have stayed on." } else { "" };
+        r.warn("summarizer", format!("The parser consumed unknown records without stopping summaries. Recent format_unknown entries (one per session, label and reason) = {}.{off}", unknown.len()));
     }
 }

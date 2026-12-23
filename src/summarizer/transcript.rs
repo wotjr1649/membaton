@@ -1,9 +1,10 @@
 //! Transcript input (spec section 16 "Input"): the window a run reads, the record parsers of both hosts
 //! (0001 evidence, S1c), the last turn record, and the item and total limits.
 
-use crate::scope::Host;
+use crate::scope::{Host, valid_session_id};
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -20,7 +21,9 @@ pub const SESSION_PART_MAX: usize = 24_000;
 /// 6: Codex sleep completions and inter-agent communication metadata (U213).
 /// 7: Claude `derived-from`, `call-started` and `file-history-delta` records (U217, U218).
 /// 8: Claude `api-request-blob` of any message shape, left out whole by its top-level shape (U223, U224).
-pub const PARSER: i64 = 8;
+/// 9: Claude `session-owner` and `data-flow-incomplete` records, `data-flow-records` with `delta`, and `derived-from` elements with
+///    `started` and any nonblank `via` (U248).
+pub const PARSER: i64 = 9;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
 pub const TEXT_MAX: usize = 2000;
@@ -130,7 +133,7 @@ pub struct Item {
     pub typed: Vec<usize>,
 }
 
-/// The ids a lineage record lists (U218): compared with exclusion markers only, never stored, logged or shown; a debug print holds
+/// The ids a lineage record gives to judge (U218, U248): compared with exclusion markers only, never stored, logged or shown; a debug print holds
 /// their number alone.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Ids(pub Vec<String>);
@@ -149,7 +152,7 @@ pub enum Class {
     /// A confirmed exclusion: bookkeeping, hook payloads, attachments, reasoning, side chains, duplicate representations.
     Left,
     /// A whole Claude `derived-from` record of this session (U218): it holds no content, but the sessions it lists decide whether this one is
-    /// excluded, so the reader judges it before it passes the record.
+    /// excluded, so a reader judges it (`lineage_record`) before it passes the record.
     Derived(Ids),
     /// Malformed JSON or UTF-8, an unknown record or content variant, or a missing or changed required field.
     Unknown(&'static str),
@@ -495,8 +498,6 @@ enum FieldKind {
     Retention,
     /// The integer 1.
     One,
-    /// `clear` or `compact`.
-    Via,
     /// A nonempty array of `CLAUDE_SESSION` objects.
     Lineage,
     /// The object of a file history delta (`CLAUDE_BACKUP`).
@@ -529,7 +530,9 @@ const CLAUDE_META: &[(&str, &[(&str, FieldKind)])] = &[
             ("cacheControl", FieldKind::Objs),
         ],
     ),
-    ("data-flow-records", &[("v", FieldKind::Int), ("records", FieldKind::Objs), ("snapshot?", FieldKind::Bool)]),
+    ("data-flow-records", &[("v", FieldKind::Int), ("records", FieldKind::Objs), ("snapshot?", FieldKind::Bool), ("delta?", FieldKind::Obj)]),
+    ("data-flow-incomplete", &[("v", FieldKind::Int), ("codes", FieldKind::Arr)]),
+    ("session-owner", &[("accountUuid", FieldKind::Str), ("organizationUuid", FieldKind::Str)]),
     ("atis-latch", &[("atis", FieldKind::Str)]),
     ("tools-used", &[("tools", FieldKind::Strs)]),
     ("repl-mode", &[("replMode", FieldKind::Bool)]),
@@ -567,7 +570,7 @@ const CLAUDE_BOUND: &[(&str, Fields)] = &[
     ),
 ];
 /// An element of `sessions`.
-const CLAUDE_SESSION: Fields = &[("type", FieldKind::Lit("claude_code_session")), ("id", FieldKind::Name), ("via", FieldKind::Via)];
+const CLAUDE_SESSION: Fields = &[("type", FieldKind::Lit("claude_code_session")), ("id", FieldKind::Name), ("via", FieldKind::Name), ("started?", FieldKind::Str)];
 /// The file backup bookkeeping of the host: no session id, so it is accepted by shape alone and consumed without output.
 const CLAUDE_DELTA: Fields = &[
     ("messageId", FieldKind::Str),
@@ -604,11 +607,10 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
         FieldKind::Names => all(nonblank),
         FieldKind::Counts => object_ok(v, CODEX_COUNTS),
         FieldKind::Settings => object_ok(v, CODEX_SETTINGS),
-        FieldKind::Policy => nonblank(v) || object_ok(v, &[("granular", FieldKind::Obj)]),
-        FieldKind::Tier => object_ok(v, &[("inherited_service_tier?", FieldKind::Name)]),
-        FieldKind::Retention => object_ok(v, &[("assistant_record_bytes?", FieldKind::Uint), ("user_record_bytes?", FieldKind::Uint)]),
+        FieldKind::Policy => nonblank(v) || object_ok(v, CODEX_POLICY),
+        FieldKind::Tier => object_ok(v, CODEX_TIER),
+        FieldKind::Retention => object_ok(v, CODEX_RETENTION),
         FieldKind::One => v.as_i64() == Some(1),
-        FieldKind::Via => matches!(v.as_str(), Some("clear" | "compact")),
         FieldKind::Lineage => v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|e| object_ok(e, CLAUDE_SESSION))),
         FieldKind::Backup => object_ok(v, CLAUDE_BACKUP),
         FieldKind::NameOrNull => v.is_null() || nonblank(v),
@@ -620,7 +622,8 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
 /// `type` of any occurrence names a new record (`repl-mode`, `derived-from`, `call-started`, `file-history-delta` and `api-request-blob` on the line, `Extension`
 /// on the item). The parsed map keeps only the last of a repeated key and cannot show either, and a repeat
 /// next to a new discriminator is ambiguous: the line is unknown, whichever spelling (an escape and its character are one key or
-/// value) or order the pair has. It also notes whether any `type` of the line itself says `session_meta`: an ambiguous line that may be
+/// value) or order the pair has. It also notes whether any `type` of the line itself says `derived-from`
+/// (the line is then a lineage record) or `session_meta`: an ambiguous line that may be
 /// a Codex session boundary still has a say about ownership, copied history and origin (the evidence reader), though never about text.
 /// Everything else is read as before, opaque data included.
 ///
@@ -628,9 +631,19 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
 /// object members, so a record of very many of them stops with an error, as any malformed line does, when the time is up.
 struct Scan<'a> {
     level: Option<u8>,
-    seen: &'a std::cell::Cell<(bool, bool, bool, bool)>,
+    seen: &'a std::cell::Cell<Seen>,
     alive: &'a dyn Fn() -> bool,
     steps: &'a std::cell::Cell<u32>,
+}
+
+/// What the parse learns of a line besides its value (see `Scan`).
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    repeated: bool,
+    new: bool,
+    boundary: bool,
+    type_twice: bool,
+    derived: bool,
 }
 
 /// How many elements of one record the parse reads between two looks at the time.
@@ -711,7 +724,8 @@ impl<'de> Visitor<'de> for Scan<'_> {
                 _ => None,
             };
             let v = a.next_value_seed(Scan { level: below, seen: self.seen, alive: self.alive, steps: self.steps })?;
-            let (mut repeated, mut new, mut boundary, mut type_twice) = self.seen.get();
+            let Seen { mut repeated, mut new, mut boundary, mut type_twice, mut derived } = self.seen.get();
+            derived |= level == 0 && k == "type" && v.as_str() == Some("derived-from");
             new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode" | "inter_agent_communication_metadata" | "derived-from" | "call-started" | "file-history-delta" | "api-request-blob")) | (2, Some("Extension")));
             boundary |= level == 0 && k == "type" && v.as_str() == Some("session_meta");
             // a discriminator given twice (the line's own, or its payload's)
@@ -719,7 +733,7 @@ impl<'de> Visitor<'de> for Scan<'_> {
             let again = map.insert(k, v).is_some();
             repeated |= again;
             type_twice |= again && discriminator;
-            self.seen.set((repeated, new, boundary, type_twice));
+            self.seen.set(Seen { repeated, new, boundary, type_twice, derived });
         }
         Ok(Value::Object(map))
     }
@@ -733,6 +747,8 @@ pub struct Line {
     pub boundary: bool,
     /// A `type` of the line or of its payload that is given twice (the label of an unknown record is then `ambiguous`).
     pub type_twice: bool,
+    /// A `type` of the line itself says `derived-from`, any one of a repeated key: the line is a lineage record (`lineage_record`).
+    pub derived: bool,
 }
 
 pub fn parse_line(text: &str) -> serde_json::Result<Line> {
@@ -741,13 +757,13 @@ pub fn parse_line(text: &str) -> serde_json::Result<Line> {
 
 /// `parse_line` that fails, as for a malformed line, when `alive` says the time is up (looked at while the record is read).
 pub fn parse_line_within(text: &str, alive: &dyn Fn() -> bool) -> serde_json::Result<Line> {
-    let seen = std::cell::Cell::new((false, false, false, false));
+    let seen = std::cell::Cell::new(Seen::default());
     let steps = std::cell::Cell::new(0);
     let mut d = serde_json::Deserializer::from_str(text);
     let v = Scan { level: Some(0), seen: &seen, alive, steps: &steps }.deserialize(&mut d)?;
     d.end()?;
-    let (repeated, new, boundary, type_twice) = seen.get();
-    Ok(Line { value: v, ambiguous: repeated && new, boundary, type_twice })
+    let Seen { repeated, new, boundary, type_twice, derived } = seen.get();
+    Ok(Line { value: v, ambiguous: repeated && new, boundary, type_twice, derived })
 }
 
 fn nonblank(v: &Value) -> bool {
@@ -790,9 +806,128 @@ fn bound_ok(r: &Value, session: &str, fields: &[(&str, FieldKind)]) -> Result<()
     exact(o, fields, 2).then_some(()).ok_or("record")
 }
 
-/// The ids of a whole `derived-from` record of `session` (section 2 of the 0019 spec), else None: another session's record, another shape or
-/// another type proves nothing.
-pub fn lineage(r: &Value, session: &str) -> Option<Ids> {
+/// A line as its text holds it: the members in their order, repeated ones included, which the parsed map cannot show. Read again only for a
+/// lineage record and for the reason of an unknown one.
+enum Raw {
+    Str(String),
+    Arr(Vec<Raw>),
+    Obj(Vec<(String, Raw)>),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for Raw {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Raw, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Raw;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Raw, E> {
+                Ok(Raw::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Raw, E> {
+                Ok(Raw::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Raw, E> {
+                Ok(Raw::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Raw, E> {
+                Ok(Raw::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Raw, E> {
+                Ok(Raw::Other)
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Raw, E> {
+                Ok(Raw::Str(v.into()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Raw, A::Error> {
+                let mut v = Vec::new();
+                while let Some(x) = a.next_element()? {
+                    v.push(x);
+                }
+                Ok(Raw::Arr(v))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Raw, A::Error> {
+                let mut m = Vec::new();
+                while let Some(x) = a.next_entry()? {
+                    m.push(x);
+                }
+                Ok(Raw::Obj(m))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl Raw {
+    fn members(&self) -> &[(String, Raw)] {
+        match self {
+            Raw::Obj(m) => m,
+            _ => &[],
+        }
+    }
+
+    fn elements(&self) -> &[Raw] {
+        match self {
+            Raw::Arr(a) => a,
+            _ => &[],
+        }
+    }
+
+    /// The member the parsed map keeps: the last of a repeated key.
+    fn get(&self, key: &str) -> Option<&Raw> {
+        self.members().iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// An object at any depth gives a key twice.
+    fn repeated(&self) -> bool {
+        let mut keys = HashSet::new();
+        self.members().iter().any(|(k, v)| !keys.insert(k) || v.repeated()) || self.elements().iter().any(Raw::repeated)
+    }
+
+    /// Every string value at any depth, those under every occurrence of a repeated key included.
+    fn strings<'a>(&'a self, out: &mut impl FnMut(&'a str)) {
+        if let Raw::Str(s) = self {
+            out(s);
+        }
+        self.members().iter().for_each(|(_, v)| v.strings(out));
+        self.elements().iter().for_each(|v| v.strings(out));
+    }
+}
+
+/// What a lineage record says (U248): the ids to judge, each once, and whether it is a whole record of the session being read. A whole one
+/// lists them in `sessions`; any other may keep them anywhere, so every string of the line that can be another session's id is one.
+pub struct LineageRecord {
+    pub ids: Ids,
+    pub whole: bool,
+}
+
+/// The lineage record of a parsed line, None for any other line. `text` is what `line` was parsed from.
+pub fn lineage_record(text: &str, line: &Line, session: &str) -> Option<LineageRecord> {
+    if !line.derived {
+        return None;
+    }
+    // parsed once already, so it parses again
+    let raw: Raw = serde_json::from_str(text).ok()?;
+    let mut seen = HashSet::new();
+    if !raw.repeated()
+        && let Some(mut ids) = lineage(&line.value, session)
+    {
+        ids.0.retain(|i| seen.insert(i.clone()));
+        return Some(LineageRecord { ids, whole: true });
+    }
+    let mut ids = Vec::new();
+    raw.strings(&mut |s| {
+        if s != session && valid_session_id(s) && seen.insert(s.to_string()) {
+            ids.push(s.to_string());
+        }
+    });
+    Some(LineageRecord { ids: Ids(ids), whole: false })
+}
+
+/// The ids of a whole `derived-from` record of `session`, else None.
+fn lineage(r: &Value, session: &str) -> Option<Ids> {
     let fields = CLAUDE_BOUND.iter().find(|(n, _)| *n == "derived-from")?.1;
     (r["type"] == "derived-from" && bound_ok(r, session, fields).is_ok()).then(|| Ids(r["sessions"].as_array().into_iter().flatten().filter_map(|e| e["id"].as_str().map(String::from)).collect()))
 }
@@ -839,7 +974,7 @@ fn claude_class(b: &mut Builder, r: &Value, session: &str) -> Result<bool, &'sta
     if let Some((_, fields)) = CLAUDE_META.iter().find(|(n, _)| *n == t) {
         return meta_ok(r, fields).map(|()| false);
     }
-    // U217: consumed whole, without output; the ids of a lineage record are kept for the judgment of the caller (U218)
+    // U217: consumed whole, without output; a whole lineage record is `Derived`, and both readers judge its ids through `lineage_record` (U248)
     if let Some((_, fields)) = CLAUDE_BOUND.iter().find(|(n, _)| *n == t) {
         bound_ok(r, session, fields)?;
         b.derived = lineage(r, session).map(|i| i.0);
@@ -951,6 +1086,9 @@ const CODEX_SETTINGS: &[(&str, FieldKind)] = &[
     ("spawn_service_tier_override?", FieldKind::Tier),
     ("guardian_retention?", FieldKind::Retention),
 ];
+const CODEX_POLICY: Fields = &[("granular", FieldKind::Obj)];
+const CODEX_TIER: Fields = &[("inherited_service_tier?", FieldKind::Name)];
+const CODEX_RETENTION: Fields = &[("assistant_record_bytes?", FieldKind::Uint), ("user_record_bytes?", FieldKind::Uint)];
 /// The fields of a record: each name (`?` marks an optional one) and its kind.
 type Fields = &'static [(&'static str, FieldKind)];
 /// The outer line of the Codex records below.
@@ -1023,18 +1161,19 @@ const CODEX_WEB_ITEM: &[(&str, FieldKind)] = &[
 ];
 
 /// The four actions of a web search (0019 spec 6), each with exactly its fields; any other action is unknown.
+fn web_action_fields(a: &Value) -> Option<Fields> {
+    Some(match a["type"].as_str()? {
+        "openPage" => &[("type", FieldKind::Lit("openPage")), ("url", FieldKind::Name)],
+        "findInPage" => &[("type", FieldKind::Lit("findInPage")), ("url", FieldKind::NameOrNull), ("pattern", FieldKind::Name)],
+        "other" => &[("type", FieldKind::Lit("other"))],
+        "search" => &[("type", FieldKind::Lit("search")), ("query", FieldKind::StrOrNull), ("queries", FieldKind::StrsOrNull)],
+        _ => return None,
+    })
+}
+
+/// A search also names at least one nonblank query.
 fn web_action_ok(a: &Value) -> bool {
-    let kind = FieldKind::Name;
-    match a["type"].as_str() {
-        Some("openPage") => object_ok(a, &[("type", FieldKind::Lit("openPage")), ("url", kind)]),
-        Some("findInPage") => object_ok(a, &[("type", FieldKind::Lit("findInPage")), ("url", FieldKind::NameOrNull), ("pattern", kind)]),
-        Some("other") => object_ok(a, &[("type", FieldKind::Lit("other"))]),
-        Some("search") => {
-            object_ok(a, &[("type", FieldKind::Lit("search")), ("query", FieldKind::StrOrNull), ("queries", FieldKind::StrsOrNull)])
-                && (nonblank(&a["query"]) || a["queries"].as_array().is_some_and(|q| q.iter().any(nonblank)))
-        }
-        _ => false,
-    }
+    web_action_fields(a).is_some_and(|f| object_ok(a, f)) && (a["type"] != "search" || nonblank(&a["query"]) || a["queries"].as_array().is_some_and(|q| q.iter().any(nonblank)))
 }
 
 /// Omit only a whole recognized completion. The parser rejects ambiguous keys first.
@@ -1143,23 +1282,134 @@ pub fn classify_parsed(host: Host, session: &str, parsed: &Line, clean: &dyn Fn(
     }
 }
 
+/// What the lineage-only scan finds on a line.
+pub enum Scanned {
+    /// A Claude lineage record of any shape (U248): the scan judges its ids before it passes it.
+    Lineage(LineageRecord),
+    Other(Class),
+}
+
 /// `classify` for the lineage-only scan, which honors the discriminators: a line that gives its `type` (or its payload's) twice is unknown
 /// whatever else it says, and a Codex `event_msg` or `response_item` whose payload names no `type` or a non-string one is unknown. Forms
 /// that carry no payload discriminator (a header, a context record) stay known. The strict readers of an MCP read
 /// are the ones above and are not changed.
-pub fn scan_class(host: Host, session: &str, line: &[u8], clean: &dyn Fn(&str) -> String) -> Class {
-    let Ok(text) = std::str::from_utf8(line) else { return Class::Unknown("utf8") };
-    let Ok(parsed) = parse_line(text) else { return Class::Unknown("json") };
+pub fn scan_class(host: Host, session: &str, line: &[u8], clean: &dyn Fn(&str) -> String) -> Scanned {
+    let Ok(text) = std::str::from_utf8(line) else { return Scanned::Other(Class::Unknown("utf8")) };
+    let Ok(parsed) = parse_line(text) else { return Scanned::Other(Class::Unknown("json")) };
+    if host == Host::Claude
+        && let Some(record) = lineage_record(text, &parsed, session)
+    {
+        return Scanned::Lineage(record);
+    }
     if parsed.type_twice {
-        return Class::Unknown("record");
+        return Scanned::Other(Class::Unknown("record"));
     }
     if host == Host::Codex
         && let Some(payload) = parsed.value.get("payload").and_then(Value::as_object)
         && !payload.get("type").map_or(!matches!(parsed.value.get("type").and_then(Value::as_str), Some("event_msg" | "response_item")), Value::is_string)
     {
-        return Class::Unknown("payload");
+        return Scanned::Other(Class::Unknown("payload"));
     }
-    classify_parsed(host, session, &parsed, clean, &|| true)
+    Scanned::Other(classify_parsed(host, session, &parsed, clean, &|| true))
+}
+
+/// What an unknown record of the scan is logged as (0036 spec 3): its `label`, and why it was unknown: `label (reason)`, the label alone
+/// for `malformed`, `ambiguous` and `unnamed`. A Claude lineage record is always `derived-from`. No value of the record is in either.
+pub fn unknown_label(host: Host, session: &str, line: &[u8], unchanged: &dyn Fn(&str) -> bool) -> String {
+    let text = std::str::from_utf8(line).unwrap_or_default();
+    let parsed = parse_line(text).ok();
+    let derived = host == Host::Claude && parsed.as_ref().is_some_and(|p| p.derived);
+    let name = if derived { "derived-from".to_string() } else { label(host, line, unchanged) };
+    if !derived && matches!(name.as_str(), "malformed" | "ambiguous" | "unnamed") {
+        return name;
+    }
+    let (Some(parsed), Ok(raw)) = (parsed, serde_json::from_str::<Raw>(text)) else { return name };
+    let why = if derived && raw.repeated() {
+        "repeated key".to_string()
+    } else {
+        match classify_parsed(host, session, &parsed, &|t: &str| t.to_string(), &|| true) {
+            // `record`: a kind whose exact fields are listed here, so the first misfit says more
+            Class::Unknown("record") => misfit_of(host, &parsed.value, &raw, unchanged).unwrap_or_else(|| "record".to_string()),
+            Class::Unknown(code) => code.to_string(),
+            _ => return name,
+        }
+    };
+    format!("{name} ({why})")
+}
+
+/// The first misfit of a record against the exact fields listed for its kind, None when the kind has none.
+fn misfit_of(host: Host, r: &Value, raw: &Raw, unchanged: &dyn Fn(&str) -> bool) -> Option<String> {
+    let t = r["type"].as_str()?;
+    let outer_then_payload = |fields: Fields| {
+        misfit(r, raw, &[], CODEX_OUTER, "", unchanged).or_else(|| misfit(&r["payload"], raw.get("payload")?, &[], fields, "payload.", unchanged))
+    };
+    match host {
+        Host::Claude => match CLAUDE_META.iter().chain(CLAUDE_BOUND).find(|(n, _)| *n == t) {
+            Some((_, fields)) => misfit(r, raw, &["type", "sessionId"], fields, "", unchanged),
+            None => (t == "file-history-delta").then(|| misfit(r, raw, &["type"], CLAUDE_DELTA, "", unchanged)).flatten(),
+        },
+        Host::Codex if t == "event_msg" && r["payload"]["type"] == "item_completed" && r["payload"]["item"]["type"] == "Extension" => outer_then_payload(CODEX_EXTENSION_PAYLOAD),
+        Host::Codex => {
+            let (_, _, fields) = CODEX_META.iter().find(|(top, inner, _)| *top == t && inner.is_none_or(|i| r["payload"]["type"] == i))?;
+            outer_then_payload(fields)
+        }
+    }
+}
+
+/// The first listed field of `v` that is missing or of another kind, in the order of the list, else the first further member in the record's
+/// own order (beside the members `counted`), else None. `at` is the path of a nested object. A further member's name is shown only as a plain
+/// name of the host's format: 1 to 32 ASCII letters or underscores that redaction leaves as it is.
+fn misfit(v: &Value, raw: &Raw, counted: &[&str], fields: &[(&str, FieldKind)], at: &str, unchanged: &dyn Fn(&str) -> bool) -> Option<String> {
+    let o = v.as_object()?;
+    for (name, kind) in fields {
+        let (key, optional) = name.strip_suffix('?').map_or((*name, false), |n| (n, true));
+        match o.get(key) {
+            None if optional => {}
+            None => return Some(format!("missing {at}{key}")),
+            Some(x) if kind_ok(*kind, x) => {}
+            Some(x) => {
+                let path = format!("{at}{key}");
+                let inside = raw.get(key).and_then(|r| nested(*kind, x, r, &path, unchanged));
+                return Some(inside.unwrap_or_else(|| format!("field {path}")));
+            }
+        }
+    }
+    let known = |k: &str| counted.contains(&k) || fields.iter().any(|(f, _)| f.strip_suffix('?').unwrap_or(f) == k);
+    let (extra, _) = raw.members().iter().find(|(k, _)| !known(k))?;
+    let plain = (1..=32).contains(&extra.len()) && extra.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') && unchanged(extra);
+    Some(if plain { format!("extra {extra}") } else { "extra".to_string() })
+}
+
+/// The misfit inside a nested object of a listed kind; None when the value itself is of another kind.
+fn nested(kind: FieldKind, v: &Value, raw: &Raw, path: &str, unchanged: &dyn Fn(&str) -> bool) -> Option<String> {
+    let at = format!("{path}.");
+    let fields = match kind {
+        FieldKind::Lineage => {
+            let (e, r) = v.as_array()?.iter().zip(raw.elements()).find(|(e, _)| !object_ok(e, CLAUDE_SESSION))?;
+            return misfit(e, r, &[], CLAUDE_SESSION, &at, unchanged);
+        }
+        FieldKind::Backup => CLAUDE_BACKUP,
+        FieldKind::Counts => CODEX_COUNTS,
+        FieldKind::Settings => CODEX_SETTINGS,
+        FieldKind::Policy => CODEX_POLICY,
+        FieldKind::Tier => CODEX_TIER,
+        FieldKind::Retention => CODEX_RETENTION,
+        FieldKind::Extension => match v.as_object()?.get("kind").map(Value::as_str) {
+            Some(Some("clock.sleep")) => CODEX_SLEEP_ITEM,
+            Some(Some("web.search")) => {
+                return misfit(v, raw, &[], CODEX_WEB_ITEM, &at, unchanged).or_else(|| {
+                    let action = &v["action"];
+                    let Some(fields) = web_action_fields(action) else { return Some(format!("field {at}action.type")) };
+                    // every field fits: a search without a nonblank query
+                    misfit(action, raw.get("action")?, &[], fields, &format!("{at}action."), unchanged).or_else(|| Some(format!("field {at}action.query")))
+                });
+            }
+            Some(_) => return Some(format!("field {at}kind")),
+            None => return Some(format!("missing {at}kind")),
+        },
+        _ => return None,
+    };
+    misfit(v, raw, &[], fields, &at, unchanged)
 }
 
 /// The label an unknown record is reported by (0022 spec section 4), in this order: a line that is not one complete JSON object, or whose

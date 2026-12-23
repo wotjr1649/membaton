@@ -1084,25 +1084,10 @@ fn a_lineage_record_of_the_session_is_judged_and_an_excluded_or_unreadable_one_g
 }
 
 #[test]
-fn a_window_without_a_valid_lineage_record_of_the_session_behaves_as_before_and_asks_no_one() {
+fn a_window_without_a_lineage_record_asks_no_one() {
     let typed = claude("s1", json!("Please keep the report order stable, always.")).to_string();
-    let good = derived("s1", &["PAYLOAD-x1"]);
-    let repeated = good.to_string().replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
-    let cases = [
-        vec![],
-        vec![derived("other", &["PAYLOAD-x1"]).to_string()],
-        vec![good.to_string().replace("\"v\":1", "\"v\":2")],
-        vec![good.to_string().replace("\"via\":\"clear\"", "\"via\":\"resume\"")],
-        vec![repeated],
-        vec![good.to_string().replace("\"sessions\":[", "\"PAYLOAD\":1,\"sessions\":[")],
-    ];
-    for l in cases {
-        let mut all = l.clone();
-        all.push(typed.clone());
-        // whatever the state, nobody is asked, and the record of another shape or session hides no neighbor
-        for state in [State::Normal, State::Off, State::Unsure] {
-            assert_eq!(judged(&all, state), ("strong".into(), vec![]), "{l:?}");
-        }
+    for state in [State::Normal, State::Off, State::Unsure] {
+        assert_eq!(judged(std::slice::from_ref(&typed), state), ("strong".into(), vec![]));
     }
     // a Codex rollout has no such record: its text is read as it was
     let d = TempDir::new("ev");
@@ -1184,4 +1169,58 @@ fn rb_a_request_blob_is_known_and_holds_no_evidence_and_an_ambiguous_one_gives_n
         let p = p7a_raw(d.path(), &format!("a{n}.jsonl"), std::slice::from_ref(bad));
         assert_eq!(check(Host::Claude, "s1", &p, q), "format_unknown", "{n}: alone it is no known record");
     }
+}
+
+// ---- 0036 P1: lineage by id in the quote reader, and the two new record kinds ----
+
+/// Lineage records that are not a whole record of session s1, each holding `id`.
+fn w36_lineage(id: &str) -> Vec<String> {
+    let el = format!(r#"{{"type":"claude_code_session","id":"{id}","via":"clear"}}"#);
+    let line = |rest: &str| format!(r#"{{"type":"derived-from","sessionId":"s1","v":1{rest}}}"#);
+    let other = r#"{"type":"claude_code_session","id":"PAYLOAD-other","via":"clear"}"#;
+    vec![
+        line(&format!(r#","sessions":[{el}],"newmember":1"#)),
+        line(&format!(r#","sessions":[{el}]"#)).replace(r#""v":1"#, r#""v":2"#),
+        line(&format!(r#","sessions":[{el}]"#)).replace(r#""via":"clear""#, r#""via":7"#),
+        line(&format!(r#","sources":{{"deep":[{{"x":"{id}"}}]}}"#)),
+        line(&format!(r#","sessions":[{el}],"sessions":[{other}]"#)),
+        line(&format!(r#","sessions":[{el}],"type":"user""#)),
+        format!(r#"{{"type":"later",{}"#, &line(&format!(r#","sessions":[{el}]"#))[1..]),
+        format!(r#"{{"type":"derived-from","sessionId":"PAYLOAD-other","v":1,"sessions":[{el}]}}"#),
+        format!(r#"{{"type":"derived-from","sessionId":"{id}","v":1,"sessions":[{other}]}}"#),
+    ]
+}
+
+#[test]
+fn a_lineage_record_of_any_shape_gives_every_id_it_holds_to_the_judgment_before_any_evidence() {
+    let typed = claude("s1", json!("Please keep the report order stable, always.")).to_string();
+    for rec in w36_lineage("PAYLOAD-excluded") {
+        for (state, want) in [(State::Normal, "strong"), (State::Off, "unbound"), (State::Unsure, "unreadable")] {
+            let (v, asked) = judged(&[rec.clone(), typed.clone()], state);
+            assert_eq!(v, want, "{rec}");
+            assert_eq!(asked.len(), 1, "{rec}");
+            let n = asked[0].iter().filter(|i| *i == "PAYLOAD-excluded").count();
+            assert!(n == 1 && !asked[0].iter().any(|i| i == "s1"), "each id once, never the session's own: {:?}", asked[0]);
+        }
+    }
+    // the session's own id alone changes nothing, and neither does an id in a record of another kind
+    let own = derived("s1", &["s1"]).to_string().replace("\"v\":1", "\"v\":2");
+    let (v, asked) = judged(&[own, typed.clone()], State::Normal);
+    assert_eq!(v, "strong");
+    assert!(!asked.iter().flatten().any(|i| i == "s1"), "{asked:?}");
+    let other = json!({"type": "brand-new-kind", "sessionId": "PAYLOAD-excluded", "sessions": [{"id": "PAYLOAD-excluded"}]}).to_string();
+    assert_eq!(judged(&[other, typed], State::Off), ("strong".into(), vec![]));
+}
+
+#[test]
+fn the_two_new_claude_kinds_are_known_records_that_hold_no_text() {
+    let text = [
+        json!({"type": "session-owner", "sessionId": "s1", "accountUuid": "PAYLOAD-a", "organizationUuid": "PAYLOAD-o"}),
+        json!({"type": "data-flow-incomplete", "sessionId": "s1", "v": 1, "codes": []}),
+    ]
+    .iter()
+    .map(|r| format!("{r}\n"))
+    .collect::<String>();
+    let t = scan(Host::Claude, "s1", Head::Missing, text.as_bytes(), 0);
+    assert_eq!((t.known, t.unknown, t.inputs.len()), (2, 0, 0));
 }

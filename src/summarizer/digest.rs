@@ -329,9 +329,9 @@ fn read_at(core: &Core, p: &Path, from: u64, n: u64) -> std::io::Result<Vec<u8>>
     Ok(buf)
 }
 
-/// Reads `[from, E)` of the transcript, E the end of the last complete line when the look began, and judges every line: a whole lineage record
-/// of this session that lists an excluded session excludes it, a marker that cannot be looked at moves nothing, and any other record (unknown ones
-/// included, each noted by its label) is consumed. Every read is charged to `left` before it is made (a read that fails partway has been paid for): the search of E (backwards from the end of the file, in
+/// Reads `[from, E)` of the transcript, E the end of the last complete line when the look began, and judges every line: a lineage record of any
+/// shape that holds an excluded session's id excludes this one (U248), a marker that cannot be looked at moves nothing, and any other record
+/// (unknown ones and lineage records that are not whole included, each noted by its label and reason) is consumed. Every read is charged to `left` before it is made (a read that fails partway has been paid for): the search of E (backwards from the end of the file, in
 /// chunks), each window of at most 8 MiB and the rest of an over-long line, which is left out, as a run does. A scan that has no more to spend
 /// keeps where it stands (what it located, how far it judged, whether it is inside an over-long line) and resumes there at the next look while the
 /// file is the same one; an unfinished line is never taken as judged, and neither the boundary nor a lineage record is passed over to save reads.
@@ -420,10 +420,9 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
         // every complete line is a record, a blank one included; the LF that ends the last one starts no further record
         let body = &text[..=last];
         for line in body.strip_suffix(b"\n").unwrap_or(body).split(|&x| x == b'\n') {
-            match transcript::scan_class(host, sid, line, &|t: &str| t.to_string()) {
-                // the ordinary rules: only a whole lineage record of this session proves anything
-                Class::Derived(ids) => match exclusion::inherit_state(core, host, &ids.0)? {
-                    exclusion::State::Normal => {}
+            let unknown = match transcript::scan_class(host, sid, line, &|t: &str| t.to_string()) {
+                Scanned::Lineage(record) => match exclusion::inherit_state(core, host, &record.ids.0)? {
+                    exclusion::State::Normal => !record.whole,
                     exclusion::State::Unsure => return abandon(Judged::Wait),
                     // the exclusion is irreversible: it lands only over the binding and the file this judgment stands on
                     exclusion::State::Off => {
@@ -432,8 +431,13 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
                         return abandon(if landed { Judged::Off } else { Judged::Wait });
                     }
                 },
-                Class::Unknown(_) => note_label(core, host, sid, transcript::label(host, line, &unchanged), &mut c.noted),
-                Class::Items(_) | Class::Left => {}
+                Scanned::Other(class) => {
+                    debug_assert!(!matches!(class, Class::Derived(_)), "a lineage record is judged above, never passed here");
+                    matches!(class, Class::Unknown(_))
+                }
+            };
+            if unknown {
+                note_label(core, host, sid, transcript::unknown_label(host, sid, line, &unchanged), &mut c.noted);
             }
         }
         c.next += last as u64 + 1;

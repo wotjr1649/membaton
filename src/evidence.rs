@@ -9,9 +9,9 @@ use crate::sanitize;
 use crate::scope::{Host, sha256_hex};
 use crate::search::bigram;
 use crate::exclusion::State;
-use crate::summarizer::transcript::{Ids, Line, WINDOW, lineage, parse_line, parse_line_within};
+use crate::summarizer::transcript::{Ids, Line, WINDOW, lineage_record, parse_line, parse_line_within};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -39,10 +39,10 @@ const HOST_TAGS: [&str; 13] = [
     "bash-input", "bash-stdout", "bash-stderr", "task-notification", "user-prompt-submit-hook", "membaton-data",
 ];
 const INTERRUPTED: &str = "[Request interrupted by user";
-const CLAUDE_TYPES: [&str; 28] = [
+const CLAUDE_TYPES: [&str; 30] = [
     "user", "assistant", "system", "attachment", "progress", "summary", "file-history-snapshot", "queue-operation", "ai-title", "custom-title", "last-prompt",
     "permission-mode", "pr-link", "agent-name", "tag", "mode", "api-request-route", "api-request-shape", "api-request-blob", "api-request", "data-flow-records",
-    "atis-latch", "tools-used", "cost-state", "repl-mode", "derived-from", "call-started", "file-history-delta",
+    "atis-latch", "tools-used", "cost-state", "repl-mode", "derived-from", "call-started", "file-history-delta", "session-owner", "data-flow-incomplete",
 ];
 const CODEX_TYPES: [&str; 7] = ["event_msg", "response_item", "session_meta", "turn_context", "compacted", "world_state", "token_usage_record"];
 const TEXT_TYPES: [&str; 4] = ["text", "Text", "input_text", "output_text"];
@@ -92,7 +92,7 @@ pub struct Typed {
     pub inputs: Vec<Input>,
     pub known: usize,
     pub unknown: usize,
-    /// The sessions the window's whole `derived-from` records of this session list (U218), in file order: judged by the caller, never shown.
+    /// The ids the window's lineage records give to judge (U248), each once in file order: judged by the caller, never shown.
     pub lineage: Ids,
 }
 
@@ -370,8 +370,8 @@ pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64
         }
         let offset = at;
         at += line.len() as u64;
-        let parsed = std::str::from_utf8(line).ok().and_then(|s| parse_line_within(s, alive).ok()).filter(|l| l.value.is_object());
-        let Some(Line { value: r, ambiguous, boundary, .. }) = parsed else {
+        let parsed = std::str::from_utf8(line).ok().and_then(|s| parse_line_within(s, alive).ok().map(|l| (s, l))).filter(|(_, l)| l.value.is_object());
+        let Some((raw, parsed)) = parsed else {
             out.unknown += 1;
             // a record cut off by the time limit is no malformed one: the work ends here
             if !alive() {
@@ -379,6 +379,13 @@ pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64
             }
             continue;
         };
+        // a lineage record of any shape is judged before anything else is concluded from its line
+        if host == Host::Claude
+            && let Some(record) = lineage_record(raw, &parsed, session)
+        {
+            out.lineage.0.extend(record.ids.0);
+        }
+        let Line { value: r, ambiguous, boundary, .. } = parsed;
         // a line with a repeated key beside a new record's discriminator is ambiguous: no evidence, as a malformed one, and no neighbor
         // hidden. Codex only: one that may be a session_meta is still a possible boundary of unknown owner and origin, so what follows is
         // no longer attributed (until the session's own clean record) and the origin is in doubt; nothing it says is read
@@ -402,9 +409,6 @@ pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64
                 }
                 if t == "user" {
                     out.inputs.extend(claude_input(&r, session, offset, alive));
-                }
-                if let Some(ids) = lineage(&r, session) {
-                    out.lineage.0.extend(ids.0);
                 }
             }
             Host::Codex => {
@@ -440,6 +444,8 @@ pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64
     if conflict {
         out.inputs.iter_mut().for_each(|i| i.interactive = false);
     }
+    let mut seen = HashSet::new();
+    out.lineage.0.retain(|id| seen.insert(id.clone()));
     // the last record may have been cut off by the time limit inside one of its blocks
     alive().then_some(out)
 }
@@ -876,7 +882,7 @@ pub fn verify(b: Bound, q: &str, max_input: usize, token: Option<&str>) -> Proof
     verify_judged(b, q, max_input, token, &|_| State::Unsure)
 }
 
-/// `verify` where `judge` judges the sessions that the window's `derived-from` records of this session list (U218), called once with all of
+/// `verify` where `judge` judges the ids that the window's lineage records give (U248), called once with all of
 /// them, with no database held by this reader: an excluded one gives no evidence (`unbound`; the caller's judgment also switches the session
 /// off) and an unreadable marker gives none either (`unreadable`). A window without such a record never asks.
 pub fn verify_judged(b: Bound, q: &str, max_input: usize, token: Option<&str>, judge: &dyn Fn(&[String]) -> State) -> Proof {

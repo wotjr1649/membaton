@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use transcript::{Class, Part};
+use transcript::{Class, Part, Scanned};
 
 /// The scheduler checks this often, and after every hook.
 pub const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -659,7 +659,7 @@ fn prepare(core: &Core, s: &SummarizerSettings, name: &str) -> Option<Arc<dyn Ba
     }
 }
 
-/// The start of the log entry of a consumed unknown record (`digest::announce`, one per session and label), under the summarizer event; doctor counts
+/// The start of the log entry of a consumed unknown record (`digest::announce`, one per session, label and reason), under the summarizer event; doctor counts
 /// these and nothing else that contains the word (a strict evidence failure `quote format_unknown`, the wait line of the writer before 0022).
 pub const CONSUMED_UNKNOWN: &str = "format_unknown: a transcript record of kind ";
 

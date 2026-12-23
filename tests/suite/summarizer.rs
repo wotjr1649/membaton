@@ -5352,8 +5352,8 @@ fn the_parser_version_moves_past_four_for_the_codex_bookkeeping_correction() {
 }
 
 #[test]
-fn p7a_parser_eight_rechecks_the_blocks_of_parsers_four_to_seven() {
-    assert_eq!(transcript::PARSER, 8);
+fn p36_parser_nine_rechecks_the_blocks_of_parsers_four_to_eight() {
+    assert_eq!(transcript::PARSER, 9);
 }
 
 
@@ -7089,8 +7089,8 @@ fn p1_every_missing_extra_or_ill_typed_field_and_every_wrong_value_makes_a_recor
         (&derived, "sessions", vec![json!([]), json!(null), json!("PAYLOAD"), json!({}), json!([1]), json!([null]), json!([[]]), json!([{}]), json!({"PAYLOAD": 1})]),
         (&derived, "sessions.0.type", vec![json!("claude_code_session2"), json!("session"), json!(""), json!(null), json!(1)]),
         (&derived, "sessions.1.id", vec![json!(""), json!(" "), json!(5), json!(null), json!(["x"])]),
-        (&derived, "sessions.0.via", vec![json!("resume"), json!("Clear"), json!("COMPACT"), json!(""), json!(null), json!(1), json!(["clear"])]),
-        (&derived, "sessions.1.via", vec![json!("resume"), json!(null)]),
+        (&derived, "sessions.0.via", vec![json!(""), json!(" "), json!(null), json!(1), json!(["clear"])]),
+        (&derived, "sessions.1.via", vec![json!(""), json!(null)]),
         (&derived, "PAYLOAD-extra", vec![json!(1)]),
         (&derived, "sessions.1.PAYLOAD-extra", vec![json!(1)]),
         (&derived, "type", vec![json!("Derived-From"), json!("derived_from"), json!("derived-from "), json!("derivedfrom"), json!(null), json!(1)]),
@@ -7321,17 +7321,16 @@ fn p1_a_listed_excluded_session_excludes_its_continuation_before_any_call_whatev
 }
 
 #[test]
-fn p1_an_unlisted_id_another_hosts_id_another_sessions_record_and_a_malformed_record_exclude_nothing() {
+fn p1_a_record_that_holds_no_excluded_claude_id_excludes_nothing_whatever_its_shape() {
     let derived = |sid: &str, ids: &[(&str, &str)]| p1_derived(sid, ids);
-    // (what, the record, whether it is consumed)
     let cases = [
-        ("an unlisted id", derived("B", &[("PAYLOAD-n0", "clear"), ("PAYLOAD-n1", "compact")]), true),
-        ("another host's id", derived("B", &[("PAYLOAD-codex-only", "clear")]), true),
-        ("a record of another session", derived("Z", &[("PAYLOAD-excluded", "clear")]), true),
-        ("a malformed record", p1_put(&derived("B", &[("PAYLOAD-excluded", "clear")]), "v", json!(2)), true),
-        ("a user text that names it", cu("PAYLOAD-excluded"), true),
+        ("an unlisted id", derived("B", &[("PAYLOAD-n0", "clear"), ("PAYLOAD-n1", "compact")])),
+        ("another host's id", derived("B", &[("PAYLOAD-codex-only", "clear")])),
+        ("a record of another session with an unlisted id", derived("Z", &[("PAYLOAD-n0", "clear")])),
+        ("a malformed record with an unlisted id", p1_put(&derived("B", &[("PAYLOAD-n0", "clear")]), "v", json!(2))),
+        ("a user text that names it", cu("PAYLOAD-excluded")),
     ];
-    for (what, rec, consumed) in cases {
+    for (what, rec) in cases {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let (t, tp) = (lab.t, lab.transcript("b"));
         p1_exclude(&lab, "PAYLOAD-excluded", true);
@@ -7341,13 +7340,8 @@ fn p1_an_unlisted_id_another_hosts_id_another_sessions_record_and_a_malformed_re
         lab.check(t + 6 * MIN);
         assert!(!p1_off(&lab, "B"), "{what}");
         let ins = lab.fake.inputs();
-        if consumed {
-            assert_eq!(ins.len(), 1, "{what}: {ins:?}");
-            assert!(ins[0].contains("work-n") && !ins[0].contains("PAYLOAD-n"), "{what}: {}", ins[0]);
-        } else {
-            assert!(ins.is_empty(), "{what}: the record blocks at its own line, with nothing before it");
-            assert_eq!(lab.col(Host::Claude, "B", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
-        }
+        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
+        assert!(ins[0].contains("work-n") && !ins[0].contains("PAYLOAD-n"), "{what}: {}", ins[0]);
     }
 }
 
@@ -9308,4 +9302,256 @@ fn the_same_items_with_line_feeds_over_a_document_the_store_wrote_are_duplicates
     assert_eq!(lf_kept(&store), want, "no second item of any section");
     let dup: i64 = fit_rows(&store).iter().filter(|r| r.0 == "fit:duplicate").map(|r| r.1).sum();
     assert_eq!(dup, 5, "{:?}", fit_rows(&store));
+}
+
+// ---- 0036 P1: parser 9 shapes, lineage by id, reasons ----
+
+const P36X: &str = "PAYLOAD-excluded";
+
+fn w36_log(lab: &Lab) -> String {
+    let mut out = String::new();
+    if let Ok(rd) = std::fs::read_dir(lab.home().join("logs")) {
+        for e in rd.flatten() {
+            out.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+        }
+    }
+    out
+}
+
+/// The `<label> (<reason>)` of every consumed-record line of the log.
+fn w36_labels(lab: &Lab) -> Vec<String> {
+    w36_log(lab)
+        .lines()
+        .filter_map(|l| l.split_once(summarizer::CONSUMED_UNKNOWN).and_then(|(_, r)| r.strip_suffix(" was consumed")).map(String::from))
+        .collect()
+}
+
+fn w36_raw(p: &Path, lines: &[String]) {
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
+    for l in lines {
+        writeln!(f, "{l}").unwrap();
+    }
+}
+
+#[test]
+fn p36_each_new_shape_of_parser_nine_is_consumed_whole_and_stays_exact() {
+    let flow = json!({"type": "data-flow-records", "sessionId": CSID, "v": 1, "records": [{"PAYLOAD-field": 1}], "delta": {"PAYLOAD-d": 1}});
+    let derived = json!({"type": "derived-from", "sessionId": CSID, "v": 1,
+        "sessions": [{"type": "claude_code_session", "id": "PAYLOAD-s1", "via": "resume", "started": "PAYLOAD-when"}]});
+    let owner = json!({"type": "session-owner", "sessionId": CSID, "accountUuid": "PAYLOAD-account", "organizationUuid": "PAYLOAD-org"});
+    let incomplete = json!({"type": "data-flow-incomplete", "sessionId": CSID, "v": 1, "codes": [7]});
+    for v in [&flow, &derived, &owner, &incomplete] {
+        assert!(p1_consumed(&kind(Host::Claude, v)), "{v}");
+        assert!(!format!("{:?}", kind(Host::Claude, v)).contains("PAYLOAD"), "{v}");
+        assert!(is_unknown(Host::Codex, v), "a Codex transcript has no such record: {v}");
+    }
+    let bad = [
+        p1_put(&flow, "delta", json!(1)),
+        p1_put(&flow, "PAYLOAD-extra", json!(1)),
+        p1_del(&flow, "records"),
+        p1_put(&derived, "sessions.0.started", json!(1)),
+        p1_put(&derived, "sessions.0.via", json!("")),
+        p1_put(&derived, "sessions.0.via", json!(1)),
+        p1_put(&derived, "sessions.0.PAYLOAD-extra", json!(1)),
+        p1_del(&derived, "sessions.0.via"),
+        p1_del(&owner, "accountUuid"),
+        p1_del(&owner, "organizationUuid"),
+        p1_del(&owner, "sessionId"),
+        p1_put(&owner, "sessionId", json!("")),
+        p1_put(&owner, "accountUuid", json!(1)),
+        p1_put(&owner, "PAYLOAD-extra", json!(1)),
+        p1_del(&incomplete, "v"),
+        p1_del(&incomplete, "codes"),
+        p1_put(&incomplete, "v", json!("1")),
+        p1_put(&incomplete, "codes", json!({})),
+        p1_put(&incomplete, "PAYLOAD-extra", json!(1)),
+    ];
+    for v in bad {
+        assert!(is_unknown(Host::Claude, &v), "{v}");
+    }
+}
+
+#[test]
+fn p36_the_new_shapes_are_consumed_without_a_log_line() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    append(
+        &tp,
+        &[
+            json!({"type": "data-flow-records", "sessionId": "B", "v": 1, "records": [], "delta": {}}),
+            json!({"type": "derived-from", "sessionId": "B", "v": 1, "sessions": [{"type": "claude_code_session", "id": "PAYLOAD-s1", "via": "resume", "started": "x"}]}),
+            json!({"type": "session-owner", "sessionId": "B", "accountUuid": "PAYLOAD-account", "organizationUuid": "PAYLOAD-org"}),
+            json!({"type": "data-flow-incomplete", "sessionId": "B", "v": 1, "codes": []}),
+            cu("work-s"),
+        ],
+    );
+    lab.pending(Host::Claude, "B", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(w36_labels(&lab), Vec::<String>::new());
+    assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
+}
+
+/// Lineage records that are not a whole record of session B, each holding `id`, with the reason their line is labelled with.
+fn w36_lineage(id: &str) -> Vec<(&'static str, String, &'static str)> {
+    let el = format!(r#"{{"type":"claude_code_session","id":"{id}","via":"clear"}}"#);
+    let line = |rest: &str| format!(r#"{{"type":"derived-from","sessionId":"B","v":1{rest}}}"#);
+    let other = r#"{"type":"claude_code_session","id":"PAYLOAD-other","via":"clear"}"#;
+    vec![
+        ("a new member", line(&format!(r#","sessions":[{el}],"newmember":1"#)), "extra newmember"),
+        ("v 2", line(&format!(r#","sessions":[{el}]"#)).replace(r#""v":1"#, r#""v":2"#), "field v"),
+        ("via not a string", line(&format!(r#","sessions":[{el}]"#)).replace(r#""via":"clear""#, r#""via":7"#), "field sessions.via"),
+        ("ids in another member", line(&format!(r#","sessions":[{{"type":"claude_code_session","via":"clear"}}],"sources":{{"deep":[{{"x":"{id}"}}]}}"#)), "missing sessions.id"),
+        ("a repeated key with the id in its first occurrence only", line(&format!(r#","sessions":[{el}],"sessions":[{other}]"#)), "repeated key"),
+        ("a repeated type", line(&format!(r#","sessions":[{el}],"type":"later""#)), "repeated key"),
+        ("an earlier type", format!(r#"{{"type":"later",{}"#, &line(&format!(r#","sessions":[{el}]"#))[1..]), "repeated key"),
+        ("another session's record", format!(r#"{{"type":"derived-from","sessionId":"PAYLOAD-other","v":1,"sessions":[{el}]}}"#), "sessionId"),
+        ("another session's record of that session", format!(r#"{{"type":"derived-from","sessionId":"{id}","v":1,"sessions":[{other}]}}"#), "sessionId"),
+    ]
+}
+
+#[test]
+fn p36_a_lineage_record_of_any_shape_that_holds_an_excluded_id_excludes_before_any_call() {
+    for (what, line, _) in w36_lineage(P36X) {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        p1_exclude(&lab, P36X, true);
+        w36_raw(&tp, &[line]);
+        append(&tp, &[cu("work-x")]);
+        lab.pending(Host::Claude, "B", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert!(p1_off(&lab, "B"), "{what}");
+        assert!(lab.fake.inputs().is_empty(), "{what}");
+        assert_eq!((w36_labels(&lab), p1_home_hits(&lab, "PAYLOAD")), (vec![], 0), "{what}");
+    }
+}
+
+#[test]
+fn p36_a_lineage_record_that_holds_no_excluded_id_is_consumed_labelled_and_stops_nothing() {
+    for (what, line, why) in w36_lineage("PAYLOAD-unlisted") {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        p1_exclude(&lab, P36X, true);
+        w36_raw(&tp, &[line]);
+        append(&tp, &[cu("work-n")]);
+        lab.pending(Host::Claude, "B", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert!(!p1_off(&lab, "B"), "{what}");
+        assert_eq!(lab.fake.inputs().len(), 1, "{what}");
+        assert_eq!(lab.ses(Host::Claude, "B").offset, Some(len(&tp)), "{what}");
+        assert_eq!(w36_labels(&lab), [format!("derived-from ({why})")], "{what}");
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
+    }
+}
+
+#[test]
+fn p36_an_unreadable_marker_holds_the_scan_at_a_lineage_record_of_any_shape() {
+    for (what, line, _) in w36_lineage("PAYLOAD-unsure") {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        std::fs::create_dir_all(p1_marker(&lab, "PAYLOAD-unsure")).unwrap();
+        w36_raw(&tp, &[line]);
+        append(&tp, &[cu("work-u")]);
+        lab.pending(Host::Claude, "B", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert!(lab.fake.inputs().is_empty() && !p1_off(&lab, "B"), "{what}");
+        assert_eq!(lab.ses(Host::Claude, "B").offset, Some(0), "{what}");
+        std::fs::remove_dir(p1_marker(&lab, "PAYLOAD-unsure")).unwrap();
+        lab.check(t + 8 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "{what}");
+    }
+}
+
+#[test]
+fn p36_the_sessions_own_id_and_an_id_in_another_record_kind_change_nothing() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    p1_exclude(&lab, P36X, true);
+    append(
+        &tp,
+        &[
+            json!({"type": "derived-from", "sessionId": "B", "v": 2, "sessions": "B"}),
+            json!({"type": "brand-new-kind", "sessionId": P36X, "id": P36X, "sessions": [{"id": P36X}]}),
+            json!({"type": "call-started", "sessionId": P36X, "PAYLOAD-id": P36X}),
+            cu("work-o"),
+        ],
+    );
+    lab.pending(Host::Claude, "B", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert!(!p1_off(&lab, "B"));
+    assert_eq!(lab.fake.inputs().len(), 1);
+}
+
+#[test]
+fn p36_each_line_says_why_its_record_was_unknown() {
+    let call = p1_call("B").to_string();
+    let with = |more: &str| format!("{}{more}}}", &call[..call.len() - 1]);
+    let (n32, n33) = ("a".repeat(32), "a".repeat(33));
+    let redacted = format!("sk_live_{}", "abcdefghijklmnop");
+    let owner = json!({"type": "session-owner", "sessionId": "B", "accountUuid": 1, "organizationUuid": "x"});
+    let cases: Vec<(Host, String, String)> = vec![
+        (Host::Claude, json!({"type": "brand-new-kind"}).to_string(), "brand-new-kind (type)".into()),
+        (Host::Claude, p1_del(&p1_call("B"), "name").to_string(), "call-started (missing name)".into()),
+        (Host::Claude, p1_put(&p1_call("B"), "input", json!("PAYLOAD-v")).to_string(), "call-started (field input)".into()),
+        // the first further member in the record's order, not in the order of names
+        (Host::Claude, with(r#","zeta":"PAYLOAD-v","alpha":1"#), "call-started (extra zeta)".into()),
+        // a listed field's misfit comes before any further member
+        (Host::Claude, format!(r#"{{"zeta":1,{}"#, &p1_del(&p1_call("B"), "name").to_string()[1..]), "call-started (missing name)".into()),
+        (Host::Claude, with(&format!(r#","{n32}":1"#)), format!("call-started (extra {n32})")),
+        (Host::Claude, with(&format!(r#","{n33}":1"#)), "call-started (extra)".into()),
+        (Host::Claude, with(r#","a1":1"#), "call-started (extra)".into()),
+        (Host::Claude, with(&format!(r#","{redacted}":1"#)), "call-started (extra)".into()),
+        (Host::Claude, p1_put(&p1_call("B"), "sessionId", json!("PAYLOAD-s")).to_string(), "call-started (sessionId)".into()),
+        (Host::Claude, p1_put(&p1_delta(Value::Null), "backup.version", json!("PAYLOAD-v")).to_string(), "file-history-delta (field backup.version)".into()),
+        (Host::Claude, p1_del(&p1_delta(Value::Null), "backup.realParentDir").to_string(), "file-history-delta (missing backup.realParentDir)".into()),
+        (Host::Claude, p1_put(&p1_delta(Value::Null), "backup", json!(7)).to_string(), "file-history-delta (field backup)".into()),
+        (Host::Claude, owner.to_string(), "session-owner (field accountUuid)".into()),
+        (Host::Claude, json!({"type": "user", "message": {"content": 5}}).to_string(), "user (content)".into()),
+        (Host::Codex, json!({"type": "event_msg", "payload": {"type": "brand_new"}}).to_string(), "event_msg:brand_new (event)".into()),
+        (Host::Codex, p7a_web(json!({"type": "openPage"})).to_string(), "event_msg:item_completed (missing payload.item.action.url)".into()),
+        (
+            Host::Codex,
+            cx_env("event_msg", json!({"type": "thread_settings_applied", "thread_settings": {"model_provider_id": "PAYLOAD-v"}})).to_string(),
+            "event_msg:thread_settings_applied (missing payload.thread_settings.model)".into(),
+        ),
+    ];
+    for (host, line, want) in cases {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        w36_raw(&tp, std::slice::from_ref(&line));
+        append(&tp, &[if host == Host::Claude { cu("work-r") } else { xu("work-r") }]);
+        lab.pending(host, "B", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert_eq!(w36_labels(&lab), std::slice::from_ref(&want), "{line}");
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{want}");
+    }
+}
+
+#[test]
+fn p36_one_line_per_session_label_and_reason_and_an_old_digest_is_logged_once_more() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    let missing = p1_del(&p1_call("B"), "name");
+    let ill = p1_put(&p1_call("B"), "input", json!(1));
+    append(&tp, &[missing.clone(), ill.clone(), missing.clone(), cu("work-1")]);
+    lab.pending(Host::Claude, "B", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(w36_labels(&lab), ["call-started (missing name)", "call-started (field input)"]);
+    lab.reopen();
+    append(&tp, &[missing, ill, cu("work-2")]);
+    lab.pending(Host::Claude, "B", &tp, t + 10 * MIN);
+    lab.check(t + 20 * MIN);
+    assert_eq!(w36_labels(&lab).len(), 2, "a repeat and a restart write nothing");
+    assert_eq!(lab.ses(Host::Claude, "B").offset, Some(len(&tp)));
+    // the digest the old version stored for the bare label does not silence the label with its reason; a label without a reason keeps
+    // its digest, so the old one still does
+    let session = &scope::sha256_hex(b"membaton-session-label-v1\0claude\0B")[..32];
+    for old in ["brand-new-kind", "unnamed"] {
+        let key = format!("summary_label_{session}_{}", scope::sha256_hex(format!("membaton-label-v1\0{old}").as_bytes()));
+        lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('{key}', '1')"));
+    }
+    append(&tp, &[json!({"type": "brand-new-kind"}), json!({"type": "bad kind"}), cu("work-3")]);
+    lab.pending(Host::Claude, "B", &tp, t + 30 * MIN);
+    lab.check(t + 40 * MIN);
+    assert_eq!(w36_labels(&lab)[2..], ["brand-new-kind (type)".to_string()]);
 }

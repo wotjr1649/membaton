@@ -1416,7 +1416,7 @@ fn log_with(lab: &Lab, lines: &[(&str, &str, &str)]) {
     std::fs::write(logs.join("hook.log"), text).unwrap();
 }
 
-/// What the digest path writes for a consumed unknown record (\`digest::announce\`): the summarizer event with the label, once per session and label.
+/// What the digest path writes for a consumed unknown record (\`digest::announce\`): the summarizer event with the label, once per session, label and reason.
 const CONSUMED: &str = "format_unknown: a transcript record of kind PRIVATE-label-1 was consumed";
 
 /// 0022 spec section 6 (Doctor): an unknown record is a consumed record that did not stop summarization, never a stopped run.
@@ -1426,8 +1426,30 @@ fn a_consumed_unknown_record_entry_of_the_digest_path_is_reported_as_consumed_no
     log_with(&lab, &[("codex", "summarizer", CONSUMED)]);
     let r = lab.run();
     let l = r.lines.iter().find(|l| l.contains("format_unknown")).cloned().unwrap_or_default();
-    assert!(l.starts_with("[warn] summarizer:") && l.contains("The parser consumed unknown records without stopping summaries. Recent format_unknown entries (one per session and label) = 1."), "{l}");
+    assert!(l.starts_with("[warn] summarizer:") && l.contains("The parser consumed unknown records without stopping summaries. Recent format_unknown entries (one per session, label and reason) = 1."), "{l}");
     assert!(!l.contains("no known record") && !l.contains("run(s)") && !l.contains("stopped run") && !l.contains("PRIVATE"), "{l}");
+}
+
+/// 0036 spec section 6: a consumed lineage record adds the sentence about memory off, whatever its reason; no other kind does, and no label is shown.
+#[test]
+fn a_consumed_lineage_record_adds_the_memory_off_sentence_and_no_other_kind_does() {
+    const SENTENCE: &str = "A session that continues one with memory off may have stayed on.";
+    let consumed = |label: &str| format!("format_unknown: a transcript record of kind {label} was consumed");
+    for (label, warns) in [
+        ("derived-from (repeated key)", true),
+        ("derived-from (field v)", true),
+        ("derived-from", true),
+        ("derived-from-later (type)", false),
+        ("event_msg:derived-from (event)", false),
+        ("PRIVATE-label (type)", false),
+    ] {
+        let lab = Lab::good();
+        log_with(&lab, &[("claude", "summarizer", &consumed(label))]);
+        let r = lab.run();
+        assert!(has(&r, "[warn] summarizer:", "Recent format_unknown entries (one per session, label and reason) = 1."), "{}", r.text());
+        assert_eq!(r.text().contains(SENTENCE), warns, "{label}: {}", r.text());
+        assert!(!r.text().contains("derived-from") && !r.text().contains("PRIVATE"), "{}", r.text());
+    }
 }
 
 /// The lines that merely contain the word are not consumed records: a strict evidence failure (\`quote format_unknown\`, still a quote failure), the
@@ -1447,7 +1469,7 @@ fn quote_failures_pre_upgrade_waits_and_unrelated_lines_are_not_consumed_records
     assert!(!r.text().contains("PRIVATE"), "{}", r.text());
 }
 
-/// A mixed tail counts only the digest path's own entries, each label's entry once per session, and shows no label.
+/// A mixed tail counts only the digest path's own entries, each label and reason's entry once per session, and shows no label.
 #[test]
 fn a_mixed_log_tail_counts_only_the_digest_events_and_leaks_no_label() {
     let lab = Lab::good();
@@ -1459,7 +1481,7 @@ fn a_mixed_log_tail_counts_only_the_digest_events_and_leaks_no_label() {
         ("codex", "summarizer", "something else"),
     ]);
     let r = lab.run();
-    assert!(has(&r, "[warn] summarizer:", "Recent format_unknown entries (one per session and label) = 2."), "{}", r.text());
+    assert!(has(&r, "[warn] summarizer:", "Recent format_unknown entries (one per session, label and reason) = 2."), "{}", r.text());
     assert!(has(&r, "[warn] standing decisions:", "format_unknown 1"), "{}", r.text());
     assert!(!r.text().contains("PRIVATE"), "{}", r.text());
 }

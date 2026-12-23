@@ -1118,6 +1118,21 @@ mod sched {
     }
 
     #[test]
+    fn a_lineage_record_of_another_shape_that_holds_an_excluded_id_shows_nothing_at_a_start() {
+        let lab = Lab::new(true);
+        let t = lab.t;
+        exclusion::turn_off(&lab.core, "claude", "X-OFF").unwrap();
+        let tp = lab.tp("a");
+        lab.work("A", &tp, "WORK-BEFORE-LINEAGE", t);
+        append(&tp, &[json!({"type": "derived-from", "sessionId": "A", "v": 2, "sources": ["X-OFF"]})]);
+        lab.work("A", &tp, "WORK-LINEAGE", t + 5_000);
+        lab.judge("A");
+        assert!(exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap());
+        let (out, rows) = lab.start_of("B", t + 10_000);
+        assert_eq!((shown(&out), rows.len()), (0, 0), "{out}");
+    }
+
+    #[test]
     fn a_copy_header_that_arrives_after_the_judgment_withholds_the_source_until_it_is_judged_again_and_then_excludes_it() {
         let lab = Lab::new(true);
         let t = lab.t;

@@ -1272,17 +1272,17 @@ fn a_repeated_or_missing_discriminator_on_the_scan_path_is_unknown_even_when_the
     exclusion::turn_off(&lab.core, "claude", "PAYLOAD-excluded").unwrap();
     lab.start(Host::Claude, "SESSION-PRIVATE-77", &tp, t);
     lab.turn(Host::Claude, "SESSION-PRIVATE-77", &tp, "p1", "MARK-P1", "MARK-A1", t + 1000);
-    // an excluding lineage record that gives its discriminator twice proves nothing
-    let twice = derived("SESSION-PRIVATE-77", &["PAYLOAD-excluded"]).to_string().replacen('{', "{\"type\":\"derived-from\",", 1);
+    // a lineage record that gives its discriminator twice is judged by the ids it holds (U248); with no excluded one it is consumed
+    let twice = derived("SESSION-PRIVATE-77", &["PAYLOAD-unlisted"]).to_string().replacen('{', "{\"type\":\"derived-from\",", 1);
     assert_eq!(twice.matches("\"type\":\"derived-from\"").count(), 2, "{twice}");
     raw_lines(&tp, &[twice]);
     lab.sql("UPDATE session SET handoff=1");
     lab.check(t + 20 * MIN);
-    assert!(!exclusion::is_marked(&lab.core.conn(), "claude", "SESSION-PRIVATE-77").unwrap(), "a repeated discriminator is no lineage proof");
+    assert!(!exclusion::is_marked(&lab.core.conn(), "claude", "SESSION-PRIVATE-77").unwrap());
     assert_eq!(lab.fake.inputs().len(), 1);
     let lines = format_unknown_lines(&lab);
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].contains("ambiguous") && !lines[0].contains("SESSION-PRIVATE-77") && !lines[0].contains("PAYLOAD"), "{}", lines[0]);
+    assert!(lines[0].contains("derived-from (repeated key)") && !lines[0].contains("SESSION-PRIVATE-77") && !lines[0].contains("PAYLOAD"), "{}", lines[0]);
     // the producer's own entry is the one doctor counts (the shared discriminator)
     assert!(lines.iter().all(|l| membaton::summarizer::consumed_unknown_entry(l)), "{lines:?}");
 
