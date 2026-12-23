@@ -436,7 +436,7 @@ fn backups(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     let secs = s.retention_backup.as_secs();
     let age = [(86_400, 'd'), (3_600, 'h')].into_iter().find(|(u, _)| secs.is_multiple_of(*u)).map_or_else(|| format!("{secs}s"), |(u, l)| format!("{}{l}", secs / u));
     let when = format!(
-        "the daemon's hourly tick deletes a backup once its name time and its file time are both more than {age} old (`retention.backup`), after a prune that ran; a backup can still hold text forgotten or purged after it was made"
+        "the daemon's hourly tick keeps only the newest backup and deletes it once its name time and its file time are both more than {age} old (`retention.backup`), after a prune that ran; a backup can still hold text forgotten or purged after it was made"
     );
     let partial = |t: &crate::backups::Tally| {
         if t.unverified + t.unreadable == 0 {
@@ -457,6 +457,11 @@ fn backups(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
             let line = format!("{} migration backups, {} bytes{oldest}{}; {when}", t.count, t.bytes, partial(&t));
             r.warn("backups", line);
         }
+    }
+    let kept = rusqlite::Connection::open_with_flags(c.home.dir.join("membaton.db"), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .is_ok_and(|conn| meta(&conn, crate::core::BACKUP_CHECK_KEY).is_some());
+    if kept {
+        r.warn("backups", "kept: the daemon's database check failed, so none is deleted; a daemon that finds the database sound at its start clears this");
     }
     let l = crate::backups::codex_logs(&codex::codex_home(&c.home.dir));
     if let Some(p) = l.problem {

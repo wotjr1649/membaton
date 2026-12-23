@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "14";
+pub const SCHEMA_VERSION: &str = "15";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -280,6 +280,21 @@ ALTER TABLE handoff ADD COLUMN goal_expires_ms INTEGER;
 ALTER TABLE handoff ADD COLUMN lapsed INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE handoff_item ADD COLUMN expires_ms INTEGER;
 UPDATE meta SET v='14' WHERE k='schema_version';
+";
+
+/// Schema 14 to 15 (0041 knowledge items by the summarizer, spec 2). Added columns and one partial index only: `memory.by_summary`,
+/// `source_turn` and `source_ms` (the last turn of the group and its close; NULL on every other row) and the four item counts of a run.
+/// A fresh database runs it after schema 14.
+const MIGRATE_15: &str = "
+ALTER TABLE memory ADD COLUMN by_summary INTEGER NOT NULL DEFAULT 0 CHECK(by_summary IN (0,1));
+ALTER TABLE memory ADD COLUMN source_turn INTEGER;
+ALTER TABLE memory ADD COLUMN source_ms INTEGER;
+CREATE INDEX memory_summary ON memory(host, session_id) WHERE by_summary=1;
+ALTER TABLE summary_log ADD COLUMN items_stored INTEGER;
+ALTER TABLE summary_log ADD COLUMN items_corrected INTEGER;
+ALTER TABLE summary_log ADD COLUMN items_unchanged INTEGER;
+ALTER TABLE summary_log ADD COLUMN items_refused INTEGER;
+UPDATE meta SET v='15' WHERE k='schema_version';
 ";
 
 /// The expiries of a migrated document (0034 spec 1; `?1` `retention.checkpoint`, `?2` `:now + retention.grace`): a goal or entry keeps its own
@@ -712,6 +727,7 @@ fn create(conn: &mut Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATE_13)?;
         finish_13(&tx, 0)?;
         migrate_14(&tx, 0, 0)?;
+        tx.execute_batch(MIGRATE_15)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -731,7 +747,7 @@ fn create(conn: &mut Connection) -> rusqlite::Result<()> {
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -775,7 +791,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 14, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 15, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -792,7 +808,9 @@ fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
 fn make_backup(conn: &Connection, path: &Path) -> rusqlite::Result<String> {
     // validated before it names a file: an unsupported version never reaches a path or a backup
     let from = version_of(conn)?;
-    let stem = format!("{}.v{from}-{}", path.display(), crate::policy::wall_ms());
+    // the later of the two: the age rule reads this time, so a clock that is behind must not make a new copy look old (0041 spec 1.2)
+    let high = meta_get(conn, "high_water_ms")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let stem = format!("{}.v{from}-{}", path.display(), crate::policy::wall_ms().max(high));
     let backup = reserve(&stem).map_err(|e| {
         rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN), Some(format!("cannot reserve the backup file: {e}")))
     })?;
@@ -900,6 +918,10 @@ fn migration_steps(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
         let now = crate::policy::rule_now(&tx, crate::policy::wall_ms())?;
         let s = settings();
         migrate_14(&tx, crate::policy::ms(s.retention_checkpoint), now.saturating_add(crate::policy::ms(s.retention_grace)))?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("14") {
+        tx.execute_batch(MIGRATE_15)?;
         indexed = true;
     }
     tx.commit()?;
@@ -1073,7 +1095,7 @@ mod guard_tests {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
-        for v in BAD.into_iter().chain([Some("0"), Some("15")]) {
+        for v in BAD.into_iter().chain([Some("0"), Some("16")]) {
             set_version(&d.db(), v);
             assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
         }
@@ -1096,7 +1118,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);

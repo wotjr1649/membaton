@@ -53,6 +53,8 @@ Your words, your CLI command or cited lines that match verify an item. Nothing e
 
 ### Updating stored memories
 
+Schema 15 only adds columns: an older executable cannot open it, and MemBaton now keeps just the newest upgrade backup, deleting it once it is older than `retention.backup` (7 days by default).
+
 Schema 14 adds knowledge items: every stored decision, checkpoint and handoff document is kept, and decisions you entered or stated as lasting count as confirmed. An older executable cannot open schema 14.
 
 Schema 13 creates no handoff document and removes the objects of the former task numbers: a worktree's document begins with its first edit after the upgrade, and the old checkpoints stay readable until they expire (they are never injected). Closed turns that are still waiting for a summary at the upgrade are kept; afterwards the usual rules handle them, so a run whose summary has nothing to add, or a turn with no usable text, consumes them without an edit, and the first edit that writes content creates the worktree's document. `membaton doctor` shows the pending count. An older executable cannot open a newer schema. The way back is to restore, by hand, the backup made before the upgrade; that loses the changes made since the backup.

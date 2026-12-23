@@ -113,6 +113,18 @@ fn show_prints_the_state_line_the_text_evidence_and_sources() {
 }
 
 #[test]
+fn show_prints_since_when_an_items_claim_holds() {
+    let _zone = common::utc_labels();
+    let mut call = |_: &str, _: Value| {
+        Ok(json!({"id": 7, "kind": "fact", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 0, "topic": null,
+            "text": "t", "verification": "unverified", "origin": {"host": "codex", "session": "s", "recorded_ms": 60_000}, "since_ms": 0}))
+    };
+    let mut ui = Script::default();
+    assert!(memcli::show(&mut call, &mut ui, "D:/p", 7).unwrap());
+    assert_eq!(&ui.lines[2..], ["Verification: unverified; recorded by codex session s at 1970-01-01 00:01 UTC", "since 1970-01-01 00:00 UTC"]);
+}
+
+#[test]
 fn show_prints_how_many_more_source_titles_exist() {
     let mut call = |_: &str, _: Value| {
         Ok(json!({"id": 7, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 0, "topic": null,

@@ -119,9 +119,9 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 14"),
+        ("[ok] database:", "integrity ok, schema 15"),
         ("[ok] last prune:", "not yet"),
-        ("[ok] backups:", "no migration backups; the daemon's hourly tick deletes a backup once its name time and its file time are both more than 30d old"),
+        ("[ok] backups:", "no migration backups; the daemon's hourly tick keeps only the newest backup and deletes it once its name time and its file time are both more than 7d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
         ("[warn] summarizer:", "no backend is listed"),
         ("[ok] delivery:", "0 served, 0 delivered, 0 missed, 0 lost, 0 unverifiable (0 with a missing file), 0 unchecked, 0 abandoned"),
@@ -1743,7 +1743,7 @@ fn backups_and_own_codex_logs_are_reported_without_changing_a_file() {
     let r = lab.run();
     assert_eq!(snapshot(&dirs), before, "doctor changes no file");
     assert!(has(&r, "[warn] backups:", "2 migration backups, 12 bytes, the oldest from 2023-11-14 22:13 UTC;"), "{}", r.text());
-    assert!(has(&r, "[warn] backups:", "forgotten or purged") && has(&r, "[warn] backups:", "30d"), "{}", r.text());
+    assert!(has(&r, "[warn] backups:", "forgotten or purged") && has(&r, "[warn] backups:", "7d"), "{}", r.text());
     assert!(has(&r, "[ok] codex logs:", "diagnostic database 8 bytes in 2 files; 1 sandbox logs, 4 bytes"), "{}", r.text());
     let mine: String = r.lines.iter().filter(|l| l.contains("backups:") || l.contains("codex logs:")).cloned().collect::<Vec<_>>().join("\n");
     assert!(!mine.contains("impostor") && !mine.contains("membaton.db.v") && !mine.contains("sandbox.20") && !mine.contains(&home.to_string_lossy().into_owned()), "no name, content or path: {mine}");
@@ -1754,6 +1754,18 @@ fn backups_and_own_codex_logs_are_reported_without_changing_a_file() {
     let r = lab.run();
     assert_eq!(r.lines.iter().filter(|l| l.contains("backups:")).count(), 1);
     assert!(has(&r, "[warn] backups:", "302 migration backups, 312 bytes"), "{}", r.text());
+}
+
+/// 0041 spec 1.3: the key of a failed database check is why the backups are kept.
+#[test]
+fn doctor_says_that_a_failed_database_check_keeps_the_backups() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    assert!(!lab.run().text().contains("database check failed"));
+    conn.execute("INSERT INTO meta(k, v) VALUES ('backup_check_failed', '1')", []).unwrap();
+    let r = lab.run();
+    let line = r.lines.iter().position(|l| l.contains("backups:")).unwrap();
+    assert!(r.lines[line + 1].starts_with("[warn] backups: kept: the daemon's database check failed"), "after the line it explains\n{}", r.text());
 }
 
 /// A link on the way to the Codex home or its folders is never listed or followed, and is not reported as empty.
@@ -1815,7 +1827,7 @@ fn an_incomplete_measurement_and_an_unavailable_backup_folder_are_warnings() {
     let _held = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).share_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(lab.h.path()).unwrap();
     let r = lab.run();
     assert!(has(&r, "[warn] backups:", "not checked: a folder on the way cannot be opened"), "{}", r.text());
-    assert!(has(&r, "[warn] backups:", "forgotten or purged") && has(&r, "[warn] backups:", "30d"), "{}", r.text());
+    assert!(has(&r, "[warn] backups:", "forgotten or purged") && has(&r, "[warn] backups:", "7d"), "{}", r.text());
     assert!(!r.text().contains("[ok] backups:"), "{}", r.text());
 }
 

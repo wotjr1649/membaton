@@ -56,7 +56,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 - Except for `work`, a new revision that is not verified inherits its predecessor's expiry, so rewriting alone never extends a claim. A record after expiry starts anew.
 - The 30 days are the default of `retention.checkpoint` and the 90 days of `retention.decision` ([settings](settings.md)); the 365 days are fixed.
 - An edit of one `work` item renews that item and no other. Adding text an item already holds is not an edit.
-- Grace after expiry or forget (7 days), standing grace (90 days), backups (30 days), the clock rule and the deletion hold are those of [storage](storage.md#lifetime-rules).
+- Grace after expiry or forget (7 days), standing grace (90 days), backups (7 days, one copy), the clock rule and the deletion hold are those of [storage](storage.md#lifetime-rules).
 
 ## Writing and correcting
 

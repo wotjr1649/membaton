@@ -15,7 +15,9 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 
 /// The wall clock of the ticks here, inside a day of the high-water mark the test sets.
 const NOW: i64 = T0 + 38 * D;
-const AGE: i64 = 30 * D;
+const AGE: i64 = 7 * D;
+/// An age past `AGE` and every other setting used here.
+const PAST: i64 = 31 * D;
 
 /// Fields drop in order: the core (which holds the database open) goes before the folder it lives in.
 struct Lab {
@@ -79,61 +81,80 @@ impl Lab {
 }
 
 #[test]
-fn a_successful_tick_deletes_a_backup_older_than_the_setting_and_keeps_a_young_one() {
+fn a_successful_tick_keeps_only_the_newest_backup_and_deletes_it_once_older_than_the_setting() {
     let l = lab();
-    let old = bak(7, NOW - 31 * D);
-    let young = bak(7, NOW - 29 * D);
-    l.file(&old, NOW - 31 * D);
-    l.file(&young, NOW - 29 * D);
+    let (older, newest) = (bak(13, NOW - 6 * D - 12 * H), bak(14, NOW - 6 * D - 12 * H));
+    l.file(&older, NOW - 6 * D - 12 * H);
+    l.file(&newest, NOW - 6 * D - 12 * H);
     let t = l.tick();
     assert!(matches!(t.prune, Some(PruneOutcome::Done { deleted: 0, .. })), "{t:?}");
-    assert!(!l.has(&old), "the 31-day-old backup is deleted by the tick");
-    assert!(l.has(&young), "the 29-day-old backup stays");
+    assert!(!l.has(&older), "two copies leave the newest, however young the other is");
+    assert!(l.has(&newest), "the newest stays until it is older than the default of 7 days");
     let log = l.log();
-    assert!(log.contains(&format!("tick backup: deleted {old}")) && !log.contains(&young), "{log}");
+    assert!(log.contains(&format!("tick backup: deleted {older}")) && !log.contains(&newest), "{log}");
     assert!(!log.contains(&l.dir.path().to_string_lossy().into_owned()), "no path in the log: {log}");
+    l.tick_at(NOW + 13 * H);
+    assert!(!l.has(&newest), "older than 7 days by then");
 }
 
-/// Both ages are strict and independent: the name time and the file's own time must each be more than the setting.
+/// The newest is the one with the highest schema, then the latest time: a clock that was wrong does not reorder the schemas.
 #[test]
-fn both_ages_are_tested_strictly_and_independently() {
+fn the_newest_is_the_highest_schema_then_the_latest_time() {
     let l = lab();
-    // (version, name time, file time, deleted)
-    let cases = [
-        (1, NOW - AGE - 1, NOW - AGE - 1, true),
-        (2, NOW - AGE, NOW - AGE - 1, false),
-        (3, NOW - AGE - 1, NOW - AGE, false),
-        (4, NOW - AGE, NOW - AGE, false),
-        (5, NOW - AGE - 1, NOW - AGE + 1, false),
-        (6, NOW - AGE + 1, NOW - AGE - 1, false),
-        (7, NOW - AGE - 1, NOW + 1, false),
-        (1, NOW + 1, NOW - AGE - 1, false),
-        (2, NOW, NOW - AGE - 1, false),
-        (3, i64::MAX, NOW - AGE - 1, false),
-        (4, 1, NOW - AGE - 1, true),
-        (5, 1, 1, true),
-    ];
-    for (v, name, file, _) in cases {
-        l.file(&bak(v, name), file);
+    let ms = NOW - 2 * D;
+    let names = [bak(14, ms - D), bak(13, ms), bak(13, ms - 1), bak(7, ms + D)];
+    for n in &names {
+        l.file(n, ms);
     }
     l.tick();
-    for (v, name, file, deleted) in cases {
-        assert_eq!(!l.has(&bak(v, name)), deleted, "v{v} name {name} file {file}");
+    assert_eq!(names.each_ref().map(|n| l.has(n)), [true, false, false, false]);
+    let (early, late) = (bak(14, ms), bak(14, ms + 1));
+    l.file(&late, ms);
+    l.file(&early, ms);
+    l.tick();
+    assert!(l.has(&late) && !l.has(&early) && !l.has(&names[0]), "the same schema: the later time");
+}
+
+/// Both ages of the newest are strict and independent: the name time and the file's own time must each be more than the setting.
+#[test]
+fn both_ages_are_tested_strictly_and_independently() {
+    // (name time, file time, deleted)
+    let cases = [
+        (NOW - AGE - 1, NOW - AGE - 1, true),
+        (NOW - AGE, NOW - AGE - 1, false),
+        (NOW - AGE - 1, NOW - AGE, false),
+        (NOW - AGE, NOW - AGE, false),
+        (NOW - AGE - 1, NOW - AGE + 1, false),
+        (NOW - AGE + 1, NOW - AGE - 1, false),
+        (NOW - AGE - 1, NOW + 1, false),
+        (NOW + 1, NOW - AGE - 1, false),
+        (NOW, NOW - AGE - 1, false),
+        (i64::MAX, NOW - AGE - 1, false),
+        (1, NOW - AGE - 1, true),
+        (1, 1, true),
+    ];
+    let l = lab();
+    for (name, file, deleted) in cases {
+        l.file(&bak(14, name), file);
+        l.tick();
+        assert_eq!(!l.has(&bak(14, name)), deleted, "name {name} file {file}");
+        let _ = std::fs::remove_file(l.dir.path().join(bak(14, name)));
     }
 }
 
 #[test]
 fn collision_suffixes_are_deleted_and_every_impostor_stays() {
     let l = lab();
-    let ms = NOW - 31 * D;
-    for n in [format!("membaton.db.v7-{ms}.bak"), format!("membaton.db.v7-{ms}-1.bak"), format!("membaton.db.v7-{ms}-12.bak")] {
-        l.file(&n, ms);
+    let ms = NOW - PAST;
+    let real = [format!("membaton.db.v7-{ms}.bak"), format!("membaton.db.v7-{ms}-1.bak"), format!("membaton.db.v7-{ms}-12.bak")];
+    for n in &real {
+        l.file(n, ms);
     }
     // one distinct time each, so a case variant is never the same file as another
     let impostors = [
         "MEMBATON.DB.v7-{}.bak", "membaton.db.V7-{}.bak", "membaton.db.v7-{}.BAK", "membaton.db.v7-{}.Bak", "membaton.db.v7-{}-0.bak", "membaton.db.v7-{}-01.bak",
         "membaton.db.v7-{}-1-2.bak", "membaton.db.v7-{}-.bak", "membaton.db.v7-0{}.bak", "membaton.db.v07-{}.bak", "membaton.db.v0-{}.bak", "membaton.db.v15-{}.bak",
-        "membaton.db.v14-{}.bak", "membaton.db.v7-+{}.bak", "membaton.db.v4294967296-{}.bak", "membaton.db.v7-{}.bak.tmp", "membaton.db.v7-{}.bak.bak",
+        "membaton.db.v16-{}.bak", "membaton.db.v7-+{}.bak", "membaton.db.v4294967296-{}.bak", "membaton.db.v7-{}.bak.tmp", "membaton.db.v7-{}.bak.bak",
         "old.membaton.db.v7-{}.bak", "membaton.dbv7-{}.bak", "membaton.db-v7-{}.bak", "membaton.db.v7-{}-4294967296.bak", "membaton.db.v-{}.bak",
     ];
     for (i, p) in impostors.iter().enumerate() {
@@ -148,39 +169,101 @@ fn collision_suffixes_are_deleted_and_every_impostor_stays() {
     // the database's own files are SQLite's to create and remove (a checkpoint may remove the -wal): only the rest is compared
     let ours = |v: &[(String, u64)]| v.iter().filter(|b| !["membaton.db", "membaton.db-wal", "membaton.db-shm"].contains(&b.0.as_str())).cloned().collect::<Vec<_>>();
     let gone: Vec<_> = ours(&before).into_iter().filter(|b| !ours(&after).contains(b)).map(|b| b.0).collect();
-    let mut want = vec![format!("membaton.db.v7-{ms}-1.bak"), format!("membaton.db.v7-{ms}-12.bak"), format!("membaton.db.v7-{ms}.bak")];
+    let mut want = real.to_vec();
     want.sort();
     assert_eq!(gone, want);
 }
 
+/// A junction or a folder with the name of a newer copy is no copy: the newest file is still the newest.
+#[test]
+fn a_name_that_is_no_file_of_ours_never_counts_as_the_newest() {
+    let l = lab();
+    let p = l.dir.path();
+    let outside = TempDir::new("backups-newer");
+    let copy = bak(13, NOW - D);
+    l.file(&copy, NOW - D);
+    junction(&p.join(bak(14, NOW - D)), outside.path());
+    std::fs::create_dir(p.join(bak(14, NOW))).unwrap();
+    l.tick();
+    assert!(l.has(&copy));
+    std::fs::remove_dir(p.join(bak(14, NOW - D))).unwrap();
+}
+
 #[test]
 fn the_setting_is_the_one_the_daemon_started_with() {
-    let l = lab_with(&json!({"retention": {"backup": "10d"}}).to_string());
-    let (a, b) = (bak(7, NOW - 11 * D), bak(7, NOW - 9 * D));
-    l.file(&a, NOW - 11 * D);
-    l.file(&b, NOW - 9 * D);
+    let l = lab_with(&json!({"retention": {"backup": "30d"}}).to_string());
+    let a = bak(7, NOW - 29 * D);
+    l.file(&a, NOW - 29 * D);
     l.tick();
-    assert!(!l.has(&a) && l.has(&b), "10 days");
+    assert!(l.has(&a), "a value the user set holds");
     // changed after the start: the tick stops, and nothing goes by the old or the new value
-    let (c, e) = (bak(6, NOW - 40 * D), bak(6, NOW - 5 * D));
-    l.file(&c, NOW - 40 * D);
-    l.file(&e, NOW - 5 * D);
+    let b = bak(6, NOW - 40 * D);
+    l.file(&b, NOW - 40 * D);
     std::fs::write(l.dir.path().join("settings.json"), json!({"retention": {"backup": "1d"}}).to_string()).unwrap();
     assert!(matches!(l.tick().prune, Some(PruneOutcome::Stopped { .. })));
-    assert!(l.has(&c) && l.has(&e) && l.has(&b), "stopped: nothing deleted");
+    assert!(l.has(&a) && l.has(&b), "stopped: nothing deleted");
     std::fs::write(l.dir.path().join("settings.json"), "{").unwrap();
     assert!(matches!(l.tick().prune, Some(PruneOutcome::Stopped { .. })));
-    assert!(l.has(&c) && l.has(&e) && l.has(&b), "a broken file stops it too");
-    std::fs::write(l.dir.path().join("settings.json"), json!({"retention": {"backup": "10d"}}).to_string()).unwrap();
+    assert!(l.has(&a) && l.has(&b), "a broken file stops it too");
+    std::fs::write(l.dir.path().join("settings.json"), json!({"retention": {"backup": "30d"}}).to_string()).unwrap();
     assert!(matches!(l.tick().prune, Some(PruneOutcome::Done { .. })));
-    assert!(!l.has(&c) && l.has(&e) && l.has(&b), "back to the started value");
+    assert!(l.has(&a) && !l.has(&b), "back to the started value: the newest stays, the other goes");
+}
+
+const CHECK_KEY: &str = "backup_check_failed";
+
+#[test]
+fn the_first_tick_checks_the_database_with_nothing_due_and_ok_clears_the_key() {
+    let l = lab();
+    l.core.conn().execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [CHECK_KEY]).unwrap();
+    l.tick();
+    assert_eq!(membaton::db::meta_get(&l.core.conn(), CHECK_KEY).unwrap(), None);
+}
+
+/// A table of the test's own holding a NULL that its schema then forbids: `PRAGMA quick_check` reports it, and nothing else reads it.
+/// (A read-only connection does not report a broken CHECK.)
+fn damage(l: &Lab, on: bool) {
+    let c = rusqlite::Connection::open(l.dir.path().join("membaton.db")).unwrap();
+    c.execute_batch(if on {
+        "CREATE TABLE damaged(a INTEGER); INSERT INTO damaged VALUES (NULL); PRAGMA writable_schema=ON;
+         UPDATE sqlite_schema SET sql='CREATE TABLE damaged(a INTEGER NOT NULL)' WHERE name='damaged'; PRAGMA writable_schema=RESET;"
+    } else {
+        "DROP TABLE damaged;"
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_failed_check_keeps_every_backup_while_the_daemon_lives_and_says_so() {
+    let l = lab();
+    let (a, b) = (bak(13, NOW - PAST), bak(14, NOW - PAST));
+    l.file(&a, NOW - PAST);
+    l.file(&b, NOW - PAST);
+    damage(&l, true);
+    assert!(matches!(l.tick().prune, Some(PruneOutcome::Done { .. })));
+    assert!(l.has(&a) && l.has(&b), "all kept");
+    assert!(membaton::db::meta_get(&l.core.conn(), CHECK_KEY).unwrap().is_some());
+    damage(&l, false);
+    l.tick();
+    assert!(l.has(&a) && l.has(&b), "the same daemon still keeps them");
+    let log = l.log();
+    assert_eq!(log.matches("quick_check").count(), 1, "one line: {log}");
+    assert!(!log.contains("damaged"), "no content: {log}");
+    // the next daemon checks again
+    let Lab { core, dir } = l;
+    drop(core);
+    let core = Core::open(dir.path(), TOKEN.into(), settings::load_from_env(dir.path()).settings, common::loaded_git("git"), dir.path().join("user")).unwrap();
+    let l = Lab { core, dir };
+    l.tick();
+    assert!(!l.has(&a) && !l.has(&b));
+    assert_eq!(membaton::db::meta_get(&l.core.conn(), CHECK_KEY).unwrap(), None);
 }
 
 #[test]
 fn nothing_is_deleted_unless_a_prune_ran() {
     let l = lab();
-    let old = bak(7, NOW - 31 * D);
-    l.file(&old, NOW - 31 * D);
+    let old = bak(7, NOW - PAST);
+    l.file(&old, NOW - PAST);
     // a clock more than a day from the high-water mark skips the prune
     assert!(l.tick_at(NOW + 2 * D).prune.is_none());
     assert!(l.has(&old), "clock skip");
@@ -208,7 +291,7 @@ fn nothing_is_deleted_unless_a_prune_ran() {
 fn files_in_use_links_folders_and_other_names_for_the_file_stay() {
     let l = lab();
     let p = l.dir.path();
-    let old = NOW - 31 * D;
+    let old = NOW - PAST;
     let outside = TempDir::new("backups-outside");
     std::fs::write(outside.path().join("keep.txt"), b"keep").unwrap();
     // in use, whatever the sharing
@@ -250,7 +333,7 @@ fn files_in_use_links_folders_and_other_names_for_the_file_stay() {
 #[test]
 fn a_home_reached_through_a_link_is_never_cleaned() {
     let l = lab();
-    let old = NOW - 31 * D;
+    let old = NOW - PAST;
     l.file(&bak(7, old), old);
     let holder = TempDir::new("backups-link");
     let via = holder.path().join("via");
@@ -329,7 +412,7 @@ fn clean_alone_never_changes_the_database_files_or_any_other_name() {
 #[test]
 fn only_a_collision_suffix_that_reserve_can_write_selects_a_backup() {
     let l = lab();
-    let ms = NOW - 31 * D;
+    let ms = NOW - PAST;
     let last = format!("membaton.db.v7-{ms}-2147483647.bak");
     let impossible = [format!("membaton.db.v7-{ms}-2147483648.bak"), format!("membaton.db.v7-{ms}-4294967295.bak")];
     l.file(&last, ms);

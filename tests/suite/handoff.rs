@@ -1038,7 +1038,7 @@ fn a_migration_creates_no_document_whatever_the_checkpoints_and_task_heads_and_r
     let rows = |c: &Connection| n(c, "SELECT (SELECT count(*) FROM handoff) + (SELECT count(*) FROM handoff_item) + (SELECT count(*) FROM handoff_rev) + (SELECT count(*) FROM handoff_event)");
     assert_eq!(rows(&c), 0, "no document, item or revision");
     assert!(!hook_log(&home).contains("schema 13"), "{}", hook_log(&home));
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("14"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("15"));
     let held = |c: &Connection| ["Task one", "Task closed", "Held work"].map(|t| n(c, &format!("SELECT expires_ms FROM memory WHERE title = '{t}'")));
     let released = held(&c);
     assert_eq!(n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", policy::HELD_EXPIRES)), 0, "no row keeps the sentinel");
@@ -1057,7 +1057,7 @@ fn a_migration_of_a_store_without_checkpoints_creates_no_document_and_logs_nothi
     });
     assert_eq!(n(&c, "SELECT count(*) FROM handoff") + n(&c, "SELECT count(*) FROM handoff_item") + n(&c, "SELECT count(*) FROM handoff_rev"), 0);
     assert!(!hook_log(&home).contains("schema 13"), "{}", hook_log(&home));
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("14"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("15"));
 }
 
 #[test]

@@ -790,7 +790,7 @@ fn the_new_retention_keys_stop_prune_when_changed_and_the_standing_limits_do_not
         assert_eq!(core.settings_stop().as_deref(), Some(changed));
     }
     // the value the daemon started with is no change
-    write(json!({"retention": {"standing_grace": "90d", "backup": "30d"}}));
+    write(json!({"retention": {"standing_grace": "90d", "backup": "7d"}}));
     assert_eq!(core.settings_stop(), None);
 }
 

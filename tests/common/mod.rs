@@ -258,6 +258,21 @@ pub const DROPPED_12: [(&str, &str); 13] = [
     ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
 ];
 
+/// Turns a database whose new columns hold their defaults back into schema 14 (0041 P1), for migration fixtures.
+pub fn to_schema_14(conn: &Connection) {
+    if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("15") {
+        return;
+    }
+    conn.execute_batch(
+        "DROP INDEX memory_summary;
+         ALTER TABLE memory DROP COLUMN by_summary; ALTER TABLE memory DROP COLUMN source_turn; ALTER TABLE memory DROP COLUMN source_ms;
+         ALTER TABLE summary_log DROP COLUMN items_stored; ALTER TABLE summary_log DROP COLUMN items_corrected;
+         ALTER TABLE summary_log DROP COLUMN items_unchanged; ALTER TABLE summary_log DROP COLUMN items_refused;
+         UPDATE meta SET v='14' WHERE k='schema_version';",
+    )
+    .unwrap();
+}
+
 /// Turns a database holding only decisions and checkpoints back into schema 13: `memory` and `tombstone` built again as schema 13 had
 /// them, and what schema 14 added dropped (0034 P1), for migration fixtures.
 pub fn to_schema_13(conn: &Connection) {
@@ -265,6 +280,7 @@ pub fn to_schema_13(conn: &Connection) {
     if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() == Some("13") {
         return;
     }
+    to_schema_14(conn);
     conn.execute_batch(
         "PRAGMA foreign_keys=OFF;
          -- the id sequence is kept: a rebuild would otherwise bring it down to the highest id there is

@@ -326,7 +326,7 @@ fn the_standing_keys_have_defaults_and_both_edges_of_every_bound() {
     let s = load(d.path(), &no_env).settings;
     assert_eq!((s.standing_per_project, s.standing_per_session, s.standing_per_project_window), (30, Cap::Off, 30));
     assert_eq!((s.standing_window, s.standing_quote_text_max, s.standing_repeat_sessions, s.standing_repeat_gap), (days(1), 2000, 2, days(1)));
-    assert_eq!((s.retention_standing_grace, s.stale_standing_review_after, s.retention_backup), (days(90), days(180), days(30)));
+    assert_eq!((s.retention_standing_grace, s.stale_standing_review_after, s.retention_backup), (days(90), days(180), days(7)));
     assert!(!s.standing_policy_invalid);
     let hours = |h: u64| Duration::from_secs(h * 3600);
     // (key, accepted values with their typed result, rejected values); each rejected one is an error naming the key
@@ -435,7 +435,7 @@ fn the_example_file_names_each_activated_key_at_its_default_and_leaves_the_defer
         ("limits.standing_repeat_sessions", serde_json::json!(2)),
         ("limits.standing_repeat_gap", serde_json::json!("24h")),
         ("retention.standing_grace", serde_json::json!("90d")),
-        ("retention.backup", serde_json::json!("30d")),
+        ("retention.backup", serde_json::json!("7d")),
         ("inject.stale.standing_review_after", serde_json::json!("180d")),
     ];
     assert_eq!(want.len(), STANDING.len());
@@ -992,9 +992,9 @@ fn p3a_environment_and_file_only_keys_after_resolution() {
     // a winning null leaves the default for the environment to override only where allowed
     put(&d, br#"{"inject": {"session_start": {"max_tokens": 700}}, "inject.session_start.max_tokens": null, "retention": {"backup": "9d"}, "retention.backup": null}"#);
     let l = load(d.path(), &env);
-    assert_eq!((l.settings.session_start_max_tokens, l.settings.retention_backup), (900, days(30)));
+    assert_eq!((l.settings.session_start_max_tokens, l.settings.retention_backup), (900, days(7)));
     let l = load(d.path(), &no_env);
-    assert_eq!((l.settings.session_start_max_tokens, l.settings.retention_backup), (1200, days(30)));
+    assert_eq!((l.settings.session_start_max_tokens, l.settings.retention_backup), (1200, days(7)));
 }
 
 #[test]

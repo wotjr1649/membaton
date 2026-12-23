@@ -942,7 +942,7 @@ fn item_5_reads_are_bounded_on_the_product_schema_and_fit_the_hook_budgets() {
         )
     };
     eprintln!("P1F load database: {sizes}; schema {}", membaton::db::SCHEMA_VERSION);
-    assert_eq!(membaton::db::SCHEMA_VERSION, "14", "the proof read bounds hold on schema 14: it changes none of the tables the reads use");
+    assert_eq!(membaton::db::SCHEMA_VERSION, "15", "the proof read bounds hold on schema 15: it changes none of the tables the reads use");
     {
         let c = core.conn();
         print_plans("load, statistics as left by the open", &c, &project, &w1);

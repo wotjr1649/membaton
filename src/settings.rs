@@ -206,7 +206,7 @@ impl Default for Settings {
             stale_promote_before_expiry: days(14),
             stale_standing_review_after: days(180),
             retention_standing_grace: days(90),
-            retention_backup: days(30),
+            retention_backup: days(7),
             standing_per_project: 30,
             standing_per_session: Cap::Off,
             standing_per_project_window: 30,

@@ -14,11 +14,11 @@ use crate::policy::{ForgetOutcome, Intent, ItemInput, Origin, Outcome, PruneOutc
 use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError, Scoper, Session};
 use crate::settings::{self, Loaded, Settings};
 use crate::{db, hooklog, policy, proc, summarizer, upgrade};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 /// One worktree's last known git state and when its read started.
@@ -41,6 +41,8 @@ pub struct Core {
     pub start_errors: Vec<String>,
     /// The hold or stop the tick logged last, so each is logged once when it begins and once when it ends.
     tick_state: Mutex<Option<String>>,
+    /// What this daemon's first tick found of the database (0041 spec 1.3): false keeps every backup while the daemon lives.
+    sound: OnceLock<bool>,
     /// Per host, the MCP version and time this daemon last wrote to `mcp_era_<host>` (daemon-wide: stateless HTTP
     /// builds a new `Mcp` for every request).
     mcp_eras: Mutex<HashMap<&'static str, (String, i64)>>,
@@ -58,7 +60,7 @@ impl Core {
         conn.execute("INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", rusqlite::params![crate::handoff::RETENTION_KEY, policy::ms(settings.retention_checkpoint).to_string()])
             .map_err(|e| format!("cannot record the handoff retention: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), mcp_eras: Mutex::default(), drift_seen: Mutex::default() })
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), sound: OnceLock::new(), mcp_eras: Mutex::default(), drift_seen: Mutex::default() })
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -378,6 +380,9 @@ pub const NO_PROJECT: &str = "no MemBaton project here (no Git repository or .me
 pub const GIT_NO_ANSWER: &str = "git did not answer for this folder; try again";
 pub const NOT_FOUND: &str = "not found: no such id or topic in this project";
 pub const NOT_FOUND_ID: &str = "not found: no such id in this project";
+/// The `meta` key of a failed database check; set without content.
+pub const BACKUP_CHECK_KEY: &str = "backup_check_failed";
+
 pub const CHANGED: &str = "the rows changed since the plan; run the command again";
 
 /// What one tick did.
@@ -405,6 +410,25 @@ impl Core {
         (r(&file.settings) != r(&self.settings)).then(|| "settings.json changed since the daemon started; run `membaton daemon stop`".into())
     }
 
+    /// `PRAGMA quick_check` on a read-only connection of its own, so no hook waits for it. `ok` clears the `meta` key doctor reads;
+    /// anything else, an error included, sets it (without content) and writes one `hook.log` line.
+    fn check_database(&self, home: &Home) -> bool {
+        let ok = rusqlite::Connection::open_with_flags(home.dir.join("membaton.db"), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .and_then(|c| {
+                c.busy_timeout(std::time::Duration::from_secs(5))?;
+                c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            })
+            .is_ok_and(|v| v == "ok");
+        if !ok {
+            hooklog::append(&home.dir, "daemon", "tick", "backup: quick_check failed; no backup is deleted");
+        }
+        let sql = if ok { "DELETE FROM meta WHERE k=?1" } else { "INSERT INTO meta(k, v) VALUES (?1, '1') ON CONFLICT(k) DO UPDATE SET v=excluded.v" };
+        if let Err(e) = self.conn().execute(sql, [BACKUP_CHECK_KEY]) {
+            hooklog::append(&home.dir, "daemon", "tick", &format!("backup: the check's result was not recorded: database error: {e}"));
+        }
+        ok
+    }
+
     /// The tick (0005 spec section 3): prune without accepting a jump, then the sweep under `upgrade.lock`. The
     /// daemon calls it right after it starts serving and then every hour.
     pub fn tick(&self, home: &Home, w: i64) -> Tick {
@@ -412,6 +436,7 @@ impl Core {
         daemon::test_tick_hold(home);
         // reading: lines read "<time> daemon tick prune: <what>"; the clock-day skip is a hold, logged once
         let log = |cause: &str| hooklog::append(&home.dir, "daemon", "tick", cause);
+        let sound = *self.sound.get_or_init(|| self.check_database(home));
         let prune = match self.tick_prune(w) {
             Ok((o, cond)) => {
                 let mut last = self.tick_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -446,7 +471,7 @@ impl Core {
         }
         // old migration backups (0017 spec 9) go only after a prune that ran, so its settings, hold and clock rules apply, and only while
         // settings.json still holds the values this daemon started with; no database connection is held for the file work
-        if matches!(prune, Some(PruneOutcome::Done { .. })) && self.settings_stop().is_none() {
+        if sound && matches!(prune, Some(PruneOutcome::Done { .. })) && self.settings_stop().is_none() {
             match crate::backups::clean(&home.dir, "membaton.db", w, self.settings.retention_backup, |name| log(&format!("backup: deleted {name}"))) {
                 Err(crate::backups::Problem::Link) => log("backup: cleanup skipped: a folder on the way is a link or not a folder"),
                 Err(crate::backups::Problem::Unavailable) => log("backup: cleanup skipped: a folder on the way cannot be opened"),
@@ -653,7 +678,9 @@ impl Core {
                 } else {
                     let conn = self.conn();
                     let now = policy::clock(&conn, w).map_err(db)?.now;
-                    Some(policy::item_meta(&conn, r.id, now).map_err(db)?)
+                    // an item's source time (0041 spec 2): the close of its source turn, else when it was recorded
+                    let since: i64 = conn.query_row("SELECT coalesce(source_ms, created_ms) FROM memory WHERE id=?1", [r.id], |x| x.get(0)).map_err(db)?;
+                    Some((policy::item_meta(&conn, r.id, now).map_err(db)?, since))
                 };
                 let text = if r.kind == "checkpoint" {
                     let conn = self.conn();
@@ -695,7 +722,8 @@ impl Core {
                 v["evidence"] = json!(evidence);
                 v["sources"] = json!(sources.titles);
                 v["sources_more"] = json!(sources.more);
-                if let Some(m) = meta {
+                if let Some((m, since)) = meta {
+                    v["since_ms"] = json!(since);
                     // judged for the worktree the command runs in, without the connection
                     let holds = anchor::check(Some(Path::new(&sc.worktree_path)), &m.anchors);
                     v["verification"] = json!(m.label(&holds));

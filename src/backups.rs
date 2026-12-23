@@ -29,18 +29,25 @@ fn canonical<T: std::str::FromStr + std::fmt::Display>(s: &str) -> Option<T> {
     (n.to_string() == s).then_some(n)
 }
 
-/// The time in the name of `<db>.v<from>-<ms>.bak` or `<db>.v<from>-<ms>-<i>.bak` (`i` from 1 up to i32::MAX: `reserve` counts with an
+/// The time in the name of a backup; see [`name_key`].
+pub fn name_time(db_name: &str, name: &str) -> Option<i64> {
+    name_key(db_name, name).map(|k| k.1)
+}
+
+/// The schema, time and collision suffix (0: none) in the name of `<db>.v<from>-<ms>.bak` or `<db>.v<from>-<ms>-<i>.bak` (`i` from 1 up to i32::MAX: `reserve` counts with an
 /// i32, never writes 0 and cannot write more), in exactly the case and digits `make_backup` writes, from a schema below the current
 /// one. Anything else is no backup of ours.
-pub fn name_time(db_name: &str, name: &str) -> Option<i64> {
+/// Their order is the order of age: the newest has the highest schema, then the latest time (0041 spec 1.2).
+fn name_key(db_name: &str, name: &str) -> Option<(u32, i64, i32)> {
     let rest = name.strip_prefix(db_name)?.strip_prefix(".v")?.strip_suffix(".bak")?;
     let (from, rest) = rest.split_once('-')?;
     let (ms, collision) = rest.split_once('-').map_or((rest, None), |(ms, i)| (ms, Some(i)));
-    if collision.is_some_and(|i| canonical::<i32>(i).is_none_or(|i| i < 1)) {
-        return None;
-    }
+    let collision = match collision {
+        Some(i) => canonical::<i32>(i).filter(|&i| i >= 1)?,
+        None => 0,
+    };
     let (from, ms): (u32, i64) = (canonical(from)?, canonical(ms)?);
-    ((1..SCHEMA_VERSION.parse().ok()?).contains(&from) && ms > 0).then_some(ms)
+    ((1..SCHEMA_VERSION.parse().ok()?).contains(&from) && ms > 0).then_some((from, ms, collision))
 }
 
 /// Whether `name` is one of Codex's rotated sandbox logs, `sandbox.<YYYY-MM-DD>.log` with a date that exists (leap years included).
@@ -231,11 +238,12 @@ impl Folder {
         }
     }
 
-    /// Deletes `name` if it is verified (`open`, exclusively), not read only, and its own modification time is known and older than
-    /// `age`. The delete goes through that handle, so nothing is opened between the check and the delete. Any doubt skips it.
-    fn delete(&self, name: &str, now: i64, age: i64) -> bool {
+    /// Deletes `name` if it is verified (`open`, exclusively), not read only and, with `aged` (`now`, `age`), its own modification time is
+    /// known and older than `age`. The delete goes through that handle, so nothing is opened between the check and the delete. Any doubt
+    /// skips it.
+    fn delete(&self, name: &str, aged: Option<(i64, i64)>) -> bool {
         let Ok((f, i)) = self.open(name, DELETE, 0) else { return false };
-        if i.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 || !modified_ms(i.ftLastWriteTime).is_some_and(|m| older(now, m, age)) {
+        if i.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 || aged.is_some_and(|(now, age)| !modified_ms(i.ftLastWriteTime).is_some_and(|m| older(now, m, age))) {
             return false;
         }
         let d = FILE_DISPOSITION_INFO { DeleteFile: 1 };
@@ -350,18 +358,29 @@ pub struct Cleaned {
     pub unreadable: usize,
 }
 
-/// Deletes the migration backups beside the database whose name time and own modification time are both strictly more than `age`
-/// before `now_ms`, calling `on_delete` with each name. Every folder from the root down is held and checked before the folder is
-/// listed; an error when that fails. The listing is streamed. A backup in use, a future or unknown time, a link, a folder and a name
-/// that is not exactly ours stay. The caller holds no database connection (file work only) and runs it only after a prune that ran.
+/// Keeps the newest migration backup beside the database (`name_key`, among the names that are a verified file) and deletes every
+/// older one; deletes the newest once its name time and own modification time are both strictly more than `age` before `now_ms`
+/// (0041 spec 1.2). `on_delete` gets each name. Every folder from the root down is held and checked before the folder is listed; an
+/// error when that fails. The listing is streamed. A backup in use, a link, a folder and a name that is not exactly ours stay. The caller holds no database connection (file work only) and runs it only after a prune that ran.
 pub fn clean(dir: &Path, db_name: &str, now_ms: i64, age: Duration, mut on_delete: impl FnMut(&str)) -> Result<Cleaned, Problem> {
     // an age too long for a millisecond count leaves every backup young
     let age = i64::try_from(age.as_millis()).unwrap_or(i64::MAX);
     let mut c = Cleaned::default();
     let Some(folder) = held(dir)? else { return Ok(c) };
+    let mut newest = None;
+    folder.each(|name| {
+        if let Some(key) = name_key(db_name, name)
+            && matches!(folder.size(name), Seen::Size(_))
+        {
+            newest = newest.max(Some(key));
+        }
+    });
     c.unreadable = folder.each(|name| {
-        if name_time(db_name, name).is_some_and(|ms| older(now_ms, ms, age)) {
-            if folder.delete(name, now_ms, age) {
+        let Some(key) = name_key(db_name, name) else { return };
+        // one that appeared between the two listings and is no older than the newest seen is judged as the newest
+        let superseded = newest.is_some_and(|n| key < n);
+        if superseded || older(now_ms, key.1, age) {
+            if folder.delete(name, (!superseded).then_some((now_ms, age))) {
                 c.deleted += 1;
                 on_delete(name);
             } else {
@@ -435,7 +454,7 @@ mod tests {
             assert!(name_time(DB, &ok).is_some(), "{ok}");
         }
         assert_eq!(name_time(DB, &format!("{DB}.v7-{OLD}-3.bak")), Some(OLD));
-        assert_eq!(name_time(DB, &format!("{DB}.v9-{OLD}.bak")), Some(OLD), "schema 9 is below the current schema 13");
+        assert_eq!(name_time(DB, &format!("{DB}.v9-{OLD}.bak")), Some(OLD), "schema 9 is below the current schema");
         for bad in [
             format!("{DB}.v7-{OLD}-0.bak"),
             format!("{DB}.v7-{OLD}-01.bak"),
@@ -449,8 +468,8 @@ mod tests {
             format!("{DB}.v7--{OLD}.bak"),
             format!("{DB}.v07-{OLD}.bak"),
             format!("{DB}.v0-{OLD}.bak"),
-            format!("{DB}.v14-{OLD}.bak"),
             format!("{DB}.v15-{OLD}.bak"),
+            format!("{DB}.v16-{OLD}.bak"),
             format!("{DB}.v4294967296-{OLD}.bak"),
             format!("{DB}.v-{OLD}.bak"),
             format!("{DB}.v7-0.bak"),
@@ -629,7 +648,7 @@ mod tests {
         std::fs::write(&path, b"x").unwrap();
         OpenOptions::new().write(true).open(&path).unwrap().set_modified(SystemTime::UNIX_EPOCH - Duration::from_secs(86_400)).unwrap();
         let folder = Folder::hold(&d.0).unwrap();
-        assert!(!folder.delete(&old_name(), NOW, 30 * D));
+        assert!(!folder.delete(&old_name(), Some((NOW, 30 * D))));
         assert!(path.exists());
     }
 
@@ -681,7 +700,7 @@ mod tests {
             // the file the listing saw is replaced under the same name before the delete is tried
             std::fs::remove_file(&path).unwrap_or_else(|_| std::fs::remove_dir(&path).unwrap());
             replace(&path, &secret);
-            assert!(!folder.delete(&listed[0], NOW, age), "{case}: not deleted");
+            assert!(!folder.delete(&listed[0], Some((NOW, age))), "{case}: not deleted");
             assert!(std::fs::symlink_metadata(&path).is_ok(), "{case}: the replacement is left as it is");
             assert_eq!(std::fs::read(&secret).unwrap(), b"keep", "{case}: the target is untouched");
             drop(folder);
@@ -694,7 +713,7 @@ mod tests {
         let d = Dir::new();
         put(&d.0.join(old_name()), OLD);
         let folder = Folder::hold(&d.0).unwrap();
-        assert!(folder.delete(&old_name(), NOW, 30 * D));
+        assert!(folder.delete(&old_name(), Some((NOW, 30 * D))));
         assert!(!d.0.join(old_name()).exists());
     }
 
@@ -706,18 +725,18 @@ mod tests {
         let folder = Folder::hold(&d.0).unwrap();
         {
             let _shared = File::open(&path).unwrap();
-            assert!(!folder.delete(&old_name(), NOW, 30 * D), "open with the default sharing");
+            assert!(!folder.delete(&old_name(), Some((NOW, 30 * D))), "open with the default sharing");
         }
         {
             let _writer = OpenOptions::new().write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | 4).open(&path).unwrap();
-            assert!(!folder.delete(&old_name(), NOW, 30 * D), "open for writing with full sharing");
+            assert!(!folder.delete(&old_name(), Some((NOW, 30 * D))), "open for writing with full sharing");
         }
         {
             let _exclusive = OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-            assert!(!folder.delete(&old_name(), NOW, 30 * D), "open exclusively");
+            assert!(!folder.delete(&old_name(), Some((NOW, 30 * D))), "open exclusively");
         }
         assert!(path.exists());
-        assert!(folder.delete(&old_name(), NOW, 30 * D), "free again");
+        assert!(folder.delete(&old_name(), Some((NOW, 30 * D))), "free again");
     }
 
     #[test]
@@ -727,16 +746,16 @@ mod tests {
         put(&path, OLD);
         let folder = Folder::hold(&d.0).unwrap();
         std::fs::hard_link(&path, d.0.join("other.txt")).unwrap();
-        assert!(!folder.delete(&old_name(), NOW, 30 * D), "two names");
+        assert!(!folder.delete(&old_name(), Some((NOW, 30 * D))), "two names");
         std::fs::remove_file(d.0.join("other.txt")).unwrap();
         // the captured permissions are restored as they were; only a copy is made read only
         let original = std::fs::metadata(&path).unwrap().permissions();
         let mut read_only = original.clone();
         read_only.set_readonly(true);
         std::fs::set_permissions(&path, read_only).unwrap();
-        assert!(!folder.delete(&old_name(), NOW, 30 * D), "read only");
+        assert!(!folder.delete(&old_name(), Some((NOW, 30 * D))), "read only");
         std::fs::set_permissions(&path, original).unwrap();
-        assert!(folder.delete(&old_name(), NOW, 30 * D));
+        assert!(folder.delete(&old_name(), Some((NOW, 30 * D))));
     }
 
     #[test]

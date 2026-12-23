@@ -43,7 +43,7 @@ the logs.
 /// Every key of settings.md's table at its default, nested; `null` where there is none.
 pub fn example() -> serde_json::Value {
     json!({
-        "retention": {"checkpoint": "30d", "decision": "90d", "grace": "7d", "standing_grace": "90d", "backup": "30d"},
+        "retention": {"checkpoint": "30d", "decision": "90d", "grace": "7d", "standing_grace": "90d", "backup": "7d"},
         "inject": {
             "session_start": {"max_tokens": 1200, "decisions": 15},
             "prompt_delta": {"max_items": 3},

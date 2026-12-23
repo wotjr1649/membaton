@@ -385,6 +385,10 @@ fn the_cli_adds_replaces_and_shows_items_and_makes_no_preference() {
     let r = b.cli("item-add", json!({"kind": "reference", "title": "ci", "body": "see the workflow file", "replace": id(&a)}));
     assert_eq!((r["revision"].as_i64(), r["topic"].as_str()), (Some(2), Some("ci")), "{r}");
     let s = b.cli("show", json!({"id": id(&r)}));
+    // 0041 spec 2: an item's source time is that of its source turn where one is kept, else when it was recorded
+    assert_eq!(s["since_ms"], s["origin"]["recorded_ms"], "{s}");
+    b.env.db().execute("UPDATE memory SET source_ms=12345 WHERE id=?1", [id(&r)]).unwrap();
+    assert_eq!(b.cli("show", json!({"id": id(&r)}))["since_ms"], json!(12345));
     assert_eq!((s["kind"].as_str(), s["verification"].as_str(), s["origin"]["host"].as_str()), (Some("reference"), Some("confirmed"), Some("cli")), "{s}");
     let (status, v) = b.admin("item-add", json!({"kind": "preference", "title": "t", "body": "b", "topic": "x"}));
     assert!(status >= 400 && v["error"].as_str().unwrap().contains("preference"), "{status} {v}");

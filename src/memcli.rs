@@ -182,6 +182,9 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
         let at = zone.at(v["origin"]["recorded_ms"].as_i64().unwrap_or(0));
         let session = v["origin"]["session"].as_str().map_or(String::new(), |x| format!(" session {x}"));
         ui.say(&format!("Verification: {verification}{other}; recorded by {}{session} at {at}", s(&v["origin"], "host")));
+        if let Some(since) = v["since_ms"].as_i64() {
+            ui.say(&format!("since {}", zone.at(since)));
+        }
         for a in v["anchors"].as_array().into_iter().flatten() {
             let holds = match a["holds"].as_bool() {
                 Some(true) => "holds",
