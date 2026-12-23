@@ -1,6 +1,10 @@
 # 0037 Release 0.18.1: Status
 
-- State: open; opened on 2026-12-23 on the owner's word (a patch release with 0036 before stage T2); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
-- P0: the owner approved on 2026-12-23 version 0.18.1, its publication without another question once every check passes, and the update of the installed copy after a backup ([U250](../../specs/decisions.md#u250)).
+- State: closed on 2026-12-23; opened the same day on the owner's word (a patch release with 0036 before stage T2); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- P0: the owner approved on 2026-12-23 version 0.18.1, its publication without another question once its checks and review pass, and the update of the installed copy after a backup ([U250](../../specs/decisions.md#u250)).
 - P0 done: the independent [U15](../../specs/decisions.md#u15) spec audit gave PASS on the first round (eleven minor findings, corrected before this line).
-- Next: P1.
+- P1 done: every direct dependency is at its newest release, so none moved; the API level stays (no changed route or tool shape, in both directions); commit A `c36b840` sets 0.18.1 in the six files; at it `release.py --check`, `cargo test` and `cargo clippy --all-targets` without warnings pass, and host-check c8 passes for Claude, which had been updated since its last run. The step, the notes and the whole change were reviewed together: ACCEPT on the first round (five minor findings, corrected).
+- P2 done: `audit.yml` passed on A; the release workflow built A; `release.py` verified the hash, the installer and the build attestation and made commit B `54a19c4`; [v0.18.1](https://github.com/wotjr1649/membaton/releases/tag/v0.18.1) was published on B with its notes, its files checked again after the publication, and both [catalogs](https://github.com/wotjr1649/marketplace/commit/099d319) pin it at B (Claude's validator passed).
+- P3 done: a backup passed its integrity check with the counts of the original; `membaton update`, run where breakaway is allowed, updated both plugins and the exe with the attestation verified, on the first run. Doctor: 0.18.1, API 3, schema 14, integrity ok; sessions, memory rows and documents unchanged in number, and two turns more from running sessions.
+- Not run: the load tests, the breakaway tests, Codex's c8 and p8, which this change does not reach; the re-measurement of [U86](../../specs/decisions.md#u86) after a release, a paid run without approval here; and a live check of the new sources of the user's words.
+- Next: stage T2 of [0032's plan](../0032-general-memory/plan.md#stages-after-this-change), which begins with corrections in the handoff document ([U251](../../specs/decisions.md#u251)).
