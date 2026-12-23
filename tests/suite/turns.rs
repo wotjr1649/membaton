@@ -1256,3 +1256,408 @@ fn a_live_offer_of_another_path_than_the_rows_anchor_is_the_one_the_gate_judges_
     assert!(seen.lock().unwrap().iter().any(|w| w == "header COPY-S"));
     assert_eq!((excluded(), lab.n("SELECT count(*) FROM turn WHERE session_id='COPY-S'")), (1, 0));
 }
+
+// ---- 0038: messages typed while the agent works ----
+
+impl Lab {
+    /// Each held row as (prompt, answer), oldest first.
+    fn said(&self, host: Host, sid: &str) -> Vec<(Option<String>, Option<String>)> {
+        self.rows(host, sid).into_iter().map(|r| (r.prompt, r.answer)).collect()
+    }
+
+    /// What a summary leaves of a consumed (dropped, cleared) turn: no row, the identity as a mark.
+    fn consume(&self, host: Host, sid: &str, turn: i64) {
+        let c = self.core.conn();
+        c.execute(
+            "INSERT OR REPLACE INTO turn_mark(host, session_id, rid, expires_ms) SELECT host, session_id, rid, ?4 FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3",
+            rusqlite::params![host.as_str(), sid, turn, self.t + 86_400_000],
+        )
+        .unwrap();
+        c.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3", rusqlite::params![host.as_str(), sid, turn]).unwrap();
+    }
+}
+
+fn said(pairs: &[(&str, Option<&str>)]) -> Vec<(Option<String>, Option<String>)> {
+    pairs.iter().map(|&(p, a)| (Some(p.to_string()), a.map(str::to_string))).collect()
+}
+
+/// A started session with one running turn (identity p1) and a second message typed in it.
+fn two_messages(lab: &Lab, host: Host, sid: &str) {
+    lab.start(host, sid, None, lab.t);
+    lab.prompt(host, sid, Some("p1"), "MARK-M1", lab.t + 1000);
+    lab.prompt(host, sid, Some("p1"), "MARK-M2", lab.t + 2000);
+    assert_eq!(lab.rows(host, sid).len(), 2, "{host:?}: the further message has its own row");
+}
+
+#[test]
+fn the_messages_of_one_turn_are_rows_in_order_and_the_answer_stands_on_the_newest() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    for host in HOSTS {
+        two_messages(&lab, host, "S");
+        let rows = lab.rows(host, "S");
+        assert_eq!((rows[0].closed, rows[1].closed), (Some(t + 2000), None), "{host:?}");
+        assert!(rows.iter().all(|r| r.rid == rid(host, "p1")), "{host:?}: the identity stays as it is");
+        lab.prompt(host, "S", Some("p1"), "MARK-M3", t + 3000);
+        lab.stop(host, "S", Some("p1"), Some("MARK-ANSWER"), None, t + 4000);
+        assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", None), ("MARK-M2", None), ("MARK-M3", Some("MARK-ANSWER"))]), "{host:?}");
+        let rows = lab.rows(host, "S");
+        assert_eq!(rows.iter().map(|r| r.closed).collect::<Vec<_>>(), [Some(t + 2000), Some(t + 3000), Some(t + 4000)], "{host:?}");
+        assert!(rows.windows(2).all(|w| w[0].turn < w[1].turn && w[0].captured < w[1].captured), "{host:?}");
+    }
+}
+
+#[test]
+fn the_same_message_again_and_the_same_text_twice_add_nothing_and_another_turn_has_its_own_row() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    for host in HOSTS {
+        lab.start(host, "S", None, t);
+        lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 1000);
+        let one = lab.rows(host, "S");
+        lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 2000);
+        assert_eq!(lab.rows(host, "S"), one, "{host:?}: the same text twice in one turn is one row");
+        lab.prompt(host, "S", Some("p2"), "MARK-M1", t + 3000);
+        assert_eq!(lab.rows(host, "S").len(), 2, "{host:?}: the same text in another turn is its own row");
+        // every row of p1 consumed, dropped or cleared: a mark alone cannot tell a further message
+        lab.consume(host, "S", one[0].turn);
+        let rest = lab.rows(host, "S");
+        for text in ["MARK-M1", "MARK-OTHER"] {
+            lab.prompt(host, "S", Some("p1"), text, t + 4000);
+            assert_eq!(lab.rows(host, "S"), rest, "{host:?}");
+        }
+    }
+}
+
+#[test]
+fn a_message_of_a_turn_that_has_several_rows_is_not_captured_twice() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    for host in HOSTS {
+        two_messages(&lab, host, "S");
+        let two = lab.rows(host, "S");
+        for text in ["MARK-M1", "MARK-M2"] {
+            lab.prompt(host, "S", Some("p1"), text, t + 3000);
+            assert_eq!(lab.rows(host, "S"), two, "{host:?}: {text} again");
+        }
+        lab.consume(host, "S", two[0].turn);
+        lab.consume(host, "S", two[1].turn);
+        lab.prompt(host, "S", Some("p1"), "MARK-M2", t + 4000);
+        assert!(lab.rows(host, "S").is_empty(), "{host:?}: all consumed");
+    }
+}
+
+#[test]
+fn a_further_message_has_its_own_row_while_an_earlier_one_is_consumed_and_a_later_one_is_held() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    for host in HOSTS {
+        two_messages(&lab, host, "S");
+        lab.consume(host, "S", lab.rows(host, "S")[0].turn);
+        lab.prompt(host, "S", Some("p1"), "MARK-M3", t + 3000);
+        assert_eq!(lab.said(host, "S"), said(&[("MARK-M2", None), ("MARK-M3", None)]), "{host:?}");
+    }
+}
+
+#[test]
+fn a_host_record_inside_a_running_turn_does_nothing_and_leaves_the_row_open() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let block = "<membaton-data nonce=0123456789abcdef>MARK-BLOCK</membaton-data nonce=0123456789abcdef>";
+    for host in HOSTS {
+        lab.start(host, "S", None, t);
+        lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 1000);
+        let one = lab.rows(host, "S");
+        lab.prompt(host, "S", Some("p1"), "<local-command-stdout>MARK-OUT</local-command-stdout>", t + 2000);
+        lab.prompt(host, "S", Some("p1"), block, t + 3000);
+        assert_eq!(lab.rows(host, "S"), one, "{host:?}");
+        assert_eq!(one[0].closed, None);
+    }
+}
+
+#[test]
+fn a_typed_message_in_a_turn_a_host_record_started_has_its_own_row() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    for host in HOSTS {
+        lab.start(host, "S", None, t);
+        lab.prompt(host, "S", Some("p1"), "<local-command-stdout>MARK-OUT</local-command-stdout>", t + 1000);
+        assert_eq!(lab.said(host, "S"), [(None, None)], "{host:?}: a row without content, as before");
+        lab.prompt(host, "S", Some("p1"), "MARK-TYPED", t + 2000);
+        lab.stop(host, "S", Some("p1"), Some("MARK-ANSWER"), None, t + 3000);
+        assert_eq!(lab.said(host, "S"), [(None, None), (Some("MARK-TYPED".into()), Some("MARK-ANSWER".into()))], "{host:?}");
+    }
+}
+
+#[test]
+fn an_overtaken_further_message_neither_opens_nor_closes() {
+    for host in HOSTS {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        lab.start(host, "S", None, t);
+        lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 1000);
+        let (core, b) = (lab.core.clone(), prompt_req(&lab, host, "S", "b", "MARK-B"));
+        let fired = Arc::new(AtomicBool::new(false));
+        let f = fired.clone();
+        lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+            if what == "capture" && !f.swap(true, SeqCst) {
+                core.hook_at(host, &b, t + 3000);
+            }
+        }));
+        lab.core.hook_at(host, &prompt_req(&lab, host, "S", "p1", "MARK-M2"), t + 2000);
+        lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
+        assert!(fired.load(SeqCst));
+        assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", None), ("MARK-B", None)]), "{host:?}");
+        assert_eq!(lab.rows(host, "S")[1].closed, None, "{host:?}");
+    }
+}
+
+#[test]
+fn a_further_message_is_dropped_by_memory_off_an_exclusion_and_the_pause() {
+    for host in HOSTS {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        for sid in ["OFF", "X", "P"] {
+            lab.start(host, sid, None, t);
+            lab.prompt(host, sid, Some("p1"), "MARK-M1", t + 1000);
+        }
+        // memory off by the further message: the session's rows go and none is added
+        let mut r = prompt_req(&lab, host, "OFF", "p1", "MARK-M2");
+        r.off = true;
+        lab.core.hook_at(host, &r, t + 2000);
+        assert!(lab.rows(host, "OFF").is_empty(), "{host:?}");
+        exclusion::turn_off(&lab.core, host.as_str(), "X").unwrap();
+        lab.prompt(host, "X", Some("p1"), "MARK-M2", t + 3000);
+        assert!(lab.rows(host, "X").is_empty(), "{host:?}");
+        let held = lab.rows(host, "P");
+        lab.set(json!({"backends": []}));
+        lab.prompt(host, "P", Some("p1"), "MARK-M2", t + 4000);
+        assert_eq!(lab.rows(host, "P"), held, "{host:?}: the pause captures nothing");
+    }
+}
+
+#[test]
+fn a_closing_event_closes_the_newest_message_only_and_once() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    for host in HOSTS {
+        // StopFailure and Interrupt carry no answer, a Stop does
+        for (sid, answer) in [("F", None), ("S", Some("MARK-ANSWER"))] {
+            two_messages(&lab, host, sid);
+            let first = lab.rows(host, sid).remove(0);
+            lab.stop(host, sid, Some("p1"), answer, None, t + 5000);
+            let rows = lab.rows(host, sid);
+            assert_eq!(rows[0], first, "{host:?} {sid}: the earlier message is closed already and keeps no answer");
+            assert_eq!((rows[1].closed, rows[1].answer.as_deref()), (Some(t + 5000), answer), "{host:?} {sid}");
+            lab.stop(host, sid, Some("p1"), answer, None, t + 6000);
+            assert_eq!(lab.rows(host, sid), rows, "{host:?} {sid}: once");
+        }
+        // the running turn goes on and answers again: the newest message's answer is replaced, the one before gets none of it
+        lab.stop(host, "S", Some("p1"), Some("MARK-AGAIN"), None, t + 7000);
+        assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", None), ("MARK-M2", Some("MARK-AGAIN"))]), "{host:?}");
+    }
+}
+
+#[test]
+fn a_further_message_without_a_closing_event_is_closed_by_the_turn_end_check_from_its_own_anchor() {
+    for host in HOSTS {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.dir.path().join("a.jsonl"));
+        let (head, work, end) = if host == Host::Claude {
+            (cu("MARK-M1"), ca("MARK-WORK"), cend())
+        } else {
+            let msg = |k: &str| json!({"type": "event_msg", "payload": {"type": k}});
+            (codex_header("S", None), msg("item_completed"), msg("task_complete"))
+        };
+        append(&tp, std::slice::from_ref(&head));
+        lab.start(host, "S", Some(&tp), t);
+        lab.prompt_at(host, "S", Some("p1"), "MARK-M1", Some(&tp), &lab.repo, t + 1000);
+        append(&tp, &[work]);
+        let at_second = len(&tp);
+        lab.prompt_at(host, "S", Some("p1"), "MARK-M2", Some(&tp), &lab.repo, t + 2000);
+        assert_eq!(lab.rows(host, "S").get(1).and_then(|r| r.anchor), Some(at_second), "{host:?}");
+        append(&tp, &[end]);
+        lab.check(t + 9 * MIN);
+        let r = lab.rows(host, "S").remove(1);
+        assert!(r.closed.is_some() && r.answer.is_none(), "{host:?}: {r:?}");
+    }
+}
+
+// Claude runs a turn of its own for a message it takes up after an answer, under an identity no prompt hook announced.
+
+#[test]
+fn a_late_message_and_the_one_before_it_each_get_their_own_answer() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    two_messages(&lab, host, "S");
+    lab.stop(host, "S", Some("p1"), Some("MARK-A1"), None, t + 3000);
+    summarizer::turn::attribute(&lab.core).unwrap();
+    let before = lab.rows(host, "S");
+    lab.stop(host, "S", Some("late"), Some("MARK-A2"), None, t + 4000);
+    assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", Some("MARK-A1")), ("MARK-M2", Some("MARK-A2"))]));
+    let after = lab.rows(host, "S");
+    for (was, is) in before.iter().zip(&after) {
+        assert_eq!((is.rid.clone(), is.closed, is.close_gen, is.stop_branch.clone()), (was.rid.clone(), was.closed, was.close_gen, was.stop_branch.clone()));
+        assert_eq!(is.version, was.version + 1, "a changed answer of a closed row raises its version");
+    }
+    // the same Stop again changes nothing
+    lab.stop(host, "S", Some("late"), Some("MARK-A2"), None, t + 5000);
+    assert_eq!(lab.rows(host, "S"), after);
+    // a changed second answer replaces only its own
+    lab.stop(host, "S", Some("late"), Some("MARK-A2-NEW"), None, t + 6000);
+    assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", Some("MARK-A1")), ("MARK-M2", Some("MARK-A2-NEW"))]));
+    assert_eq!(lab.rows(host, "S")[0], after[0]);
+}
+
+#[test]
+fn a_late_answer_closes_the_open_further_message_when_the_first_stop_came_before_its_prompt() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    lab.start(host, "S", None, t);
+    lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 1000);
+    lab.stop(host, "S", Some("p1"), Some("MARK-A1"), None, t + 2000);
+    lab.prompt(host, "S", Some("p1"), "MARK-M2", t + 3000);
+    let open = lab.rows(host, "S");
+    assert_eq!(open.len(), 2);
+    lab.stop(host, "S", Some("late"), Some("MARK-A2"), None, t + 4000);
+    assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", Some("MARK-A1")), ("MARK-M2", Some("MARK-A2"))]));
+    let rows = lab.rows(host, "S");
+    assert_eq!(rows[0], open[0]);
+    assert_eq!((rows[1].closed, rows[1].close_gen, rows[1].version), (Some(t + 4000), Some(lab.hook_seq(host, "S")), open[1].version + 1));
+    assert_eq!(lab.n("SELECT count(*) FROM session WHERE session_id='S' AND pending_ms IS NOT NULL"), 1);
+}
+
+#[test]
+fn a_late_answer_after_rows_were_consumed() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    // the previous row consumed: the answer it would take is replaced
+    two_messages(&lab, host, "S");
+    lab.stop(host, "S", Some("p1"), Some("MARK-A1"), None, t + 3000);
+    lab.consume(host, "S", lab.rows(host, "S")[0].turn);
+    lab.stop(host, "S", Some("late"), Some("MARK-A2"), None, t + 4000);
+    assert_eq!(lab.said(host, "S"), said(&[("MARK-M2", Some("MARK-A2"))]));
+    // a message of another turn never takes it
+    lab.start(host, "O", None, t);
+    for (id, text, at) in [("p0", "MARK-M0", 500), ("p1", "MARK-M1", 1000), ("p1", "MARK-M2", 2000)] {
+        lab.prompt(host, "O", Some(id), text, t + at);
+    }
+    lab.stop(host, "O", Some("p1"), Some("MARK-A1"), None, t + 3000);
+    lab.consume(host, "O", lab.rows(host, "O")[1].turn);
+    lab.stop(host, "O", Some("late"), Some("MARK-A2"), None, t + 4000);
+    assert_eq!(lab.said(host, "O"), said(&[("MARK-M0", None), ("MARK-M2", Some("MARK-A2"))]));
+    // both consumed: nothing, and no row appears
+    two_messages(&lab, host, "B");
+    for turn in lab.rows(host, "B").iter().map(|r| r.turn) {
+        lab.consume(host, "B", turn);
+    }
+    lab.stop(host, "B", Some("late"), Some("MARK-A2"), None, t + 5000);
+    assert!(lab.rows(host, "B").is_empty());
+}
+
+#[test]
+fn of_several_messages_waiting_on_one_answer_the_late_answers_stand_as_the_contract_says() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    for sid in ["TOGETHER", "ONE-BY-ONE"] {
+        two_messages(&lab, host, sid);
+        lab.prompt(host, sid, Some("p1"), "MARK-M3", t + 3000);
+        lab.stop(host, sid, Some("p1"), Some("MARK-A1"), None, t + 4000);
+    }
+    lab.stop(host, "TOGETHER", Some("late"), Some("MARK-A23"), None, t + 5000);
+    assert_eq!(lab.said(host, "TOGETHER"), said(&[("MARK-M1", None), ("MARK-M2", Some("MARK-A1")), ("MARK-M3", Some("MARK-A23"))]));
+    lab.stop(host, "ONE-BY-ONE", Some("late-2"), Some("MARK-A2"), None, t + 5000);
+    lab.stop(host, "ONE-BY-ONE", Some("late-3"), Some("MARK-A3"), None, t + 6000);
+    assert_eq!(lab.said(host, "ONE-BY-ONE"), said(&[("MARK-M1", None), ("MARK-M2", Some("MARK-A1")), ("MARK-M3", Some("MARK-A3"))]));
+}
+
+#[test]
+fn a_message_typed_in_a_turn_no_hook_announced_gets_a_row_and_the_answer_before_stays_one_late() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    two_messages(&lab, host, "S");
+    lab.stop(host, "S", Some("p1"), Some("MARK-A1"), None, t + 3000);
+    // typed during the late turn, so it carries that turn's identity
+    lab.prompt(host, "S", Some("late"), "MARK-M3", t + 4000);
+    lab.stop(host, "S", Some("late"), Some("MARK-A2"), None, t + 5000);
+    let stands = said(&[("MARK-M1", None), ("MARK-M2", Some("MARK-A1")), ("MARK-M3", Some("MARK-A2"))]);
+    assert_eq!(lab.said(host, "S"), stands);
+    // and when that one too is taken up after an answer, the next answer is lost
+    lab.stop(host, "S", Some("later"), Some("MARK-A3"), None, t + 6000);
+    assert_eq!(lab.said(host, "S"), stands);
+}
+
+#[test]
+fn a_late_answer_dissolves_a_retry_unit_that_held_either_row() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    for (sid, held) in [("PREV", 1), ("NEWEST", 2)] {
+        lab.start(host, sid, None, t);
+        lab.prompt(host, sid, Some("p0"), "MARK-M0", t + 500);
+        lab.prompt(host, sid, Some("p1"), "MARK-M1", t + 1000);
+        lab.prompt(host, sid, Some("p1"), "MARK-M2", t + 2000);
+        lab.stop(host, sid, Some("p1"), Some("MARK-A1"), None, t + 3000);
+        let rows = lab.rows(host, sid);
+        assert_eq!(rows.len(), 3, "{sid}");
+        lab.core.conn().execute("UPDATE turn SET malformed=1, retry_unit=7 WHERE session_id=?1 AND turn IN (?2, ?3)", rusqlite::params![sid, rows[0].turn, rows[held].turn]).unwrap();
+        lab.stop(host, sid, Some("late"), Some("MARK-A2"), None, t + 4000);
+        assert_eq!(lab.n(&format!("SELECT count(*) FROM turn WHERE session_id='{sid}' AND (malformed<>0 OR retry_unit IS NOT NULL)")), 0, "{sid}");
+    }
+}
+
+#[test]
+fn an_unmatched_closing_event_does_nothing_in_every_other_case() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let unchanged = |host: Host, sid: &str, id: &str, answer: Option<&str>| {
+        let rows = lab.rows(host, sid);
+        lab.stop(host, sid, Some(id), answer, None, t + 9000);
+        assert_eq!(lab.rows(host, sid), rows, "{host:?} {sid} {id} {answer:?}");
+    };
+    let host = Host::Claude;
+    // the newest row is no further message
+    lab.start(host, "ONE", None, t);
+    lab.prompt(host, "ONE", Some("p0"), "MARK-M0", t + 500);
+    lab.prompt(host, "ONE", Some("p1"), "MARK-M1", t + 1000);
+    unchanged(host, "ONE", "late", Some("MARK-A"));
+    // rows without an identity are no messages of one turn
+    lab.start(host, "NOID", None, t);
+    lab.prompt(host, "NOID", None, "MARK-M1", t + 1000);
+    lab.prompt(host, "NOID", None, "MARK-M2", t + 2000);
+    unchanged(host, "NOID", "late", Some("MARK-A"));
+    // a marked identity, a StopFailure, a null answer
+    two_messages(&lab, host, "S");
+    lab.core.conn().execute("INSERT INTO turn_mark(host, session_id, rid, expires_ms) VALUES ('claude', 'S', ?1, ?2)", rusqlite::params![rid(host, "gone"), t + 86_400_000]).unwrap();
+    unchanged(host, "S", "gone", Some("MARK-A"));
+    unchanged(host, "S", "late", None);
+    two_messages(&lab, Host::Codex, "C");
+    unchanged(Host::Codex, "C", "late", Some("MARK-A"));
+}
+
+#[test]
+fn no_log_line_or_debug_output_of_a_further_message_or_a_late_answer_holds_text() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    lab.start(host, "S", None, t);
+    lab.prompt(host, "S", Some("p1"), "MARK-M1", t + 1000);
+    let fail = |sql: &str| lab.core.conn().execute_batch(sql).unwrap();
+    fail("CREATE TEMP TRIGGER no_insert BEFORE INSERT ON turn BEGIN SELECT RAISE(ABORT, 'forced'); END");
+    let further = lab.prompt(host, "S", Some("p1"), "MARK-M2", t + 2000);
+    fail("DROP TRIGGER no_insert");
+    lab.prompt(host, "S", Some("p1"), "MARK-M2", t + 3000);
+    lab.stop(host, "S", Some("p1"), Some("MARK-A1"), None, t + 4000);
+    fail("CREATE TEMP TRIGGER no_answer BEFORE UPDATE OF answer ON turn BEGIN SELECT RAISE(ABORT, 'forced'); END");
+    let late = lab.stop(host, "S", Some("late"), Some("MARK-A2"), None, t + 5000);
+    assert_eq!(hits(&lab.home().join("logs"), "hook.log", "turn not captured"), 2, "both failures are logged");
+    assert_eq!(hits(&lab.home().join("logs"), "hook.log", "MARK-"), 0);
+    assert!(!format!("{further:?}{late:?}").contains("MARK-"));
+    // the failed late answer left both rows as they were
+    assert_eq!(lab.said(host, "S"), said(&[("MARK-M1", None), ("MARK-M2", Some("MARK-A1"))]));
+}

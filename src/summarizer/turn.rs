@@ -1,5 +1,6 @@
 //! The turn digest (0022 spec sections 1 and 2): one row per main prompt, built from hook fields, redacted before it is stored, held
-//! only until it is summarized. This file captures and maintains the rows; the summarizer does not read them yet.
+//! only until it is summarized. A message typed while a turn runs is a prompt of its own under that turn's identity, so several rows may
+//! share one. This file captures and maintains the rows; `digest.rs` reads them as the summarizer's input.
 // reading: no text of a prompt or an answer is ever logged, returned in an error or shown by a Debug impl here; the log lines are fixed.
 
 use super::{mtime_ms, transcript};
@@ -377,10 +378,17 @@ fn paused(core: &Core) -> bool {
     core.summarizer.settings().backends.is_ok_and(|l| l.is_empty())
 }
 
+/// Whether a turn of this identity was consumed or dropped and its mark is still here.
+fn marked(conn: &Connection, host: &str, sid: &str, rid: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM turn_mark WHERE host=?1 AND session_id=?2 AND rid=?3)", params![host, sid, rid], |x| x.get(0))
+}
+
 /// A main prompt (spec sections 1 and 2): closes the turn that is still open as a stand-in, then opens its own row. The caller has judged the
 /// exclusion gate and the copy judgment; the row takes the worktree and hook generation this hook was registered with, and the exclusion is judged again
 /// under the write lock. A prompt older than the
-/// newest row of its session (its hook registered before that row's) opens nothing and closes nothing.
+/// newest row of its session (its hook registered before that row's) opens nothing and closes nothing. A prompt whose identity is already known
+/// is the same one again (nothing is left of its text, no row of it is held, or a held row of it has this text), and otherwise a further
+/// message of its turn, which takes the same path as a new one.
 pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
     if r.sub || r.off {
         return Ok(());
@@ -402,12 +410,16 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlit
     if exclusion::is_off(&tx, &core.summarizer.home, host, sid)? {
         return Ok(());
     }
-    // the same identity again (the host's retry, a turn already consumed) is the same turn
-    if let Some(rid) = r.rid.as_deref()
-        && (tx.query_row("SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3", params![host, sid, rid], |_| Ok(())).optional()?.is_some()
-            || tx.query_row("SELECT 1 FROM turn_mark WHERE host=?1 AND session_id=?2 AND rid=?3", params![host, sid, rid], |_| Ok(())).optional()?.is_some())
-    {
-        return Ok(());
+    if let Some(rid) = r.rid.as_deref() {
+        let (held, same): (bool, bool) = tx.query_row(
+            "SELECT count(*)>0, coalesce(max(prompt IS ?4), 0) FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3",
+            params![host, sid, rid, d.text],
+            |x| Ok((x.get(0)?, x.get(1)?)),
+        )?;
+        // nothing left of the text is a host record inside the running turn, not a message; a mark alone holds no text to tell one by
+        if if held { d.text.is_none() || same } else { marked(&tx, host, sid, rid)? } {
+            return Ok(());
+        }
     }
     // a prompt whose hook registered before the hook that opened the session's newest row was overtaken: it neither opens a row out of order nor
     // closes the newer one, and the barrier outlives that row (consumed or dropped)
@@ -439,9 +451,10 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlit
     tx.commit()
 }
 
-/// A closing event (Stop, Claude StopFailure, Codex Interrupt; the hook process sends one as `stop`): it applies only to the row of its
-/// identity, closes it if it is open (once) and, for a Stop that carries an answer, sets the answer. Without an identity, or matching no row, it
-/// does nothing; it never creates a row.
+/// A closing event (Stop, Claude StopFailure, Codex Interrupt; the hook process sends one as `stop`): it applies to the newest held row of its
+/// identity, closes it if it is open (once) and, for a Stop that carries an answer, sets the answer. Claude answers a message it took up after an
+/// answer under an identity no prompt announced: such a Stop applies to the newest row if that is a further message. Without an identity, or
+/// matching no row otherwise, it does nothing; it never creates a row.
 pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
     if paused(core) {
@@ -457,9 +470,23 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
         return Ok(());
     }
     type Row = (i64, Option<i64>, bool, Option<String>, Option<String>);
-    let row: Option<Row> = tx
-        .query_row("SELECT turn, closed_ms, quiet, answer, answer_spans FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3", params![host, sid, rid], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)))
+    let read = |x: &rusqlite::Row| -> rusqlite::Result<Row> { Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)) };
+    let mut row = tx
+        .query_row("SELECT turn, closed_ms, quiet, answer, answer_spans FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3 ORDER BY turn DESC LIMIT 1", params![host, sid, rid], read)
         .optional()?;
+    let late = row.is_none() && ses.host == Host::Claude && answer.is_some() && !marked(&tx, host, sid, rid)?;
+    if late {
+        row = tx
+            .query_row(
+                "SELECT turn, closed_ms, quiet, answer, answer_spans
+                   FROM (SELECT * FROM turn WHERE host=?1 AND session_id=?2 ORDER BY turn DESC LIMIT 1) t
+                  WHERE EXISTS(SELECT 1 FROM turn o WHERE o.host=t.host AND o.session_id=t.session_id AND o.rid=t.rid AND o.turn<>t.turn)
+                     OR EXISTS(SELECT 1 FROM turn_mark m WHERE m.host=t.host AND m.session_id=t.session_id AND m.rid=t.rid)",
+                params![host, sid],
+                read,
+            )
+            .optional()?;
+    }
     let Some((turn, closed, quiet, had, had_spans)) = row else {
         return Ok(());
     };
@@ -478,6 +505,21 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
         // a changed answer is a changed input: the unit of an earlier malformed answer that held this row ends, its rows count from zero again
         if !closing {
             dissolve(&tx, host, sid, turn)?;
+        }
+        // the answer a late one displaces was given to the message before: it moves there if that row is held and has none
+        if late && had.is_some() {
+            let before: Option<i64> = tx
+                .query_row(
+                    "SELECT turn FROM (SELECT turn, answer FROM turn WHERE host=?1 AND session_id=?2 AND turn<?3
+                        AND rid=(SELECT rid FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3) ORDER BY turn DESC LIMIT 1) WHERE answer IS NULL",
+                    params![host, sid, turn],
+                    |x| x.get(0),
+                )
+                .optional()?;
+            if let Some(before) = before {
+                dissolve(&tx, host, sid, before)?;
+                tx.execute("UPDATE turn SET answer=?4, answer_spans=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, before, had, had_spans])?;
+            }
         }
         tx.execute("UPDATE turn SET answer=?4, answer_spans=?5, version=version+?6 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, a.text, a.spans, i64::from(!closing)])?;
     }

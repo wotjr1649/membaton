@@ -257,6 +257,25 @@ fn a_closed_turn_is_sent_as_user_and_assistant_turns_and_consumed_with_its_mark(
     }
 }
 
+/// 0038: a message typed while the agent works is a turn row of its own and reaches the summarizer in the order it was typed.
+#[test]
+fn the_messages_of_one_turn_are_sent_in_the_order_they_were_typed() {
+    for host in HOSTS {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(host, "A", &tp, t);
+        for (i, text) in ["MARK-M1", "MARK-M2", "MARK-M3"].into_iter().enumerate() {
+            lab.prompt(host, "A", &tp, "p1", text, t + 1000 * (i as i64 + 1));
+        }
+        lab.stop(host, "A", &tp, "p1", Some("MARK-ANSWER"), t + 5000);
+        lab.check(t + 20 * MIN);
+        let ins = lab.fake.inputs();
+        let want = format!("{TURNS}User: MARK-M1\nUser: MARK-M2\nUser: MARK-M3\nAssistant: MARK-ANSWER");
+        assert!(ins.len() == 1 && ins[0].contains(&want), "{host:?}: {ins:?}");
+        assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn_mark")), (0, 1), "{host:?}");
+    }
+}
+
 #[test]
 fn an_open_turn_a_session_in_use_and_an_unattributed_close_are_not_due_and_a_handoff_makes_a_closed_one_due() {
     let lab = Lab::new(json!({}));
