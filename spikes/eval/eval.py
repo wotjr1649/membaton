@@ -721,7 +721,7 @@ class Rep:
         else:
             a = [shutil.which("codex"), "exec"] + (["resume", sid] if sid else []) + [
                 "--json", "--skip-git-repo-check", "-m", self.args.codex_model,
-                "-c", f'model_reasoning_effort="{self.args.codex_effort}"', "-c", 'sandbox_mode="workspace-write"',
+                "--effort", self.args.codex_effort, "-c", 'sandbox_mode="workspace-write"',
                 "-c", 'windows.sandbox="unelevated"', "-c", f"sandbox_workspace_write.writable_roots=[{toml(self.tmp)}]",
                 "-c", 'approval_policy="never"', "-c", "features.memories=false", "-c", "features.plugins=false", "-c", "features.apps=false"]
             if getattr(self.args, "release", None):
@@ -2818,7 +2818,7 @@ def guard_checks(check, tmp, planted):
                 check(f"Codex {tag}: features.hooks=false only when MemBaton is off", "features.hooks=false" in argv, not on)
                 check(f"Codex {tag}: no hook trust bypass, plugins, apps and memories off, the model and effort explicit",
                       ("--dangerously-bypass-hook-trust" in argv, {"features.plugins=false", "features.apps=false", "features.memories=false"} <= set(argv),
-                       argv[argv.index("-m") + 1], 'model_reasoning_effort="low"' in argv), (False, True, SUMMARY_MODEL, True))
+                       argv[argv.index("-m") + 1], argv[argv.index("--effort") + 1], any("model_reasoning_effort" in x for x in argv)), (False, True, SUMMARY_MODEL, "low", False))
                 check(f"Codex {tag}: its own state folder inside the repetition, and the hooks named at the fixed built executable",
                       (calls[-1][1]["env"]["CODEX_SQLITE_HOME"] == str(rep.sqlite), rep.t in rep.sqlite.parents,
                        any(toml(f"{rep.hook_exe} hook codex session-start") in x for x in argv), any(toml(f"{rep.mb} hook codex session-start") in x for x in argv)), (True, True, on, False))

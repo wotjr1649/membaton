@@ -374,7 +374,7 @@ print(g.stdout.strip(), flush=True)
   $k = Invoke-Tick @{} { param($f) Start-Sleep 4; Remove-Item $f }   # the monitor stops the run: the file is removed
   Check 'removed-liveness-file-ends-the-active-turn-and-proves-it' ($k.Res.ok -eq $false -and $k.Res.why -eq 'launch_aborted' -and $k.Res.child -eq 'exited' -and $k.Secs -lt 40 -and $k.N1 -gt 0)
   Check 'interrupted-host-does-not-continue' ($k.N2 -eq $k.N1)
-  $k = Invoke-Tick @{ SentinelSec = 3 }   # the monitor died or cannot write: the file is never refreshed
+  $k = Invoke-Tick @{ SentinelSec = 12 }   # the monitor died or cannot write: the file is never refreshed (the bound leaves the turn's child time to start)
   Check 'stale-liveness-file-ends-the-active-turn-and-proves-it' ($k.Res.why -eq 'launch_aborted' -and $k.Res.child -eq 'exited' -and $k.Secs -lt 40 -and $k.N1 -gt 0 -and $k.N2 -eq $k.N1)
   $k = Invoke-Tick @{ SentinelSec = 5 } -Producer   # the freshness bound (5 s, refreshed every 0.5 s) is much shorter than the 40 s workload: only a live producer carries the turn to its end
   Check 'refreshed-liveness-file-lets-the-turn-run-until-its-end' ($k.Res.ok -eq $true -and $k.Res.child -eq 'na' -and $k.N1 -eq 80 -and $k.N2 -eq 80 -and $k.Secs -gt 30)
