@@ -393,11 +393,10 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
 }
 
 #[test]
-fn instruction_sources_mcp_servers_tool_items_and_refusals_are_setup_errors() {
+fn instruction_sources_mcp_servers_and_refusals_are_setup_errors() {
     let rig = Rig::new(json!({}));
     // a link, or without link privilege the recorded fallback: the checks hold in both
     rig.link();
-    let item = |t: &str| json!({"before": [{"method": "item/started", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": t, "id": "x"}}}]});
     // allowed in neither mode (fallback allows only the home's AGENTS.md or AGENTS.override.md)
     let notes = rig.user.join("notes.md").to_string_lossy().into_owned();
     let failed = |info: &str| json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "m", "codexErrorInfo": info}}}}]});
@@ -406,10 +405,6 @@ fn instruction_sources_mcp_servers_tool_items_and_refusals_are_setup_errors() {
         (json!({"mcp_servers": {"srv": {}}, "mcp_status": [{"name": "srv", "tools": {"t": {}}, "serverInfo": null}]}), codex::MCP),
         (json!({"mcp_servers": {"srv": {}}, "mcp_status": [{"name": "srv", "tools": {}, "serverInfo": {"name": "s"}}]}), codex::MCP),
         (json!({"mcp_servers": {"srv": {}}, "mcp_status": []}), codex::MCP),
-        (item("commandExecution"), codex::TOOL),
-        (item("mcpToolCall"), codex::TOOL),
-        (item("webSearch"), codex::TOOL),
-        (item("somethingNew"), codex::TOOL),
         (json!({"store": "keyring"}), codex::STORE),
         (json!({"error": {"method": "thread/start"}}), codex::REFUSED),
         (json!({"error": {"method": "turn/start"}}), codex::TURN_REFUSED),
@@ -422,6 +417,33 @@ fn instruction_sources_mcp_servers_tool_items_and_refusals_are_setup_errors() {
     assert!(matches!(rig.call(Duration::from_secs(30)).result, Err(Failure::Transient(_))));
     rig.script(json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "items": [{"type": "fileChange", "id": "f"}]}}}]}));
     assert_eq!(rig.call(Duration::from_secs(30)).result, Err(Failure::InputFault), "items listed in the completed turn are checked too");
+}
+
+/// 0042: such an item ends the call as a failure of its own that names the item's kind and nothing else of it, wherever the item stands.
+#[test]
+fn an_item_that_is_not_allowed_fails_its_call_and_only_its_kind_is_named() {
+    let rig = Rig::new(json!({}));
+    rig.link();
+    let long = "k".repeat(41);
+    for (item, kind) in [
+        (json!({"type": "commandExecution", "id": "x", "command": "SECRET"}), "commandExecution"),
+        (json!({"type": "mcpToolCall", "id": "x"}), "mcpToolCall"),
+        (json!({"type": "webSearch", "id": "x", "query": "SECRET"}), "webSearch"),
+        (json!({"type": "somethingNew", "id": "x"}), "somethingNew"),
+        (json!({"type": "SECRET text", "id": "x"}), "unknown"),
+        (json!({"type": long, "id": "x"}), "unknown"),
+        (json!({"type": "", "id": "x"}), "unknown"),
+        (json!({"id": "x"}), "unknown"),
+    ] {
+        let said = |method: &str| json!({"before": [{"method": method, "params": {"threadId": "thread-1", "turnId": "turn-1", "item": item}}]});
+        // listed after a whole answer in the ended turn: the answer is not used either
+        let ended = json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "items": [{"type": "agentMessage", "id": "m", "phase": "final_answer", "text": ANSWER}, item]}}}]});
+        for script in [said("item/started"), said("item/completed"), ended] {
+            rig.script(script.clone());
+            let want = Failure::Item(format!("Codex produced an item MemBaton does not allow: {kind}"));
+            assert_eq!(rig.call(Duration::from_secs(30)), Reply { result: Err(want), reached: true }, "{script}");
+        }
+    }
 }
 
 #[test]

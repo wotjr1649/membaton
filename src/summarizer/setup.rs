@@ -4,7 +4,7 @@
 
 use super::backend::{self, Failure, Request};
 use super::codex::{self, Login};
-use super::{SAMPLE, breaker_reset, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, prompt_sha, schema, set_pause, set_stop};
+use super::{SAMPLE, breaker_reset, items_reset, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, prompt_sha, schema, set_pause, set_stop};
 use crate::core::Core;
 use crate::daemon::Home;
 use crate::ensure::{self, Outcome};
@@ -298,6 +298,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
                 lift_stop(&tx, b).map_err(db)?;
                 end_pause(&tx, b).map_err(db)?;
                 breaker_reset(&tx, b).map_err(db)?;
+                items_reset(&tx, b).map_err(db)?;
             }
             (None, Err(Failure::Limit(reset))) => {
                 let until = set_pause(core, &tx, "-", b, *reset, &s, w).map_err(db)?;

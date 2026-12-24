@@ -1182,9 +1182,10 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         Some(asked) => check_call(core, p, &eid, &asked, &ready, &check),
                         None => Ok(None),
                     }) {
-                        Ok(Some((proposed, row))) => {
+                        Ok(Some((proposed, row, why))) => {
                             if row.outcome == "items_failed" {
-                                log(core, host, &format!("the check call to {b} failed; the summary is applied without it"));
+                                let why = why.map_or(String::new(), |m| format!(" ({m})"));
+                                log(core, host, &format!("the check call to {b} failed{why}; the summary is applied without it"));
                             }
                             changes = proposed;
                             rows.push(row);
@@ -1256,8 +1257,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
     Ok(())
 }
 
-/// Proposed changes, each with its new words, and the ledger row of the call that gave them.
-type Checked = (Vec<(Proposal, String)>, LogRow);
+/// Proposed changes, each with its new words, the ledger row of the call that gave them and the text of its transient failure.
+type Checked = (Vec<(Proposal, String)>, LogRow, Option<String>);
 /// A check call's reply, latency and time.
 type CheckReply = (Reply, Option<i64>, i64);
 
@@ -1284,7 +1285,8 @@ fn check_call(
     let changes = reply.result.as_ref().ok().and_then(|a| items::parse_changes(&a.text));
     let outcome = if changes.is_some() { "items" } else { "items_failed" };
     let row = LogRow { prompt_sha: Some(prompt_sha(CHECK_INSTRUCTIONS, &check_schema())), ..LogRow::of(core, outcome, Some(&asked.input), &reply, latency).at(at) };
-    Ok(Some((items::changed(asked, &changes.unwrap_or_default()), row)))
+    let why = reply.result.as_ref().err().and_then(Failure::transient).map(|t| t.0.to_string());
+    Ok(Some((items::changed(asked, &changes.unwrap_or_default()), row, why)))
 }
 
 // ---- the outcome ----
@@ -1479,6 +1481,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         }
     }
     breaker_apply(&tx, b, &f.seen, w)?;
+    items_apply(core, &tx, h, b, &f.seen, w)?;
     for r in &rows {
         tx.execute(
             "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha,

@@ -2072,10 +2072,15 @@ enum Seen {
     Fine,
     /// A transient failure, with the retry time the provider named.
     Fail(Option<i64>),
+    /// A transient failure by an item that is not allowed (0042).
+    Item,
 }
 
 fn saw(r: &Reply) -> Option<Seen> {
-    r.reached.then(|| r.result.as_ref().err().and_then(Failure::transient).map_or(Seen::Fine, |t| Seen::Fail(t.1)))
+    r.reached.then(|| match r.result.as_ref().err() {
+        Some(Failure::Item(_)) => Seen::Item,
+        f => f.and_then(Failure::transient).map_or(Seen::Fine, |t| Seen::Fail(t.1)),
+    })
 }
 
 enum Fails {
@@ -2184,9 +2189,13 @@ fn breaker_reset(conn: &Connection, b: &str) -> rusqlite::Result<()> {
 /// for a circuit an earlier version opened with fewer failures. The provider's retry time is a lower bound, and a deadline is never shortened.
 fn breaker_apply(conn: &Connection, b: &str, seen: &[Seen], w: i64) -> rusqlite::Result<()> {
     for x in seen {
-        let Seen::Fail(hint) = x else {
-            breaker_reset(conn, b)?;
-            continue;
+        let hint = match x {
+            Seen::Fine => {
+                breaker_reset(conn, b)?;
+                continue;
+            }
+            Seen::Fail(hint) => *hint,
+            Seen::Item => None,
         };
         let mut c = breaker(conn, b)?.unwrap_or_default();
         c.streak += 1;
@@ -2196,6 +2205,35 @@ fn breaker_apply(conn: &Connection, b: &str, seen: &[Seen], w: i64) -> rusqlite:
         }
         meta_put(conn, &breaker_key(b), &json!({"streak": c.streak, "until": c.until, "reason": c.reason}).to_string())?;
     }
+    Ok(())
+}
+
+/// This many items that are not allowed within a day stop the backend (0042).
+const ITEM_FAILURES: usize = 3;
+
+fn item_key(b: &str) -> String {
+    format!("summary_item_fails_{b}")
+}
+
+/// Counts a run's calls that ended in an item that is not allowed, by their times in the last 24 hours; the third stops the backend and ends the
+/// count. No other outcome does: a tool that is offered again and again must stop the backend also when other calls succeed between.
+fn items_apply(core: &Core, conn: &Connection, host: &str, b: &str, seen: &[Seen], w: i64) -> rusqlite::Result<()> {
+    let n = seen.iter().filter(|x| matches!(x, Seen::Item)).count();
+    if n == 0 {
+        return Ok(());
+    }
+    let mut at: Vec<i64> = db::meta_get(conn, &item_key(b))?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    at.retain(|t| w - t < 24 * 60 * MINUTE);
+    at.extend(std::iter::repeat_n(w, n));
+    if at.len() < ITEM_FAILURES {
+        return meta_put(conn, &item_key(b), &json!(at).to_string());
+    }
+    items_reset(conn, b)?;
+    set_stop(core, conn, host, b, codex::TOOL, w)
+}
+
+fn items_reset(conn: &Connection, b: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM meta WHERE k=?1", [item_key(b)])?;
     Ok(())
 }
 

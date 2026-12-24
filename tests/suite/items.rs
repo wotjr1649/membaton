@@ -1202,6 +1202,17 @@ fn a_failed_check_call_changes_nothing_but_its_row() {
 }
 
 #[test]
+fn a_check_call_that_ends_in_an_item_that_is_not_allowed_names_its_kind_and_counts_nowhere() {
+    let s = S::new();
+    s.given("Shop hours", HOURS);
+    for at in 3..6 {
+        s.checked("the shop", said(&format!("the shop closes at {at}")), Step::Item("Codex produced an item MemBaton does not allow: sleep"));
+    }
+    assert_eq!((s.checks(), s.lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary\\_stop%' ESCAPE '\\' OR k LIKE 'summary\\_item%' ESCAPE '\\' OR k LIKE 'summary\\_breaker%' ESCAPE '\\'")), (3, 0));
+    assert_eq!(s.lab.log_text().matches("failed (Codex produced an item MemBaton does not allow: sleep); the summary is applied without it").count(), 3);
+}
+
+#[test]
 fn a_shutdown_a_forget_or_memory_off_between_the_calls_applies_no_change() {
     // shutdown during the check call: nothing is recorded or applied
     let s = S::new();

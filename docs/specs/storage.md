@@ -14,6 +14,7 @@ CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
   -- schema_version, tokenizer_version, next_seq, high_water_ms, jump_since_ms, jump_last_w_ms, prune_hold_until_ms, last_prune_ms,
   -- summary_notice_<none|list|leftover|vendor|login>_<claude|codex>, summary_notice_<stop|limit>_<backend>_<claude|codex>,
   -- summary_stop_cause_<backend>, summary_stop_ms_<backend>, summary_limit_until_<backend>, summary_vendor_since, summary_vendor_backend, summary_vendor_open,
+  -- summary_item_fails_<backend> (times of items that are not allowed, summarizer-runs.md),
   -- summary_breaker_<backend> ({streak, until, reason}: the fixed breaker, summarizer-runs.md), summary_label_<session digest>_<digest of the safe label and its reason>, summary_bind_<digest> (summarizer-runs.md),
   -- summary_claude_login_deleted, summary_codex_home (link target, or "fallback"), summary_catalog_src (cache mtime, model, codex path and mtime) (summarizer-runs.md),
   -- mcp_era_claude, mcp_era_codex, scrub_cleanup (below),

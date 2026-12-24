@@ -588,7 +588,8 @@ impl Session {
     }
 
     /// A turn item: messages and reasoning pass; a file change is an input fault (the patch tool exists only
-    /// if the catalog did not take effect, and its approval is declined); every other type is a setup error.
+    /// if the catalog did not take effect, and its approval is declined); every other type fails the call and is named, as far as it is
+    /// a plain name (0042).
     fn item(&mut self, item: &Value, completed: bool) -> Result<(), Failure> {
         match item["type"].as_str() {
             Some("userMessage" | "reasoning") => Ok(()),
@@ -602,7 +603,10 @@ impl Session {
                 Ok(())
             }
             Some("fileChange") => Err(Failure::InputFault),
-            _ => Err(Failure::Setup(TOOL)),
+            kind => {
+                let kind = kind.filter(|k| (1..=40).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("unknown");
+                Err(Failure::Item(format!("Codex produced an item MemBaton does not allow: {kind}")))
+            }
         }
     }
 

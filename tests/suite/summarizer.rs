@@ -12,7 +12,7 @@ use membaton::policy::{self, Target};
 use membaton::scope::{self, Git, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
 use membaton::summarizer::backend::{self, Backend, Reply, Request};
-use membaton::summarizer::{self, api, claude, transcript};
+use membaton::summarizer::{self, api, claude, codex, transcript};
 use membaton::language::Language;
 use membaton::handoff::Section;
 use membaton::{git, handoff, settings};
@@ -8905,6 +8905,115 @@ fn p2_three_consecutive_reached_transient_failures_open_the_circuit_for_fifteen_
     lab.check(t + 70 * MIN);
     assert!(breaker_state(&lab, "anthropic").is_none(), "closed");
     assert!(lab.fake.inputs().len() > 7, "{}", lab.fake.inputs().len());
+}
+
+// ---- 0042: an item that is not allowed ----
+
+const ITEM: &str = "Codex produced an item MemBaton does not allow: webSearch";
+
+fn item_fails(lab: &Lab, b: &str) -> Option<Vec<i64>> {
+    lab.meta(&format!("summary_item_fails_{b}")).map(|v| serde_json::from_str(&v).unwrap())
+}
+
+#[test]
+fn one_item_that_is_not_allowed_costs_only_its_own_summary_a_retry() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pending_n(&lab, 2, t);
+    lab.fake.push(Step::Item(ITEM));
+    lab.check(t + 6 * MIN);
+    assert_eq!(outs(&lab), ["failed", "written"], "the other session goes on");
+    assert_eq!((lab.meta("summary_stop_cause_anthropic"), item_fails(&lab, "anthropic")), (None, Some(vec![t + 6 * MIN])));
+    let waiting: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE fails=1 AND retry_ms=?1", [t + 11 * MIN], |r| r.get(0)).unwrap();
+    assert_eq!(waiting, 1);
+    assert_eq!(hook_log(&lab).matches(&format!("call to anthropic failed ({ITEM}); retried later")).count(), 1, "the kind is in the log");
+    lab.check(t + 12 * MIN);
+    assert_eq!(outs(&lab)[2..], ["written"]);
+}
+
+#[test]
+fn the_third_item_in_a_day_stops_the_backend_whatever_came_between() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let t = lab.t;
+    work(&lab, "A", t);
+    c.push(Step::Item(ITEM));
+    lab.check(t + 6 * MIN);
+    c.push(Step::Item(ITEM));
+    lab.check(t + 12 * MIN);
+    // a written summary between: the circuit's streak ends, the count does not
+    work(&lab, "B", t + 13 * MIN);
+    c.push(fake::checkpoint("between"));
+    lab.check(t + 19 * MIN);
+    assert_eq!((breaker_state(&lab, "claude").map(|_| ()), item_fails(&lab, "claude").map(|v| v.len())), (None, Some(2)));
+    c.push(Step::Item(ITEM));
+    lab.check(t + 28 * MIN);
+    assert_eq!(outs(&lab), ["failed", "failed", "written", "failed"], "the third is failed like the others");
+    assert_eq!((lab.meta("summary_stop_cause_claude").as_deref(), item_fails(&lab, "claude")), (Some(codex::TOOL), None));
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.fails, s.retry, a.inputs().len()), (3, Some(t + 88 * MIN), 0), "it waits, and the next backend is not called in this run");
+    // from the next run on the next backend of the list
+    work(&lab, "C", t + 29 * MIN);
+    lab.check(t + 35 * MIN);
+    assert_eq!((outs(&lab)[4..].to_vec(), a.inputs().len()), (vec!["written".to_string()], 1));
+    // an edit of the settings lifts the stop, and one more item does not stop it again
+    set_mtime(&lab.home().join("settings.json"), t + 36 * MIN);
+    work(&lab, "D", t + 37 * MIN);
+    c.push(Step::Item(ITEM));
+    lab.check(t + 43 * MIN);
+    assert_eq!((lab.meta("summary_stop_cause_claude"), item_fails(&lab, "claude")), (None, Some(vec![t + 43 * MIN])));
+    // a successful test forgets it
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
+    assert_eq!((&v["ok"], item_fails(&lab, "claude")), (&json!(true), None), "{v}");
+    // a test that ends in an item reports it, counts nothing and stops nothing
+    c.push(Step::Item(ITEM));
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
+    assert!(v["ok"] == json!(false) && v.to_string().contains(ITEM), "{v}");
+    assert_eq!((lab.meta("summary_stop_cause_claude"), item_fails(&lab, "claude")), (None, None));
+}
+
+#[test]
+fn items_more_than_a_day_apart_do_not_add_up_and_an_item_of_a_corrective_call_counts() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_item_fails_anthropic', '[{}, {}]')", t - 24 * 60 * MIN, t - 60 * MIN));
+    lab.fake.push(jp_answer());
+    lab.fake.push(Step::Item(ITEM));
+    pend(&lab, "A", "work", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(outs(&lab), ["written", "failed"], "the first answer is applied");
+    assert_left_out(&lab, "item");
+    assert_eq!((lab.meta("summary_stop_cause_anthropic"), item_fails(&lab, "anthropic")), (None, Some(vec![t - 60 * MIN, t + 6 * MIN])));
+    pend(&lab, "B", "work", t + 7 * MIN);
+    lab.fake.push(Step::Item(ITEM));
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some(codex::TOOL), "the third within 24 hours");
+}
+
+#[test]
+fn three_items_in_a_row_open_the_circuit_beside_the_stop_which_an_edit_leaves_and_a_test_closes() {
+    for test in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        pending_n(&lab, 4, t);
+        for _ in 0..3 {
+            lab.fake.push(Step::Item(ITEM));
+        }
+        lab.check(t + 6 * MIN);
+        assert_eq!((lab.fake.inputs().len(), lab.meta("summary_stop_cause_anthropic").is_some()), (3, true));
+        assert_eq!(p2_breaker_row(&lab), (Some(3), Some(t + 21 * MIN), false));
+        if test {
+            let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
+            assert_eq!(v["ok"], json!(true), "{v}");
+            assert!(breaker_state(&lab, "anthropic").is_none());
+            continue;
+        }
+        set_mtime(&lab.home().join("settings.json"), t + 7 * MIN);
+        lab.check(t + 8 * MIN);
+        assert_eq!((lab.fake.inputs().len(), lab.meta("summary_stop_cause_anthropic")), (3, None), "the circuit is still open");
+        lab.check(t + 22 * MIN);
+        assert!(lab.fake.inputs().len() > 3 && breaker_state(&lab, "anthropic").is_none());
+    }
 }
 
 #[test]

@@ -63,6 +63,9 @@ pub enum Failure {
     /// Time limit, process exit, an HTTP status that is neither of the above. The text is for the log and
     /// holds no key value.
     Transient(String),
+    /// An item in the answer that MemBaton does not allow (0042): transient for its call, and counted, since a tool that is offered again and
+    /// again must stop the backend. The text names the item's kind and nothing else of it.
+    Item(String),
     /// A transient failure whose provider named a retry time (HTTP 503 or 529 with a valid `Retry-After`), as Unix
     /// ms: a lower bound for the retry, never a reason to call another backend.
     Delayed(String, i64),
@@ -72,7 +75,7 @@ impl Failure {
     /// The log text and the provider's retry time of a transient failure; None for any other failure.
     pub fn transient(&self) -> Option<(&str, Option<i64>)> {
         match self {
-            Failure::Transient(m) => Some((m, None)),
+            Failure::Transient(m) | Failure::Item(m) => Some((m, None)),
             Failure::Delayed(m, t) => Some((m, Some(*t))),
             _ => None,
         }
@@ -249,6 +252,8 @@ pub mod fake {
         Other,
         /// HTTP 503 with a retry time (ms).
         Delayed(i64),
+        /// An item that is not allowed, with the failure's text.
+        Item(&'static str),
         Setup(&'static str),
     }
 
@@ -321,6 +326,7 @@ pub mod fake {
                 Step::TimeLimit => fail(Failure::Transient("time limit".into()), true),
                 Step::Other => fail(Failure::Transient("HTTP 500".into()), true),
                 Step::Delayed(t) => fail(Failure::Delayed("HTTP 503".into(), t), true),
+                Step::Item(m) => fail(Failure::Item(m.into()), true),
                 Step::Setup(c) => fail(Failure::Setup(c), true),
             }
         }
