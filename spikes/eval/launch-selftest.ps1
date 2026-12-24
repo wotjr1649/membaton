@@ -371,7 +371,7 @@ print(g.stdout.strip(), flush=True)
     Start-Sleep -Seconds 2; $n2 = if (Test-Path $tickFile) { @(Get-Content $tickFile).Count } else { 0 }
     @{ Res = $resA; Secs = $secs; N1 = $n1; N2 = $n2; Pid = (Test-Path (Join-Path $dirA 'pid.txt')) }
   }
-  $k = Invoke-Tick @{} { param($f) Start-Sleep 4; Remove-Item $f }   # the monitor stops the run: the file is removed
+  $k = Invoke-Tick @{} { param($f) Start-Sleep 12; Remove-Item $f }   # the monitor stops the run: the file is removed (after the turn's child had time to start)
   Check 'removed-liveness-file-ends-the-active-turn-and-proves-it' ($k.Res.ok -eq $false -and $k.Res.why -eq 'launch_aborted' -and $k.Res.child -eq 'exited' -and $k.Secs -lt 40 -and $k.N1 -gt 0)
   Check 'interrupted-host-does-not-continue' ($k.N2 -eq $k.N1)
   $k = Invoke-Tick @{ SentinelSec = 12 }   # the monitor died or cannot write: the file is never refreshed (the bound leaves the turn's child time to start)
