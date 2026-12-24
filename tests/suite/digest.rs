@@ -7,6 +7,7 @@ use crate::common;
 use common::*;
 use membaton::core::Core;
 use membaton::hook::{HookRequest, HookResponse};
+use membaton::language::Language;
 use membaton::scope::{Git, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
 use membaton::summarizer::backend::{Backend, Reply, Request};
@@ -84,11 +85,13 @@ pub(crate) struct Lab {
 fn open(dir: &Path, fake: &Arc<Fake>) -> Arc<Core> {
     let home = dir.join("home");
     let s = settings::load(&home, &|_| None).settings;
-    let core = Arc::new(Core::open(&home, DTOKEN.into(), s, real_git(), dir.join("userhome")).unwrap());
+    let mut core = Core::open(&home, DTOKEN.into(), s, real_git(), dir.join("userhome")).unwrap();
+    // the Korean answers and items of these tests are allowed on every machine, whatever its locale
+    core.language = Language::of(Some(("ko-KR", "Korean")));
     for b in settings::BACKENDS {
         core.summarizer.set_test_backend(b, Arc::new(Doc(fake.clone())));
     }
-    core
+    Arc::new(core)
 }
 
 impl Lab {
