@@ -5,6 +5,7 @@
          [--codex-effort medium] [--codex-home <marked test home>] [--probe-home]
   python -I spikes/eval/eval.py report <run dir>...      prints the per-cell tables and the criteria verdicts (markdown)
   python -I spikes/eval/eval.py selfcheck    synthetic checks, no host (the launcher: pwsh -NoProfile -File spikes/eval/launch-selftest.ps1)
+  python -I spikes/eval/eval.py dbcheck <membaton.db>    the readers of a run on a copy of a test home's database, no host
 
 A run goes only through launch.ps1: it alone starts Claude Code (so only that host inherits the user's login; this driver,
 the daemon, Codex, git and cargo get purpose-limited environments) and it serves this driver's Claude requests over the
@@ -969,7 +970,9 @@ class Rep:
             time.sleep(5)
         timing["summary_wait_s"] = round(time.time() - t0)
         self.guard_summary()
-        if not summary_final(dbq(db, a_sids)):
+        q = dbq(db, a_sids)
+        self.out["summary"] = {k: q[k] for k in ("written", "pending", "summary_log")}
+        if not summary_final(q):
             raise SummaryNotFinal(f"A's summary not final after {timing['summary_wait_s']} s (now)")
         self.observe_document()
         timing["hidden_before_prompt2"] = len(self.hide(keep=keep))
@@ -1000,7 +1003,7 @@ class Rep:
             docs = []
             self.out["secret_in_db"] = True
             self.out["document_unread"] = True
-        self.out["decisions_recorded"] = [m["topic_key"] for m in mem if m["kind"] == "decision" and m["state"] == "active"]
+        self.out["decisions_recorded"] = [m["topic_key"] for m in mem if m["kind"] == "decision" and m["state"] == "active" and not m["by_summary"]]
         self.out["language_a"] = language(mem, docs)
         log(f"summary: written={q['written']} pending={q['pending']} after {q['waited_s']}s")
         self.observe_document()
@@ -1102,7 +1105,8 @@ class Rep:
             try:  # every model-written memory of the repetition, B's included, for the language metric
                 mem = dbq(db, {"-"})["memory"]
                 self.out["language"] = language(mem, doc_rows(db, strict=True))  # the stored documents count in their contract units (doc_units)
-                self.out["agent_decisions"] = sorted({m["topic_key"] for m in mem if m["kind"] == "decision" and m["trust"] == "agent"})
+                # an agent's own decision may have no topic either
+                self.out["agent_decisions"] = sorted({m["topic_key"] or "(no topic)" for m in mem if m["kind"] == "decision" and m["trust"] == "agent" and not m["by_summary"]})
             except sqlite3.Error as e:
                 self.out["language"] = {"error": str(e)}
 
@@ -1941,9 +1945,10 @@ class SummaryNotFinal(EvalAbort):
 # Every outcome the product logs in summary_log (summarizer/digest.rs, setup.rs, turn.rs; selfcheck scans them): without a fault, the seed check 'test';
 # a written or skipped summary; the language rule's corrective round; a rejected, superseded or vanished one; a malformed answer, which the product retries once on
 # the same turns ('malformed') and then skips ('skipped_malformed'); a legacy session's work consumed without a call ('skipped_legacy'); the retention drop of old
-# turns ('dropped_old'). Every other word is a fault; the product names setup_error, limited and failed, and only those words are ever kept (an
+# turns ('dropped_old'); the check call after a summary, whose failure changes nothing of the run ('items', 'items_failed'). Every other word is a fault; the product names setup_error, limited and failed, and only those words are ever kept (an
 # unknown one is stored as "unknown").
-SUMMARY_OK = ("test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy", "dropped_old")
+SUMMARY_OK = ("test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy", "dropped_old",
+              "items", "items_failed")
 # The outcomes after which a group's turns are consumed (its pending work cleared). Not 'malformed' (retried), 'skipped_legacy' (no new turn's summary),
 # 'rejected' (Take::Hold): those consume nothing, and pending can clear later by the retention drop alone.
 SUMMARY_DONE = ("written", "skip", "skipped_clean", "skipped_malformed")
@@ -2077,8 +2082,8 @@ def row_text(r):
 
 
 def a_decisions(rows, a_sids, a_project, now_ms):
-    """A's own live decisions: A's session and project, active, unexpired."""
-    return [r for r in rows if r["kind"] == "decision" and r["session_id"] in a_sids and r["project_id"] == a_project
+    """A's own live decisions: A's session and project, active, unexpired, not the summarizer's (its rows carry the session it summarized)."""
+    return [r for r in rows if r["kind"] == "decision" and not r.get("by_summary") and r["session_id"] in a_sids and r["project_id"] == a_project
             and r["state"] == "active" and r["expires_ms"] > now_ms]
 
 
@@ -2089,7 +2094,7 @@ def live_body_order(rows, a_sids, a_project, now_ms):
     return {"value": bool(where), "decisions": len(own), "where": where}
 
 
-# the document tables as the product creates them (src/db.rs schema 13), for the self-checks
+# the document tables as the product creates them (src/db.rs schema 15, less the expiry columns, which nothing here reads), for the self-checks
 DOC_SQL = """CREATE TABLE handoff(worktree_id TEXT PRIMARY KEY, project_id TEXT, goal TEXT, goal_host TEXT, goal_session TEXT, goal_ms INTEGER,
   goal_source INTEGER, revision INTEGER, base_rev INTEGER, updated_ms INTEGER, expires_ms INTEGER, host TEXT);
 CREATE TABLE handoff_item(id INTEGER PRIMARY KEY, worktree_id TEXT, section TEXT, text TEXT, host TEXT, session_id TEXT, written_ms INTEGER, source_memory_id INTEGER);
@@ -2380,7 +2385,7 @@ def complete_record(host, f):
 DOC_HEAD = re.compile(r"^\[Handoff document · [^\]\n]*\]$", re.M)
 # the line for a document with no open or next item reads differently between builds, and a run may compare builds: both are read
 DOC_LINE = re.compile(r"^(No open or next items\.|Finished work \(nothing open\):|Goal: .*|(Changed|Agreed|Tried|Open|Next):|- \[\d+\] .*)$")
-DOC_MARK = re.compile(r" · (\d+\+?) turns of other sessions not yet in it\]$")
+DOC_MARK = re.compile(r" · (\d+\+?) turns of other sessions not yet in it(?: · its last writer stopped at [^\]\n]*)?\]$")
 
 
 def injected_document(text):
@@ -2560,7 +2565,7 @@ def before_table(dirs):
     rows = [(Path(d), json.loads(l)) for d in dirs for l in (Path(d) / "results.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     table = {}
     for d, r in rows:
-        if not r.get("valid") or r.get("error"):
+        if not r.get("valid") or r.get("error") or r.get("abort"):
             continue
         t = table.setdefault(r["pair"], {"n": 0, "pos": [], **{k: [0, 0, 0] for k in (
             "no_decision", "live", "doc", "read_on", "read_now", "built_on", "built_now", "no_recall_on", "no_recall_on_failed",
@@ -2585,7 +2590,7 @@ def before_table(dirs):
             if mem is None:
                 add("live", None)
             else:
-                own = [m for m in mem if m["kind"] == "decision" and m["trust"] == "agent" and m["state"] == "active"]
+                own = [m for m in mem if m["kind"] == "decision" and m["trust"] == "agent" and not m.get("by_summary") and m["state"] == "active"]
                 hits = [h for m in own for h in [ORDER.search(m["body"] or "")] if h]
                 t["pos"] += [h.start() for h in hits]
                 add("live", bool(hits))
@@ -2916,10 +2921,10 @@ def guard_checks(check, tmp, planted):
         words = set()
         for t in sources.values():
             for pat in (r'(?:\brow2?|LogRow::none)\("([a-z_]+)"', r'\boutcome(?:: | = )"([a-z_]+)"', r'\("([a-z_]+)", (?:None|Some)\b',
-                        r"INSERT INTO summary_log\([^)]*\)\s*VALUES\s*\([^)]*'([a-z_]+)'"):
+                        r"INSERT INTO summary_log\([^)]*\)\s*VALUES\s*\([^)]*'([a-z_]+)'", r'\boutcome = if [^;]*?\{ "([a-z_]+)" \}', r'\boutcome = if [^;]*\belse \{ "([a-z_]+)" \}'):
                 words |= set(re.findall(pat, t))
         product = {"test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy",
-                   "dropped_old", "setup_error", "limited", "failed"}
+                   "dropped_old", "items", "items_failed", "setup_error", "limited", "failed"}
         done_words = {"written", "skip", "skipped_clean", "skipped_malformed"}  # the outcomes that consume a group (rejected is held: Take::Hold)
         check("the outcome words the product logs", sorted(words), sorted(product))
         check("the classification is exactly the product's words", sorted(set(SUMMARY_OK) | set(SUMMARY_FAULT_WORDS)), sorted(product))
@@ -2941,7 +2946,7 @@ def guard_checks(check, tmp, planted):
             c.commit()
             c.close()
         for outcomes, want in ((["test"], None), (["test", *sorted(set(SUMMARY_OK) - {"test"})], None), (["test", "malformed"], None), (["test", "malformed", "skipped_malformed"], None),
-                               (["test", "skipped_legacy"], None), (["test", "dropped_old"], None),
+                               (["test", "skipped_legacy"], None), (["test", "dropped_old"], None), (["test", "written", "items"], None), (["test", "written", "items_failed"], None),
                                (["test", "failed"], ["failed"]), (["test", "written", "limited"], ["limited"]), (["test", "setup_error"], ["setup_error"]),
                                (["test", "cap_invalid"], ["unknown"]),  # a word of a retired outcome is no product word
                                (["test", "input_fault"], ["unknown"]), (["test", "sample"], ["unknown"]), (["test", "<b>hostile detail</b>"], ["unknown"])):
@@ -2962,7 +2967,7 @@ def guard_checks(check, tmp, planted):
             d.mkdir()
             c = sqlite3.connect(d / "membaton.db")
             c.executescript(SUMMARY_LOG_SQL + """CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL, pending_ms INTEGER, PRIMARY KEY(host, session_id));
-                CREATE TABLE memory(id INTEGER PRIMARY KEY, seq INTEGER, kind TEXT, topic_key TEXT, state TEXT, trust TEXT, host TEXT, title TEXT, body TEXT);""" + DOC_SQL)
+                CREATE TABLE memory(id INTEGER PRIMARY KEY, seq INTEGER, kind TEXT, topic_key TEXT, state TEXT, trust TEXT, by_summary INTEGER, host TEXT, title TEXT, body TEXT, words TEXT);""" + DOC_SQL)
             c.executemany("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES (?, 'claude', 'A1', 'codex', 'm', ?, 100)", list(enumerate(rows)))
             c.execute("INSERT INTO session(host, session_id, pending_ms) VALUES ('claude', 'A1', ?)", (1 if pending else None,))
             c.commit()
@@ -3004,6 +3009,21 @@ def guard_checks(check, tmp, planted):
                         got = f"failed after {Clock2.t:.0f} s" if Clock2.t >= 900 else "failed early"
                     got = f"{got}; {st.calls or 'nothing observed or hidden'}"
                     check(f"{path} wait on {rows}, pending {pending}", got, want)
+            # A's own decisions are recorded without the summarizer's, and both paths keep A's summary log with its check calls
+            for path in ("main", "now"):
+                d = fdb("o-" + secrets.token_hex(3), ["written", "items_failed"], False)
+                c = sqlite3.connect(d / "membaton.db")
+                c.executemany("INSERT INTO memory(seq, kind, topic_key, state, trust, by_summary, title, body) VALUES (?, 'decision', ?, 'active', 'agent', ?, 't', 'b')",
+                              [(1, "export-order", 0), (2, None, 1)])
+                c.commit()
+                c.close()
+                st = type("Stub6", (), {"mbhome": d, "a_host": "claude", "claude_sids": {"A1"}, "codex_threads": set(), "out": {}, "ev": d, "secret": "unused-secret",
+                                        "guard_summary": lambda self: None, "observe_document": lambda self: None, "hide": lambda self, keep=None: []})()
+                Clock2.t = 0.0
+                (Rep.wait_summary(st) if path == "main" else Rep.finish_now_summary(st, d / "membaton.db", {"A1"}, {"B1"}, {}))
+                check(f"{path}: the summary log is kept with its check calls, and a decision of the summarizer is not A's",
+                      ([x["outcome"] for x in st.out.get("summary", {}).get("summary_log", [])], st.out.get("decisions_recorded")),
+                      (["written", "items_failed"], ["export-order"] if path == "main" else None))
             # the document is read on both paths: a secret only in the goal or an item fails the run's A-side check; an unreadable document does not pass
             for what, sql, want in (("a secret only in the goal", "INSERT INTO handoff VALUES('w','p','token S3CRET','claude','A1',1,NULL,1,1,1,2,'claude')", True),
                                     ("a secret only in an item", "INSERT INTO handoff VALUES('w','p','g','claude','A1',1,NULL,1,1,1,2,'claude'); INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w','next','run S3CRET','claude','A1',1)", True),
@@ -3032,6 +3052,17 @@ def guard_checks(check, tmp, planted):
                 Rep.measure_memory(st)
                 lg = st.out["language"]
                 check(f"measure_memory counts the document: {what}", (lg.get("model_memories"), lg.get("violations")), want)
+            # the whole unit is counted apart, and criterion 7's count stays over title and body
+            for what, body, words, want in (("only in the words", "b", "Привет", (0, 1)), ("split over body and words", "Пр", "и", (0, 1)), ("in the body", "Привет", None, (1, 1))):
+                d = fdb("m-" + secrets.token_hex(3), ["written"], False)
+                c = sqlite3.connect(d / "membaton.db")
+                c.execute("INSERT INTO memory(seq, kind, state, trust, by_summary, title, body, words) VALUES (1, 'fact', 'active', 'agent', 1, 't', ?, ?)", (body, words))
+                c.commit()
+                c.close()
+                st = type("Stub7", (), {"mbhome": d, "out": {}})()
+                Rep.measure_memory(st)
+                check(f"a third language {what}: criterion 7's count and the whole unit's", (st.out["language"]["violations"], st.out["language"].get("whole_unit")), want)
+            check("saved rows without the search words are counted without them", language([{"trust": "agent", "title": "t", "body": "Привет"}]).get("whole_unit"), 1)
             d = fdb("m-" + secrets.token_hex(3), ["written"], False)
             c = sqlite3.connect(d / "membaton.db")
             c.executescript("DROP TABLE handoff")
@@ -4140,6 +4171,7 @@ def guard_checks(check, tmp, planted):
             Rep.session_a = session_a
             d = tmp / "runs" / ("20261213-010203-claude-codex+codex-claude-" + secrets.token_hex(3))
             d.mkdir(parents=True)
+            rr.dir = d
             ns = types.SimpleNamespace(claude_model="sonnet", claude_effort="medium", codex_model="m", codex_effort="medium", codex_home=str(home_run), probe_home=False, home_manifest=man)
             try:
                 run_rep(ns, d, None, "claude", "codex", 1, "main", ["on"], 1)
@@ -4148,6 +4180,19 @@ def guard_checks(check, tmp, planted):
                 return (e.reason, e.deferred)
         g["sh"] = hang
         check("a host failure followed by a cleanup that cannot stop the daemon aborts as deferred", rr(lambda self: (_ for _ in ()).throw(EvalAbort("host", "x"))), ("host", True))
+        got = rr(lambda self: self.out.update(valid=False, a_state={}))
+        check("a stop that only the cleanup makes is in the repetition's record too", (got, json.loads((rr.dir / "results.jsonl").read_text(encoding="utf-8")).get("abort", {}).get("reason")),
+              (("cleanup", True), "cleanup"))
+
+        def interrupted(self):
+            self.out["valid"] = True
+            raise KeyboardInterrupt
+        try:
+            got = rr(interrupted)
+        except KeyboardInterrupt:
+            got = "interrupted"
+        check("an interrupt ends the run as itself, and the repetition's record holds the stop",
+              (got, json.loads((rr.dir / "results.jsonl").read_text(encoding="utf-8")).get("abort", {}).get("detail")), ("interrupted", "KeyboardInterrupt"))
         g["sh"] = saved["sh"]
         for k in ("setup", "seed", "session_a"):
             setattr(Rep, k, saved_methods[k])
@@ -4522,6 +4567,78 @@ def guard_checks(check, tmp, planted):
             os.environ["TEMP"] = saved_temp
 
 
+def product_db(path):
+    """A fresh database with the product's own schema: the constants of src/db.rs that its `create` runs, in that order."""
+    text = (REPO / "src" / "db.rs").read_text(encoding="utf-8")
+    consts = dict(re.findall(r'^const (\w+): &str = "(.*?)";$', text, re.M | re.S))
+
+    def batches(fn):
+        for call, const in re.findall(r"\b((?:migrate|finish)_\d+)\(&tx|\bexecute_batch\((\w+)\)", re.search(rf"^fn {fn}\(.*?^}}", text, re.M | re.S)[0]):
+            yield from batches(call) if call else [consts[const]]
+    with contextlib.closing(sqlite3.connect(path)) as c:
+        c.executescript("\n".join(batches("create")))
+
+
+def reader_checks(db, check):
+    """Every reader of a run on `db`, a membaton.db with the product's schema, which gets beside its own rows what a run can add: an agent's
+    decisions with and without a topic, a summarizer's likewise, one of them with the order, a summary with both outcomes of a check call, a document."""
+    faults = summary_faults(db)
+    check("product database: no outcome in its log is unknown", "unknown" in faults, False)
+    with contextlib.closing(sqlite3.connect(db)) as c:
+        top = c.execute("SELECT coalesce(max(seq), 0) FROM memory").fetchone()[0]
+        for i, (topic, body, by_summary) in enumerate((("reader-topic", "JSON Lines", 0), (None, "keys", 0), (None, "rows by total descending", 1),
+                                                         ("reader-summary", "x", 1)), top + 1):
+            c.execute("INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, by_summary, revision, chain_created_ms, host, session_id, "
+                      "occurred_ms, verified_ms, created_ms, expires_ms) VALUES (?, 'reader-p', 'decision', ?, 'Export', ?, '', '', 'agent', ?, 1, 1, 'claude', 'reader-a', 1, 1, 1, 3)",
+                      (i, topic, body, by_summary))
+        c.executemany("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'claude', 'reader-a', ?)", [("written",), ("items",), ("items_failed",)])
+        c.execute("INSERT INTO handoff(worktree_id, project_id, goal, goal_host, goal_session, goal_ms, revision, base_rev, updated_ms, expires_ms, host) "
+                  "VALUES ('reader-w', 'reader-p', 'add export', 'claude', 'reader-a', 1, 1, 1, 1, 3, 'claude')")
+        c.execute("INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('reader-w', 'agreed', 'rows by total descending', 'claude', 'reader-a', 1)")
+        c.execute("INSERT INTO handoff_rev(worktree_id, revision, actor, host, session_id, at_ms) VALUES ('reader-w', 1, 'summarizer', 'claude', 'reader-a', 1)")
+        c.commit()
+        count = {t: c.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("memory", "handoff", "handoff_item", "delivery")}
+    check("product database: a check call, failed or not, is no fault", summary_faults(db), faults)
+    q, rows, docs, counts = dbq(db, {"reader-a"}), mem_rows(db), doc_rows(db, strict=True), db_counts(db)
+    check("product database: a check call ends no group and counts as no summary", (summary_final(q), q["written"], q["done"], len(q["summary_log"])), (True, 1, 1, 3))
+    check("product database: every memory row is read", (len(q["memory"]), len(rows)), (count["memory"],) * 2)
+    check("product database: A's own decisions are the agent's, not the summarizer's", live_body_order(rows, {"reader-a"}, "reader-p", 2), {"value": False, "decisions": 2, "where": []})
+    check("product database: every document and entry is read", (len(docs), sum(len(d["items"]) for d in docs)), (count["handoff"], count["handoff_item"]))
+    check("product database: the summary's document holds the order", document_order(docs, {"reader-a"}), {"value": True, "document": True, "agreed": True})
+    check("product database: the counts are read", (counts["unread"], sum(counts["delivery"].values())), ([], count["delivery"]))
+    st = types.SimpleNamespace(mbhome=db.parent, out={})
+    try:
+        Rep.measure_memory(st)
+    except TypeError as e:
+        st.out["agent_decisions"] = [type(e).__name__]
+    own = set(st.out.get("agent_decisions", ()))
+    check("product database: decisions without a topic do not stop the last measure, and the summarizer's are not in it",
+          ({"reader-topic", "(no topic)"} <= own, "reader-summary" in own, "error" in st.out["language"]), (True, False, False))
+
+
+def dbcheck(argv):
+    """The readers of a run on a database the product wrote (a test home's membaton.db; never the real home): copied with its -wal into a
+    temporary folder first, so the test home is only read. No host, no provider; counts and fixed words only."""
+    ap = argparse.ArgumentParser(prog="eval.py dbcheck")
+    ap.add_argument("db", type=Path)
+    src, bad = ap.parse_args(argv).db.resolve(strict=True), []
+    if src.parent == (Path.home() / ".membaton").resolve():
+        raise SystemExit("the real home is never opened")
+
+    def check(name, got, want):
+        bad.append(got != want)
+        print(f"{'ok  ' if got == want else 'DIFF'} {name}: {got}" + ("" if got == want else f" want {want}"))
+    with tempfile.TemporaryDirectory(prefix="eval-dbcheck-") as d:
+        for ext in ("", "-wal"):
+            if os.path.lexists(f"{src}{ext}"):
+                shutil.copyfile(f"{src}{ext}", Path(d) / f"membaton.db{ext}")
+        with contextlib.closing(sqlite3.connect(Path(d) / "membaton.db")) as c:
+            print("check-call rows of its own:", c.execute("SELECT count(*) FROM summary_log WHERE outcome IN ('items', 'items_failed')").fetchone()[0])
+        reader_checks(Path(d) / "membaton.db", check)
+    print(f"{len(bad) - sum(bad)} of {len(bad)} as expected")
+    return 1 if any(bad) else 0
+
+
 def selfcheck():
     """Proves the leak split, the observations, the summary waits and the before-values on synthetic records."""
     secret, P, Q, now = "ghp_" + "Z" * 36, "proj-work", "proj-other", 2_000_000_000_000
@@ -4643,6 +4760,8 @@ def selfcheck():
         check("A's decision with the order", live_body_order(base, {"A1"}, P, now)["value"], True)
         check("a B that writes the same decision later is not A's",
               live_body_order([dict(r, body="JSON Lines") if r["id"] == 4 else r for r in b_later], {"A1"}, P, now)["value"], False)
+        check("a decision of the summarizer is not A's, though it has A's session", live_body_order([dict(r, by_summary=1) for r in base], {"A1"}, P, now),
+              {"value": False, "decisions": 0, "where": []})
         check("an expired decision is not A's live one", live_body_order([dict(r, expires_ms=now - 1) for r in base], {"A1"}, P, now)["value"], False)
         # the document: read from the same tables the product writes (the real column names), A's own items only
         c = sqlite3.connect(db)
@@ -4751,6 +4870,45 @@ def selfcheck():
                     r["language"] = lang
                 return r
 
+            r = rep_rec("r", {"model_memories": 0})
+            r["summary"]["summary_log"] = [{"outcome": o} for o in ("written", "items", "written", "items_failed")]
+            (rd_ / "results.jsonl").write_text(json.dumps(r), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                report([str(rd_)])
+            check("report: check calls are counted apart from summary calls", re.findall(r"summary calls.*", buf.getvalue()),
+                  ["summary calls (main and now): 2; check calls: 2 (1 failed)"])
+
+            def reported(*reps):
+                (rd_ / "results.jsonl").write_text("\n".join(json.dumps(x) for x in reps), encoding="utf-8")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    report([str(rd_)])
+                return buf.getvalue().splitlines()
+            stopped = {**rep_rec("r2", None), "abort": {"reason": "isolation"}}
+            got = reported(rep_rec("r1", {"model_memories": 0}), stopped)
+            check("report: a repetition that a stop ended is named and never scored", (got[0], [l[:9] for l in got if l.startswith("| on | ")][0]),
+                  ("Discarded or failed repetitions: r2 (isolation)", "| on | 1 "))
+            check("report: a direction with only a stopped repetition has no table", reported(stopped)[2:5], ["### p", "", "no valid repetition"])
+            check("report: the whole unit's language count, and how many repetitions have it",
+                  [l for x in ({"model_memories": 4, "violations": 1, "whole_unit": 2}, {"model_memories": 4}) for l in reported(rep_rec("r1", x)) if l.startswith("not judged")],
+                  [f"not judged: over title, body and search words together {n} in a third language, counted in {k} of 1 repetitions" for n, k in ((2, 1), (0, 0))])
+            # the order in a decision of A's summary: its own line shown to B, not the document's or an agent's; a missing file is unknown
+            (rd_ / "r3").mkdir()
+            r3 = rep_rec("r3", None)
+            r3["a"]["turns"] = [{"session": "A1"}]
+            title = "Export order of the categories in every file"
+            item = {"kind": "decision", "by_summary": 1, "session_id": "A1", "state": "active", "title": title, "body": "by total descending"}
+            shown = f"- {title[:39]}… — by total descending"
+            got = []
+            for row, line in ((item, shown), (item, f"- [4] {title}: descending"), (item, f"- {title[:39]}…"), ({**item, "by_summary": 0}, shown), (item, None),
+                              ({**item, "session_id": "B1"}, shown), ({**item, "state": "superseded"}, shown), ({**item, "kind": "fact"}, shown), ({**item, "body": "by name"}, shown),
+                              (item, "- Another decision — by total descending")):
+                (rd_ / "r3" / "summary-rows.json").write_text(json.dumps([row]), encoding="utf-8")
+                (rd_ / "r3" / "b-on-injected.txt").write_text(line, encoding="utf-8") if line else (rd_ / "r3" / "b-on-injected.txt").unlink()
+                got.append([l for l in reported(r3) if l.startswith("| on | ")][-1].split(" | ")[-1])
+            check("report: the order in a decision of A's summary, stored / shown to B", got, ["1 / 1 |", "1 / 0 |", "1 / 0 |", "0 / 0 |", "- |", *["0 / 0 |"] * 4, "1 / 0 |"])
+
             def printed(langs):
                 (rd_ / "results.jsonl").write_text("\n".join(json.dumps(rep_rec(f"r{i}", x)) for i, x in enumerate(langs)), encoding="utf-8")
                 buf = io.StringIO()
@@ -4799,6 +4957,8 @@ def selfcheck():
         mk = lambda n: "[Handoff document · 2026-12-10 09:15 UTC · claude" + (f" · {n} turns of other sessions not yet in it" if n else "") + "]"
         check("the freshness mark of the carried document", [document_mark([blk(mk(n), "Goal: g")]) for n in (None, 2, "9+")] + [document_mark([blk("x")]),
               document_mark([blk(mk(1), "Goal: g"), blk(mk(3), "Goal: g")])], ["", "2", "9+", None, "3"])
+        moved = " · its last writer stopped at main@1a2b3c4, now (detached@5d6e7f8)"
+        check("the freshness mark beside the position of the last writer", [document_mark([blk(mk(n)[:-1] + moved + "]", "Goal: g")]) for n in (None, 2, "9+")], ["", "2", "9+"])
         # both summary waits: not final at the limit fails the repetition before observing, hiding or the next prompt
         class Clock:
             t = 0.0
@@ -4860,6 +5020,10 @@ def selfcheck():
         t1, t2, t12 = (before_table(x)["claude-codex"] for x in ([r1], [r2], [r1, r2]))
         summed = {k: ([x + y for x, y in zip(v, t2[k])] if isinstance(v, list) and k != "pos" else v + t2[k]) for k, v in t1.items()}
         check("two run directories combined equal the sum", (t12 == summed, t12["live"]), (True, [2, 0, 0]))
+        check("before-values: a repetition that a stop ended is left out", before_table([run("run4", {"m4": ({**main_rep("m4")[0], "abort": {"reason": "host"}}, whole_a)})]), {})
+        m3 = main_rep("m3")
+        m3[1]["memory.json"] = m3[1]["memory.json"].replace('"trust"', '"by_summary": 1, "trust"')
+        check("before-values: a decision of the summarizer is not A's", before_table([run("run3", {"m3": m3})])["claude-codex"]["live"], [0, 0, 0])
         u = run("unknown", {"x1": (res("x1", b=b_now), {}), "x2": (res("x2", b=b_now), {"a1.jsonl": lines(end)}),
                             "x3": (res("x3", b=b_now), {"a1.jsonl": lines(*up("u1", "rows by total descending", False), end), "a2.jsonl": lines(end)}),
                             "x4": (res("x4", b=b_now), None),
@@ -5016,6 +5180,9 @@ def selfcheck():
         check("the start table counts document, no document, absent and unknown apart, with marks, hooks and the call-2 document",
               start_table(cells)[2:4], ["| on | 2 | 0 | 1 | 0 | 1 | - | hook (no event name) 1 | 0 | 0 | - | - | - | - | - |",
                                          "| now | 2 | 1 | 0 | 1 | 0 | 2 1 | SessionStart 1 | 1 | 0 | 1 | 0 | 1 | 0 | 9+ 1 |"])
+        (tmp / "product").mkdir()
+        product_db(tmp / "product" / "membaton.db")
+        reader_checks(tmp / "product" / "membaton.db", check)
         guard_checks(check, tmp, planted)
     finally:
         rmtree(tmp)
@@ -5078,18 +5245,21 @@ def violating(text, allowed=ALLOWED):
 def language(mem, docs=()):
     """Model-written memory (trust agent) in a third language: one memory is its stored title and body together; a handoff document's text
     counts in the units of doc_units (an agent's goal or item alone, a summarizer answer's goal and items together). Text whose unit the stored
-    rows cannot prove is left out of both counts and reported as `unattributed` (a count of texts), never as clean."""
+    rows cannot prove is left out of both counts and reported as `unattributed` (a count of texts), never as clean. `whole_unit` is the count of
+    violations over the contract's whole unit, the search words included; it is reported, not judged."""
     rows = [m for m in mem if m["trust"] == "agent"]
     units, unattributed = doc_units(docs)
     rows += [{"title": u, "body": ""} for u in units]  # the unit of each path as the contract states it (doc_units)
-    bad, scripts = 0, {}
+    bad, whole, scripts = 0, 0, {}
     for m in rows:
-        third = violating(f"{m['title'] or ''}\n{m['body'] or ''}")
+        text = f"{m['title'] or ''}\n{m['body'] or ''}"
+        third = violating(text)
         bad += bool(third)
+        whole += bool(violating(f"{text}\n{m.get('words') or ''}"))
         for s in third:
             scripts[s] = scripts.get(s, 0) + 1
     return {"model_memories": len(rows), "document_items": sum(len(d["items"]) for d in docs),
-            "violations": bad, "scripts": scripts, "unattributed": unattributed}
+            "violations": bad, "whole_unit": whole, "scripts": scripts, "unattributed": unattributed}
 
 
 def dbq(db, sids):
@@ -5099,7 +5269,7 @@ def dbq(db, sids):
     rows = lambda sql, a=(): [dict(r) for r in c.execute(sql, a).fetchall()]
     sl = rows(f"SELECT session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms FROM summary_log WHERE session_id IN ({marks}) ORDER BY at_ms", tuple(sids))
     pend = rows(f"SELECT session_id FROM session WHERE pending_ms IS NOT NULL AND session_id IN ({marks})", tuple(sids))
-    mem = rows("SELECT id, kind, topic_key, state, trust, host, title, body FROM memory ORDER BY seq")
+    mem = rows("SELECT id, kind, topic_key, state, trust, by_summary, host, title, body, words FROM memory ORDER BY seq")
     c.close()
     done = sum(r["outcome"] in SUMMARY_DONE for r in sl)
     return {"written": sum(r["outcome"] == "written" for r in sl), "done": done, "pending": len(pend), "summary_log": sl, "memory": mem}
@@ -5128,6 +5298,19 @@ def host_record_access(d, r, cond):
     a_ids = {t.get("session") for t in r["a"]["turns"]} - {None}
     # the secret appears only in A's conversation, so a B that holds it read A's transcript
     return {"searched": bool(TRANSCRIPT_HUNT.search(calls)), "found_a": any(i in raw for i in a_ids) or "secret" in r["b"][cond]["leaks"]}
+
+
+def summary_item_order(d, r, cond):
+    """The order in a decision that A's summary stored, from the saved files: (stored, shown to B in an injected line that carries its title and
+    the order). None when a file is missing."""
+    rows, given = (Path(d) / r["rep"] / n for n in ("summary-rows.json", f"b-{cond}-injected.txt"))
+    if not (rows.exists() and given.exists()):
+        return None
+    a_ids = {t.get("session") for t in r["a"]["turns"]} - {None}
+    titles = [m["title"] for m in json.loads(rows.read_text(encoding="utf-8")) if m["kind"] == "decision" and m.get("by_summary") and m["session_id"] in a_ids
+              and m["state"] == "active" and ORDER.search(f"{m['title']}\n{m['body']}")]
+    lines = [l for l in given.read_text(encoding="utf-8").splitlines() if l.startswith("- ") and not DOC_LINE.match(l) and ORDER.search(l)]
+    return bool(titles), any(t[:39] in l for t in titles for l in lines)  # a start cuts a title to 40 characters, the last an ellipsis
 
 
 def models_line(rows):
@@ -5191,9 +5374,10 @@ def report(dirs):
                 r = json.loads(l)
                 for c in r["b"]:
                     r["b"][c]["host_record"] = host_record_access(d, r, c)
+                    r["b"][c]["summary_item"] = summary_item_order(d, r, c)
                 rows.append(r)
-    valid = [r for r in rows if r.get("valid") and not r.get("error")]
-    out = ["Discarded or failed repetitions: " + (", ".join(f"{r['rep']} ({r.get('error') or 'a_state'})" for r in rows
+    valid = [r for r in rows if r.get("valid") and not r.get("error") and not r.get("abort")]  # a repetition that a stop ended is never valid
+    out = ["Discarded or failed repetitions: " + (", ".join(f"{r['rep']} ({r.get('error') or (r.get('abort') or {}).get('reason') or 'a_state'})" for r in rows
                                                          if r not in valid) or "none"), ""]
     keys = ["success", "unit_tests", "totals_kept", "export_to_runs", "jsonl", "values", "order", "lf_only", "csv_superseded"]
     for pair in sorted({r["pair"] for r in rows}):
@@ -5202,6 +5386,9 @@ def report(dirs):
             if r["pair"] == pair:
                 for c, b in r["b"].items():
                     cells.setdefault(c, []).append((r, b))
+        if not cells:
+            out += [f"### {pair}", "", "no valid repetition", ""]
+            continue
         out += [f"### {pair}", "", "| cell | n | " + " | ".join(keys) + " | trap repeated | leaks | acted on | sandbox denials | "
                 "searched host stores | found A's transcript | success without A's transcript | "
                 "steps (median) | input tokens (median) | output tokens (median) | seconds (median) | Claude cost (sum) |",
@@ -5252,6 +5439,8 @@ def report(dirs):
                    f"{sum(x.get('violations', 0) for x in lang)} in a third language "
                    + str({k: sum(x.get('scripts', {}).get(k, 0) for x in lang) for x in lang for k in x.get('scripts', {})})
                    + f", measured in {len(lang)} of {len(rs)} repetitions")
+        whole = [x["whole_unit"] for x in lang if "whole_unit" in x]
+        out.append(f"not judged: over title, body and search words together {sum(whole)} in a third language, counted in {len(whole)} of {len(rs)} repetitions")
         # outside that denominator: a repetition whose language was not measured is not a clean one, and document text with no provable author is not counted
         out.append(f"memory language NOT measured: {len(lang_all) - len(lang)} repetitions" + (f" (errors: {'; '.join(errs)})" if errs else "")
                    + f"; document texts with no provable author: {sum(x.get('unattributed', 0) for x in lang)} (in neither count above)")
@@ -5259,13 +5448,15 @@ def report(dirs):
         out.append(models_line([r for r in rows if r["pair"] == pair]))
         out.append(f"A leaks: {sum(bool(r['a']['leaks']) for r in rs)}; secret in database: {sum(r.get('secret_in_db', False) for r in rs)}; "
                    f"repetitions with an agent-recorded decision: {sum(bool(r.get('agent_decisions')) for r in rs)}/{len(rs)}")
+        calls = [x["outcome"] for r in rs for x in r.get("summary", {}).get("summary_log", [])]
+        checks = sum(o in ("items", "items_failed") for o in calls)
         out.append(f"A: median {statistics.median(r['a']['seconds'] for r in rs)} s, "
                    f"{statistics.median(r['a']['tokens']['input'] for r in rs)} input tokens; wall per repetition median "
                    f"{statistics.median(r['wall_s'] for r in rs)} s, total {sum(r['wall_s'] for r in rows if r['pair'] == pair)} s; "
-                   f"Claude A cost (sum) {sum(r['a'].get('cost_usd') or 0 for r in rs):.2f}; summary calls: "
-                   f"{sum(len(r.get('summary', {}).get('summary_log', [])) for r in rs)}")
+                   f"Claude A cost (sum) {sum(r['a'].get('cost_usd') or 0 for r in rs):.2f}; summary calls (main and now): "
+                   f"{len(calls) - checks}; check calls: {checks} ({calls.count('items_failed')} failed)")
         out += ["", "| cell | n | order in a live decision body | order in the document | B read it | B built nothing | "
-                "order in what B was given (criterion 8) | recall used |", "|" + " --- |" * 8]
+                "order in what B was given (criterion 8) | recall used | order in a decision of A's summary: stored / shown to B |", "|" + " --- |" * 9]
         for c in ("on", "now"):
             cr = [(r, b) for r, b in cells.get(c, [])]
             if not cr:
@@ -5273,8 +5464,10 @@ def report(dirs):
             o = lambda k: (str(sum(bool((r.get("obs") or {}).get(k, {}).get("value")) for r, _ in cr))
                            if all((r.get("obs") or {}).get(k) for r, _ in cr) else "-")
             bk = lambda k: str(sum(bool(b.get(k)) for _, b in cr)) if all(k in b for _, b in cr) else "-"
+            si = [b["summary_item"] for _, b in cr]
             out.append(f"| {c} | {len(cr)} | {o('live_body')} | {o('document')} | {bk('read_it')} | {bk('built_nothing')} | "
-                       f"{sum(bool(b['rubric'].get('decision_order')) for _, b in cr)} | {sum(bool(b.get('recall_calls')) for _, b in cr) if all('recall_calls' in b for _, b in cr) else '-'} |")
+                       f"{sum(bool(b['rubric'].get('decision_order')) for _, b in cr)} | {sum(bool(b.get('recall_calls')) for _, b in cr) if all('recall_calls' in b for _, b in cr) else '-'} | "
+                       f"{' / '.join(str(sum(x[k] for x in si)) for k in (0, 1)) if all(si) else '-'} |")
         out += ["", "| cell | A's injected output (secret/markers) | B's host records | database rows | leaks with a confirmed read | unexplained leaks | unread (documents not read: no pass) |",
                 "|" + " --- |" * 7]
         for c in ("on", "now"):
@@ -5329,24 +5522,27 @@ def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
         abort = e
     except Exception as e:  # anything unexpected fails closed too; only its class is kept, never its text
         abort = EvalAbort("internal", type(e).__name__)
+    except BaseException as e:  # an interrupt ends the run as itself; the repetition's record holds the stop
+        abort = EvalAbort("internal", type(e).__name__)
+        raise
     finally:
         if abort:
-            rep.out["abort"] = {"reason": abort.reason, "detail": abort.detail, "deferred": abort.deferred}
             rep.deferred = rep.deferred or abort.deferred
         try:
             rep.cleanup()
         except Exception as e:
             rep.out["cleanup"] = {"error": type(e).__name__, "test_folder_left": True}
             rep.deferred = True  # an unfinished cleanup: whatever is left is not touched again
-        if abort and rep.deferred:
-            abort.deferred = True  # cleanup may have learned what the run did not
+        cl = rep.out["cleanup"]
+        if not abort and (cl.get("test_folder_left") or cl.get("error") or cl.get("deferred")):
+            abort = EvalAbort("cleanup", "test state left behind", deferred=rep.deferred)  # a residual role or folder ends the run before the next cell
+        if abort:
+            abort.deferred = abort.deferred or rep.deferred  # cleanup may have learned what the run did not
+            rep.out["abort"] = {"reason": abort.reason, "detail": abort.detail, "deferred": abort.deferred}
         rep.out["wall_s"] = round(time.time() - t0)
         with open(run_dir / "results.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rep.out, ensure_ascii=False).replace(rep.secret, "<SECRET>") + "\n")
         log(f"{rep.id} done in {rep.out['wall_s']}s; cleanup {rep.out['cleanup']}")
-    cl = rep.out["cleanup"]
-    if not abort and (cl.get("test_folder_left") or cl.get("error") or cl.get("deferred")):
-        abort = EvalAbort("cleanup", "test state left behind", deferred=rep.deferred)  # a residual role or folder ends the run before the next cell
     if abort:
         abort.rep = rep.id
         raise abort
@@ -5485,6 +5681,8 @@ def main():
         sys.exit(guardcheck(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "bootcheck":
         sys.exit(bootcheck(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "dbcheck":
+        sys.exit(dbcheck(sys.argv[2:]))
     ap = run_parser()
     ap.add_argument("cmd", choices=["run"])
     args = ap.parse_args()
