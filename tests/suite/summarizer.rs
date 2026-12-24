@@ -1811,8 +1811,8 @@ fn the_instruction_is_sent_the_input_shows_the_document_and_the_sample_is_unchan
         "Do not write what can be derived from the repository",
         "A passing check is not written",
         "remove an id only when the turns or the git facts show its item done, committed, wrong or abandoned, when the user has answered its question, or when an added item gives its new value",
-        "the added item keeps, word for word, every other part of the old one that still applies",
-        "an agreed item outlives the goal and its commits",
+        "To change a value, copy the whole text of the old item, change only the value in the copy, add the copy and remove the old id",
+        "An agreed item outlives the goal and its commits",
         "goal names the work the turns are on",
         "goal_done is true only when",
         "A User: entry that begins with Question:",
@@ -2199,6 +2199,22 @@ fn a_clear_or_a_purge_during_a_run_makes_its_result_stale_and_the_second_look_an
         // a purge empties the worktree's document as a clear does
         assert_eq!((lab.goal(), lab.texts(Section::Agreed)), (String::new(), Vec::<String>::new()), "clear {clear}");
     }
+}
+
+#[test]
+fn an_item_removed_and_added_again_in_the_same_words_stays_the_item_it_was() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    lab.agent_edit(Host::Claude, "agent", Some("seed goal"), &[(Section::Agreed, "three tries"), (Section::Agreed, "two seconds apart")], &[], t);
+    let items = |lab: &Lab| lab.document().unwrap().section(Section::Agreed).map(|i| (i.id, i.text.clone(), i.by.session.clone())).collect::<Vec<_>>();
+    let before = items(&lab);
+    pend(&lab, "A", "five tries from now on", t + 1000);
+    lab.fake.push(edit_answer("", false, &["five tries", "two seconds apart"], &[before[0].0, before[1].0]));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+    let after = items(&lab);
+    assert_eq!(after[0], before[1], "id, words and writer are kept");
+    assert_eq!(lab.texts(Section::Agreed), ["two seconds apart", "five tries"], "the changed one is replaced");
 }
 
 #[test]

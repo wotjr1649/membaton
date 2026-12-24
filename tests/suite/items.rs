@@ -3,15 +3,18 @@
 use crate::common::*;
 use crate::digest::{Lab, MIN, append};
 
+use membaton::core::Core;
 use membaton::exclusion;
 use membaton::policy::{self, ItemInput, Origin, Trust};
 use membaton::scope::{Host, GitState};
 use membaton::search::bigram;
 use membaton::summarizer::backend::fake::Step;
-use membaton::summarizer::{parse_answer, setup};
+use membaton::summarizer::{self, parse_answer, setup};
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ---- the answers ----
 
@@ -130,7 +133,7 @@ impl S {
         self.lab
             .core
             .conn()
-            .query_row("SELECT items_stored, items_corrected, items_unchanged, items_refused FROM summary_log WHERE outcome <> 'language' ORDER BY rowid DESC LIMIT 1", [], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
+            .query_row("SELECT items_stored, items_corrected, items_unchanged, items_refused FROM summary_log WHERE outcome NOT IN ('language', 'items', 'items_failed') ORDER BY rowid DESC LIMIT 1", [], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
             .unwrap()
     }
 
@@ -863,5 +866,365 @@ fn no_log_and_no_debug_output_holds_an_items_text_or_a_quote() {
     for mark in ["MARKTITLE", "MARKBODY", "MARKQUOTE", "MARKRU", "MARKBLANK", "MARKOLD"] {
         assert!(!shown.contains(mark), "{mark}: {shown}");
         assert!(!s.lab.log_text().contains(mark), "{mark}");
+    }
+}
+
+// ---- 4.4: the check call ----
+
+fn change(id: i64, old: &str, new: &str) -> Value {
+    json!({"id": id, "part": old, "quote": "", "value": new})
+}
+
+fn changes(c: &[Value]) -> Step {
+    Step::Answer(json!({"changes": c}).to_string())
+}
+
+/// An answer that adds \`agreed\` to the document and proposes nothing.
+fn said(agreed: &str) -> String {
+    answer_with(&[agreed], &[])
+}
+
+const HOURS: &str = "The shop is open from 9 to 6 and closed on Sundays";
+
+impl S {
+    /// An item an agent recorded before, that this session was given.
+    fn given(&self, title: &str, body: &str) -> i64 {
+        self.shown(self.agent("fact", title, body))
+    }
+
+    fn shown(&self, id: i64) -> i64 {
+        policy::record_shown(&self.lab.core.conn(), "claude", "A", &[id]).unwrap();
+        id
+    }
+
+    /// One turn, summarized by \`answer\`, whose check call is answered by \`check\`.
+    fn checked(&self, prompt: &str, answer: String, check: Step) {
+        self.lab.fake.push_check(check);
+        self.run(prompt, answer);
+    }
+
+    fn checks(&self) -> usize {
+        self.lab.fake.check_inputs().len()
+    }
+
+    /// The body of the live item of this title.
+    fn body_of(&self, title: &str) -> String {
+        self.lab.core.conn().query_row("SELECT body FROM memory WHERE state='active' AND title=?1", [title], |r| r.get(0)).unwrap()
+    }
+
+    fn outcomes(&self) -> Vec<String> {
+        let c = self.lab.core.conn();
+        let mut st = c.prepare("SELECT outcome FROM summary_log ORDER BY rowid").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// Runs \`f\` the first time the daemon reaches \`stage\` for the \`nth\` time.
+    fn at(&self, stage: &'static str, nth: usize, f: impl Fn(&Core, &str) + Send + Sync + 'static) {
+        let (core, fake, seen) = (Arc::downgrade(&self.lab.core), self.lab.fake.clone(), AtomicUsize::new(0));
+        self.lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+            if what == stage && seen.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+                f(&core.upgrade().unwrap(), fake.inputs().last().map_or("", String::as_str));
+            }
+        }));
+    }
+}
+
+#[test]
+fn the_check_call_gets_the_statements_and_the_candidates_and_its_change_keeps_every_other_part() {
+    let s = S::new();
+    let shop = s.given("Shop hours", HOURS);
+    s.given("Van", "Van parks behind depot");
+    let reply = answer_with(&["the shop now closes at 5"], &[fact("Closing", "The shop closes at 5.")]);
+    s.checked("from today the shop closes at 5", reply, changes(&[change(shop, "to 6", "to 5")]));
+    let want = format!(
+        "Known items:\n- [{shop}] fact, given: Shop hours: {HOURS}\n\nStatements:\n1. Closing: The shop closes at 5.\n2. the shop now closes at 5\n\nUser: from today the shop closes at 5"
+    );
+    assert_eq!(s.lab.fake.check_inputs(), std::slice::from_ref(&want));
+    assert_eq!(s.body_of("Shop hours"), "The shop is open from 9 to 5 and closed on Sundays");
+    assert_eq!(s.field(shop, "state"), Some("superseded".into()));
+    assert_eq!(s.outcomes(), ["written", "items"]);
+    let row: (String, i64, i64, bool, Option<i64>) = s
+        .lab
+        .core
+        .conn()
+        .query_row("SELECT prompt_sha, in_chars, in_tokens, latency_ms IS NOT NULL, items_stored FROM summary_log WHERE outcome='items'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap();
+    assert_eq!(row, (summarizer::prompt_sha(summarizer::CHECK_INSTRUCTIONS, &summarizer::check_schema()), want.chars().count() as i64, 10, true, None));
+    // the counts stay in the final row
+    assert_eq!(s.lab.n("SELECT items_stored*1000 + items_corrected*100 + items_unchanged*10 + items_refused FROM summary_log WHERE outcome='written'"), 110);
+    assert_eq!(s.lab.n("SELECT count(*) FROM memory WHERE state='active'"), 2);
+}
+
+#[test]
+fn there_is_no_check_call_without_a_statement_or_a_candidate_or_for_a_replay() {
+    let s = S::new();
+    s.given("Shop hours", HOURS);
+    s.lab.fake.push(Step::Skip);
+    s.turn("the shop", "ok");
+    s.check();
+    // nothing in \`items\`, \`agreed\` or \`tried\` states anything
+    let changed = json!({"skip": false, "goal": "the shop", "goal_done": false, "add": {"changed": ["the shop"], "agreed": [], "tried": [], "open": ["the shop"], "next": []}, "remove": [], "conflicts": [], "items": []});
+    s.run("the shop again", changed.to_string());
+    // no listed item is found for what it states
+    s.run("birds", said("pelicans fly north"));
+    assert_eq!((s.lab.fake.inputs().len(), s.checks()), (3, 0));
+    // the edit's event is recorded already
+    s.at("check", 1, |core, input| {
+        let conn = core.conn();
+        let worktree: String = conn.query_row("SELECT worktree_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
+        let key = policy::event_key(&summarizer::event_id(Host::Claude, "A", input));
+        conn.execute("INSERT INTO handoff_event(worktree_id, key, payload_sha, revision, at_ms) VALUES (?1, ?2, 'other', NULL, ?3)", params![worktree, key, policy::wall_ms()]).unwrap();
+    });
+    s.run("the shop closes at 5", said("the shop closes at 5"));
+    assert_eq!(s.checks(), 0);
+    s.lab.sql("UPDATE session SET retry_ms=NULL, fails=0");
+    s.run("and the shop closes at 5", said("the shop closes at 5 indeed"));
+    assert_eq!(s.checks(), 1);
+}
+
+#[test]
+fn the_statements_are_at_most_twelve_and_the_candidates_eight_with_the_named_ones_first() {
+    let s = S::new();
+    let found: Vec<i64> = (0..9).map(|i| s.given(&format!("Marmot {i}"), &format!("marmot burrow number {i}"))).collect();
+    let named = s.given("Van", "Van parks behind depot");
+    let agreed: Vec<String> = (0..8).map(|i| format!("marmot agreed {i}")).collect();
+    let tried: Vec<String> = (0..8).map(|i| format!("marmot tried {i}")).collect();
+    let reply = json!({"skip": false, "goal": "marmot", "goal_done": false, "add": {"changed": ["not stated"], "agreed": agreed, "tried": tried, "open": [], "next": []}, "remove": [], "conflicts": [], "items": [correct(named, "Van", "Van parks in the yard")]});
+    s.checked("marmot", reply.to_string(), changes(&[]));
+    let input = s.lab.fake.check_inputs().pop().expect("a check call");
+    let (known, rest) = input.split_once("\n\nStatements:\n").unwrap();
+    let ids: Vec<&str> = known.lines().skip(1).map(|l| l.split(['[', ']']).nth(1).unwrap()).collect();
+    assert_eq!((ids.len(), ids[0]), (8, named.to_string().as_str()), "{known}");
+    assert!(ids[1..].iter().all(|id| found.iter().any(|f| f.to_string() == *id)), "{known}");
+    let said: Vec<&str> = rest.split_once("\n\n").unwrap().0.lines().collect();
+    assert_eq!((said.len(), said[0], said[1], said[11]), (12, "1. Van: Van parks in the yard", "2. marmot agreed 0", "12. marmot tried 2"), "{rest}");
+}
+
+#[test]
+fn a_change_keeps_a_path_that_only_the_words_of_the_item_hold() {
+    let s = S::new();
+    let shop = s.given("Shop hours", HOURS);
+    s.lab.sql(&format!("UPDATE memory SET words='opening config/hours.toml' WHERE id={shop}"));
+    s.checked("the shop", said("the shop closes at 5"), changes(&[change(shop, "to 6", "to 5")]));
+    assert_eq!(s.counts(), counted(0, 1, 0, 0));
+    assert_eq!(s.field(s.id_of("Shop hours"), "words"), Some("opening config/hours.toml".into()));
+}
+
+#[test]
+fn old_is_replaced_only_where_it_stands_whole_and_once() {
+    // title, body, old, new and, when it applies, the title and body after it
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a str, Option<(&'a str, &'a str)>);
+    let cases: &[Case] = &[
+        ("Marmot", "keep 15 copies", "5", "7", None),
+        ("Marmot", "version 0.5 stays", "5", "6", None),
+        ("Marmot", "wait 1.5 s", "1", "2", None),
+        ("Marmot", "use sqlite here", "sql", "my", None),
+        ("Marmot", "keep 30 days", "30 day", "14 day", None),
+        ("Marmot", "the cache is cached daily", "cache", "index", Some(("Marmot", "the index is cached daily"))),
+        ("Marmot", "from 1 to 6 and back to 6", "to 6", "to 5", None),
+        ("Marmot", "open from 9 to 6", "to 7", "to 5", None),
+        ("Marmot", "open from 9 to 6", " ", "x", None),
+        ("Marmot", "open  9 to 6;\nclosed (Sundays).", "to 6", "to 5", Some(("Marmot", "open  9 to 5;\nclosed (Sundays)."))),
+        ("Marmot", "open daily, closed Sundays", ", closed Sundays", "", Some(("Marmot", "open daily"))),
+        ("Marmot", "open daily", "daily", "по будням", None),
+        ("Marmot", "보관 기간은 30일로 한다", "30일", "14일", Some(("Marmot", "보관 기간은 14일로 한다"))),
+        ("Marmot port 8080", "the port is 8080", "8080", "9090", Some(("Marmot port 9090", "the port is 9090"))),
+        ("Marmot 8080", "8080 or 8080", "8080", "9090", None),
+        // the rest of the item comes again: two words in a row of its title, or of its body before or after the part
+        ("Marmot hours", "The chat is open from 8 to 6", "to 6", "to 5, the marmot hours", None),
+        ("Marmot", "the chat is open from 8 to 6", "to 6", "the chat is open from 8 to 5", None),
+        ("Marmot", "open from 9 to 6 and closed on Sundays", "to 6", "to 5 and closed", None),
+        ("Marmot", "파일은 CSV로 만들고 날짜는 점으로 쓴다", "점으로", "파일은 CSV로 만들고 날짜는 빗금으로", None),
+        ("Marmot", "open from 9 to 6, closed on Sundays", "from 9 to 6", "from 10 to 6", Some(("Marmot", "open from 10 to 6, closed on Sundays"))),
+        ("Marmot", "calls wait 5 s and jobs wait 60 s", "calls wait 5 s", "calls wait 7 s", Some(("Marmot", "calls wait 7 s and jobs wait 60 s"))),
+    ];
+    for &(title, body, old, new, want) in cases {
+        let s = S::new();
+        let id = s.given(title, body);
+        s.checked(&format!("marmot {new}"), said("marmot notes"), changes(&[change(id, old, new)]));
+        assert_eq!(s.checks(), 1, "{body} {old}");
+        let (title, body_now) = want.unwrap_or((title, body));
+        assert_eq!(s.body_of(title), body_now, "{body} {old}");
+        assert_eq!(s.counts(), want.map_or(NONE, |_| counted(0, 1, 0, 0)), "{body} {old}");
+    }
+}
+
+#[test]
+fn a_value_that_nobody_gave_is_refused() {
+    let digits = "Invoice numbers have five digits";
+    // body, prompt, statement, part, value and whether it holds
+    for (body, prompt, statement, part, value, holds) in [
+        (digits, "we pass 99,999 of them, use seven", "invoice numbers use seven digits", "five digits", "six digits", false),
+        (digits, "we pass 99,999 of them, use seven", "invoice numbers use seven digits", "five digits", "seven digits", true),
+        // a number counts whole, and the number of a statement is none
+        ("Invoice copies stay 30 days", "invoice copies for 17 days", "invoice copies stay 17 days", "30 days", "7 days", false),
+        ("Invoice copies stay 30 days", "invoice copies for 17 days", "invoice copies stay 17 days", "30 days", "1 day", false),
+        ("Invoice copies stay 30 days", "invoice copies for 17 days", "invoice copies stay 17 days", "30 days", "17 days", true),
+        // another ending of the same word, and an item in another script than the talk
+        ("Invoice mails go out on Tuesday", "send invoice mails on Thursdays", "invoice mails go on Thursdays", "Tuesday", "Thursday", true),
+        ("Invoice mails go out on Tuesday", "invoice 메일은 목요일에 보내자", "invoice 메일은 목요일에 보낸다", "Tuesday", "Thursday", true),
+        // a name nobody said, in an item of the talk's own script
+        ("밤마다 하는 백업은 rsync로 하고 결과는 메일로 보낸다", "백업 도구를 더 빠른 걸로 바꾸자", "백업 도구를 바꾼다", "rsync", "restic", false),
+        ("밤마다 하는 백업은 rsync로 하고 결과는 메일로 보낸다", "백업 도구를 restic으로 바꾸자", "백업 도구를 바꾼다", "rsync", "restic", true),
+    ] {
+        let s = S::new();
+        let id = s.given("Invoice", body);
+        s.checked(prompt, said(statement), changes(&[change(id, part, value)]));
+        assert_eq!(s.checks(), 1, "{value}");
+        assert_eq!(s.body_of("Invoice"), if holds { body.replace(part, value) } else { body.to_string() }, "{value}");
+        assert_eq!(s.counts(), if holds { counted(0, 1, 0, 0) } else { NONE }, "{value}");
+    }
+}
+
+#[test]
+fn a_change_names_one_candidate_and_names_it_once() {
+    let s = S::new();
+    let shop = s.given("Shop hours", HOURS);
+    let van = s.given("Van", "Van parks behind depot");
+    let check = changes(&[change(shop, "to 6", "to 5"), change(shop, "Sundays", "Mondays"), change(van, "depot", "yard"), change(999_999, "to 6", "to 5")]);
+    s.checked("the shop", said("the shop closes at 5"), check);
+    assert_eq!(s.checks(), 1);
+    assert_eq!(s.live(), [HOURS, "Van parks behind depot"]);
+    assert_eq!(s.counts(), NONE);
+}
+
+#[test]
+fn a_change_takes_the_place_of_the_answers_proposal_and_a_refused_one_leaves_it() {
+    let whole = "The shop closes at 5.";
+    let kept = "The shop is open from 9 to 5 and closed on Sundays";
+    for (old, new, body, counts) in [
+        ("to 6", "to 5", kept, counted(0, 1, 0, 0)),
+        // refused, and unchanged by rule 2: the proposal is judged
+        ("to 7", "to 5", whole, counted(0, 1, 0, 0)),
+        ("Sundays", "sundays", whole, counted(0, 1, 0, 0)),
+    ] {
+        let s = S::new();
+        let shop = s.given("Shop hours", HOURS);
+        s.checked("the shop", answer(&[correct(shop, "Shop hours", whole)]), changes(&[change(shop, old, new)]));
+        assert_eq!((s.body_of("Shop hours"), s.counts()), (body.to_string(), counts), "{old} {new}");
+        assert!(s.field(s.id_of("Shop hours"), "event_id").unwrap().ends_with("-1"));
+    }
+    // an older source: unchanged, and the proposal is not judged
+    let s = S::new();
+    let shop = s.given("Shop hours", HOURS);
+    s.lab.sql(&format!("UPDATE memory SET source_ms={} WHERE id={shop}", s.lab.t + 30 * D));
+    s.checked("the shop", answer(&[correct(shop, "Shop hours", whole)]), changes(&[change(shop, "to 6", "to 5")]));
+    assert_eq!((s.body_of("Shop hours"), s.counts()), (HOURS.to_string(), counted(0, 0, 1, 0)));
+}
+
+#[test]
+fn the_changes_and_the_proposals_have_three_places_and_numbers_after_the_answers() {
+    let three = [fact("One", "first of the new ones"), fact("Two", "second of the new ones"), fact("Three", "third of the new ones")];
+    for (old, counts) in [("to 6", counted(2, 1, 0, 1)), ("to 7", counted(3, 0, 0, 0))] {
+        let s = S::new();
+        let shop = s.given("Shop hours", HOURS);
+        s.checked("the shop", answer_with(&["the shop closes at 5"], &three), changes(&[change(shop, old, "to 5")]));
+        assert_eq!(s.counts(), counts, "{old}");
+        if old == "to 6" {
+            assert!(s.field(s.id_of("Shop hours"), "event_id").unwrap().ends_with("-4"));
+            assert!(s.field(s.id_of("Two"), "event_id").unwrap().ends_with("-2"));
+        }
+    }
+    // without any proposal of the answer
+    let s = S::new();
+    let shop = s.given("Shop hours", HOURS);
+    let van = s.given("Van", "Van parks behind depot");
+    s.checked("the shop and the van", answer_with(&["the shop closes at 5", "the van parks in the yard"], &[]), changes(&[change(shop, "to 6", "to 5"), change(van, "depot", "yard")]));
+    assert_eq!(s.counts(), counted(0, 2, 0, 0));
+    assert!(s.field(s.id_of("Van"), "event_id").unwrap().ends_with("-2"));
+}
+
+#[test]
+fn a_new_item_beside_a_change_that_holds_its_value_is_counted_unchanged() {
+    let s = S::new();
+    let shop = s.given("Shop hours", "The shop is open from 9 to 6");
+    let items = [fact("Closing", "The shop closes at 5."), fact("Bus", "Bus 5 leaves at noon.")];
+    // only what the change brings counts as its value, not the words that `part` and `value` share
+    s.checked("the shop", answer(&items), changes(&[change(shop, "to 6", "to 5")]));
+    assert_eq!(s.counts(), counted(1, 1, 1, 0));
+    assert_eq!(s.live(), ["The shop is open from 9 to 5", "Bus 5 leaves at noon."]);
+    // beside an item that must stay, the new value is not stored either: here a confirmed one without the user's words
+    let s = S::new();
+    let shop = s.shown(s.confirmed("Shop hours", HOURS));
+    s.checked("the shop", answer(&items), changes(&[change(shop, "to 6", "to 5")]));
+    assert_eq!(s.counts(), counted(1, 0, 0, 1));
+    assert_eq!(s.live(), [HOURS, "Bus 5 leaves at noon."]);
+    // the title that the item had tells what it is about, not the new value in it
+    let s = S::new();
+    let standup = s.given("Standup Tuesday", "The standup is every Tuesday at ten");
+    let freeze = [fact("Deploy freeze", "No deploys on Thursday."), fact("Meetings", "Standups are on Thursdays.")];
+    s.checked("standup on Thursday", answer_with(&["the standup moves to Thursday"], &freeze), changes(&[change(standup, "Tuesday", "Thursday")]));
+    assert_eq!(s.counts(), counted(1, 1, 1, 0));
+    assert_eq!(s.live(), ["The standup is every Thursday at ten", "No deploys on Thursday."]);
+}
+
+#[test]
+fn a_confirmed_item_changes_only_with_the_users_words() {
+    let prompt = "from today the shop closes at 5";
+    for (quote, confirmed, counts) in [(prompt, "The shop is open from 9 to 5 and closed on Sundays", counted(0, 1, 0, 0)), ("", HOURS, NONE)] {
+        let s = S::new();
+        let shop = s.shown(s.confirmed("Shop hours", HOURS));
+        s.checked(prompt, said("the shop closes at 5"), changes(&[json!({"id": shop, "part": "to 6", "quote": quote, "value": "to 5"})]));
+        assert_eq!((s.body_of("Shop hours"), s.counts()), (confirmed.to_string(), counts), "{quote}");
+        assert_eq!(s.field(s.id_of("Shop hours"), "verification"), Some("confirmed".into()));
+    }
+}
+
+#[test]
+fn a_failed_check_call_changes_nothing_but_its_row() {
+    let bad = [
+        Step::TimeLimit,
+        Step::Setup("test setup"),
+        Step::Limit(None),
+        Step::Other,
+        Step::Unusable,
+        Step::InputFault,
+        Step::Unreached,
+        Step::Answer("no".into()),
+        Step::Answer(r#"{"changes":[{"id":1}]}"#.into()),
+        Step::Answer(r#"{"changes":[],"more":1}"#.into()),
+        Step::Answer(r#"[[]]"#.into()),
+    ];
+    for step in bad {
+        let tag = format!("{step:?}");
+        let s = S::new();
+        s.given("Shop hours", HOURS);
+        s.checked("MARKPROMPT shop", answer_with(&["the shop closes at 5"], &[fact("Log", "MARKBODY is kept")]), step);
+        assert_eq!(s.outcomes(), ["written", "items_failed"], "{tag}");
+        assert_eq!((s.body_of("Shop hours"), s.counts()), (HOURS.to_string(), counted(1, 0, 0, 0)), "{tag}");
+        assert_eq!(s.lab.n("SELECT count(*) FROM session WHERE fails<>0 OR retry_ms IS NOT NULL"), 0, "{tag}");
+        let log = s.lab.log_text();
+        assert!(!log.contains("MARK") && !log.contains("open from"), "{tag}");
+        // no retry, and nothing is stopped, paused or counted towards the circuit: the next run makes both of its calls
+        s.checked("shop", said("the shop closes at 4"), changes(&[]));
+        assert_eq!(s.outcomes()[2..], ["written", "items"], "{tag}");
+    }
+}
+
+#[test]
+fn a_shutdown_a_forget_or_memory_off_between_the_calls_applies_no_change() {
+    // shutdown during the check call: nothing is recorded or applied
+    let s = S::new();
+    let shop = s.given("Shop hours", HOURS);
+    s.at("attempt", 2, |core, _| core.summarizer.stop());
+    s.checked("the shop", said("the shop closes at 5"), changes(&[change(shop, "to 6", "to 5")]));
+    assert_eq!((s.outcomes(), s.body_of("Shop hours"), s.checks()), (vec![], HOURS.to_string(), 0));
+    // a forget or memory off before the check call: it is not made, and the answer is stale; after it: both rows are
+    for (stage, how, checks) in [("check", "forget", 0), ("check", "off", 0), ("apply", "forget", 1)] {
+        let s = S::new();
+        let shop = s.given("Shop hours", HOURS);
+        let other = s.agent("fact", "Gone", "soon forgotten");
+        let (cwd, w) = (s.cwd(), s.now());
+        s.at(stage, 1, move |core, _| {
+            if how == "forget" {
+                core.admin_memory("forget", &json!({"cwd": cwd, "id": other}), w).unwrap();
+            } else {
+                exclusion::turn_off(core, "claude", "A").unwrap();
+            }
+        });
+        s.checked("the shop", said("the shop closes at 5"), changes(&[change(shop, "to 6", "to 5")]));
+        assert_eq!(s.checks(), checks, "{stage} {how}");
+        assert_eq!(s.outcomes(), vec!["stale".to_string(); 1 + checks], "{stage} {how}");
+        assert_eq!(s.body_of("Shop hours"), HOURS, "{stage} {how}");
     }
 }

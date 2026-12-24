@@ -112,7 +112,9 @@ fn main() {
             while writeln!(o, "{line}").is_ok() {}
             return;
         }
-        let answer = script["answer"].as_str().unwrap_or(ANSWER);
+        // the check call asks for `changes` by its schema
+        let check = m["params"]["outputSchema"]["properties"].get("changes").is_some();
+        let answer = script["answer"].as_str().unwrap_or(if check { r#"{"changes":[]}"# } else { ANSWER });
         let params = |item: Value| json!({"threadId": "thread-1", "turnId": "turn-1", "item": item});
         let default = vec![
             json!({"method": "item/started", "params": params(json!({"type": "userMessage", "id": "i0", "content": []}))}),

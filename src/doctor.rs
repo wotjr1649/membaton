@@ -659,14 +659,18 @@ fn turns(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
 
 /// What became of the items that summaries proposed in the last 7 days (0041 spec 7): counts alone, over the final-outcome rows that judged any.
 fn items(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
-    let got: rusqlite::Result<[i64; 5]> = conn.query_row(
-        "SELECT coalesce(sum(items_stored), 0), coalesce(sum(items_corrected), 0), coalesce(sum(items_unchanged), 0), coalesce(sum(items_refused), 0), count(items_stored)
+    let got: rusqlite::Result<[i64; 6]> = conn.query_row(
+        "SELECT coalesce(sum(items_stored), 0), coalesce(sum(items_corrected), 0), coalesce(sum(items_unchanged), 0), coalesce(sum(items_refused), 0), count(items_stored),
+                coalesce(sum(outcome = 'items_failed'), 0)
          FROM summary_log WHERE at_ms > ?1",
         [now - 7 * 86_400_000],
-        |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?]),
+        |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?]),
     );
     match got {
-        Ok([stored, corrected, unchanged, refused, calls]) => r.ok("items from summaries", format!("{stored} stored, {corrected} corrected, {unchanged} nothing new, {refused} refused, in {calls} calls")),
+        Ok([stored, corrected, unchanged, refused, calls, failed]) => {
+            let failed = if failed > 0 { format!(", {failed} check calls failed") } else { String::new() };
+            r.ok("items from summaries", format!("{stored} stored, {corrected} corrected, {unchanged} nothing new, {refused} refused, in {calls} calls{failed}"))
+        }
         Err(_) => r.warn("items from summaries", "unknown: the call ledger cannot be read"),
     }
 }

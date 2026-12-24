@@ -9,11 +9,14 @@ calls = [0]
 
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         calls[0] += 1
         answer = {"skip": False, "goal": f"H11 synthetic handoff {calls[0]}", "goal_done": False,
                   "add": {"changed": ["synthetic change"], "agreed": [], "tried": [], "open": [], "next": ["synthetic next step"]},
                   "remove": [], "items": [], "conflicts": []}
+        # the check call asks for `changes` by its schema
+        if "changes" in request["output_config"]["format"]["schema"]["properties"]:
+            answer = {"changes": []}
         body = json.dumps({"type": "message", "content": [{"type": "text", "text": json.dumps(answer)}], "stop_reason": "end_turn",
                            "usage": {"input_tokens": 100, "output_tokens": 50}}).encode()
         self.send_response(200)

@@ -9,7 +9,7 @@ use super::*;
 const TURNS_MAX: usize = 24_000;
 /// The group's newest prompts that search the known items, and the characters of each.
 const WORDINGS: usize = 4;
-const WORDING_CHARS: usize = 200;
+pub(super) const WORDING_CHARS: usize = 200;
 /// What a look found to do.
 pub(super) enum Work {
     /// A session whose pending state is that of before 0022: consumed without a call (D3).
@@ -867,6 +867,8 @@ struct Rendered {
     sent: Vec<SentLine>,
     /// The newest sent prompts, newest first, each cut to one search wording (0041 spec 3).
     prompts: Vec<String>,
+    /// The `User:` entries of `text` (0041 spec 4.4).
+    users: Vec<String>,
 }
 
 fn marker(answers: usize, prompts: usize) -> String {
@@ -915,6 +917,7 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
     }
     let mut sent = Vec::new();
     let mut prompts = Vec::new();
+    let mut users = Vec::new();
     let conn = core.conn();
     let mut st = conn.prepare_cached("SELECT prompt, answer, prompt_spans FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND closed_ms IS NOT NULL")?;
     for (i, r) in c.rows.iter().enumerate() {
@@ -928,7 +931,9 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
             return Ok(None);
         };
         if let Some(text) = prompt.filter(|_| keep_p[i]) {
-            lines.push(format!("User: {text}"));
+            let line = format!("User: {text}");
+            users.push(line.clone());
+            lines.push(line);
             prompts.push(text.chars().take(WORDING_CHARS).collect::<String>());
             // a quote counts only inside one preserved span of a prompt that is sent (never across a seam or an omission)
             let spans: Vec<(usize, usize)> = spans.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -943,7 +948,7 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
     }
     prompts.reverse();
     prompts.truncate(WORDINGS);
-    Ok(Some(Rendered { text: lines.join("\n"), sent, prompts }))
+    Ok(Some(Rendered { text: lines.join("\n"), sent, prompts, users }))
 }
 
 // ---- the run ----
@@ -1068,6 +1073,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         }
         let after = std::cell::Cell::new(None);
         let seen = std::cell::RefCell::new(Vec::<Seen>::new());
+        let (instructions, schema) = (instructions(&core.language), schema());
         // the last gate before the provider (the first call, a fallback, a correction): the age of the group at the very time this attempt is stamped,
         // the startup retention and the clock rule's value; none is sent for a group known to be past the interval, and nothing is charged. No
         // connection is held into the call
@@ -1077,7 +1083,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             if turn::expired_known(core, &core.conn(), at, c.rows.iter().map(|r| r.closed_ms))? {
                 return Ok(None);
             }
-            let (r, latency, a) = attempt(core, s, b, &*backend, host, input, &keys);
+            let (r, latency, a) = attempt(core, s, b, &*backend, host, (&instructions, &schema), input, &keys);
             if a.is_some() {
                 after.set(a);
             }
@@ -1158,8 +1164,37 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 // only beside a goal the model left blank, or the one the input showed: a goal the checks emptied keeps the document's (0039 spec 1.1)
                 answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal;
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
+                // the check call (0041 spec 4.4): corrections get a short call of their own, unless this backend may make no further call
+                let mut changes = Vec::new();
+                if !void && stop.is_none() && limit.is_none() {
+                    let ready = || matches!(revalidate(), Ok(Rev::Ok)) && matches!(gate_now(), Ok(Gate::Go));
+                    let check = |input: &str| {
+                        core.summarizer.probe("attempt");
+                        let at = now();
+                        if turn::expired_known(core, &core.conn(), at, c.rows.iter().map(|r| r.closed_ms)).unwrap_or(true) {
+                            return None;
+                        }
+                        // its failure, stop and limit are its own: nothing of them reaches the session or the backend's state
+                        let (r, latency, _) = attempt(core, s, b, &*backend, host, (CHECK_INSTRUCTIONS, &check_schema()), input, &keys);
+                        Some((r, latency, at))
+                    };
+                    match items::check_input(core, p, &answer, &known, &turns.users, now()).and_then(|found| match found {
+                        Some(asked) => check_call(core, p, &eid, &asked, &ready, &check),
+                        None => Ok(None),
+                    }) {
+                        Ok(Some((proposed, row))) => {
+                            if row.outcome == "items_failed" {
+                                log(core, host, &format!("the check call to {b} failed; the summary is applied without it"));
+                            }
+                            changes = proposed;
+                            rows.push(row);
+                        }
+                        Ok(None) => {}
+                        Err(e) => log(core, host, &format!("cannot prepare the check call (database error: {e}); the summary is applied without it")),
+                    }
+                }
                 let group: Vec<(i64, i64)> = c.rows.iter().map(|r| (r.turn, r.closed_ms)).collect();
-                let items = items::prepare(core, p, &answer.items, &known, &listed, &group, &turns.sent, paths.as_ref());
+                let items = items::prepare(core, p, &answer.items, &changes, &known, &listed, &group, &turns.sent, paths.as_ref());
                 let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), left_out, refs, items };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, void, ..consumed(rows) }
             }
@@ -1219,6 +1254,37 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         r?;
     }
     Ok(())
+}
+
+/// Proposed changes, each with its new words, and the ledger row of the call that gave them.
+type Checked = (Vec<(Proposal, String)>, LogRow);
+/// A check call's reply, latency and time.
+type CheckReply = (Reply, Option<i64>, i64);
+
+/// The check call (0041 spec 4.4): none for a replay, or when the checks before a call or the snapshot no longer hold (`ready`, `call`). A
+/// failed or unusable one proposes nothing.
+fn check_call(
+    core: &Core,
+    p: &Pending,
+    event_id: &str,
+    asked: &items::Check,
+    ready: &dyn Fn() -> bool,
+    call: &dyn Fn(&str) -> Option<CheckReply>,
+) -> rusqlite::Result<Option<Checked>> {
+    core.summarizer.probe("check");
+    let replay: bool = core.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM handoff_event WHERE worktree_id = ?1 AND key = ?2)",
+        params![p.stop_worktree, policy::event_key(event_id)],
+        |r| r.get(0),
+    )?;
+    if replay || !ready() {
+        return Ok(None);
+    }
+    let Some((reply, latency, at)) = call(&asked.input) else { return Ok(None) };
+    let changes = reply.result.as_ref().ok().and_then(|a| items::parse_changes(&a.text));
+    let outcome = if changes.is_some() { "items" } else { "items_failed" };
+    let row = LogRow { prompt_sha: Some(prompt_sha(CHECK_INSTRUCTIONS, &check_schema())), ..LogRow::of(core, outcome, Some(&asked.input), &reply, latency).at(at) };
+    Ok(Some((items::changed(asked, &changes.unwrap_or_default()), row)))
 }
 
 // ---- the outcome ----
@@ -1332,7 +1398,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         if let Some((wr, Edited::Applied)) = edited
             && let Some(all) = &wr.items
         {
-            rows[f.fin_row].items = Some(items::apply(core, &tx, p, all, &wr.event_id, w)?);
+            rows[f.fin_row].items = Some(items::apply(core, &tx, p, all, &wr.event_id, w)?).filter(|n| *n != [0; 4]);
         }
         let take = if refused { Take::Keep } else { f.take.clone() };
         let progress = matches!(take, Take::Consume) || matches!(take, Take::Malformed) && c.unit;
@@ -1511,6 +1577,10 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
             continue;
         }
         if wr.shown.ids.contains(id) { remove.push(*id) } else { unknown += 1 }
+    }
+    // an item removed and added again in the same words was meant to stay: it keeps its id, writer and age, and the added one is a duplicate
+    if let Some(d) = &doc {
+        remove.retain(|id| !d.items.iter().any(|i| i.id == *id && a.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text)));
     }
     let mut dropped = wr.loss.dropped;
     let mut duplicates = 0i64;

@@ -34,6 +34,15 @@ fn the_schema_the_sample_and_every_form_of_the_corrective_note_equal_their_golde
 }
 
 #[test]
+fn the_check_calls_instruction_and_schema_equal_their_golden_files_and_have_their_own_digest() {
+    assert_eq!(summarizer::CHECK_INSTRUCTIONS, golden("check-instruction.txt"));
+    assert_eq!(serde_json::to_string_pretty(&summarizer::check_schema()).unwrap(), golden("check-schema.json"));
+    let sha = summarizer::prompt_sha(summarizer::CHECK_INSTRUCTIONS, &summarizer::check_schema());
+    assert_eq!(sha, expected_sha(&golden("check-instruction.txt"), &summarizer::check_schema()));
+    assert_ne!(sha, summarizer::prompt_sha(&summarizer::instructions(&Language::english()), &summarizer::schema()));
+}
+
+#[test]
 fn the_digest_is_sixteen_hex_characters_of_the_instruction_a_nul_and_the_compact_schema() {
     let schema = summarizer::schema();
     for l in [Language::english(), korean()] {

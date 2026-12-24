@@ -545,9 +545,15 @@ fn the_items_line_sums_the_counts_of_the_last_7_days() {
         )
         .unwrap();
     }
-    drop(c);
     let r = lab.run();
     assert!(has(&r, "[ok] items from summaries:", "3 stored, 1 corrected, 4 nothing new, 3 refused, in 2 calls"), "{}", r.text());
+    assert!(!r.text().contains("check calls failed"), "{}", r.text());
+    for at in [now - d, now - 6 * d, now - 8 * d] {
+        c.execute("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome) VALUES (?1, 'claude', 's', 'anthropic', 'm', 'items_failed')", [at]).unwrap();
+    }
+    drop(c);
+    let r = lab.run();
+    assert!(has(&r, "[ok] items from summaries:", "in 2 calls, 2 check calls failed"), "{}", r.text());
 }
 
 /// 0028 spec 4 (Codes): the starts that carried no handoff document, by host and closed code (`handoff_none:*`) for the last 7 days, as event counts; a note when metrics are off.

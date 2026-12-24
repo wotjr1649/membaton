@@ -257,17 +257,20 @@ pub mod fake {
         Step::Answer(serde_json::json!({"skip": false, "goal": goal, "goal_done": false, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": [], "items": []}).to_string())
     }
 
-    /// Answers from its script, then with `checkpoint("fake")`; records each input.
+    /// Answers from its script, then with `checkpoint("fake")`; records each input. A check call (its schema asks for `changes`) has a script
+    /// of its own, then an empty list, and its own records.
     #[derive(Default)]
     pub struct Fake {
         script: Mutex<VecDeque<Step>>,
         inputs: Mutex<Vec<String>>,
         instructions: Mutex<Vec<String>>,
+        checks: Mutex<VecDeque<Step>>,
+        check_inputs: Mutex<Vec<String>>,
     }
 
     impl Fake {
         pub fn new(steps: impl IntoIterator<Item = Step>) -> Arc<Fake> {
-            Arc::new(Fake { script: Mutex::new(steps.into_iter().collect()), inputs: Mutex::default(), instructions: Mutex::default() })
+            Arc::new(Fake { script: Mutex::new(steps.into_iter().collect()), ..Fake::default() })
         }
         pub fn push(&self, s: Step) {
             self.script.lock().unwrap().push_back(s);
@@ -280,14 +283,30 @@ pub mod fake {
         pub fn instructions(&self) -> Vec<String> {
             self.instructions.lock().unwrap().clone()
         }
+        pub fn push_check(&self, s: Step) {
+            self.checks.lock().unwrap().push_back(s);
+        }
+        /// The inputs of the check calls so far.
+        pub fn check_inputs(&self) -> Vec<String> {
+            self.check_inputs.lock().unwrap().clone()
+        }
     }
 
     impl Backend for Fake {
         fn call(&self, req: &Request) -> Reply {
-            let step = self.script.lock().unwrap().pop_front().unwrap_or_else(|| checkpoint("fake"));
+            let check = req.schema["properties"].get("changes").is_some();
+            let step = if check {
+                self.checks.lock().unwrap().pop_front().unwrap_or_else(|| Step::Answer(r#"{"changes":[]}"#.into()))
+            } else {
+                self.script.lock().unwrap().pop_front().unwrap_or_else(|| checkpoint("fake"))
+            };
             if !matches!(step, Step::Unreached) {
-                self.inputs.lock().unwrap().push(req.input.to_string());
-                self.instructions.lock().unwrap().push(req.instructions.to_string());
+                if check {
+                    self.check_inputs.lock().unwrap().push(req.input.to_string());
+                } else {
+                    self.inputs.lock().unwrap().push(req.input.to_string());
+                    self.instructions.lock().unwrap().push(req.instructions.to_string());
+                }
             }
             let answer = |text: String| Reply { result: Ok(Answer { text, in_tokens: Some(10), out_tokens: Some(5) }), reached: true };
             let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached };

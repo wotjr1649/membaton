@@ -13,10 +13,15 @@ const PART_CHARS: usize = 6_000;
 /// The proposals of one answer that are judged; a later one is refused.
 const PROPOSALS: usize = 3;
 pub(super) const KINDS: [&str; 4] = ["decision", "fact", "lesson", "reference"];
+/// The statements of a check call, those of them searched for, and its candidates, at most (0041 spec 4.4).
+const STATEMENTS: usize = 12;
+const SEARCHED: usize = 6;
+const CANDIDATES: usize = 8;
 
 /// Live, ordinary, not in conflict: ?1 the project, ?2 now, ?3 and ?4 the session.
 const LISTABLE: &str = "SELECT m.id, m.kind, m.title, m.body, m.verification = 'confirmed',
-    EXISTS(SELECT 1 FROM item_shown s WHERE s.host = ?3 AND s.session_id = ?4 AND s.memory_id = m.id), m.by_summary, m.host, m.session_id
+    EXISTS(SELECT 1 FROM item_shown s WHERE s.host = ?3 AND s.session_id = ?4 AND s.memory_id = m.id), m.by_summary, m.host, m.session_id,
+    coalesce(m.words, '')
   FROM memory m WHERE m.project_id = ?1 AND m.state = 'active' AND m.expires_ms > ?2 AND m.standing = 0
     AND m.kind IN ('decision', 'fact', 'lesson', 'reference')
     AND NOT EXISTS(SELECT 1 FROM memory o WHERE o.id = m.conflict_id AND o.state = 'active' AND o.expires_ms > ?2)
@@ -30,7 +35,8 @@ pub(super) struct Listed {
     title: String,
     body: String,
     confirmed: bool,
-    /// Its line of the input, `\` read as `/` as the path check reads what was shown.
+    words: String,
+    /// Its line of the input.
     line: String,
 }
 
@@ -39,7 +45,7 @@ type Found = (Listed, bool, Option<(String, String)>);
 
 fn listed(r: &rusqlite::Row) -> rusqlite::Result<Found> {
     let writer = if r.get(6)? { Some((r.get(7)?, r.get(8)?)) } else { None };
-    Ok((Listed { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, confirmed: r.get(4)?, line: String::new() }, r.get(5)?, writer))
+    Ok((Listed { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, confirmed: r.get(4)?, words: r.get(9)?, line: String::new() }, r.get(5)?, writer))
 }
 
 /// The part `Known items:` of an input with the items it lists, empty without one: those the session was given or its summaries stored, newest
@@ -87,7 +93,7 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
             chars += more;
             part.push('\n');
             part.push_str(&line);
-            x.line = line.replace('\\', "/");
+            x.line = line;
             items.push(x);
         }
     }
@@ -109,9 +115,183 @@ struct Prepared {
     user_value: bool,
 }
 
+/// One entry of a check call's answer (0041 spec 4.4).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Change {
+    id: i64,
+    part: String,
+    quote: String,
+    value: String,
+}
+
+/// The changes of a check call's answer; None: unusable.
+pub(super) fn parse_changes(text: &str) -> Option<Vec<Change>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Changes {
+        changes: Vec<Value>,
+    }
+    if !text.trim_start().starts_with('{') {
+        return None;
+    }
+    let all = serde_json::from_str::<Changes>(text).ok()?.changes;
+    all.into_iter().map(|v| v.is_object().then(|| serde_json::from_value(v).ok()).flatten()).collect()
+}
+
+/// A text of a proposal in its stored form: one line, or a body with its lines.
+fn stored(core: &Core, s: &str, lines: bool) -> String {
+    policy::red(&sanitize::sanitize(s, lines), Some(&core.token))
+}
+
+/// What a check call is asked (0041 spec 4.4).
+pub(super) struct Check {
+    candidates: Vec<Listed>,
+    pub(super) input: String,
+    /// The statements, without their numbers, and the `User:` entries: where a new value must come from.
+    said: String,
+}
+
+/// The check call's candidates and input (0041 spec 4.4): what the answer that is to be applied states, the listed items that a proposal names
+/// and those that search finds for it, and the group's `User:` entries. None without a statement or a candidate.
+pub(super) fn check_input(core: &Core, p: &Pending, a: &Answer, listed: &[Listed], users: &[String], w: i64) -> rusqlite::Result<Option<Check>> {
+    let one = |s: String| s.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    let items = a.items.iter().map(|x| (stored(core, &x.title, false), stored(core, &x.body, true)));
+    let items = items.filter(|(t, b)| !(t.trim().is_empty() && b.trim().is_empty())).map(|(t, b)| one(format!("{t}: {b}")));
+    let entries = a.add.agreed.iter().chain(&a.add.tried).map(|t| crate::handoff::stored(t, Some(&core.token))).filter(|t| !t.trim().is_empty());
+    let statements: Vec<String> = items.chain(entries).take(STATEMENTS).collect();
+    let mut candidates: Vec<Listed> = Vec::new();
+    let mut add = |id: i64| {
+        if candidates.len() < CANDIDATES && candidates.iter().all(|c| c.id != id) {
+            candidates.extend(listed.iter().find(|o| o.id == id).cloned());
+        }
+    };
+    if !statements.is_empty() {
+        a.items.iter().for_each(|x| add(x.replaces));
+    }
+    let wordings: Vec<String> = statements.iter().take(SEARCHED).map(|s| s.chars().take(digest::WORDING_CHARS).collect()).collect();
+    if !listed.is_empty()
+        && let Some((first, rest)) = wordings.split_first()
+    {
+        let conn = core.conn();
+        // every hit of every wording: only the listed ones are taken
+        let at = search::Params { project_id: &p.project_id, now_ms: policy::clock(&conn, w)?.now, limit: usize::MAX };
+        let (hits, _) = search::recall(&conn, first, rest, &at, &search::Filter { kinds: &KINDS, ..Default::default() })?;
+        hits.iter().for_each(|h| add(h.id));
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let known: Vec<&str> = candidates.iter().map(|c| c.line.as_str()).collect();
+    let numbered: Vec<String> = statements.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect();
+    let mut input = format!("Known items:\n{}\n\nStatements:\n{}", known.join("\n"), numbered.join("\n"));
+    if !users.is_empty() {
+        input.push_str("\n\n");
+        input.push_str(&users.join("\n"));
+    }
+    Ok(Some(Check { candidates, input, said: [statements, users.to_vec()].concat().join("\n") }))
+}
+
+/// The script most letters of a text are written in.
+fn script(text: &str) -> Option<&'static str> {
+    let mut n = std::collections::BTreeMap::new();
+    text.chars().filter_map(language::script_of).for_each(|s| *n.entry(s).or_insert(0) += 1);
+    n.into_iter().max_by_key(|x| x.1).map(|x| x.0)
+}
+
+/// Whether two words are one up to its ending: equal, or from four bytes on one the beginning of the other.
+fn alike(a: &str, b: &str) -> bool {
+    a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
+}
+
+/// Whether somebody gave the value of a change, whose `new` words its `part` lacks (0041 spec 4.4): each new number stands whole in `said`;
+/// without one, a new word does, up to its ending, unless the item (`text`) is written in the script of the new words and `said` in another.
+fn given(c: &Change, new: &[String], text: &str, said: &str) -> bool {
+    let had: Vec<&str> = numbers(&c.part).collect();
+    let added: Vec<&str> = numbers(&c.value).filter(|n| !had.contains(n)).collect();
+    if !added.is_empty() {
+        let there: HashSet<&str> = numbers(said).collect();
+        return added.iter().all(|n| there.contains(n));
+    }
+    let words = search::bigram::words(said);
+    let own = script(&new.concat());
+    new.is_empty() || (own == script(text) && own != script(said)) || new.iter().any(|n| words.iter().any(|w| alike(n, w)))
+}
+
+/// Where `part` stands whole in `text` (0041 spec 4.4): neither end inside a number or a word of letters; Hangul may follow directly, as a
+/// particle does.
+fn whole(text: &str, part: &str) -> Vec<usize> {
+    let letter = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+    let hangul = |c: Option<char>| c.is_some_and(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+    let numbers: Vec<(usize, usize)> = number_spans(text).collect();
+    let inside = |i: usize| numbers.iter().any(|&(a, b)| a < i && i < b);
+    text.char_indices()
+        .map(|(i, _)| i)
+        .filter(|&i| {
+            let end = i + part.len();
+            text[i..].starts_with(part)
+                && !inside(i)
+                && !inside(end)
+                && !(letter(text[..i].chars().next_back()) && letter(part.chars().next()))
+                && !(letter(part.chars().next_back()) && letter(text[end..].chars().next()) && !hangul(text[end..].chars().next()))
+        })
+        .collect()
+}
+
+/// `text` with `value` in the place of `part` at each of `at`.
+fn replaced(text: &str, at: &[usize], part: &str, value: &str) -> String {
+    let (mut out, mut from) = (String::new(), 0);
+    for &i in at {
+        if i >= from {
+            out.push_str(&text[from..i]);
+            out.push_str(value);
+            from = i + part.len();
+        }
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// Whether `value` says again what stands in `text` outside `part` (at `at`): two words in a row of it.
+fn repeats(text: &str, at: &[usize], c: &Change) -> bool {
+    let value = search::bigram::words(&c.value);
+    let rest = replaced(text, at, &c.part, "\n");
+    rest.split('\n').any(|r| search::bigram::words(r).windows(2).any(|two| value.windows(2).any(|p| p == two)))
+}
+
+/// What a check call's changes propose (0041 spec 4.4), each with the words of its `value` that `part` lacks: the stored title, body and words of a candidate with `part`
+/// replaced where it stands whole. A change that names no candidate or one twice, or whose `part` is blank, stands whole in neither title nor
+/// body or twice in one of them, or whose `value` says the rest of the item again or was given by nobody, is dropped: it counts nothing.
+pub(super) fn changed(check: &Check, changes: &[Change]) -> Vec<(Proposal, String)> {
+    changes
+        .iter()
+        .filter_map(|c| {
+            if c.part.trim().is_empty() || changes.iter().filter(|o| o.id == c.id).count() > 1 {
+                return None;
+            }
+            let item = check.candidates.iter().find(|o| o.id == c.id)?;
+            let (title, body) = (whole(&item.title, &c.part), whole(&item.body, &c.part));
+            if title.len() > 1 || body.len() > 1 || (title.is_empty() && body.is_empty()) {
+                return None;
+            }
+            let had = search::bigram::words(&c.part);
+            let new: Vec<String> = search::bigram::words(&c.value).into_iter().filter(|w| !had.contains(w)).collect();
+            if repeats(&item.title, &title, c) || repeats(&item.body, &body, c) || !given(c, &new, &format!("{} {}", item.title, item.body), &check.said) {
+                return None;
+            }
+            let put = |text: &str, at: &[usize]| replaced(text, at, &c.part, &c.value);
+            let words = put(&item.words, &whole(&item.words, &c.part));
+            let proposal = Proposal { kind: item.kind.clone(), title: put(&item.title, &title), body: put(&item.body, &body), words, replaces: c.id, quote: c.quote.clone() };
+            Some((proposal, new.join(" ")))
+        })
+        .collect()
+}
+
 /// The proposals of an answer and what the input listed.
 pub(super) struct Proposals {
     list: Vec<Prepared>,
+    /// Those of the check call, each with its new words (0041 spec 4.4).
+    changes: Vec<(Prepared, String)>,
     listed: Vec<Listed>,
     /// The standing decisions the input listed.
     standing: Vec<i64>,
@@ -120,10 +300,22 @@ pub(super) struct Proposals {
     source: (i64, i64),
 }
 
-/// The numbers of a text (0041 spec 5.5): each runs from a digit to the last digit with only digits and `.`, `,`, `:`, `/` or `-` between.
+/// Where the numbers of a text stand (0041 spec 5.5): each runs from a digit to the last digit with only digits and `.`, `,`, `:`, `/` or `-`
+/// between.
+fn number_spans(text: &str) -> impl Iterator<Item = (usize, usize)> {
+    let part = |c: char| c.is_numeric() || ".,:/-".contains(c);
+    let mut from = 0;
+    text.split_inclusive(move |c| !part(c)).filter_map(move |piece| {
+        let start = from;
+        from += piece.len();
+        let run = piece.trim_end_matches(|c| !part(c));
+        let first = run.find(char::is_numeric)?;
+        Some((start + first, start + run.trim_end_matches(|c: char| !c.is_numeric()).len()))
+    })
+}
+
 fn numbers(text: &str) -> impl Iterator<Item = &str> {
-    let run = text.split(|c: char| !(c.is_numeric() || ".,:/-".contains(c)));
-    run.map(|r| r.trim_matches(|c: char| !c.is_numeric())).filter(|n| !n.is_empty())
+    number_spans(text).map(move |(a, b)| &text[a..b])
 }
 
 fn words_of(title: &str, body: &str) -> Vec<String> {
@@ -152,24 +344,34 @@ fn typed_by_the_user(core: &Core, p: &Pending, first: i64, quote: &str) -> bool 
     matches!(proof, evidence::Proof::Verified(v) if !v.chosen)
 }
 
-/// Reads for an answer's items what the outcome transaction cannot: the path check and the quote's transcript. None without an item. `turns`
-/// holds the group's turns with their closes, oldest first, and `sent` the typed spans of the prompts the call sent.
+/// Reads for an answer's items and a check call's changes what the outcome transaction cannot: the path check and the quote's transcript. None
+/// without either. `turns` holds the group's turns with their closes, oldest first, and `sent` the typed spans of the prompts the call sent.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare(core: &Core, p: &Pending, items: &[Proposal], listed: &[Listed], standing: &[i64], turns: &[(i64, i64)], sent: &[SentLine], paths: Option<&PathCheck>) -> Option<Proposals> {
-    let source = *turns.last().filter(|_| !items.is_empty())?;
+pub(super) fn prepare(
+    core: &Core,
+    p: &Pending,
+    items: &[Proposal],
+    changes: &[(Proposal, String)],
+    listed: &[Listed],
+    standing: &[i64],
+    turns: &[(i64, i64)],
+    sent: &[SentLine],
+    paths: Option<&PathCheck>,
+) -> Option<Proposals> {
+    let source = *turns.last().filter(|_| !items.is_empty() || !changes.is_empty())?;
     let first = turns[0].0;
     let tok = Some(core.token.as_str());
-    let line = |s: &str| policy::red(&sanitize::sanitize(s, false), tok);
-    let mut list = Vec::new();
-    for (i, x) in items.iter().enumerate() {
-        let (title, body) = (line(&x.title), policy::red(&sanitize::sanitize(&x.body, true), tok));
-        let words: String = line(&x.words).chars().take(sanitize::WORDS_MAX).collect();
+    // `judged`: a proposal that can take a place, so its quote is looked up
+    let ready = |x: &Proposal, judged: bool| {
+        let (title, body) = (stored(core, &x.title, false), stored(core, &x.body, true));
+        let words: String = stored(core, &x.words, false).chars().take(sanitize::WORDS_MAX).collect();
         let replaced = listed.iter().find(|o| o.id == x.replaces);
-        // the replaced item's line counts as text the input showed, since its other parts must stay
-        let shown = replaced.map_or("", |o| o.line.as_str());
-        let made_up_path = paths.is_some_and(|c| [&title, &body, &words].iter().any(|t| c.made_up(t, shown)));
+        // the replaced item (its line and its words) counts as text the input showed, since its other parts must stay; the path check reads
+        // `\` as `/`
+        let shown = replaced.map_or(String::new(), |o| format!("{} {}", o.line, o.words).replace('\\', "/"));
+        let made_up_path = paths.is_some_and(|c| [&title, &body, &words].iter().any(|t| c.made_up(t, &shown)));
         let mut user_value = false;
-        if i < PROPOSALS
+        if judged
             && let Some(old) = replaced.filter(|o| o.confirmed)
             && let Ok(quote) = evidence::quote(&x.quote, tok)
         {
@@ -183,30 +385,89 @@ pub(super) fn prepare(core: &Core, p: &Pending, items: &[Proposal], listed: &[Li
                 && (!added.is_empty() || search::bigram::words(&x.quote).iter().any(|w| has.contains(w) && !had.contains(w)))
                 && typed_by_the_user(core, p, first, &x.quote);
         }
-        list.push(Prepared { kind: x.kind.clone(), title, body, words: words.trim().to_string(), replaces: x.replaces, made_up_path, user_value });
-    }
-    Some(Proposals { list, listed: listed.to_vec(), standing: standing.to_vec(), turns: turns.iter().map(|t| t.0).collect(), source })
+        Prepared { kind: x.kind.clone(), title, body, words: words.trim().to_string(), replaces: x.replaces, made_up_path, user_value }
+    };
+    let list = items.iter().enumerate().map(|(i, x)| ready(x, i < PROPOSALS)).collect();
+    let changes = changes.iter().map(|(x, new)| (ready(x, true), new.clone())).collect();
+    Some(Proposals { list, changes, listed: listed.to_vec(), standing: standing.to_vec(), turns: turns.iter().map(|t| t.0).collect(), source })
 }
 
-/// How a judged proposal ends; the order of the counts of a run.
+/// How a judged proposal ends.
 #[derive(Clone, Copy)]
 enum End {
     Stored,
     Corrected,
+    /// Nothing new.
     Unchanged,
+    /// Unchanged: the item's source is later than the group's.
+    Older,
     Refused,
 }
 
-/// Applies the proposals in order inside the outcome transaction, after the document's edit; the counts of stored, corrected, unchanged and
-/// refused ones. A refused one leaves nothing; a database error fails the whole outcome.
+impl End {
+    /// Its place in the counts of a run: stored, corrected, unchanged, refused.
+    fn count(self) -> usize {
+        match self {
+            End::Stored => 0,
+            End::Corrected => 1,
+            End::Unchanged | End::Older => 2,
+            End::Refused => 3,
+        }
+    }
+}
+
+/// Whether a new item would say a changed value a second time (0041 spec 4.4): it holds each of the change's `new` words, up to its ending, and
+/// numbers, and in the same way a word of the changed item's title.
+fn says_again(x: &Prepared, new: &str, title: &str) -> bool {
+    let (said, words) = (words_of(&x.title, &x.body), search::bigram::words(new));
+    let had: Vec<&str> = numbers(&x.title).chain(numbers(&x.body)).collect();
+    !words.is_empty() && words.iter().all(|w| said.iter().any(|s| alike(s, w))) && numbers(new).all(|n| had.contains(&n)) && search::bigram::words(title).iter().any(|w| said.iter().any(|s| alike(s, w)))
+}
+
+/// Applies the changes, then the proposals, in order inside the outcome transaction, after the document's edit; the counts of stored, corrected,
+/// unchanged and refused ones. A refused one leaves nothing; a database error fails the whole outcome.
 pub(super) fn apply(core: &Core, tx: &Connection, p: &Pending, all: &Proposals, event_id: &str, w: i64) -> rusqlite::Result<[i64; 4]> {
     let forget_gen = digest::forget_gen(tx, &p.project_id)?;
     // a turn from before a forget, or the one that asked for it, may hold the text in other words
     let earlier = all.turns.iter().any(|t| *t < forget_gen);
     let mut counts = [0i64; 4];
-    for (i, x) in all.list.iter().enumerate() {
-        let end = if i >= PROPOSALS || earlier { End::Refused } else { judge_one(core, tx, p, all, x, &format!("{event_id}-{}", i + 1), w)? };
-        counts[end as usize] += 1;
+    let (mut places, mut number) = (PROPOSALS, all.list.len());
+    let mut taken = vec![false; all.list.len()];
+    let mut named = Vec::new();
+    // a change that applies, or loses to a later source, takes the place and the number of the answer's proposal for its item (0041 spec 4.4);
+    // any other counts nothing and leaves that proposal to be judged. Unless it says nothing new, no new item says its new words beside the
+    // changed one, also when that one had to stay
+    for (x, new) in &all.changes {
+        if places == 0 || earlier {
+            break;
+        }
+        let own = (0..all.list.len()).find(|&i| !taken[i] && all.list[i].replaces == x.replaces);
+        let end = judge_one(core, tx, p, all, x, &format!("{event_id}-{}", own.unwrap_or(number) + 1), w)?;
+        if !matches!(end, End::Unchanged) {
+            let title = all.listed.iter().find(|o| o.id == x.replaces).map_or("", |o| o.title.as_str());
+            named.push((new, title, if matches!(end, End::Refused) { End::Refused } else { End::Unchanged }));
+        }
+        if !matches!(end, End::Corrected | End::Older) {
+            continue;
+        }
+        counts[end.count()] += 1;
+        places -= 1;
+        match own {
+            Some(i) => taken[i] = true,
+            None => number += 1,
+        }
+    }
+    for (i, x) in all.list.iter().enumerate().filter(|(i, _)| !taken[*i]) {
+        let end = if places == 0 || earlier {
+            End::Refused
+        } else {
+            places -= 1;
+            match named.iter().find(|(new, title, _)| x.replaces == 0 && says_again(x, new, title)) {
+                Some((.., end)) => *end,
+                None => judge_one(core, tx, p, all, x, &format!("{event_id}-{}", i + 1), w)?,
+            }
+        };
+        counts[end.count()] += 1;
     }
     Ok(counts)
 }
@@ -261,7 +522,7 @@ fn judge_one(core: &Core, tx: &Connection, p: &Pending, all: &Proposals, x: &Pre
             return Ok(End::Refused);
         }
         if since > all.source.1 {
-            return Ok(End::Unchanged);
+            return Ok(End::Older);
         }
         if sure && !x.user_value {
             return Ok(End::Refused);
