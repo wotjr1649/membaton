@@ -30,6 +30,16 @@ pub fn removed(c: char) -> bool {
     is_removed(c, true)
 }
 
+/// A text as an entry with a label shows it: every further line indented, so none can pose as a label or a heading.
+pub fn indent(s: &str) -> String {
+    s.replace('\n', "\n  ")
+}
+
+/// A text on one line: each line break as one space.
+pub fn one_line(s: &str) -> String {
+    s.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
 /// Removes the characters of section 8, then NFC-normalizes. `multiline` keeps LF only.
 pub fn sanitize(s: &str, multiline: bool) -> String {
     sanitize_within(s, multiline, &|| true).unwrap_or_default()

@@ -173,6 +173,17 @@ pub fn limit_parts(n: usize, max: usize) -> Vec<std::ops::Range<usize>> {
     parts
 }
 
+/// The words of the cut's marker around its count.
+const LEFT_OUT: (&str, &str) = ("[… ", " characters left out …]");
+
+/// The byte range of the marker in a stored prompt or answer that `limit_item` cut at `TEXT_MAX`: the marker's words where that cut puts them.
+pub fn cut_marker(s: &str) -> Option<std::ops::Range<usize>> {
+    let at = s.char_indices().nth(TEXT_MAX * 6 / 10)?.0;
+    let count = s[at..].strip_prefix(LEFT_OUT.0)?;
+    let tail = count.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(LEFT_OUT.1)?;
+    (tail.chars().count() == TEXT_MAX * 3 / 10).then(|| at..s.len() - tail.len())
+}
+
 fn keep(s: &str, max: usize, head: usize, tail: usize) -> String {
     let n = s.chars().count();
     if n <= max {
@@ -180,7 +191,7 @@ fn keep(s: &str, max: usize, head: usize, tail: usize) -> String {
     }
     let first: String = s.chars().take(head).collect();
     let last: String = s.chars().skip(n - tail).collect();
-    format!("{first}[… {} characters left out …]{last}", n - head - tail)
+    format!("{first}{}{}{}{last}", LEFT_OUT.0, n - head - tail, LEFT_OUT.1)
 }
 
 /// The session part before the total limit: the items, then the modified files.
@@ -431,6 +442,13 @@ pub fn block_free(s: &str) -> Vec<(usize, usize)> {
         }
     }
     out.push((at, s.len()));
+    // what is removed leaves the tags of pasted blocks (0044 spec 1.4)
+    let removed: Vec<_> = crate::redact::kept_tags(s, &crate::redact::Opts::TEXT)
+        .into_iter()
+        .filter(|t| out.get(out.partition_point(|r| r.1 < t.end)).is_none_or(|r| r.0 > t.start))
+        .collect();
+    out.extend(removed.into_iter().map(|t| (t.start, t.end)));
+    out.sort_unstable();
     out.retain(|r| r.0 < r.1);
     out
 }

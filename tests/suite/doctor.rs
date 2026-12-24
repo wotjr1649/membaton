@@ -556,6 +556,81 @@ fn the_items_line_sums_the_counts_of_the_last_7_days() {
     assert!(has(&r, "[ok] items from summaries:", "in 2 calls, 2 check calls failed"), "{}", r.text());
 }
 
+/// 0044 spec 7: the sessions that started, those that searched or opened memory, the tokens of their starts and the items given.
+#[test]
+fn the_memory_counts_line_counts_sessions_per_host_and_the_items_given() {
+    let lab = Lab::good();
+    let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let d = 86_400_000;
+    let put = |host: &str, sid: &str, point: &str, items: i64, tokens: i64, at: i64| {
+        c.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0)", rusqlite::params![at, host, sid, point, items, tokens]).unwrap();
+    };
+    let line = |r: &Report| r.lines.iter().find(|l| l.contains("] memory counts:")).cloned().unwrap_or_default();
+    assert_eq!(line(&lab.run()), "[ok] memory counts: last 7 days: Claude 0 sessions started; Codex 0 sessions started. 0 of 0 live facts, lessons and references were given to a session (a lower bound).");
+    // Claude: three sessions, one of them started twice; only one search ended without a tool error, an empty answer included
+    put("claude", "c1", "session_start", 2, 400, now - d);
+    put("claude", "c1", "session_start", 0, 0, now - d);
+    put("claude", "c2", "session_start", 1, 100, now - d);
+    put("claude", "c3", "session_start", 1, 300, now - d);
+    put("claude", "c1", "mcp:memory_recall", 1, 0, now - d);
+    put("claude", "c1", "mcp:memory_get", 1, 0, now - d);
+    put("claude", "c2", "mcp:memory_recall", 0, 0, now - d);
+    put("claude", "c3", "mcp:handoff_edit", 1, 0, now - d);
+    // Codex: one session in the window, one before it; a refused call has no session
+    put("codex", "x1", "session_start", 1, 50, now - d);
+    put("codex", "x2", "session_start", 1, 900, now - 8 * d);
+    c.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, 'codex', NULL, 'mcp:memory_recall', 0, 0, 0, 0)", [now - d]).unwrap();
+    put("codex", "x1", "mcp:memory_get", 1, 0, now - d);
+    // four live facts, lessons and references and two other rows: a fact was given, the given decision does not count
+    let live = now + d;
+    for (seq, kind, state, expires) in [(1, "fact", "active", live), (2, "lesson", "active", live), (3, "reference", "active", live), (4, "fact", "active", live), (5, "decision", "active", live), (6, "fact", "active", now - 1), (7, "fact", "forgotten", live)] {
+        memory_row(&c, seq, kind, ("p1", None), ("agent", state), expires);
+    }
+    c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('claude', 'c1', 'w', 'p1', 'x', 0, 0, 0, 0)", []).unwrap();
+    c.execute("INSERT INTO item_shown(host, session_id, memory_id) SELECT 'claude', 'c1', id FROM memory WHERE id IN (1, 5, 6)", []).unwrap();
+    drop(c);
+    let r = lab.run();
+    assert_eq!(
+        line(&r),
+        "[ok] memory counts: last 7 days: Claude 3 sessions started, 1 of them searched or opened memory, 200 estimated tokens at a start on average; Codex 1 session started, 1 of them searched or opened memory, 50 estimated tokens at a start on average. 1 of 4 live facts, lessons and references were given to a session (a lower bound)."
+    );
+    assert!(!line(&r).contains("used"));
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "metrics": {"enabled": false}}).to_string()).unwrap();
+    let r = lab.run();
+    assert_eq!(line(&r), "[ok] memory counts: the sessions of the last 7 days are not recorded while metrics.enabled is off. 1 of 4 live facts, lessons and references were given to a session (a lower bound).");
+    assert_eq!(r.errors, 0, "{}", r.text());
+}
+
+/// 0044 spec 2.3: how many entries left a handoff document for space in the last 7 days, by section; `agreed` among them warns.
+#[test]
+fn the_handoff_room_line_counts_the_entries_that_left_for_space_by_section() {
+    let lab = Lab::good();
+    let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let d = 86_400_000;
+    let put = |point: &str, items: i64, at: i64| {
+        c.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, 'claude', 's', ?2, ?3, 9, 0, NULL)", rusqlite::params![at, point, items]).unwrap();
+    };
+    let line = |r: &Report| r.lines.iter().find(|l| l.contains("] handoff room:")).cloned();
+    assert_eq!(line(&lab.run()), None, "nothing left: no line");
+    put("fit:dropped", 5, now - d);
+    put("fit:dropped:tried", 1, now - d);
+    put("fit:dropped:agreed", 7, now - 8 * d);
+    let r = lab.run();
+    assert_eq!(line(&r).as_deref(), Some("[ok] handoff room: entries that left a handoff document for space in the last 7 days: tried 1"));
+    put("fit:dropped:agreed", 2, now - d);
+    put("fit:dropped:agreed", 1, now - 2 * d);
+    put("fit:dropped:changed", 2, now - d);
+    let r = lab.run();
+    let got = line(&r).unwrap();
+    assert!(got.starts_with("[warn] handoff room:") && got.contains("changed 2, agreed 3, tried 1") && got.contains("save lasting decisions as items"), "{got}");
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "metrics": {"enabled": false}}).to_string()).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] handoff room:", "metrics.enabled is off: entries that leave a handoff document for space are not recorded"), "{}", r.text());
+    assert_eq!(r.errors, 0, "{}", r.text());
+}
+
 /// 0028 spec 4 (Codes): the starts that carried no handoff document, by host and closed code (`handoff_none:*`) for the last 7 days, as event counts; a note when metrics are off.
 #[test]
 fn the_injection_line_counts_the_outcome_codes_per_host_for_the_last_7_days_and_notes_metrics_off() {

@@ -97,6 +97,43 @@ impl Language {
         v.into_iter().map(|e| e.0).collect()
     }
 
+    /// The words of `text` in a script of the user's language other than Latin, and all its words (0044 spec 5). A word is a run of letters
+    /// that are all of such scripts or all of others; letters joined by `/`, `\`, `.`, `_` or `-` are one, and a letter without a script of
+    /// its own goes with the word it stands in.
+    pub fn words(&self, text: &str) -> (usize, usize) {
+        let own = |c: char| script_of(c).is_some_and(|s| s != "Latin" && self.allowed.contains(&s));
+        let (mut theirs, mut all) = (0, 0);
+        // the word that goes on: all its letters are the user's, and its last letter is; a joiner waits for the next letter
+        let (mut word, mut joined): (Option<(bool, bool)>, bool) = (None, false);
+        let mut count = |w: Option<(bool, bool)>| {
+            if let Some((every, _)) = w {
+                (theirs, all) = (theirs + usize::from(every), all + 1);
+            }
+        };
+        for c in text.chars() {
+            if c.is_alphabetic() && script_of(c).is_none() {
+                joined = false;
+            } else if c.is_alphabetic() {
+                let mine = own(c);
+                word = match word {
+                    Some((every, last)) if joined || last == mine => Some((every && mine, mine)),
+                    before => {
+                        count(before);
+                        Some((mine, mine))
+                    }
+                };
+                joined = false;
+            } else if word.is_some() && !joined && matches!(c, '/' | '\\' | '.' | '_' | '-') {
+                joined = true;
+            } else {
+                count(word.take());
+                joined = false;
+            }
+        }
+        count(word);
+        (theirs, all)
+    }
+
     /// The MCP rejection: no text echoed.
     pub fn rejection(&self, script: &str) -> String {
         format!("write in {}; found {script} letters", self.either())

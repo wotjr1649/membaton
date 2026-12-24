@@ -87,7 +87,7 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
             continue;
         }
         let marks = format!("{}{}", if x.confirmed { ", confirmed" } else { "" }, if given { ", given" } else { "" });
-        let line = clean(core, &format!("- [{}] {}{marks}: {}: {}", x.id, x.kind, x.title, x.body)).replace("\r\n", " ").replace(['\r', '\n'], " ");
+        let line = sanitize::one_line(&clean(core, &format!("- [{}] {}{marks}: {}: {}", x.id, x.kind, x.title, x.body)));
         let more = line.chars().count() + 1;
         if chars + more <= PART_CHARS {
             chars += more;
@@ -155,9 +155,8 @@ pub(super) struct Check {
 /// The check call's candidates and input (0041 spec 4.4): what the answer that is to be applied states, the listed items that a proposal names
 /// and those that search finds for it, and the group's `User:` entries. None without a statement or a candidate.
 pub(super) fn check_input(core: &Core, p: &Pending, a: &Answer, listed: &[Listed], users: &[String], w: i64) -> rusqlite::Result<Option<Check>> {
-    let one = |s: String| s.replace("\r\n", " ").replace(['\r', '\n'], " ");
     let items = a.items.iter().map(|x| (stored(core, &x.title, false), stored(core, &x.body, true)));
-    let items = items.filter(|(t, b)| !(t.trim().is_empty() && b.trim().is_empty())).map(|(t, b)| one(format!("{t}: {b}")));
+    let items = items.filter(|(t, b)| !(t.trim().is_empty() && b.trim().is_empty())).map(|(t, b)| sanitize::one_line(&format!("{t}: {b}")));
     let entries = a.add.agreed.iter().chain(&a.add.tried).map(|t| crate::handoff::stored(t, Some(&core.token))).filter(|t| !t.trim().is_empty());
     let statements: Vec<String> = items.chain(entries).take(STATEMENTS).collect();
     let mut candidates: Vec<Listed> = Vec::new();
@@ -189,7 +188,9 @@ pub(super) fn check_input(core: &Core, p: &Pending, a: &Answer, listed: &[Listed
         input.push_str("\n\n");
         input.push_str(&users.join("\n"));
     }
-    Ok(Some(Check { candidates, input, said: [statements, users.to_vec()].concat().join("\n") }))
+    // a value is given by a statement or by the user's own words, never by what a question or a choice says (0044 spec 1.4)
+    let said = statements.iter().chain(users.iter().filter(|u| u.starts_with("User: "))).map(String::as_str).collect::<Vec<_>>().join("\n");
+    Ok(Some(Check { candidates, input, said }))
 }
 
 /// The script most letters of a text are written in.

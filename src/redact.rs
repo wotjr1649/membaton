@@ -1,6 +1,7 @@
 //! Secret redaction (spec section 12). Hand-written matchers, no regex crate.
 //! Best effort: it can miss things (see the entropy rule's known limit).
 
+use std::ops::Range;
 use unicode_normalization::UnicodeNormalization;
 
 pub const MARKER: &str = "[REDACTED]";
@@ -309,11 +310,11 @@ fn find_authorization(s: &str, out: &mut Vec<Match>) {
 }
 
 /// `--token abc123...`, `--client-secret ...`, `--api-key ...` with a space (the `=` form is the keyword rule's): a value of
-/// 8 or more characters holding a digit, so prose after a flag name stays.
-fn find_cli_flags(s: &str, out: &mut Vec<Match>) {
+/// 8 or more characters holding a digit, so prose after a flag name stays. A kept paste tag stands before a flag as a space does.
+fn find_cli_flags(s: &str, tags: &[Range<usize>], out: &mut Vec<Match>) {
     let b = s.as_bytes();
     for (a, _) in s.match_indices("--") {
-        if a > 0 && !(b[a - 1].is_ascii_whitespace() || is_quote(b[a - 1] as char)) {
+        if a > 0 && !(b[a - 1].is_ascii_whitespace() || is_quote(b[a - 1] as char) || tags.binary_search_by_key(&a, |t| t.end).is_ok()) {
             continue;
         }
         let name_len = b[a + 2..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-' || **c == b'_').count();
@@ -360,26 +361,46 @@ fn find_webhooks(s: &str, out: &mut Vec<Match>) {
     }
 }
 
-/// Lines of the form `NAME=value` (optionally after `export `); the value is redacted.
-fn find_env_lines(s: &str, out: &mut Vec<Match>) {
+/// Lines of the form `NAME=value` (optionally after `export `); the value is redacted. A line also begins right behind a kept opening paste
+/// tag, and such a value ends at the next kept tag: what is typed behind a closing tag stays.
+fn find_env_lines(s: &str, tags: &[Range<usize>], out: &mut Vec<Match>) {
     let mut pos = 0;
     for line in s.split('\n') {
         let start = pos;
         pos += line.len() + 1;
+        // trimmed here once: again at every tag it would be quadratic in the length of the line
         let body = line.trim_end();
-        let mut j = body.len() - body.trim_start().len();
-        if body[j..].starts_with("export ") {
-            j += 7;
+        let end = start + body.len();
+        // a value from the start of the line runs to its end, so it holds whatever a tag further on would begin
+        if env_value(body, start, out) {
+            continue;
         }
-        let name_len = body[j..].bytes().take_while(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_').count();
-        let k = j + name_len;
-        if name_len >= 3 && body.as_bytes()[j].is_ascii_uppercase() && body[k..].starts_with('=') {
-            let value = &body[k + 1..];
-            if !value.is_empty() && !value.starts_with(char::is_whitespace) && !value.starts_with("[REDACTED") {
-                out.push(Match { start: start + k + 1, end: start + body.len(), rule: "env" });
+        let mut within = tags[tags.partition_point(|t| t.end <= start)..].iter().take_while(|t| t.start < end).peekable();
+        while let Some(tag) = within.next() {
+            if !s[tag.start..].starts_with("</") {
+                env_value(&s[tag.end..within.peek().map_or(end, |next| next.start)], tag.end, out);
             }
         }
     }
+}
+
+/// The value of a `NAME=value` line that begins at `start` with `line`; whether there was one.
+fn env_value(line: &str, start: usize, out: &mut Vec<Match>) -> bool {
+    let body = line.trim_end();
+    let mut j = body.len() - body.trim_start().len();
+    if body[j..].starts_with("export ") {
+        j += 7;
+    }
+    let name_len = body[j..].bytes().take_while(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_').count();
+    let k = j + name_len;
+    if name_len >= 3 && body.as_bytes()[j].is_ascii_uppercase() && body[k..].starts_with('=') {
+        let value = &body[k + 1..];
+        if !value.is_empty() && !value.starts_with(char::is_whitespace) && !value.starts_with("[REDACTED") {
+            out.push(Match { start: start + k + 1, end: start + body.len(), rule: "env" });
+            return true;
+        }
+    }
+    false
 }
 
 fn find_daemon_token(s: &str, token: Option<&str>, out: &mut Vec<Match>) {
@@ -486,6 +507,36 @@ fn find_high_entropy(s: &str, out: &mut Vec<Match>, alive: &dyn Fn() -> bool) ->
     true
 }
 
+// ---- tags of a pasted block ----
+
+/// The paste tags that no redaction and no removal of an injected block takes (0044 spec 1.4), else pasted text could turn into typed words:
+/// those of [crate::evidence::paste_tags] whose id no rule redacts on its own.
+pub(crate) fn kept_tags(s: &str, o: &Opts) -> Vec<Range<usize>> {
+    crate::evidence::paste_tags(s).filter(|(_, id)| find(id, o).is_empty()).map(|(tag, _)| tag).collect()
+}
+
+/// Every match with the kept tags taken out of it: what it covers beside them stays redacted. A rest that is only the marker is no match, so
+/// a redacted text does not count as changed by a second look.
+fn leave_tags(s: &str, tags: &[Range<usize>], m: Vec<Match>) -> Vec<Match> {
+    if tags.is_empty() {
+        return m;
+    }
+    let mut out = Vec::with_capacity(m.len());
+    for x in m {
+        let mut at = x.start;
+        for tag in tags[tags.partition_point(|t| t.end <= x.start)..].iter().take_while(|t| t.start < x.end) {
+            if tag.start > at && &s[at..tag.start] != MARKER {
+                out.push(Match { start: at, end: tag.start, rule: x.rule });
+            }
+            at = tag.end;
+        }
+        if x.end > at && &s[at..x.end] != MARKER {
+            out.push(Match { start: at, ..x });
+        }
+    }
+    out
+}
+
 // ---- entry points ----
 
 /// Every match of every rule, in no particular order, possibly overlapping.
@@ -497,6 +548,8 @@ pub fn find(s: &str, o: &Opts) -> Vec<Match> {
 /// every byte. The same rules in the same order, never a partial list.
 pub fn find_within(s: &str, o: &Opts, alive: &dyn Fn() -> bool) -> Option<Vec<Match>> {
     let mut m = Vec::new();
+    let tags = kept_tags(s, o);
+    let flags = |s: &str, m: &mut Vec<Match>| find_cli_flags(s, &tags, m);
     if !find_prefixes(s, &mut m, alive) {
         return None;
     }
@@ -508,7 +561,7 @@ pub fn find_within(s: &str, o: &Opts, alive: &dyn Fn() -> bool) -> Option<Vec<Ma
         &find_keyword_values,
         &find_cookies,
         &find_authorization,
-        &find_cli_flags,
+        &flags,
         &find_webhooks,
     ];
     for rule in rules {
@@ -520,12 +573,12 @@ pub fn find_within(s: &str, o: &Opts, alive: &dyn Fn() -> bool) -> Option<Vec<Ma
     if !alive() {
         return None;
     }
-    find_env_lines(s, &mut m);
+    find_env_lines(s, &tags, &mut m);
     find_daemon_token(s, o.daemon_token, &mut m);
     if o.entropy && !find_high_entropy(s, &mut m, alive) {
         return None;
     }
-    alive().then_some(m)
+    alive().then(|| leave_tags(s, &tags, m))
 }
 
 fn apply(s: &str, mut m: Vec<Match>) -> String {

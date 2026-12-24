@@ -6,6 +6,7 @@ use crate::exclusion::{self, State};
 use crate::language::Language;
 use crate::policy;
 use crate::redact::{self, Opts};
+use crate::scope::GitState;
 use crate::sanitize::{self, Excess};
 use crate::scope::sha256_hex;
 use rusqlite::types::Value;
@@ -257,6 +258,28 @@ pub fn load(conn: &Connection, project: &str, worktree: &str) -> rusqlite::Resul
     Ok(Some(Document { worktree: worktree.into(), project: project.into(), goal, goal_by, goal_expires_ms, revision, base_rev, updated_ms, expires_ms, host, items, none_open }))
 }
 
+/// Where the last writer of the worktree's document stopped (0044 spec 3): the branch and HEAD stored at the Stop of the last closed turn of
+/// the session behind its newest edit by a summary or an agent, a cut by an item write included. None when that is not known: no such edit,
+/// one of the receiver itself, a turn open, a turn closed by the idle check (its `stop_seq` is newer than every hook's), a Stop in another
+/// worktree or with no branch and HEAD, or a writer whose memory state is not normal.
+pub fn writer_stop(conn: &Connection, home: &Path, worktree: &str, receiver: (&str, &str)) -> rusqlite::Result<Option<GitState>> {
+    let found: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT s.host, s.session_id, s.stop_branch, s.stop_head
+               FROM (SELECT host, session_id FROM handoff_rev WHERE worktree_id = ?1 AND actor IN ('agent', 'summarizer') ORDER BY revision DESC LIMIT 1) r
+               JOIN session s ON s.host = r.host AND s.session_id = r.session_id
+              WHERE s.turn_open = 0 AND s.stop_seq <= s.hook_seq AND s.stop_worktree = ?1 AND s.stop_branch IS NOT NULL AND s.stop_head IS NOT NULL",
+            [worktree],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((host, session, branch, head)) = found else { return Ok(None) };
+    if (host.as_str(), session.as_str()) == receiver || exclusion::peek(conn, home, &host, &session)? != State::Normal {
+        return Ok(None);
+    }
+    Ok(Some(GitState { branch, head_sha: Some(head) }))
+}
+
 /// Takes the entries of conflicted or drifted items out of a document an answer injects (0034 spec 7); true when any went. A left-out
 /// entry still counts as an open or next one.
 pub fn leave_out(conn: &Connection, d: &mut Document, now: i64, drifted: Option<&HashSet<i64>>) -> rusqlite::Result<bool> {
@@ -305,6 +328,20 @@ fn equal_item(conn: &Connection, project: &str, text: &str, now: i64) -> rusqlit
     )?
     .query_row(params![project, text, now], |r| r.get(0))
     .optional()
+}
+
+/// Whether a live item holds an entry (0044 spec 2.1): the item it records is live, or a live item says it in these words.
+pub(crate) fn item_holds(conn: &Connection, project: &str, source: Option<i64>, text: &str, now: i64) -> rusqlite::Result<bool> {
+    if let Some(id) = source
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND project_id = ?2 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?3)",
+            params![id, project, now],
+            |r| r.get(0),
+        )?
+    {
+        return Ok(true);
+    }
+    Ok(equal_item(conn, project, text, now)?.is_some())
 }
 
 /// An agent's added text may name the item it restates: `mem:<id> ` before it. The mark is not part of the text. Digits too large for an

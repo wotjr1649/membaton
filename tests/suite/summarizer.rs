@@ -269,6 +269,11 @@ impl Lab {
         self.core.conn().execute_batch(q).unwrap();
     }
 
+    /// The document entries that record item `id`.
+    fn n_linked(&self, id: i64) -> i64 {
+        self.core.conn().query_row("SELECT count(*) FROM handoff_item WHERE source_memory_id=?1", [id], |r| r.get(0)).unwrap()
+    }
+
     /// One column of a session row as text (NULL: None), for the 0018 position, fault and hold columns.
     fn col(&self, host: Host, sid: &str, col: &str) -> Option<String> {
         self.core
@@ -1815,7 +1820,7 @@ fn the_instruction_is_sent_the_input_shows_the_document_and_the_sample_is_unchan
         "An agreed item outlives the goal and its commits",
         "goal names the work the turns are on",
         "goal_done is true only when",
-        "A User: entry that begins with Question:",
+        "Only the words of a User: entry are the user's.",
         "goal 120 characters; changed up to 5 items, 400 characters in all; agreed up to 6 items, 600 characters in all;",
         "Answer with skip: true only when there is nothing to add, nothing to remove, no goal to set or end and no item to store.",
     ] {
@@ -1856,7 +1861,7 @@ fn over_limit_output_is_fitted_to_the_document_limits_and_another_session_starts
     assert_eq!(texts(Section::Open), items(4, 10), "4 items fit");
     assert_eq!(texts(Section::Next), items(3, 90));
     // dropped: 3 changed items (300 characters); cut: the goal (81) and the agreed item (101), each counting the original character the ellipsis replaces
-    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 3, 300), ("fit:cut".to_string(), 2, 182)]);
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 3, 300), ("fit:dropped:changed".to_string(), 3, 300), ("fit:cut".to_string(), 2, 182)]);
     // B starts in the same worktree: the document comes in full, once; its next prompt carries nothing new
     let start = lab.hook(Host::Claude, "session-start", "B", None, t + 7 * MIN);
     assert!(start.output.contains("[Handoff document · ") && start.output.contains(&format!("Goal: {}", d.goal)), "{}", start.output);
@@ -1900,10 +1905,55 @@ fn a_section_over_its_characters_drops_its_oldest_item_whole_and_nothing_lost_wr
     // 299 characters used, so 1 is left: the next item of 3 does not fit and the section loses its oldest item, never a part of one
     fit_run(&lab, json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": "w", "verified": ["a".repeat(299), "bcd"], "open": [], "next": []}));
     assert_eq!(lab.texts(Section::Tried), ["bcd"]);
-    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 299)]);
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 299), ("fit:dropped:tried".to_string(), 1, 299)]);
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     fit_run(&lab, json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": []}));
     assert_eq!(fit_rows(&lab), []);
+}
+
+/// An item of the lab's project that an agent of another session recorded; its id.
+fn stored_item(lab: &Lab, title: &str, body: &str) -> i64 {
+    let git = scope::GitState::unknown();
+    let project = lab.project();
+    let origin = policy::Origin { project_id: &project, worktree_id: "w", host: "claude", session_id: Some("earlier"), trust: policy::Trust::Agent, git: &git, daemon_token: None, language: None };
+    let input = policy::ItemInput { kind: Some("decision"), title, body, ..policy::ItemInput::default() };
+    written(policy::write_item(&mut lab.core.conn(), &origin, &input, &policy::Intent::default(), &lab.core.settings, lab.t).unwrap()).0
+}
+
+/// 0044 spec 2: an `agreed` entry that a live item holds leaves before the others; the other sections keep their order, and each
+/// section that lost entries has its own row.
+#[test]
+fn a_full_agreed_loses_the_entries_that_a_live_item_holds_first_and_each_section_counts_its_own() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let marked = stored_item(&lab, "Order", "Sort the list by name");
+    let titled = stored_item(&lab, "entry by title", "A body of its own");
+    let expired = stored_item(&lab, "Gone", "Its time has passed");
+    stored_item(&lab, "Fresh", "new entry held by a body");
+    let (marked, gone) = (format!("mem:{marked} held by its mark"), format!("mem:{expired} item expired"));
+    let seeded = ["u-one", &marked, "entry by title", &gone, "u-five", "u-six"].map(|x| (Section::Agreed, x));
+    lab.agent_edit(Host::Codex, "B", Some("g"), &seeded, &[], t);
+    assert!(lab.n_linked(titled) == 1, "the entry records the item of its words");
+    lab.sql(&format!("UPDATE memory SET expires_ms=1 WHERE id={expired}"));
+    let adds = |agreed: &[&str], tried: &[&str]| {
+        Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": tried, "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
+    };
+    let ta = pend(&lab, "A", "one", t + MIN);
+    lab.fake.push(adds(&["new entry held by a body", "n-two", "n-three"], &[]));
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["u-one", "item expired", "u-five", "u-six", "n-two", "n-three"]);
+    let held = ["held by its mark", "entry by title", "new entry held by a body"].map(|x| x.len() as i64).iter().sum::<i64>();
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 3, held), ("fit:dropped:agreed".to_string(), 3, held)]);
+    // with nothing held, the oldest go, and another section loses its own oldest
+    lab.sql("DELETE FROM metrics");
+    append(&ta, &[xu("two")]);
+    lab.stop(Host::Codex, "A", &ta, t + 8 * MIN);
+    lab.fake.push(adds(&["n-four", "n-five"], &["t1", "t2", "t3", "t4", "t5"]));
+    lab.check(t + 14 * MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["u-five", "u-six", "n-two", "n-three", "n-four", "n-five"]);
+    assert_eq!(lab.texts(Section::Tried), ["t2", "t3", "t4", "t5"]);
+    let old = ("u-one".len() + "item expired".len()) as i64;
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 3, old + 2), ("fit:dropped:agreed".to_string(), 2, old), ("fit:dropped:tried".to_string(), 1, 2)]);
 }
 
 #[test]
@@ -1977,6 +2027,12 @@ fn a_goal_ends_only_with_goal_done_beside_a_blank_goal_or_the_same_one() {
         (true, "  ", ""),
         (true, "seed goal", ""),
         (true, "seed\ngoal", ""),
+        // no letter and no digit is blank (0044 spec 11)
+        (true, "\"\"", ""),
+        (false, "\"\"", "seed goal"),
+        (true, "…?!", ""),
+        // the look is at the goal as the model wrote it: what the path check leaves of one is its own effect
+        (false, "— src/ghost.rs", "—"),
         (true, "next goal", "next goal"),
         (false, "", "seed goal"),
         (false, "seed goal", "seed goal"),
@@ -2010,6 +2066,20 @@ fn a_goal_ends_only_with_goal_done_beside_a_blank_goal_or_the_same_one() {
             assert_eq!(last, (2, "summarizer".to_string(), false, true, false), "{done} {goal:?}: one revision");
             assert_eq!(d.goal_by.is_none() && d.goal_expires_ms.is_none(), want.is_empty(), "{done} {goal:?}");
         }
+    }
+}
+
+/// Letters of any script and digits are words (0044 spec 11).
+#[test]
+fn a_korean_goal_and_one_of_digits_are_goals() {
+    for (said, goal) in [("이제 배포를 준비해줘", "배포 준비"), ("one", "2026")] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        lab.agent_edit(Host::Claude, "agent", Some("seed goal"), &[(Section::Next, "seeded step")], &[], t);
+        pend(&lab, "A", said, t + 1000);
+        lab.fake.push(edit_answer(goal, false, &[], &[]));
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.document().unwrap().goal, goal);
     }
 }
 
@@ -5972,7 +6042,7 @@ fn an_answer_is_in_the_input_in_order_and_no_conflict_quote_rests_on_it() {
     lab.check(t + 6 * MIN);
     assert_eq!(lab.outcomes(), ["written"]);
     let sent = &lab.fake.inputs()[0];
-    let (typed, answered) = (sent.find("User: MARK-TYPED").unwrap(), sent.find(&format!("User: Question: which indentation\nAnswer: {PHRASE}")).expect("the answer is a turn of the input"));
+    let (typed, answered) = (sent.find("User: MARK-TYPED").unwrap(), sent.find(&format!("Agent asks: \"which indentation\"\nUser: {PHRASE}")).expect("the answer is a turn of the input"));
     assert!(typed < answered, "{sent}");
     assert!(flags_of(&lab).is_empty(), "{:?}", flags_of(&lab));
 }
@@ -9845,4 +9915,212 @@ fn p36_one_line_per_session_label_and_reason_and_an_old_digest_is_logged_once_mo
     lab.pending(Host::Claude, "B", &tp, t + 30 * MIN);
     lab.check(t + 40 * MIN);
     assert_eq!(w36_labels(&lab)[2..], ["brand-new-kind (type)".to_string()]);
+}
+
+// ---- 0044 spec 3: git at a take-over ----
+
+impl Lab {
+    /// The head line of the document a session start of Claude session `sid` carries ("" without a document).
+    fn taken_over(&self, sid: &str, source: &str, w: i64) -> String {
+        let mut req = self.req(Host::Claude, "session-start", sid, None);
+        req.source = Some(source.into());
+        let out = self.core.hook_at(Host::Claude, &req, w).output;
+        out.split_once("[Handoff document").map_or_else(String::new, |(_, rest)| rest.split_inclusive(']').next().unwrap_or_default().to_string())
+    }
+
+    /// The position of the repository as the head line shows it.
+    fn at(&self, branch: &str) -> String {
+        format!("{branch}@{}", &git(&self.repo, &["rev-parse", "HEAD"])[..7])
+    }
+}
+
+fn moved(was: &str, now: &str) -> String {
+    format!(" · its last writer stopped at {was}, now {now}]")
+}
+
+/// Session A of Codex closes one turn and writes the document; the time after it.
+fn written_by_a(lab: &Lab) -> i64 {
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    lab.pending(Host::Codex, "A", &tp, lab.t);
+    lab.agent_edit(Host::Codex, "A", Some("the goal"), &[(Section::Open, "wire the flag")], &[], lab.t + 1000);
+    lab.t + MIN
+}
+
+#[test]
+fn a_start_says_where_the_last_writer_stopped_when_git_is_elsewhere_now() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = written_by_a(&lab);
+    let was = lab.at("main");
+    let same = lab.taken_over("same", "startup", t);
+    assert!(same.ends_with(']') && !same.contains("last writer"), "{same:?}");
+    // another branch at the writer's commit, and that commit detached
+    git(&lab.repo, &["checkout", "-q", "-b", "side"]);
+    let line = lab.taken_over("side", "startup", t);
+    assert!(line.ends_with(&moved(&was, &lab.at("side"))), "{line}");
+    let first = git(&lab.repo, &["rev-parse", "HEAD"])[..7].to_string();
+    git(&lab.repo, &["checkout", "-q", "--detach"]);
+    let line = lab.taken_over("side-detached", "startup", t);
+    assert!(line.ends_with(&moved(&was, &format!("(detached@{first})"))), "{line}");
+    git(&lab.repo, &["checkout", "-q", "main"]);
+    // another commit, after the count of the turns that another session has closed since
+    commit(&lab.repo, "second");
+    let tp = lab.transcript("b");
+    lab.hook(Host::Codex, "session-start", "B", Some(&tp), t);
+    lab.hook(Host::Codex, "prompt", "B", Some(&tp), t);
+    append(&tp, &[xu("more work"), xa("done")]);
+    lab.stop(Host::Codex, "B", &tp, t);
+    // judged, and not yet due for a summary
+    lab.check(t);
+    // B's own start was one more take-over after the commit
+    let line = lab.taken_over("commit", "startup", t);
+    assert!(line.ends_with(&moved(&was, &lab.at("main"))), "{line}");
+    assert!(line.find("turns of other sessions").expect(&line) < line.find("its last writer").unwrap(), "{line}");
+    // another branch, its name cut to 40 characters
+    let long = "feature/abcdefghijklmnopqrstuvwxyz-0123456789";
+    git(&lab.repo, &["checkout", "-q", "-b", long]);
+    let line = lab.taken_over("branch", "startup", t);
+    assert!(line.ends_with(&moved(&was, &lab.at(&format!("{}…", &long[..39])))), "{line}");
+    // a detached HEAD shows its commit once
+    git(&lab.repo, &["checkout", "-q", "--detach"]);
+    let line = lab.taken_over("detached", "startup", t);
+    let head = git(&lab.repo, &["rev-parse", "HEAD"]);
+    assert!(line.ends_with(&moved(&was, &format!("(detached@{})", &head[..7]))) && line.matches(&head[..7]).count() == 1, "{line}");
+    let shown = |sql: &str| lab.core.conn().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(shown("SELECT count(*) FROM metrics WHERE point='git_moved'"), 6);
+    // the writer's own start, the start after compaction, a late start and the prompt's document carry nothing
+    let mut own = lab.req(Host::Codex, "session-start", "A", None);
+    own.source = Some("startup".into());
+    let own = lab.core.hook_at(Host::Codex, &own, t).output;
+    let compact = lab.taken_over("commit", "compact", t + 1000);
+    let late = lab.hook(Host::Claude, "prompt", "late", None, t + 2000).output;
+    lab.agent_edit(Host::Codex, "B", None, &[(Section::Open, "and the test")], &[], t + 3000);
+    let prompt = lab.hook(Host::Claude, "prompt", "same", None, t + 4000).output;
+    for (what, out) in [("own", own), ("compact", compact), ("late", late), ("prompt", prompt)] {
+        // the start after compaction gives its head line alone
+        let carried = if what == "compact" { out.ends_with(']') } else { out.contains("wire the flag") };
+        assert!(carried && !out.contains("last writer"), "{what}: {out}");
+    }
+    assert_eq!(shown("SELECT count(*) FROM metrics WHERE point='git_moved'"), 6);
+}
+
+/// Every state in which the writer's position is not known, or git cannot be read, shows nothing.
+#[test]
+fn a_start_shows_no_position_it_does_not_know() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = written_by_a(&lab);
+    let was = lab.at("main");
+    commit(&lab.repo, "second");
+    let now = lab.at("main");
+    let line = lab.taken_over("control", "startup", t);
+    assert!(line.ends_with(&moved(&was, &now)), "{line}");
+    let none = |sid: &str| {
+        let line = lab.taken_over(sid, "startup", t + 1000);
+        assert!(line.ends_with(']') && !line.contains("last writer"), "{sid}: {line:?}");
+    };
+    // a turn of the writer is open
+    lab.sql("UPDATE session SET turn_open=1 WHERE session_id='A'");
+    none("open");
+    // the writer's last turn was in another worktree
+    lab.sql("UPDATE session SET turn_open=0, stop_worktree='elsewhere' WHERE session_id='A'");
+    none("moved");
+    // no git at the writer's Stop
+    let kept = lab.ses(Host::Codex, "A");
+    lab.sql(&format!("UPDATE session SET stop_worktree='{}', stop_branch='(none)', stop_head=NULL WHERE session_id='A'", lab.worktree_id()));
+    none("nogit");
+    lab.sql(&format!("UPDATE session SET stop_branch='{}', stop_head='{}' WHERE session_id='A'", kept.stop_branch.unwrap_or_else(|| "main".into()), git(&lab.repo, &["rev-parse", "HEAD~1"]).trim()));
+    let line = lab.taken_over("again", "startup", t + 1000);
+    assert!(line.ends_with(&moved(&was, &now)), "{line}");
+    // HEAD cannot be read now: a branch with no commit
+    git(&lab.repo, &["checkout", "-q", "--orphan", "empty"]);
+    none("unreadable");
+    git(&lab.repo, &["checkout", "-q", "-f", "main"]);
+    // the writer's memory is off: its own entries are gone, and it is still the newest writer
+    lab.agent_edit(Host::Codex, "writer-with-no-row", None, &[(Section::Agreed, "kept entry")], &[], t + 2000);
+    lab.agent_edit(Host::Codex, "A", None, &[(Section::Next, "run it")], &[], t + 3000);
+    membaton::exclusion::turn_off(&lab.core, "codex", "A").unwrap();
+    none("off");
+}
+
+/// Two names that read alike once cut are shown by their ends, and a branch named like a detached HEAD is a branch.
+#[test]
+fn a_start_tells_apart_two_branches_that_read_alike() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let part = |n: u8| format!("feature/PROJ-1234-implement-the-new-login-flow-part-{n}");
+    git(&lab.repo, &["checkout", "-q", "-b", &part(1)]);
+    let t = written_by_a(&lab);
+    let end = |b: &str| format!("…{}", &b[b.len() - 39..]);
+    let was = lab.at(&end(&part(1)));
+    git(&lab.repo, &["checkout", "-q", "-b", &part(2)]);
+    let line = lab.taken_over("alike", "startup", t);
+    assert!(line.ends_with(&moved(&was, &lab.at(&end(&part(2))))), "{line}");
+    // names that differ only in the middle read alike cut either way: at one commit there is nothing to show
+    let middle = |m: &str| format!("feature/{}-{m}-{}", "a".repeat(40), "z".repeat(40));
+    let lab2 = Lab::new(json!({"backends": ["anthropic"]}));
+    git(&lab2.repo, &["checkout", "-q", "-b", &middle("one")]);
+    let t2 = written_by_a(&lab2);
+    git(&lab2.repo, &["checkout", "-q", "-b", &middle("two")]);
+    let same = lab2.taken_over("middle", "startup", t2);
+    assert!(same.ends_with(']') && !same.contains("last writer"), "{same:?}");
+    git(&lab.repo, &["checkout", "-q", "-b", "(detached@x"]);
+    let line = lab.taken_over("named", "startup", t);
+    let was = lab.at(&format!("{}…", &part(1)[..39]));
+    assert!(line.ends_with(&moved(&was, &lab.at("(detached@x"))), "{line}");
+}
+
+/// The place is where the writer stopped: what the idle check read for a turn without a Stop is none.
+#[test]
+fn a_start_shows_no_position_that_only_the_idle_check_read() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = written_by_a(&lab);
+    let tp = lab.transcript("a");
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t);
+    append(&tp, &[xu("more"), xa("done too")]);
+    set_mtime(&tp, t);
+    commit(&lab.repo, "somebody else's");
+    let later = t + 60 * MIN;
+    lab.check(later);
+    let a = lab.ses(Host::Codex, "A");
+    assert!(a.turn_open == 0 && a.stop_head.is_some() && a.stop_seq > a.hook_seq, "the idle check closed the turn and read git: {a:?}");
+    git(&lab.repo, &["checkout", "-q", "-b", "feature"]);
+    let line = lab.taken_over("next", "startup", later);
+    assert!(line.ends_with(']') && !line.contains("last writer"), "{line:?}");
+}
+
+/// The hook stops waiting for a start at 5 seconds: HEAD is read only within what is left of the first 4.
+#[test]
+fn a_start_that_has_used_its_time_reads_no_head_and_still_carries_the_document() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = written_by_a(&lab);
+    commit(&lab.repo, "second");
+    lab.core.summarizer.set_test_probe(std::sync::Arc::new(|what: &str| {
+        if what == "serve" {
+            std::thread::sleep(std::time::Duration::from_millis(4100));
+        }
+    }));
+    let line = lab.taken_over("slow", "startup", t);
+    assert!(line.ends_with(']') && !line.contains("last writer"), "{line:?}");
+}
+
+/// The cut that an item write makes is its writer's edit.
+#[test]
+fn the_cut_of_an_item_write_counts_as_its_writers_edit() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = written_by_a(&lab);
+    let item = stored_item(&lab, "Order", "Sort by name");
+    lab.agent_edit(Host::Codex, "A", None, &[(Section::Agreed, &format!("mem:{item} sort by name"))], &[], t);
+    commit(&lab.repo, "second");
+    let tp = lab.transcript("c");
+    append(&tp, &[xu("work"), xa("done")]);
+    lab.pending(Host::Codex, "C", &tp, t + 1000);
+    let stopped_c = lab.at("main");
+    commit(&lab.repo, "third");
+    let scope_git = scope::GitState::unknown();
+    let project = lab.project();
+    let origin = policy::Origin { project_id: &project, worktree_id: "w", host: "codex", session_id: Some("C"), trust: policy::Trust::Agent, git: &scope_git, daemon_token: None, language: None };
+    let input = policy::ItemInput { kind: Some("decision"), id: Some(item), title: "Order", body: "Sort by date", ..policy::ItemInput::default() };
+    written(policy::write_item(&mut lab.core.conn(), &origin, &input, &policy::Intent::default(), &lab.core.settings, t + 2000).unwrap());
+    assert!(lab.texts(Section::Agreed).is_empty(), "the write cut the entry");
+    let line = lab.taken_over("B", "startup", t + 3000);
+    assert!(line.ends_with(&moved(&stopped_c, &lab.at("main"))), "{line}");
 }

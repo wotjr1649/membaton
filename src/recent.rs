@@ -8,6 +8,7 @@
 use crate::exclusion;
 use crate::inject;
 use crate::policy;
+use crate::sanitize;
 use crate::scope::Session;
 use crate::settings::Settings;
 use crate::summarizer::{self, FileAt, file_at, transcript};
@@ -346,11 +347,6 @@ pub struct Section {
     answer_cap: usize,
 }
 
-fn indent(s: &str) -> String {
-    // a continuation line is indented so it cannot pose as a label or a heading
-    s.replace('\n', "\n  ")
-}
-
 impl Section {
     pub fn render(&self) -> String {
         let mut out = vec![HEADING.to_string()];
@@ -358,10 +354,10 @@ impl Section {
             let (h, m) = ((t.closed_ms.rem_euclid(policy::DAY) / policy::HOUR), (t.closed_ms.rem_euclid(policy::HOUR) / 60_000));
             out.push(format!("[{} · {} {h:02}:{m:02} UTC]", t.host, inject::ymd(t.closed_ms)));
             if let Some(u) = &t.user {
-                out.push(format!("User: {}", indent(&transcript::limit_item(u, PROMPT_CHARS))));
+                out.push(format!("User: {}", sanitize::indent(&transcript::limit_item(u, PROMPT_CHARS))));
             }
             if let Some(a) = t.assistant.as_ref().filter(|_| self.answer_cap > 0) {
-                out.push(format!("Assistant: {}", indent(&transcript::limit_item(a, self.answer_cap))));
+                out.push(format!("Assistant: {}", sanitize::indent(&transcript::limit_item(a, self.answer_cap))));
             }
         }
         out.join("\n")

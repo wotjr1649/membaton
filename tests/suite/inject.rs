@@ -237,7 +237,9 @@ fn the_always_kept_parts_full_of_hangul_fit_both_host_limits_in_their_printed_fo
     let refs: Vec<(Section, &str)> = add.iter().map(|(s, t)| (*s, t.as_str())).collect();
     put_doc(&mut d.conn, "claude", "other", Some(&hangul(120)), &refs, T0);
     let doc = handoff::get(&d.conn, "p", "w", T0).unwrap().unwrap();
-    let mark = "9+ turns of other sessions not yet in it";
+    // the longest head line: the count of turns and, 0044 spec 3, two positions of 40 Hangul syllables
+    let mark = format!("9+ turns of other sessions not yet in it · its last writer stopped at {}@abcdef0, now {}@abcdef1", hangul(40), hangul_at(3, 40));
+    let mark = mark.as_str();
     // the largest notices a start can carry: 400 characters of Hangul beside the injection
     let notice = hangul(400);
     for host in [Host::Claude, Host::Codex] {

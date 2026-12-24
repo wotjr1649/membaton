@@ -105,7 +105,12 @@ struct Row {
 
 fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec<Row>> {
     let mut st = conn.prepare_cached(
-        "SELECT turn, version, closed_ms, worktree_id, stop_worktree, stop_branch, stop_head, retry_unit, length(prompt), length(answer)
+        // each text's length as the input shows it, at most: every line break adds the two characters of the indent. A question tool's row, the
+        // one without spans, adds two more for each of its lines, for the quotation marks of its entries
+        "SELECT turn, version, closed_ms, worktree_id, stop_worktree, stop_branch, stop_head, retry_unit,
+                length(prompt) + 2 * (length(prompt) - length(replace(prompt, char(10), '')))
+                  + 2 * (prompt_spans IS NULL AND prompt <> '') * (1 + length(prompt) - length(replace(prompt, char(10), ''))),
+                length(answer) + 2 * (length(answer) - length(replace(answer, char(10), '')))
            FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL ORDER BY turn",
     )?;
     let rows = st.query_map(params![host, sid], |r| {
@@ -867,8 +872,10 @@ struct Rendered {
     sent: Vec<SentLine>,
     /// The newest sent prompts, newest first, each cut to one search wording (0041 spec 3).
     prompts: Vec<String>,
-    /// The `User:` entries of `text` (0041 spec 4.4).
+    /// The `User:`, `Agent asks:` and `Choice means:` entries of `text`: what the check call gets (0041 spec 4.4).
     users: Vec<String>,
+    /// The words the user typed in the sent entries: those of the user's own scripts, and all of them (0044 spec 5).
+    words: (usize, usize),
 }
 
 fn marker(answers: usize, prompts: usize) -> String {
@@ -918,6 +925,7 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
     let mut sent = Vec::new();
     let mut prompts = Vec::new();
     let mut users = Vec::new();
+    let mut words = (0, 0);
     let conn = core.conn();
     let mut st = conn.prepare_cached("SELECT prompt, answer, prompt_spans FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND closed_ms IS NOT NULL")?;
     for (i, r) in c.rows.iter().enumerate() {
@@ -931,24 +939,29 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
             return Ok(None);
         };
         if let Some(text) = prompt.filter(|_| keep_p[i]) {
-            let line = format!("User: {text}");
-            users.push(line.clone());
-            lines.push(line);
+            // only a question tool's row has no spans; spans that cannot be read preserve nothing
+            let spans: Option<Vec<(usize, usize)>> = spans.map(|t| serde_json::from_str(&t).unwrap_or_default());
+            let (entries, typed) = evidence::entries(&text, spans.as_deref());
+            users.extend(entries.iter().filter(|e| !e.starts_with("Pasted ")).cloned());
+            lines.extend(entries);
             prompts.push(text.chars().take(WORDING_CHARS).collect::<String>());
-            // a quote counts only inside one preserved span of a prompt that is sent (never across a seam or an omission)
-            let spans: Vec<(usize, usize)> = spans.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-            let runs: Vec<String> = spans.iter().filter_map(|&(a, b)| text.get(a..b)).map(evidence::normalize).filter(|r| !r.is_empty()).collect();
+            // a quote counts only inside one preserved span of the typed text of a prompt that is sent (never across a seam or an omission)
+            let typed: Vec<&str> = typed.iter().filter_map(|&(a, b)| text.get(a..b)).collect();
+            for (theirs, all) in typed.iter().map(|t| core.language.words(t)) {
+                words = (words.0 + theirs, words.1 + all);
+            }
+            let runs: Vec<String> = typed.into_iter().map(evidence::normalize).filter(|r| !r.is_empty()).collect();
             if !runs.is_empty() {
                 sent.push(SentLine { runs });
             }
         }
         if let Some(text) = answer.filter(|_| keep_a[i]) {
-            lines.push(format!("Assistant: {text}"));
+            lines.push(format!("Assistant: {}", sanitize::indent(&text)));
         }
     }
     prompts.reverse();
     prompts.truncate(WORDINGS);
-    Ok(Some(Rendered { text: lines.join("\n"), sent, prompts, users }))
+    Ok(Some(Rendered { text: lines.join("\n"), sent, prompts, users, words }))
 }
 
 // ---- the run ----
@@ -1010,7 +1023,12 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
     let facts_text = facts.render();
     let standing = if listing.is_empty() { String::new() } else { format!("\n\nStanding decisions:\n{listing}") };
     let (known, known_part) = items::known(core, p, &turns.prompts, w)?;
-    let input = format!("{doc_text}\n\nSession turns since then:\n{}{standing}{known_part}\n\nGit facts:\n{facts_text}", turns.text);
+    // three words in ten that the user typed are in the user's language: everything added is in it (0044 spec 5)
+    let language = match (&core.language.name, turns.words) {
+        (Some(name), (theirs, all)) if theirs > 0 && theirs * 10 >= all * 3 => format!("\n\nLanguage of the user: {name}"),
+        _ => String::new(),
+    };
+    let input = format!("{doc_text}\n\nSession turns since then:\n{}{standing}{known_part}\n\nGit facts:\n{facts_text}{language}", turns.text);
     let eid = event_id(p.host, &p.session_id, &input);
     // the rule skip's verdict, once per run: a digest holds none of its observations, so it records "no" and the switch stays off
     let failed = rule_failed(core, p, wt.as_deref(), &Part::default(), &facts, w)?;
@@ -1126,7 +1144,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         }
                     }
                 {
-                    let again = format!("{input}\n\n{}", core.language.note(script));
+                    // the language line stays the last one (0044 spec 5)
+                    let again = format!("{}\n\n{}{language}", &input[..input.len() - language.len()], core.language.note(script));
                     // a correction for a group that expired meanwhile, or whose last gate could not be read, is not made: the reached first reply is
                     // recorded once and nothing of it is applied
                     let second = call(&again).unwrap_or_else(|_| {
@@ -1157,7 +1176,11 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         }
                     }
                 }
-                let blank = applied.goal.trim().is_empty();
+                // a goal without a letter or a digit, such as two quotation marks, names no work: as the model wrote it, it is blank (0044 spec 11)
+                if !applied.goal.chars().any(char::is_alphanumeric) {
+                    applied.goal.clear();
+                }
+                let blank = applied.goal.is_empty();
                 let (mut answer, loss) = fit(&checked(applied));
                 let bad = violating(core, &answer);
                 let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
@@ -1566,7 +1589,8 @@ enum Edited {
 
 /// Applies a summary's edit to the document of the group's worktree inside the outcome transaction. `remove` acts only on the ids the input
 /// showed (any other is ignored and counted `fit:unknown_id`); an added item equal to one of its section is not added (`fit:duplicate`);
-/// a section over its count or characters after the edit drops its oldest items (`fit:dropped`). Conflicts are verified and flagged as ever.
+/// a section over its count or characters after the edit drops its oldest items, `agreed` first those that a live item holds
+/// (`fit:dropped`, and `fit:dropped:<section>`). Conflicts are verified and flagged as ever.
 fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> rusqlite::Result<Edited> {
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     let now = policy::clock(tx, w)?.now;
@@ -1585,33 +1609,50 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
     if let Some(d) = &doc {
         remove.retain(|id| !d.items.iter().any(|i| i.id == *id && a.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text)));
     }
-    let mut dropped = wr.loss.dropped;
+    // the items and characters that left each section for space
+    let mut dropped = [(0i64, 0i64); Section::ALL.len()];
     let mut duplicates = 0i64;
     let mut add: Vec<(Section, String)> = Vec::new();
-    for s in Section::ALL {
+    for (s, lost) in Section::ALL.into_iter().zip(&mut dropped) {
         let (max_items, max_chars) = s.limit();
-        // the section as it will stand, oldest first: what is left of the document, then the new items
-        let mut list: Vec<(Option<i64>, String, String)> = doc.iter().flat_map(|d| d.section(s)).filter(|i| !remove.contains(&i.id)).map(|i| (Some(i.id), i.text.clone(), i.text.clone())).collect();
+        // the section as it will stand, oldest first: what is left of the document, then the new items. Each is its id, the item it
+        // records, its stored text and the text to add
+        let mut list: Vec<(Option<i64>, Option<i64>, String, String)> = doc
+            .iter()
+            .flat_map(|d| d.section(s))
+            .filter(|i| !remove.contains(&i.id))
+            .map(|i| (Some(i.id), i.by.source, i.text.clone(), i.text.clone()))
+            .collect();
         for t in a.add.of(s) {
             let st = handoff::stored(t, tok);
             if st.trim().is_empty() {
                 continue;
             }
-            if list.iter().any(|(_, x, _)| *x == st) {
+            if list.iter().any(|(_, _, x, _)| *x == st) {
                 duplicates += 1;
             } else {
-                list.push((None, st, t.clone()));
+                list.push((None, None, st, t.clone()));
             }
         }
-        let chars = |l: &[(Option<i64>, String, String)]| l.iter().map(|(_, t, _)| t.chars().count()).sum::<usize>();
-        let mut start = 0;
-        while list.len() - start > max_items || chars(&list[start..]) > max_chars {
-            let (id, t, _) = &list[start];
-            dropped = (dropped.0 + 1, dropped.1 + t.chars().count() as i64);
-            remove.extend(*id);
-            start += 1;
+        let mut items = list.len();
+        let mut chars: usize = list.iter().map(|x| x.2.chars().count()).sum();
+        // the order in which entries leave: oldest first; in `agreed` those that a live item holds before the others (0044 spec 2.1)
+        let mut order: Vec<usize> = (0..list.len()).collect();
+        if s == Section::Agreed && (items > max_items || chars > max_chars) {
+            let held = list.iter().map(|x| handoff::item_holds(tx, &p.project_id, x.1, &x.2, now)).collect::<rusqlite::Result<Vec<_>>>()?;
+            order.sort_by_key(|&i| !held[i]);
         }
-        add.extend(list[start..].iter().filter(|(id, ..)| id.is_none()).map(|(_, _, t)| (s, t.clone())));
+        let mut gone = vec![false; list.len()];
+        for i in order {
+            if items <= max_items && chars <= max_chars {
+                break;
+            }
+            let n = list[i].2.chars().count();
+            (items, chars, gone[i]) = (items - 1, chars - n, true);
+            *lost = (lost.0 + 1, lost.1 + n as i64);
+            remove.extend(list[i].0);
+        }
+        add.extend(list.into_iter().zip(gone).filter(|((id, ..), gone)| id.is_none() && !gone).map(|((.., t), _)| (s, t)));
     }
     // the empty goal is the summarizer's end of one ([`handoff::Edit::goal`])
     let goal = if a.goal_done { Some("") } else { (!a.goal.trim().is_empty()).then_some(a.goal.as_str()) };
@@ -1639,13 +1680,14 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
         log(core, h, &format!("language: {script}, {n} items left out"));
     }
     if core.settings.metrics_enabled {
-        let points = [
-            ("fit:dropped", dropped.0, dropped.1),
-            ("fit:cut", wr.loss.cut.0, wr.loss.cut.1),
-            ("fit:language", wr.left_out.map_or(0, |l| l.1), 0),
-            ("fit:duplicate", duplicates, 0),
-            ("fit:unknown_id", unknown, 0),
-        ];
+        let all = dropped.iter().fold((0, 0), |a, d| (a.0 + d.0, a.1 + d.1));
+        let by_section = Section::ALL.iter().zip(dropped).map(|(s, d)| (format!("fit:dropped:{}", s.name()), d.0, d.1));
+        let points = [("fit:dropped".to_string(), all.0, all.1)].into_iter().chain(by_section).chain([
+            ("fit:cut".to_string(), wr.loss.cut.0, wr.loss.cut.1),
+            ("fit:language".to_string(), wr.left_out.map_or(0, |l| l.1), 0),
+            ("fit:duplicate".to_string(), duplicates, 0),
+            ("fit:unknown_id".to_string(), unknown, 0),
+        ]);
         for (point, items, chars) in points {
             if items > 0 {
                 tx.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL)", params![w, h, sid, point, items, chars])?;

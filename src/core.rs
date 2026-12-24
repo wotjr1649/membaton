@@ -6,6 +6,7 @@
 
 use crate::delivery::{self, Record};
 use crate::exclusion;
+use crate::handoff;
 use crate::hook::{HookRequest, HookResponse};
 use crate::inject::{self, StartCtx};
 use crate::daemon::{self, Home};
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// One worktree's last known git state and when its read started.
 type GitSlot = Arc<Mutex<Option<(Instant, GitState)>>>;
@@ -91,6 +92,27 @@ impl Core {
         Ok(s)
     }
 
+    /// Where the session's worktree stands at this start (0044 spec 3): the branch the start read and HEAD, read without the connection held
+    /// and only when the document's last writer has a position to compare it with. None when there is none, or git gave no HEAD.
+    fn head_here(&self, ses: &Session, start: &GitState, began: Instant) -> rusqlite::Result<Option<GitState>> {
+        if [scope::UNKNOWN_BRANCH, scope::NO_GIT_BRANCH].contains(&start.branch.as_str()) {
+            return Ok(None);
+        }
+        let path = {
+            let conn = self.conn();
+            if handoff::writer_stop(&conn, &self.summarizer.home, &ses.worktree_id, (ses.host.as_str(), &ses.session_id))?.is_none() {
+                return Ok(None);
+            }
+            scope::worktree_path(&conn, &ses.worktree_id)?
+        };
+        let read = |p: String| {
+            let timeout = head_time(began.elapsed(), self.scoper.git.timeout)?;
+            Git { timeout, ..self.scoper.git.clone() }.head(Path::new(&p))
+        };
+        let head = start.head_sha.clone().or_else(|| path.and_then(read));
+        Ok(head.map(|h| GitState { branch: start.branch.clone(), head_sha: Some(h) }))
+    }
+
     /// The worktree paths with a git read slot (tests: the tick keeps live sessions' worktrees only).
     #[doc(hidden)]
     pub fn git_state_paths(&self) -> Vec<String> {
@@ -120,6 +142,7 @@ impl Core {
     }
 
     fn hook_inner(&self, host: Host, r: &HookRequest, w: i64) -> Result<HookResponse, HookFail> {
+        let began = Instant::now();
         if r.event == "ack" {
             // U120: an ack of a session switched off changes nothing
             match exclusion::state(&self.conn(), &self.summarizer.home, host.as_str(), &r.session_id)? {
@@ -233,10 +256,11 @@ impl Core {
                 lost.extend(eligible.into_iter().flat_map(|x| x.tokens));
                 // the cited files are read before the last exclusion look, as on the prompt path
                 let drifted = self.drifted(ses, true, w)?;
+                let here = if r.source.as_deref() == Some("compact") { None } else { self.head_here(ses, &git, began)? };
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
                 }
-                let rec = Record { drifted: Some(&drifted), ..rec };
+                let rec = Record { drifted: Some(&drifted), here: here.as_ref(), ..rec };
                 (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, None, lost)
             }
             "prompt" => {
@@ -900,6 +924,12 @@ impl Core {
     }
 }
 
+/// The time a start's read of HEAD may take (0044 spec 3), `spent` after the start began: what is left of its first 4 seconds, since the hook
+/// stops waiting at 5, and never more than git's own limit. None when nothing is left.
+fn head_time(spent: Duration, limit: Duration) -> Option<Duration> {
+    Some(Duration::from_secs(4).saturating_sub(spent).min(limit)).filter(|d| !d.is_zero())
+}
+
 enum HookFail {
     Log(String),
     Db(rusqlite::Error),
@@ -908,5 +938,19 @@ enum HookFail {
 impl From<rusqlite::Error> for HookFail {
     fn from(e: rusqlite::Error) -> Self {
         HookFail::Db(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::head_time;
+    use std::time::Duration;
+
+    #[test]
+    fn a_start_reads_head_within_what_is_left_of_its_first_four_seconds() {
+        let ms = Duration::from_millis;
+        for (spent, want) in [(0, Some(2000)), (1999, Some(2000)), (2500, Some(1500)), (3999, Some(1)), (4000, None), (9000, None)] {
+            assert_eq!(head_time(ms(spent), ms(2000)), want.map(ms), "{spent}");
+        }
     }
 }

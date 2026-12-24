@@ -101,6 +101,47 @@ fn key_name_values() {
     kept("password: [REDACTED]");
 }
 
+/// 0044 spec 1.4: a redaction that runs over a tag of a pasted block takes as much text as before and leaves the tag.
+#[test]
+fn a_line_of_many_paste_tags_is_read_in_one_pass() {
+    // the end of the line trimmed again at every tag takes minutes
+    let s = format!("{}{}", r#"<pasted_content id="a">"#.repeat(16_000), " ".repeat(500_000));
+    let started = std::time::Instant::now();
+    assert_eq!(red(&s), s);
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_redaction_takes_no_paste_tag_with_it() {
+    let (open, close) = (r#"<pasted_content id="a1_-">"#, r#"</pasted_content id="a1_-">"#);
+    // outside the tags, byte for byte as without them
+    let body = "token: abcdefgh12345\nDB_PASS=hunter2x\nplain words https://u:pw@host/x";
+    assert_eq!(red(&format!("see {open}\n{body}\n{close} end")), format!("see {open}\n{}\n{close} end", red(body)));
+    assert_eq!(red(&format!("{open}\nDB_PASS=abc12345{close} typed")), format!("{open}\nDB_PASS={MARKER}{close}{MARKER}"));
+    assert_eq!(red(&format!("{open}\n-----BEGIN KEY-----\nMIIDdz\n{close} thanks")), format!("{open}\n{MARKER}{close}{MARKER}"));
+    // right behind a kept tag a line and a word begin
+    assert_eq!(red(&format!("{open}DB_PASS=hunter2x\n{close} end")), format!("{open}DB_PASS={MARKER}\n{close} end"));
+    assert_eq!(red(&format!("run {open}export DB_PASS=hunter2x")), format!("run {open}export DB_PASS={MARKER}"));
+    assert_eq!(red(&format!("run {open}--token abcdefgh7 end")), format!("run {open}--token {MARKER} end"));
+    // behind a closing tag the user types on: no line begins there
+    for typed in [" PORT=8080 is fixed, keep it", "PORT=8080으로 하자"] {
+        let s = format!("{open}x{close}{typed}");
+        assert_eq!(red(&s), s);
+    }
+    // behind an opening tag the value ends at the next tag
+    assert_eq!(red(&format!("{open}PORT=8080 is fixed{close} keep it")), format!("{open}PORT={MARKER}{close} keep it"));
+    // a rest that is only the marker is no new match: the text stays a rewriting of itself and keeps its provenance
+    let done = format!("on\u{2026} {open}\nA_B={close} please");
+    assert!(membaton::redact::trace(&done, T).is_some(), "{:?}", red(&done));
+    // an id that a rule redacts on its own stays redacted
+    let token = r#"<pasted_content id="xoxb-0123456789">"#;
+    assert_eq!(red(&format!("see {token}")), format!("see <pasted_content id=\"{MARKER}\">"));
+    // an id that is no id of a wrapper keeps nothing back
+    for id in ["a b", "seventeen-letters", ""] {
+        assert_eq!(red(&format!("DB_PASS=abc12345<pasted_content id=\"{id}\">")), format!("DB_PASS={MARKER}"), "{id:?}");
+    }
+}
+
 #[test]
 fn env_lines() {
     assert_eq!(red("A=1\nDATABASE_URL=sqlite:///x.db\nb=2"), format!("A=1\nDATABASE_URL={MARKER}\nb=2"));

@@ -109,3 +109,24 @@ fn a_test_daemon_set_to_korean_rejects_japanese_agent_writes_without_echoing_the
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 1, "the Korean and English decision is stored");
     assert_eq!(count(&env.db(), "SELECT count(*) FROM handoff_item"), 1, "the Korean goal and the English item are stored in the document");
 }
+
+/// 0044 spec 5: the words of the user's own scripts among all the words.
+#[test]
+fn a_word_is_a_run_of_letters_of_the_users_scripts_or_of_others() {
+    let ko = lang("ko-KR", "Korean");
+    for (text, want) in [
+        ("README의 install 섹션을 update해줘", (3, 6)),
+        ("src/summarizer/digest.rs와 src/recent.rs를 고쳐줘", (3, 5)),
+        ("snake_case-name e.g. a.b 42 v2", (0, 4)),
+        ("한글. 영어 and/or 예/아니오", (3, 4)),
+        ("... 123", (0, 0)),
+        (r"D:\work\app\src\summarizer\digest.rs 고쳐줘", (1, 3)),
+    ] {
+        assert_eq!(ko.words(text), want, "{text}");
+    }
+    assert_eq!(lang("de-DE", "German").words("die Änderung 한글"), (0, 3));
+    // a letter without a script of its own goes with the word it stands in
+    let ja = lang("ja-JP", "Japanese");
+    assert_eq!(ja.words("サーバー"), (1, 1));
+    assert_eq!(ja.words("エラー fix please"), (1, 3));
+}

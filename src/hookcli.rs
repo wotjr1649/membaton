@@ -7,7 +7,8 @@ use crate::ensure::{self, Outcome};
 use crate::exclusion;
 use crate::hook::{ENV_FIELD_MAX, HookRequest, HookResponse, HookText, MAX_BODY};
 use crate::scope::Host;
-use crate::{auth, hooklog, inject, proc, upgrade};
+use crate::summarizer::transcript;
+use crate::{auth, hooklog, inject, proc, redact, sanitize, upgrade};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -79,11 +80,17 @@ pub fn claude_host(ancestors: &[proc::Ancestor]) -> Option<&proc::Ancestor> {
 const ANSWER_SHAPE: &str = "the question tool's input has another shape; nothing sent";
 
 /// The text an answer of Claude's question tool is captured as (0039 spec 3.2): each answered question in the input's order, once, with its
-/// answer; a single-choice answer that is exactly a label carries that option's description. Empty when nothing was answered; an input of
-/// another shape gives a fixed line for hook.log.
+/// answer; a single-choice answer that is exactly a label carries that option's description. Each of the three is one line, so no part
+/// can show another part's label. Empty when nothing was answered; an input of another shape gives a fixed line for hook.log.
 pub fn answer_text(input: &Value) -> Result<String, &'static str> {
     let (Some(questions), Some(answers)) = (input["tool_input"]["questions"].as_array(), input["tool_response"]["answers"].as_object()) else {
         return Err(ANSWER_SHAPE);
+    };
+    // each part is cleaned and redacted as a text of its own, while what began a line still does, and then is one line (0044 spec 1.3)
+    let part = |x: &str| {
+        // without the injected blocks first, as the daemon takes them: a part that is only one is empty
+        let lines = transcript::without_blocks(x).replace("\r\n", "\n").replace('\r', "\n");
+        sanitize::one_line(&redact::redact(&sanitize::sanitize(&lines, true), &redact::Opts::TEXT))
     };
     let mut sent = HashSet::new();
     let mut pairs = Vec::new();
@@ -91,13 +98,14 @@ pub fn answer_text(input: &Value) -> Result<String, &'static str> {
         let question = q["question"].as_str().ok_or(ANSWER_SHAPE)?;
         let Some(answer) = answers.get(question) else { continue };
         let answer = answer.as_str().ok_or(ANSWER_SHAPE)?;
-        if answer.trim().is_empty() || !sent.insert(question) {
+        let shown = part(answer);
+        if shown.trim().is_empty() || !sent.insert(question) {
             continue;
         }
         // several choices come as one joined string, which names no one option
         let chosen = q["options"].as_array().filter(|_| q["multiSelect"] != true).and_then(|o| o.iter().find(|o| o["label"] == answer));
-        let note = chosen.and_then(|o| o["description"].as_str()).filter(|d| !d.trim().is_empty()).map_or_else(String::new, |d| format!(" ({d})"));
-        pairs.push(format!("Question: {question}\nAnswer: {answer}{note}"));
+        let note = chosen.and_then(|o| o["description"].as_str()).map(part).filter(|d| !d.trim().is_empty()).map_or_else(String::new, |d| format!("\nOption: {d}"));
+        pairs.push(format!("Question: {}\nAnswer: {shown}{note}", part(question)));
     }
     Ok(pairs.join("\n"))
 }

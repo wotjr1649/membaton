@@ -195,6 +195,20 @@ pub fn checkpoint_block(conn: &Connection, r: &Row, now: i64) -> rusqlite::Resul
 
 // ---- the document in an injection ----
 
+/// The most characters of a branch in a position of the head line.
+const POSITION_BRANCH_CHARS: usize = 40;
+
+/// Where a branch and HEAD stand, as the head line shows it (0044 spec 3). A detached HEAD's branch already names its commit. A long name
+/// shows its beginning, or with `end` its end.
+fn position(g: &GitState, end: bool) -> String {
+    if g.branch == format!("(detached@{})", g.sha7()) {
+        return g.branch.clone();
+    }
+    let over = g.branch.chars().count().saturating_sub(POSITION_BRANCH_CHARS);
+    let name = if end && over > 0 { format!("…{}", g.branch.chars().skip(over + 1).collect::<String>()) } else { cut(&g.branch, POSITION_BRANCH_CHARS) };
+    format!("{name}@{}", g.sha7())
+}
+
 /// The document of a block as it is sent: the head line with the count of other sessions' turns, and the items the reduction has kept.
 #[derive(Debug, Clone)]
 pub struct DocView {
@@ -630,10 +644,25 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
     }
     // 0026 item 4: a normal or late start (never the one after compaction) adds the recent turns of other sessions, best effort
     let compact = source == Some("compact");
-    let Some(j) = judged(&tx, cx.session, cx.settings, rec, w, now, !compact)? else {
+    let Some(mut j) = judged(&tx, cx.session, cx.settings, rec, w, now, !compact)? else {
         tx.commit()?;
         return Ok(String::new());
     };
+    // 0044 spec 3: a take-over says that git is elsewhere than where the document's last writer stopped, after the count of turns
+    let mut moved = false;
+    if let Some(here) = rec.here.filter(|_| !compact)
+        && let Some(was) = handoff::writer_stop(&tx, rec.home(), &cx.session.worktree_id, (cx.session.host.as_str(), &cx.session.session_id))?
+        && was != *here
+    {
+        let alike = was.branch != here.branch && cut(&was.branch, POSITION_BRANCH_CHARS) == cut(&here.branch, POSITION_BRANCH_CHARS);
+        let (then, at) = (position(&was, alike), position(here, alike));
+        // two places that read the same are not shown
+        if then != at {
+            let clause = format!("its last writer stopped at {then}, now {at}");
+            j.mark = Some(j.mark.take().map_or_else(|| clause.clone(), |m| format!("{m} · {clause}")));
+            moved = true;
+        }
+    }
     let b = Budget { host: cx.session.host, max_tokens: cx.settings.session_start_max_tokens as usize };
     let full = |t: &str| b.fits(t) && host_fits(b.host, &crate::hookcli::session_start_output(notice, t));
     let host_only = |t: &str| host_fits(b.host, &crate::hookcli::session_start_output(notice, t));
@@ -652,6 +681,9 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
         _ => {}
     }
     record(&tx, cx.settings, cx.session, now, "session_start", (items, &text), t0)?;
+    if moved && doc_rev.is_some() {
+        record(&tx, cx.settings, cx.session, now, "git_moved", (0, ""), t0)?;
+    }
     if doc_rev.is_none() && let Some(code) = none {
         record(&tx, cx.settings, cx.session, now, &format!("{NONE_POINT}{code}"), (0, ""), t0)?;
     }

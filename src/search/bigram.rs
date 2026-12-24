@@ -226,7 +226,8 @@ fn stem_of(form: &[char], derived: bool) -> Option<String> {
 }
 
 /// The other spellings of one whole query word (`own` is its groups): the other-language name of a listed technology (and its split and
-/// lowercase English forms), or the word without its longest known ending when two or more syllables remain. Never part of a code
+/// lowercase English forms), another English word in its other grammatical number, or a Hangul word without its longest known ending when two
+/// or more syllables remain. Never part of a code
 /// identifier, path or number, never a one-syllable alias or stem, and at most `MAX_VARIANTS` groups different from the word's own.
 /// The ending is looked for on the word, then on its particle-stripped forms; `multi` lets the derived noun endings count.
 fn variants(word: &str, own: &[String], multi: bool) -> Vec<String> {
@@ -257,19 +258,58 @@ fn variants(word: &str, own: &[String], multi: bool) -> Vec<String> {
         if let Some(stem) = strip_forms(&cs, 2).iter().find_map(|f| stem_of(f, multi)) {
             add(&stem);
         }
-    } else {
-        // Latin letters alone, or followed only by a Hangul particle (`Redis를`); a digit, a path mark or a camel boundary inside is no name
-        let cut = raw.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(raw.len());
-        let (latin, tail) = raw.split_at(cut);
-        let particle: Vec<char> = tail.chars().collect();
-        if !latin.is_empty() && (tail.is_empty() || (particle.iter().copied().all(is_hangul) && strip_forms(&particle, 0).last().is_some_and(|s| s.is_empty())))
-            && let Some((ko, eng)) = PAIRS.iter().find(|p| p.1.eq_ignore_ascii_case(latin))
-        {
-            add(ko);
-            add(&if latin == *eng { eng.to_ascii_lowercase() } else { eng.to_string() });
-        }
+    } else if let Some((latin, (ko, eng))) = latin_head(&raw).and_then(|l| Some((l, pair(l)?))) {
+        add(ko);
+        add(&if latin == *eng { eng.to_ascii_lowercase() } else { eng.to_string() });
+    } else if let Some(word) = latin_head(raw.trim_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '/' | '\\'))))
+        && word.len() >= 4
+        && !NO_NUMBER.iter().any(|w| word.eq_ignore_ascii_case(w))
+        && !word[1..].contains(|c: char| c.is_ascii_uppercase())
+        && pair(word).is_none()
+    {
+        other_number(word).iter().for_each(|f| add(f));
     }
     alt
+}
+
+/// The Latin letters a word starts with, when nothing but Korean particles follows them (`Redis를`): a digit, a path mark or an
+/// underscore after them is no name.
+fn latin_head(word: &str) -> Option<&str> {
+    let cut = word.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(word.len());
+    let (latin, tail) = word.split_at(cut);
+    let particle: Vec<char> = tail.chars().collect();
+    (!latin.is_empty() && (tail.is_empty() || (particle.iter().copied().all(is_hangul) && strip_forms(&particle, 0).last().is_some_and(|s| s.is_empty())))).then_some(latin)
+}
+
+fn pair(latin: &str) -> Option<&'static (&'static str, &'static str)> {
+    PAIRS.iter().find(|p| p.1.eq_ignore_ascii_case(latin))
+}
+
+/// Words that look like plurals and are none: they gain no other number.
+const NO_NUMBER: [&str; 4] = ["news", "lens", "http", "https"];
+
+/// The other grammatical number of an English word, judged by its ending alone: what may be a plural gives its singulars (two where the
+/// spelling does not tell them apart), anything else one plural. A form that is no word finds nothing.
+fn other_number(word: &str) -> Vec<String> {
+    let w = word.to_ascii_lowercase();
+    let sibilant = |s: &str| ["s", "x", "z", "ch", "sh"].iter().any(|e| s.ends_with(e));
+    let less = |n: usize| w[..w.len() - n].to_string();
+    if w.ends_with("ies") {
+        vec![less(1), less(3) + "y"]
+    } else if w.strip_suffix("es").is_some_and(sibilant) {
+        vec![less(1), less(2)]
+    } else if ["us", "is", "as"].iter().any(|e| w.ends_with(e)) {
+        // a plural (`menus`, `apis`, `schemas`) or a singular (`status`, `alias`): both
+        vec![less(1), w + "es"]
+    } else if w.ends_with('s') && !w.ends_with("ss") {
+        vec![less(1)]
+    } else if w.strip_suffix('y').and_then(|s| s.chars().next_back()).is_some_and(|c| !"aeiou".contains(c)) {
+        vec![less(1) + "ies"]
+    } else if sibilant(&w) {
+        vec![w + "es"]
+    } else {
+        vec![w + "s"]
+    }
 }
 
 /// The code identifiers of a query, lowercased: a word (its non-Hangul part, so a Korean particle is left off) that splits into several

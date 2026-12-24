@@ -283,3 +283,52 @@ fn variants_never_widen_scope_or_resurrect_rows_and_do_not_depend_on_insertion_o
         assert_eq!(f.find("깃허브 설정"), ["GitHub 설정"], "a forgotten target is gone, the other spelling stays");
     }
 }
+
+/// 0044 spec 4: an English word is searched in its other number too.
+#[test]
+fn an_english_query_word_finds_its_other_grammatical_number() {
+    let docs = ["array bounds", "delay budget", "database schema", "release notes", "response body", "cache size", "cookie jar", "file list", "commit hook", "queries run", "boxes stacked", "arrays kept", "userfile map", "status page", "class list", "new feed parser", "http proxy", "https certificate", "len check", "menu order", "test runner", "logs kept", "statuses seen", "shell aliases"];
+    let f = Fixture::new(&docs);
+    let found = |q: &str| {
+        let mut v = f.find(q);
+        v.sort();
+        v
+    };
+    for (q, want) in [
+        ("arrays", vec!["array bounds", "arrays kept"]),
+        ("array", vec!["array bounds", "arrays kept"]),
+        ("delays", vec!["delay budget"]),
+        ("databases", vec!["database schema"]),
+        ("releases", vec!["release notes"]),
+        ("responses", vec!["response body"]),
+        ("caches", vec!["cache size"]),
+        ("cookies", vec!["cookie jar"]),
+        ("files?", vec!["file list"]),
+        ("(Files)", vec!["file list"]),
+        ("commits를", vec!["commit hook"]),
+        ("query", vec!["queries run"]),
+        ("stacked boxes", vec!["boxes stacked"]),
+        ("statuses", vec!["status page", "statuses seen"]),
+        ("status", vec!["status page", "statuses seen"]),
+        ("classes", vec!["class list"]),
+        ("menus", vec!["menu order"]),
+        ("alias", vec!["shell aliases"]),
+        ("schemas", vec!["database schema"]),
+        // four words that look like plurals gain no form
+        ("news", vec![]),
+        ("lens", vec![]),
+        ("http", vec!["http proxy"]),
+        ("https", vec!["https certificate"]),
+        // a word of fewer than four letters, and one with a path separator
+        ("log", vec![]),
+        ("tests/", vec![]),
+        (r"tests\", vec![]),
+    ] {
+        assert_eq!(found(q), want, "{q}");
+    }
+    // not for a short word, a word with a later capital, or a path
+    for q in ["map_s", "FILES", "userFiles", "src/files", "jars"] {
+        let got = found(q);
+        assert!(!got.iter().any(|t| t == "file list" || t == "userfile map"), "{q}: {got:?}");
+    }
+}
