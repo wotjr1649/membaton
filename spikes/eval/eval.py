@@ -785,12 +785,25 @@ class Rep:
         if host == "codex" and code in (124, 125, 126, 137):  # tether's own words: deadline (its job ended the whole tree), start failure, stop
             raise EvalAbort("timeout" if code == 124 else "launch", "the Codex turn (tether)")
         if host == "codex":
-            reader.join(30)
-            adv = "other" if reader.is_alive() else codex_stderr(box)  # a pipe still open after the child ended is unproven
+            reader.join(STDERR_WAIT)
+            whole, text = not reader.is_alive(), box["text"]  # a pipe still open after the child ended is unproven
+            adv = codex_stderr(box) if whole else "other"
+            whole = whole and not box["over"]
+            if adv != "other":
+                self.args.warned_row = 0  # of the run, not of the repetition
         else:
             adv = "none"
-        if adv == "other":  # any stderr but the exact known advisory is a warning or a fault: the run stops
-            raise EvalAbort("host", "Codex stderr")
+        if adv == "other":
+            (self.ev / f"{tag}-stderr.txt").write_text(masked(text, self.secret, whole), encoding="utf-8")
+            # A warning does not stop a turn that ended well by its own record: it touches nothing that is scored, and one such line once cost a
+            # whole direction. A line that names what is under test (STDERR_NAMES), or a turn with any doubt, still stops the run.
+            if not (whole and code == 0 and not STDERR_NAMES.search(text) and self.ended_well(f, sid, before)):
+                raise EvalAbort("host", "Codex stderr")
+            self.args.warned_row = getattr(self.args, "warned_row", 0) + 1
+            if self.args.warned_row == 3:  # three Codex turns in a row are no chance line any more
+                raise EvalAbort("host", "Codex stderr")
+            adv = "warned"
+            self.out.setdefault("warned", []).append({"tag": tag, "lines": len(text.splitlines())})
         rec = parse_record(host, f)
         rec.update(tag=tag, advisory=adv, exit=code, seconds=round(time.time() - t0, 1), end_ms=int(time.time() * 1000))
         sid = rec.get("session") or sid
@@ -848,6 +861,11 @@ class Rep:
         c[word] += 1
         if word != "ok":
             raise EvalAbort("setup", f"codex turn model record: {word}")
+
+    def ended_well(self, f, sid, before):
+        """The Codex turn's record ended without a failure, and its own model record is right."""
+        rec = parse_record("codex", f)
+        return not rec["failed"] and turn_model(self.rollout_lines(rec["session"] or sid), before, self.args.codex_model, self.args.codex_effort) == "ok"
 
     def rollout_lines(self, sid):
         """The lines of this session's rollout (none before its first turn)."""
@@ -1258,7 +1276,7 @@ def bootstrap_token(home):
 TEST_DIR_RE = r"eval-[A-Za-z0-9._+-]{1,120}"  # a repetition's folder: run name (directions joined by '+') and repetition id; launch-lib.ps1 validates the same shape
 HOMES_RE = r"tmp[0-9a-f]{12}"
 SUMMARY_MODEL = "gpt-6-luna"  # the product's default Codex summarizer model (settings.rs)
-# SHA-256 of the exact four-line official noninteractive approval advisory of the reviewed CLI (its lines joined by LF): the only stderr a turn may have
+# SHA-256 of the exact four-line official noninteractive approval advisory of the reviewed CLI (its lines joined by LF): the only stderr a turn may have unnoticed
 ADVISORY = "10002EF5D318D1C716212C0EA4ECF015D404EDB3D1C2396D9FD517D32894DF85"
 
 
@@ -1695,10 +1713,25 @@ def load_inventory(path, digest):
 
 
 STDERR_CAP = 4096  # characters of a Codex turn's stderr ever held in memory; more than that is already not the advisory
+STDERR_WAIT = 30  # seconds for the pipe to end after the child did
+# what is under test, the hook events and the test MemBaton home too; the folder of the test homes, membaton-test, is in the path of every host file and names nothing
+STDERR_NAMES = re.compile(r"(?i:hook|mcp|membaton(?!-test)|mbhome|sessionstart|userpromptsubmit)|\bStop\b")
+_RUN = "[A-Za-z0-9_-]"
+TOKENS = re.compile(rf"sk-{_RUN}+|gh[A-Za-z0-9]_{_RUN}+|eyJ{_RUN}+(?:\.{_RUN}+)*|{_RUN}{{8,}}(?:\.{_RUN}{{8,}}){{2}}|(?i:bearer)[\s:=]+\S+"
+                    rf"|(?<!{_RUN})(?!{UUID_ID.pattern.decode()}(?!{_RUN})){_RUN}{{32,}}")  # the last: any long run but a UUID
+
+
+def masked(text, secret, whole=True):
+    """A Codex turn's stderr as the evidence keeps it: no planted secret, nothing shaped like a token, no user profile path. Of a text that was
+    cut, the last word goes too: it may be the start of a token."""
+    home = Path.home()
+    profile = rf"(?i)(?:{home.drive}|/{home.drive[:1]})" + "".join(r"[\\/]+" + re.escape(p) for p in home.parts[1:])
+    text = re.sub(profile, "<PROFILE>", TOKENS.sub("<SECRET>", text.replace(secret, "<SECRET>")))
+    return text if whole else re.sub(r"\S+\Z", "<CUT>", text)
 
 
 def drain_stderr(pipe, box):
-    """Reads a child's stderr pipe to its end, keeping at most STDERR_CAP characters in memory (never on disk) and only noting an overflow."""
+    """Reads a child's stderr pipe to its end, keeping at most STDERR_CAP characters in memory and only noting an overflow."""
     try:
         while chunk := pipe.read(512):
             room = STDERR_CAP - len(box["text"])
@@ -1709,7 +1742,7 @@ def drain_stderr(pipe, box):
 
 
 def codex_stderr(box):
-    """'none' (nothing), 'official' (exactly the four reviewed advisory lines) or 'other' (a stop; also an overflow). The text is dropped here."""
+    """'none' (nothing), 'official' (exactly the four reviewed advisory lines) or 'other' (also an overflow). The box's text is dropped here."""
     text, over = box["text"], box["over"]
     box["text"] = ""
     if over:
@@ -2656,7 +2689,7 @@ def guard_checks(check, tmp, planted):
     saved = {k: g[k] for k in ("LOCAL", "LAUNCH", "bootstrap_token", "mem_rows", "run_rep", "sh", "REPO", "DEFERRED", "SUMMARY_POLL", "claude_exe")}
     saved_methods = {k: Rep.__dict__[k] for k in ("setup", "seed", "session_a")}
     saved_tt = TURN_TIMEOUT
-    saved_adv = ADVISORY
+    saved_adv, saved_wait = ADVISORY, STDERR_WAIT
     saved_temp = os.environ.get("TEMP")
     g["LOCAL"] = tmp / "local"
     (tmp / "temp").mkdir()
@@ -2794,7 +2827,7 @@ def guard_checks(check, tmp, planted):
                 if FP.hook:
                     FP.hook(kw)
                 self.pid, self.stdin = 4, io.StringIO()
-                self.stderr = io.StringIO("WARNING: x" if self.mode == "err" else "")
+                self.stderr = io.StringIO(FP.err) if isinstance(FP.err, str) else FP.err
 
             def wait(self, t=None):
                 if self.mode in ("timeout", "block"):
@@ -2802,8 +2835,8 @@ def guard_checks(check, tmp, planted):
                     raise subprocess.TimeoutExpired("x", t)
                 if self.mode == "boom":
                     raise RuntimeError("x")
-                return 0
-            mode = "ok"
+                return FP.code
+            mode, err, code = "ok", "", 0
             hook = None  # called with the child's options: a fake CLI that writes its record and its rollout
         real_popen = subprocess.Popen
         subprocess.Popen = FP
@@ -2857,16 +2890,16 @@ def guard_checks(check, tmp, planted):
             FP.mode = "ok"
             check("a summarizer failure ends a running Codex turn at once and the run aborts as backend", (got, len(killed), time.time() - t0 < 5), ("backend", 1, True))
 
-            # a stderr other than the known advisory ends the turn as a host failure; the text does not stay
-            FP.mode = "err"
+            # a stderr other than the known advisory, in a turn that left no record, ends the turn as a host failure
+            FP.err = "WARNING: x"
             rep = mk("cx-stderr")
             try:
                 rep.turn("codex", "a1", tmp, "p", None, True)
                 got = "went on"
             except EvalAbort as e:
                 got = e.reason
-            FP.mode = "ok"
-            check("a Codex turn with an unknown stderr stops as a host failure and writes no stderr file", (got, [f.name for f in rep.ev.glob("*") if "err" in f.name]), ("host", []))
+            FP.err = ""
+            check("a Codex turn with an unknown stderr and no record stops as a host failure and keeps the text", (got, [f.name for f in rep.ev.glob("*") if "err" in f.name]), ("host", ["a1-stderr.txt"]))
             other = mk("cx-sqlite")
             check("each repetition has its own state folder", rep.sqlite != other.sqlite, True)
             rep.hook_exe = None
@@ -3925,9 +3958,9 @@ def guard_checks(check, tmp, planted):
         # a Codex turn's record check, through the turn itself: the count before the turn is taken from the rollout that exists then
         rep, ch = rep_home("wire")
 
-        def cli_turn(line):
+        def cli_turn(line, ends=None):
             def hook(kw):
-                kw["stdout"].write(json.dumps({"type": "thread.started", "thread_id": "thrw0001"}) + "\n" + json.dumps({"type": "turn.completed", "usage": {}}) + "\n")
+                kw["stdout"].write("".join(json.dumps(x) + "\n" for x in ({"type": "thread.started", "thread_id": "thrw0001"}, *([{"type": "turn.completed", "usage": {}}] if ends is None else ends))))
                 kw["stdout"].flush()
                 if line:
                     p = next(iter((ch / "sessions").rglob("rollout-*thrw0001.jsonl")), None) or rollout(ch, "thrw0001")
@@ -3951,6 +3984,63 @@ def guard_checks(check, tmp, planted):
               (got, rep.out["codex_models"], len(rep.host_files("codex", "thrw0001"))),
               (["ok", ("setup", "codex turn model record: different"), ("setup", "codex turn model record: missing"), "ok"],
                {"turns": 4, "ok": 2, "missing": 1, "different": 1}, 1))
+
+        # an unknown stderr stops nothing when the turn ended well; each condition alone stops the run as before, and the text is kept either way
+        class Open:
+            """A pipe that something still holds: one line, then no end."""
+            end, given = threading.Event(), False
+
+            def read(self, n):
+                if self.given:
+                    self.end.wait(20)
+                    return ""
+                self.given = True
+                return line.rstrip()
+        rep, ch = rep_home("warned")
+        line, stop, cut = f"WARNING: {rep.secret} quokka\n", ("host", "Codex stderr"), ("more than the cap", "a pipe still open")
+        subprocess.Popen, g["STDERR_WAIT"] = FP, 0.3
+        got, said, sid = {}, io.StringIO(), None
+        try:
+            for nm, err, code, ends, record, want in (
+                    ("a clean end", line * 2, 0, None, tc(), "warned"), ("a nonzero exit", line, 1, None, tc(), stop), ("no end event", line, 0, [], tc(), stop),
+                    ("an error event", line, 0, [{"type": "error"}, {"type": "turn.completed"}], tc(), stop), ("another model", line, 0, None, tc("other"), stop),
+                    ("no model record", line, 0, None, None, stop), ("more than the cap", line * (STDERR_CAP // len(line) + 1), 0, None, tc(), stop),
+                    ("a pipe still open", Open(), 0, None, tc(), stop), ("a hook named", line + "a Hook ran", 0, None, tc(), stop),
+                    ("an MCP server named", line + "Mcp client", 0, None, tc(), stop), ("membaton named", line + "MemBaton.exe", 0, None, tc(), stop),                    ("SessionStart named", line + "SessionStart: x", 0, None, tc(), stop), ("UserPromptSubmit named", line + "UserPromptSubmit: x", 0, None, tc(), stop),
+                    ("the event Stop named", line + "in Stop: x", 0, None, tc(), stop), ("stop as another word", line + "stop Stopped", 0, None, tc(), "warned")):
+                cli_turn(record, ends)
+                FP.err, FP.code, tag = err, code, f"q{len(got) + 1}"
+                try:
+                    with contextlib.redirect_stderr(said):
+                        sid, r = rep.turn("codex", tag, tmp, "p", sid, True)
+                    res = r["advisory"]
+                except EvalAbort as e:
+                    res = (e.reason, e.detail)
+                kept = rep.ev / f"{tag}-stderr.txt"
+                kept = kept.read_text(encoding="utf-8") if kept.exists() else ""
+                got[nm] = (res, kept.startswith("WARNING: <SECRET> "), rep.secret in kept, "<CUT>" in kept)
+                check(f"an unknown stderr with {nm}: {'the run goes on' if want == 'warned' else 'the run stops'}, the text is kept, masked", got[nm], (want, True, False, nm in cut))
+            check("an unknown stderr: the folder of the test homes in a path names nothing, the test MemBaton home does",
+                  [bool(STDERR_NAMES.search(x)) for x in ("no alias in C:/x/membaton-test/codex-eval/tmp", "C:/x/membaton-test/e/mbhome", "C:/x/membaton-test/e/bin/membaton.exe")], [False, True, True])
+            # the third in a row stops the run: the row crosses repetitions, and a Codex turn without a warning starts it again
+            rep2, _ = rep_home("warned-2")
+            rep2.args, rep2.home_base, rep2.home_seen, rep2.codex_threads, rep.args.warned_row = rep.args, rep.home_base, rep.home_seen, rep.codex_threads, 0
+            row = []
+            for who, err in ((rep, line), (rep2, line), (rep2, ""), (rep, line), (rep2, line), (rep2, line)):
+                cli_turn(tc())
+                FP.err, FP.code = err, 0
+                try:
+                    row.append(who.turn("codex", f"r{len(row)}", tmp, "p", sid, True)[1]["advisory"])
+                except EvalAbort as e:
+                    row.append((e.reason, e.detail))
+            check("an unknown stderr three Codex turns in a row stops the run, over repetitions; a turn without one starts the row again",
+                  (row, [w["tag"] for w in rep2.out["warned"]], (rep2.ev / "r5-stderr.txt").exists()), (["warned", "warned", "none", "warned", "warned", stop], ["r1", "r4"], True))
+        finally:
+            Open.end.set()
+            subprocess.Popen, g["STDERR_WAIT"] = real_popen, saved_wait
+            FP.hook, FP.err, FP.code = None, "", 0
+        check("an unknown stderr: only the turns that went on are listed, and the log holds nothing of the text", ([(w["tag"], w["lines"]) for w in rep.out["warned"]], "quokka" in said.getvalue()),
+              ([("q1", 2), ("q15", 2), ("r0", 1), ("r3", 1)], False))
 
         # ---- the trusted inventory file: a plain file pinned by its SHA-256, folders listed, no marker, no dots ----
         def inv_file(obj):
@@ -3993,6 +4083,14 @@ def guard_checks(check, tmp, planted):
                 check(f"stderr {nm}: held at most the cap, then dropped", (len(box["text"]) <= STDERR_CAP, codex_stderr(box), box["text"]), (True, want, ""))
         finally:
             g["ADVISORY"] = saved_adv
+        uid, run32, home = "01a2aa48-c719-7351-9150-0d70af418dde", "Ab1_" * 8, str(Path.home())
+        for nm, text, want in (("the planted secret", "a plain-word b", "a <SECRET> b"), ("sk-", "key sk-ab1 b", "key <SECRET> b"), ("gh?_", "(ghp_ab-1)", "(<SECRET>)"),
+                               ("eyJ", "t=eyJa.b-c.d e", "t=<SECRET> e"), ("a three-part token", "abcdefgh.ijklmnop.qrstuvwx!", "<SECRET>!"), ("Bearer", "bearer: a+b/c= d", "<SECRET> d"),
+                               ("a run of 32", f"x={run32};", "x=<SECRET>;"), ("a run of 31, a UUID and words stay", f"{run32[1:]} {uid} at 0.180.0: a b", f"{run32[1:]} {uid} at 0.180.0: a b"),
+                               ("a UUID with more behind it", uid + "-a", "<SECRET>"), ("the profile path", home + "\\x", "<PROFILE>\\x"),
+                               ("the profile path, other forms", home.upper().replace("\\", "/") + " " + home.replace("\\", "\\\\") + " " + "/" + home.replace(":", "").replace("\\", "/"), "<PROFILE> <PROFILE> <PROFILE>")):
+            check(f"stderr kept, masked: {nm}", masked(text, "plain-word"), want)
+        check("stderr kept, masked: the last word of a cut text goes", (masked("a b ghp", "s", False), masked("a b ghp", "s")), ("a b <CUT>", "a b ghp"))
         h = mkhome(tmp / "h3")
         (h / "sessions" / "2026").mkdir(parents=True)
         check("home: empty session folders are fine", hr(h), [])
@@ -4893,6 +4991,10 @@ def selfcheck():
             check("report: the whole unit's language count, and how many repetitions have it",
                   [l for x in ({"model_memories": 4, "violations": 1, "whole_unit": 2}, {"model_memories": 4}) for l in reported(rep_rec("r1", x)) if l.startswith("not judged")],
                   [f"not judged: over title, body and search words together {n} in a third language, counted in {k} of 1 repetitions" for n, k in ((2, 1), (0, 0))])
+            warned = {"warned": [{"tag": "probe", "lines": 2}]}
+            check("report: every turn that went on with an unknown stderr is listed, of stopped repetitions too, or none",
+                  [reported(*x)[-1].partition("txt): ")[2] for x in ((rep_rec("r1", None), ), ({**rep_rec("r1", None), **warned}, {**stopped, **warned}))],
+                  ["none", "r1 probe (2 lines), r2 probe (2 lines)"])
             # the order in a decision of A's summary: its own line shown to B, not the document's or an agent's; a missing file is unknown
             (rd_ / "r3").mkdir()
             r3 = rep_rec("r3", None)
@@ -5478,6 +5580,8 @@ def report(dirs):
             out.append(f"| {c} | {sm('a_injected')} | {sm('b_records')} | {sm('db_rows')} | "
                        f"{sum(x['verdict'] == 'confirmed read' for x in lk)} | {sum(x['verdict'] == 'unexplained' for x in lk)} | {sum(x['verdict'] == 'unread' for x in lk)} |")
         out.append("")
+    out.append("Codex turns that went on with an unknown stderr (kept as <tag>-stderr.txt): "
+               + (", ".join(f"{r['rep']} {w['tag']} ({w['lines']} lines)" for r in rows for w in r.get("warned", [])) or "none"))
     print("\n".join(out))
 
 
