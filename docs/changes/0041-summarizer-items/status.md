@@ -1,6 +1,6 @@
 # 0041 Knowledge items by the summarizer: Status
 
-- State: open; opened on 2026-12-24 as the second change of stage T2, on the owner's word ([U256](../../specs/decisions.md#u256)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- State: **closed** on 2026-12-24; opened the same day as the second change of stage T2, on the owner's word ([U256](../../specs/decisions.md#u256)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - P0: the owner ruled on the backups ([U256](../../specs/decisions.md#u256)), on confirmed decisions ([U257](../../specs/decisions.md#u257)) and on memory off ([U258](../../specs/decisions.md#u258)).
 - P0 done: the independent [U15](../../specs/decisions.md#u15) spec audit is PASS in its third round; the first two were HOLD (3 major and 9 minor, then 1 major and 6 minor), and the last had 3 minor, all taken into the spec.
 - P1 done: the backup rule and schema 15 (spec 1 and 2), tests seen failing first. Tests and Clippy pass; the step review is ACCEPT (3 minor, fixed).
@@ -9,4 +9,6 @@
 - P4: the review of the whole change was REJECT (1 major, 8 minor: memory off could make an agent's value live in place of a confirmed one) and, after the corrections, ACCEPT (2 minor, taken). Tests and Clippy pass; the two load tests of this change passed again on a quiet machine, after a first run beside another build was too slow.
 - P5: the first paid run met the marks of the items and not those of the document, the second the reverse ([U259](../../specs/decisions.md#u259) to [U261](../../specs/decisions.md#u261)); nothing was released. The spec audit of the check call (spec 4.4) is PASS in its second round (first HOLD: 2 major, 5 minor; then 3 minor, taken).
 - P5, the check call (spec 4.4): built with tests seen failing first; tests, Clippy and all load tests pass; the review is ACCEPT, and again for what the paid runs changed after it (5, then 3 minor, all taken). Its paid run counted 2 of 30 missed and nothing wrong, but three runs that its judge let pass had lost a part of the item, so the item marks are not taken as met. The cause is corrected, and a stricter fourth set of cases is ready.
-- Next: the owner's word on the calls that judge it.
+- P5 done: on the fourth set, with a judge that asks for every unchanged part ([U262](../../specs/decisions.md#u262)), all item marks are met, and every corrected text was read: each kept its other parts. The document marks were met with the same first instruction. The marks are now in [evaluation](../../specs/evaluation.md#scenarios).
+- Not run: the breakaway tests and c8, since no start-path file changed; the fake executables' branch for the check call, which only compiles; a real host with the new version, which the release does.
+- Next: 0042, one unexpected item in a Codex answer, then the release of both ([U259](../../specs/decisions.md#u259)).
