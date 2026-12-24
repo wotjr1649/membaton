@@ -16,7 +16,7 @@ pub(super) const KINDS: [&str; 4] = ["decision", "fact", "lesson", "reference"];
 
 /// Live, ordinary, not in conflict: ?1 the project, ?2 now, ?3 and ?4 the session.
 const LISTABLE: &str = "SELECT m.id, m.kind, m.title, m.body, m.verification = 'confirmed',
-    EXISTS(SELECT 1 FROM item_shown s WHERE s.host = ?3 AND s.session_id = ?4 AND s.memory_id = m.id)
+    EXISTS(SELECT 1 FROM item_shown s WHERE s.host = ?3 AND s.session_id = ?4 AND s.memory_id = m.id), m.by_summary, m.host, m.session_id
   FROM memory m WHERE m.project_id = ?1 AND m.state = 'active' AND m.expires_ms > ?2 AND m.standing = 0
     AND m.kind IN ('decision', 'fact', 'lesson', 'reference')
     AND NOT EXISTS(SELECT 1 FROM memory o WHERE o.id = m.conflict_id AND o.state = 'active' AND o.expires_ms > ?2)
@@ -34,8 +34,12 @@ pub(super) struct Listed {
     line: String,
 }
 
-fn listed(r: &rusqlite::Row) -> rusqlite::Result<(Listed, bool)> {
-    Ok((Listed { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, confirmed: r.get(4)?, line: String::new() }, r.get(5)?))
+/// A candidate of the listing: the item, whether the session was given it, and its writer (host, session) where a summary stored it.
+type Found = (Listed, bool, Option<(String, String)>);
+
+fn listed(r: &rusqlite::Row) -> rusqlite::Result<Found> {
+    let writer = if r.get(6)? { Some((r.get(7)?, r.get(8)?)) } else { None };
+    Ok((Listed { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, confirmed: r.get(4)?, line: String::new() }, r.get(5)?, writer))
 }
 
 /// The part `Known items:` of an input with the items it lists, empty without one: those the session was given or its summaries stored, newest
@@ -44,7 +48,7 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
     let conn = core.conn();
     let now = policy::clock(&conn, w)?.now;
     let host = p.host.as_str();
-    let mut found: Vec<(Listed, bool)> = conn
+    let mut found: Vec<Found> = conn
         .prepare(&format!(
             "{LISTABLE} AND m.id IN (SELECT memory_id FROM item_shown WHERE host = ?3 AND session_id = ?4
                UNION SELECT id FROM memory INDEXED BY memory_summary WHERE host = ?3 AND session_id = ?4 AND by_summary = 1)
@@ -57,7 +61,7 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
         let (hits, _) = search::recall(&conn, newest, also, &at, &search::Filter { kinds: &KINDS, ..Default::default() })?;
         let mut one = conn.prepare(&format!("{LISTABLE} AND m.id = ?5"))?;
         for h in hits {
-            if found.iter().all(|(x, _)| x.id != h.id) {
+            if found.iter().all(|(x, ..)| x.id != h.id) {
                 found.extend(one.query_row(params![p.project_id, now, host, p.session_id, h.id], listed).optional()?);
             }
         }
@@ -65,9 +69,16 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
     let mut part = String::from("Known items:");
     let mut chars = part.chars().count();
     let mut items = Vec::new();
-    for (mut x, given) in found {
+    for (mut x, given, writer) in found {
         if items.len() == KNOWN_MAX {
             break;
+        }
+        // an item that a summary stored is listed only while its writer is known to be normal (0041 spec 3); asking adopts a marker the
+        // daemon had not seen, which deletes the item
+        if let Some((host, session)) = writer
+            && exclusion::state(&conn, &core.summarizer.home, &host, &session)? != exclusion::State::Normal
+        {
+            continue;
         }
         let marks = format!("{}{}", if x.confirmed { ", confirmed" } else { "" }, if given { ", given" } else { "" });
         let line = clean(core, &format!("- [{}] {}{marks}: {}: {}", x.id, x.kind, x.title, x.body)).replace("\r\n", " ").replace(['\r', '\n'], " ");
@@ -93,8 +104,9 @@ struct Prepared {
     replaces: i64,
     /// A path-like token that the document's path check would remove.
     made_up_path: bool,
-    /// The quote is the user's, typed in a turn of this group, and holds a word of the new value that the old item lacks.
-    user_word: bool,
+    /// The quote is the user's, typed in a turn of this group, and holds a word or a number of the new value that the old item lacks, and
+    /// every such number.
+    user_value: bool,
 }
 
 /// The proposals of an answer and what the input listed.
@@ -106,6 +118,12 @@ pub(super) struct Proposals {
     /// The turns of the group, and the last one with its close: the source of what is stored.
     turns: Vec<i64>,
     source: (i64, i64),
+}
+
+/// The numbers of a text (0041 spec 5.5): each runs from a digit to the last digit with only digits and `.`, `,`, `:`, `/` or `-` between.
+fn numbers(text: &str) -> impl Iterator<Item = &str> {
+    let run = text.split(|c: char| !(c.is_numeric() || ".,:/-".contains(c)));
+    run.map(|r| r.trim_matches(|c: char| !c.is_numeric())).filter(|n| !n.is_empty())
 }
 
 fn words_of(title: &str, body: &str) -> Vec<String> {
@@ -150,16 +168,22 @@ pub(super) fn prepare(core: &Core, p: &Pending, items: &[Proposal], listed: &[Li
         // the replaced item's line counts as text the input showed, since its other parts must stay
         let shown = replaced.map_or("", |o| o.line.as_str());
         let made_up_path = paths.is_some_and(|c| [&title, &body, &words].iter().any(|t| c.made_up(t, shown)));
-        let mut user_word = false;
+        let mut user_value = false;
         if i < PROPOSALS
             && let Some(old) = replaced.filter(|o| o.confirmed)
             && let Ok(quote) = evidence::quote(&x.quote, tok)
-            && sent.iter().any(|l| l.holds(&quote).is_some())
         {
             let (has, had) = (words_of(&title, &body), words_of(&old.title, &old.body));
-            user_word = search::bigram::words(&x.quote).iter().any(|w| has.contains(w) && !had.contains(w)) && typed_by_the_user(core, p, first, &x.quote);
+            let had_numbers: HashSet<&str> = numbers(&old.title).chain(numbers(&old.body)).collect();
+            let added: Vec<&str> = numbers(&title).chain(numbers(&body)).filter(|n| !had_numbers.contains(n)).collect();
+            // whole numbers of the quote and of the prompt it was cut from: a quote may start or end inside one
+            let held = |run: &String| added.iter().all(|n| numbers(&quote).any(|q| q == *n) && numbers(run).any(|r| r == *n));
+            // with every added number held, one added number is itself what the quote gives of the new value
+            user_value = sent.iter().filter_map(|l| l.holds(&quote)).any(held)
+                && (!added.is_empty() || search::bigram::words(&x.quote).iter().any(|w| has.contains(w) && !had.contains(w)))
+                && typed_by_the_user(core, p, first, &x.quote);
         }
-        list.push(Prepared { kind: x.kind.clone(), title, body, words: words.trim().to_string(), replaces: x.replaces, made_up_path, user_word });
+        list.push(Prepared { kind: x.kind.clone(), title, body, words: words.trim().to_string(), replaces: x.replaces, made_up_path, user_value });
     }
     Some(Proposals { list, listed: listed.to_vec(), standing: standing.to_vec(), turns: turns.iter().map(|t| t.0).collect(), source })
 }
@@ -239,7 +263,7 @@ fn judge_one(core: &Core, tx: &Connection, p: &Pending, all: &Proposals, x: &Pre
         if since > all.source.1 {
             return Ok(End::Unchanged);
         }
-        if sure && !x.user_word {
+        if sure && !x.user_value {
             return Ok(End::Refused);
         }
         kind = old.kind.clone();

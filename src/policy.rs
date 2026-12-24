@@ -2001,10 +2001,11 @@ fn follow_entries(tx: &Connection, o: &Origin, summary: bool, s: &Settings, thre
     Ok(())
 }
 
-/// Memory off (0041 spec 6): every item that the session's summaries stored goes, in any state, with its index rows and the document
-/// entries that record it, and each project that lost one gets a new `forget_gen`. A chain left without a live row gets its newest remaining
-/// row back when that was superseded and has not expired. There is no restore and no tombstone.
-pub(crate) fn leave_summaries(conn: &Connection, host: &str, session: &str, retention_ms: i64, w: i64) -> rusqlite::Result<()> {
+/// Memory off (0041 spec 6): every item that the session's summaries stored goes, in any state, with its index rows, and each project that
+/// lost one gets a new `forget_gen`. An entry of another writer that recorded one stays, unlinked (the session's own entries are cut before
+/// this). A chain left without a live row gets the row that came before it back (`come_back`), and only when none does, the one stored aside
+/// takes the place. There is no restore and no tombstone.
+pub(crate) fn leave_summaries(conn: &Connection, host: &str, session: &str, w: i64) -> rusqlite::Result<()> {
     let gone: Vec<(i64, String, Option<i64>)> = conn
         .prepare_cached("SELECT id, project_id, thread FROM memory INDEXED BY memory_summary WHERE host = ?1 AND session_id = ?2 AND by_summary = 1")?
         .query_map(params![host, session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -2014,24 +2015,51 @@ pub(crate) fn leave_summaries(conn: &Connection, host: &str, session: &str, rete
     }
     let ids: Vec<i64> = gone.iter().map(|g| g.0).collect();
     let now = clock(conn, w)?.now;
-    crate::handoff::cut(conn, &crate::handoff::Within::Everywhere, &crate::handoff::Cut::Sources(&ids), &crate::handoff::Who::USER, retention_ms, w)?;
     let list = id_list(&ids);
+    conn.execute(&format!("UPDATE handoff_item SET source_memory_id = NULL WHERE source_memory_id IN ({list})"), [])?;
+    conn.execute(&format!("UPDATE handoff SET goal_source = NULL WHERE goal_source IN ({list})"), [])?;
     conn.execute(&format!("DELETE FROM memory_source WHERE source_id IN ({list})"), [])?;
     conn.execute(&format!("UPDATE memory SET conflict_id = NULL WHERE aside = 0 AND conflict_id IN ({list})"), [])?;
     conn.execute(&format!("DELETE FROM memory WHERE id IN ({list})"), [])?;
     for thread in gone.iter().filter_map(|g| g.2).collect::<std::collections::BTreeSet<_>>() {
+        come_back(conn, thread, now)?;
         settle(conn, thread, now)?;
-        conn.execute(
-            "UPDATE memory SET state = 'active', aside = 0, conflict_id = NULL, state_changed_ms = ?2
-              WHERE id = (SELECT id FROM memory WHERE thread = ?1 ORDER BY revision DESC, seq DESC LIMIT 1)
-                AND state = 'superseded' AND standing = 0 AND decision_retired = 0 AND expires_ms > ?2
-                AND NOT EXISTS (SELECT 1 FROM memory WHERE thread = ?1 AND state = 'active')",
-            params![thread, now],
-        )?;
     }
     for project in gone.iter().map(|g| g.1.as_str()).collect::<std::collections::BTreeSet<_>>() {
         forgotten_now(conn, project)?;
     }
+    Ok(())
+}
+
+/// A chain without a live row that is not aside gets its newest remaining row that is not aside back (0041 spec 6): one that was superseded,
+/// has not expired or been retired, and whose text and topic hold no live tombstone. One that was superseded and then forgotten with its chain
+/// stays forgotten, and a restore brings it back as the live one. A row stored aside is then in conflict with it.
+fn come_back(conn: &Connection, thread: i64, now: i64) -> rusqlite::Result<()> {
+    let found: Option<(i64, String, String, String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT id, state, title, body, topic_key, project_id FROM memory
+              WHERE id = (SELECT id FROM memory WHERE thread = ?1 AND aside = 0 ORDER BY revision DESC, seq DESC LIMIT 1)
+                AND (state = 'superseded' OR (state = 'forgotten' AND forgotten_from = 'superseded'))
+                AND standing = 0 AND decision_retired = 0 AND expires_ms > ?2
+                AND NOT EXISTS (SELECT 1 FROM memory WHERE thread = ?1 AND state = 'active' AND aside = 0 AND expires_ms > ?2)",
+            params![thread, now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let Some((id, state, title, body, topic, project)) = found else { return Ok(()) };
+    if state == "forgotten" {
+        conn.execute("UPDATE memory SET forgotten_from = 'active', conflict_id = NULL WHERE id = ?1", [id])?;
+    } else {
+        let topic_forgotten = match &topic {
+            Some(t) => tombstone_live(conn, &project, "topic", t, now)?,
+            None => false,
+        };
+        if topic_forgotten || tombstone_live(conn, &project, "text", &text_key(&title, &body), now)? {
+            return Ok(());
+        }
+        conn.execute("UPDATE memory SET state = 'active', conflict_id = NULL, state_changed_ms = ?2 WHERE id = ?1", params![id, now])?;
+    }
+    conn.execute("UPDATE memory SET conflict_id = ?2 WHERE thread = ?1 AND aside = 1 AND (state = 'active' OR forgotten_from = 'active')", params![thread, id])?;
     Ok(())
 }
 

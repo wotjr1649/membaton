@@ -6,4 +6,5 @@
 - P1 done: the backup rule and schema 15 (spec 1 and 2), tests seen failing first. Tests and Clippy pass; the step review is ACCEPT (3 minor, fixed).
 - P2 done: the summarizer's items (spec 3 to 7), tests seen failing first. The step review is ACCEPT (5 minor, fixed), and again for what came after it (4 minor: 3 fixed, 1 settled by a probe of the host). It also corrects a defect of the released version: text inside Claude Code's paste wrapper no longer counts as the user's typed words.
 - P3 done on the integrated tree: tests, Clippy and all load tests pass, the two new ones included. No start-path file changed.
-- Next: P4, the review of the whole change, then the questions of the paid run and a release.
+- P4: the review of the whole change was REJECT (1 major, 8 minor: memory off could make an agent's value live in place of a confirmed one) and, after the corrections, ACCEPT (2 minor, taken). Tests and Clippy pass; the two load tests of this change passed again on a quiet machine, after a first run beside another build was too slow.
+- Next: the owner's word on the paid run and a release.

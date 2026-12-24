@@ -174,7 +174,7 @@ fn a_word_is_a_run_without_punctuation_at_its_ends_and_without_the_particle_sear
         ("(retention.backup) is \"0.5\"!", &["retention.backup", "is", "0.5"]),
         ("'Name' [order] {key} <limit>: `x`; done?", &["name", "order", "key", "limit", "x", "done"]),
         ("  Two   spaces\nand a - dash — here…", &["two", "spaces", "and", "a", "dash", "here"]),
-        ("보관 기간은 14일로, 값을 바꾼다.", &["보관", "기간", "14일", "값을", "바꾼다"]),
+        ("보관 기간은 14일로, 값을 바꾼다.", &["보관", "기간", "14일", "값", "바꾼다"]),
         ("Redis를 「설정에서」 \"백업으로\"", &["redis", "설정", "백업"]),
         ("DB는 -5 유지", &["db", "-5", "유지"]),
         ("`8080`으로", &["8080"]),
@@ -183,6 +183,10 @@ fn a_word_is_a_run_without_punctuation_at_its_ends_and_without_the_particle_sear
         ("속도·정확도", &["속도·정확"]),
         ("속도·정도", &["속도·정도"]),
         ("「설정」을", &["설정"]),
+        // 은, 는, 이, 가, 을 and 를 also go from two syllables, so a noun of one is one word whatever follows it
+        ("값을", &["값"]),
+        ("키가", &["키"]),
+        ("추가를 추가", &["추", "추"]),
     ] {
         assert_eq!(bigram::words(text), words, "{text}");
     }
@@ -438,6 +442,7 @@ fn a_new_value_replaces_the_old_one_in_every_place_a_session_reads() {
         // the document holds an entry that records the old value
         s.run("carry on", answer_with(&[old], &[]));
         s.lab.core.conn().execute("UPDATE handoff_item SET source_memory_id=?1 WHERE text=?2", params![id, old]).unwrap();
+        s.lab.core.hook_at(Host::Claude, &start_req(&s, "C"), s.now());
         s.run("about the rule", answer(&[correct(id, "rule", new)]));
         assert_eq!(s.counts(), counted(0, 1, 0, 0), "{old}");
         assert_eq!(s.live(), [new], "{old}");
@@ -450,6 +455,10 @@ fn a_new_value_replaces_the_old_one_in_every_place_a_session_reads() {
         assert_eq!(p, [new], "{old}: recall");
         let start = s.lab.core.hook_at(Host::Claude, &start_req(&s, "B"), s.now());
         assert!(!start.output.contains(old) && start.output.contains("rule"), "{old}: {}", start.output);
+        let mut prompt = start_req(&s, "C");
+        (prompt.event, prompt.prompt) = ("prompt".into(), Some("what is the rule about cache, dates, header, key and sort".into()));
+        let delta = s.lab.core.hook_at(Host::Claude, &prompt, s.now()).output;
+        assert!(!delta.contains(old) && delta.contains(new), "{old}: {delta}");
     }
 }
 
@@ -475,10 +484,15 @@ fn a_confirmed_value_changes_only_with_the_words_the_user_typed_in_this_turn() {
     for (old, new, quote) in [
         ("Keep backups for 30 days.", "Keep backups for 7 days.", "keep them for 7 days from now on"),
         ("보관 기간은 30일이다.", "백업 보관 기간은 14일, 자동 삭제.", "보관은 14일로 바꿔 주세요"),
+        // numbers are compared, not words: the quote's `3시간으로` covers `3시간마다`
+        ("6시간마다 백업한다.", "3시간마다 증분 백업한다.", "증분 백업을 3시간으로 해 줘"),
+        // no word of the new text is in the quote: its number is what the user gave
+        ("데이터베이스 백업은 6시간마다 하고 파일은 서울 리전에 둔다.", "데이터베이스 백업은 3시간마다 하고 파일은 서울 리전에 둔다.", "3시간 간격으로 줄여"),
     ] {
         let s = S::new();
         let id = s.confirmed("Retention", old);
-        s.run(&format!("Right: {quote}. Thanks."), answer(&[quoted(id, "Retention", new, quote)]));
+        let said = if quote == "3시간 간격으로 줄여" { format!("백업 6시간 간격이면 사고 때 너무 많이 잃는다. {quote}.") } else { format!("Right: {quote}. Thanks.") };
+        s.run(&said, answer(&[quoted(id, "Retention", new, quote)]));
         assert_eq!(s.counts(), counted(0, 1, 0, 0), "{quote}");
         assert_eq!(s.live(), [new]);
         let now = s.lab.n("SELECT id FROM memory WHERE state='active'");
@@ -522,6 +536,22 @@ fn a_quote_changes_nothing_from_an_answer_row_pasted_text_an_assistant_text_or_w
         let id = s.confirmed("Retention", old);
         s.run("please tidy up the notes. Keep backups for", answer(&[quoted(id, "Retention", new, q)]));
         refused(&s, id, q);
+    }
+}
+
+#[test]
+fn a_confirmed_item_takes_no_number_that_the_quote_does_not_hold() {
+    let old = "Keep backups for 30 days.";
+    for (said, new, quote) in [
+        ("30 days is too long, please shorten it", "Keep backups for 7 days, since 30 days is too long.", "30 days is too long"),
+        ("keep them for 7 days from now on", "Keep 3 backups for 7 days.", "keep them for 7 days from now on"),
+        // the quote starts inside the number the user typed
+        ("keep them for 17 days from now on", "Keep backups for 7 days.", "7 days from now on"),
+    ] {
+        let s = S::new();
+        let id = s.confirmed("Retention", old);
+        s.run(said, answer(&[quoted(id, "Retention", new, quote)]));
+        assert_eq!((s.counts(), s.live()), (counted(0, 0, 0, 1), vec![old.to_string()]), "{said}");
     }
 }
 
@@ -723,6 +753,101 @@ fn memory_off_during_another_sessions_run_makes_that_run_stale_whether_turned_of
         s.check();
         assert_gone(&s, replaced, own_agent, if adopt { "adopted" } else { "turned off" });
         assert_eq!(s.lab.core.conn().query_row("SELECT outcome FROM summary_log ORDER BY rowid DESC LIMIT 1", [], |r| r.get::<_, String>(0)).unwrap(), "stale", "adopt={adopt}");
+    }
+}
+
+#[test]
+fn memory_off_brings_back_the_confirmed_item_and_leaves_a_value_stored_aside_beside_it() {
+    for how in ["off", "expired", "forgotten"] {
+        let s = S::new();
+        let quote = "keep them for 7 days from now on";
+        let before = s.confirmed("Retention", "Keep backups for 30 days.");
+        s.run(quote, answer(&[quoted(before, "Retention", "Keep backups for 7 days.", quote)]));
+        assert_eq!(s.counts(), counted(0, 1, 0, 0));
+        let summary = s.lab.n("SELECT id FROM memory WHERE by_summary=1");
+        let other = s.agent_as("Z", "decision", Some(summary), "Retention", "Keep backups for 90 days.");
+        assert_eq!(s.field(other, "aside"), Some("1".into()));
+        match how {
+            "expired" => s.lab.sql(&format!("UPDATE memory SET expires_ms=1 WHERE id={before}")),
+            "forgotten" => s.forget(summary),
+            _ => {}
+        }
+        exclusion::turn_off(&s.lab.core, "claude", "A").unwrap();
+        if how == "forgotten" {
+            assert!(s.live().is_empty(), "{:?}", s.live());
+            let w = s.now();
+            s.lab.core.admin_memory("restore", &json!({"cwd": s.cwd(), "root_id": summary}), w).unwrap();
+        }
+        let row = |id| (s.field(id, "state"), s.field(id, "aside"), s.field(id, "conflict_id"));
+        let active = || Some("active".to_string());
+        if how == "expired" {
+            // nothing comes back, so the one stored aside is the live one
+            assert_eq!(row(other), (active(), Some("0".into()), None), "{how}");
+        } else {
+            assert_eq!(row(before), (active(), Some("0".into()), None), "{how}");
+            assert_eq!(row(other), (active(), Some("1".into()), Some(before.to_string())), "{how}");
+            assert_eq!(s.field(before, "verification"), Some("confirmed".into()), "{how}");
+        }
+    }
+}
+
+#[test]
+fn memory_off_brings_back_no_text_and_no_topic_that_was_forgotten() {
+    for key in ["text", "topic"] {
+        let s = S::new();
+        let (one, two) = (s.agent_as("P", "fact", None, "Cache", "64 MB"), s.agent_as("Q", "fact", None, "Cache", "64 MB"));
+        s.run("cache", answer(&[correct(two, "Cache", "128 MB")]));
+        assert_eq!(s.counts(), counted(0, 1, 0, 0));
+        if key == "text" {
+            s.forget(one);
+        } else {
+            s.lab.sql(&format!("UPDATE memory SET topic_key='cache-size' WHERE id={two}"));
+            // `project` takes the connection too, so it is read before this takes it
+            let project = s.project();
+            s.lab.core.conn().execute("INSERT INTO tombstone(project_id, key_type, key, at_ms, until_ms) VALUES (?1, 'topic', 'cache-size', 0, ?2)", params![project, i64::MAX]).unwrap();
+        }
+        exclusion::turn_off(&s.lab.core, "claude", "A").unwrap();
+        assert_eq!(s.field(two, "state"), Some("superseded".into()), "{key}");
+    }
+}
+
+#[test]
+fn memory_off_leaves_another_writers_entry_that_records_a_deleted_item_unlinked() {
+    let s = S::new();
+    s.run("ports", answer_with(&["Port range"], &[]));
+    s.lab.sql("UPDATE handoff_item SET session_id='Z'");
+    s.run("ports", answer(&[fact("Port range", "8000 to 8100")]));
+    let id = s.id_of("Port range");
+    assert_eq!(s.lab.n("SELECT source_memory_id FROM handoff_item WHERE text='Port range'"), id);
+    s.lab.sql(&format!("UPDATE handoff SET goal='Port goal', goal_session='Z', goal_source={id}"));
+    exclusion::turn_off(&s.lab.core, "claude", "A").unwrap();
+    assert_eq!(s.lab.n("SELECT count(*) FROM memory"), 0);
+    assert_eq!(s.lab.n("SELECT count(*) FROM handoff_item WHERE text='Port range' AND source_memory_id IS NULL"), 1);
+    assert_eq!(s.lab.n("SELECT count(*) FROM handoff WHERE goal='Port goal' AND goal_source IS NULL"), 1);
+}
+
+#[test]
+fn an_item_of_a_session_whose_memory_is_off_or_unknown_is_in_no_other_sessions_input() {
+    // a marker the daemon has not adopted, and one it cannot read (not empty)
+    for marker in ["", "x"] {
+        let s = S::new();
+        s.run("nest", answer(&[fact(NEST.0, NEST.1)]));
+        // no part of the document is A's, so only the listing asks for A's state
+        s.lab.sql("DELETE FROM handoff_item; UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL, goal_expires_ms=NULL");
+        let path = exclusion::marker_path(&s.lab.home(), Host::Claude, "A");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, marker).unwrap();
+        let tp = s.lab.transcript("b");
+        let w = s.now();
+        s.lab.start(Host::Claude, "B", &tp, w);
+        s.lab.turn(Host::Claude, "B", &tp, "b1", "where is the avocet nest", "ok", w + 1000);
+        s.lab.fake.push(Step::Answer(answer(&[])));
+        // an adoption changes the project's forget_gen, so the first check may dispatch nothing
+        s.check();
+        s.check();
+        assert_eq!(s.lab.fake.inputs().len(), 2, "{marker:?}: B's input was sent");
+        assert!(!s.input().contains(NEST.0), "{marker:?}: {}", s.input());
+        assert_eq!(s.lab.n("SELECT count(*) FROM memory WHERE by_summary=1"), i64::from(!marker.is_empty()), "{marker:?}");
     }
 }
 

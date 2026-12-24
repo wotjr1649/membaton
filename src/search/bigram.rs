@@ -33,7 +33,12 @@ fn word(run: &str) -> Option<String> {
     // a particle also follows a closing quote or bracket (`8080`으로, 「설정」을), which then ends the word; after other punctuation (e2e-결과)
     // the run is a stem
     let attached = hangul > 0 && (chars[hangul - 1].is_alphanumeric() || CLOSING.contains(chars[hangul - 1]));
-    let rest = strip_forms(&chars[hangul..], if attached { 0 } else { 2 }).pop().unwrap_or_default();
+    let mut rest = strip_forms(&chars[hangul..], if attached { 0 } else { 2 }).pop().unwrap_or_default();
+    // items only (0041 spec 5.2): 은, 는, 이, 가, 을 and 를 also go from two syllables, so `값이` and `값을` are one word; two words that
+    // differ in it alone count as one, which is accepted
+    if rest.len() == 2 && "은는이가을를".contains(rest[1]) {
+        rest.pop();
+    }
     let word: String = chars[..hangul].iter().chain(&rest).collect();
     Some(word.trim_end_matches(punct).to_string())
 }
