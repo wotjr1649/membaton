@@ -32,7 +32,7 @@ The contract for how MemBaton is changed, checked, reviewed and released, and wh
 
 ## Checks
 
-Both must pass with no warnings once before each step review and once after the steps are integrated; a fix round in between runs the tests it affects, and reviewers read those logs and rerun only what they need ([U227](decisions.md#u227)):
+Both must pass with no warnings once per change, after the steps are integrated and before the push. Before a step review and in a fix round, also one after that run, Clippy and the tests that the change affects pass, chosen by filter; a failed test is run again alone after its correction. Reviewers read those logs and rerun only what they need ([U276](decisions.md#u276), [U227](decisions.md#u227)):
 
 ```text
 cargo test
