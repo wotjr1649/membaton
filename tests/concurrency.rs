@@ -236,7 +236,7 @@ fn twenty_clients_write_two_hundred_times_each() {
             assert!(revisions.insert(*id), "revision {id} answered twice");
             by_revision.insert(*id, tag.clone());
             let who: (String, String, String) = db
-                .query_row("SELECT actor, host, session_id FROM handoff_rev WHERE worktree_id=?1 AND revision=?2", params![wt, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_row("SELECT actor, host, session_id FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id=?1) AND revision=?2", params![wt, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .unwrap_or_else(|e| panic!("acknowledged revision {id} is missing: {e}"));
             assert_eq!(who, ("agent".to_string(), "codex".to_string(), format!("a{c:02}")), "revision {id}");
             let key = membaton::policy::event_key(&format!("a-c{c:02}-w{i:03}"));
@@ -252,7 +252,7 @@ fn twenty_clients_write_two_hundred_times_each() {
     assert_eq!(rev, *revisions.last().unwrap());
     assert_eq!(goal, format!("goal {}", by_revision[&rev]));
     let items: BTreeSet<(String, String, String)> = {
-        let mut st = db.prepare("SELECT section, text, session_id FROM handoff_item WHERE worktree_id=?1").unwrap();
+        let mut st = db.prepare("SELECT section, text, session_id FROM handoff_item WHERE work_id=(SELECT id FROM handoff WHERE worktree_id=?1)").unwrap();
         st.query_map([&wt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
     };
     let want: BTreeSet<(String, String, String)> = (0..CLIENTS).map(|c| (SECTIONS[c % 5].to_string(), format!("item c{c:02} w199"), format!("a{c:02}"))).collect();
@@ -323,7 +323,7 @@ fn event_id_retransmission_under_contention() {
             let key = membaton::policy::event_key(&format!("b-ev{e:02}"));
             let at: Option<i64> = db.query_row("SELECT revision FROM handoff_event WHERE worktree_id=?1 AND key=?2", params![wt, key], |r| r.get(0)).unwrap();
             assert_eq!(at, Some(first[0].1), "event {e}");
-            let (actor, goal_changed): (String, bool) = db.query_row("SELECT actor, goal_changed FROM handoff_rev WHERE worktree_id=?1 AND revision=?2", params![wt, first[0].1], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let (actor, goal_changed): (String, bool) = db.query_row("SELECT actor, goal_changed FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id=?1) AND revision=?2", params![wt, first[0].1], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
             assert_eq!((actor.as_str(), goal_changed), ("agent", true));
         }
     }
@@ -364,7 +364,7 @@ fn event_id_retransmission_under_contention() {
         }
     }
     assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{other}'")), 1);
-    assert_eq!(count(&db, &format!("SELECT count(*) FROM handoff_rev WHERE worktree_id='{other_wt}'")), 1);
+    assert_eq!(count(&db, &format!("SELECT count(*) FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='{other_wt}')")), 1);
     assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), (EVENTS / 2) as i64);
     assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64 + 1);
     done("event_id", t0);
@@ -601,7 +601,7 @@ fn ten_thousand_items_answer_four_wordings_and_record_handoff_entries_beside_wri
             mine = [&text, &note].map(|t| item_id(document, t).unwrap_or_else(|| panic!("{t} is not in the answered document: {v}"))).to_vec();
             let db = env.db();
             for (entry, item) in mine.iter().zip([equal, marked]) {
-                let recorded: Option<i64> = db.query_row("SELECT source_memory_id FROM handoff_item WHERE worktree_id=?1 AND id=?2", params![wt, entry], |r| r.get(0)).unwrap();
+                let recorded: Option<i64> = db.query_row("SELECT source_memory_id FROM handoff_item WHERE work_id=(SELECT id FROM handoff WHERE worktree_id=?1) AND id=?2", params![wt, entry], |r| r.get(0)).unwrap();
                 assert_eq!(recorded, Some(item), "round {k}: entry {entry}");
             }
             eprintln!("0034 load, round {k}: recall of four wordings {recall:?}, handoff_edit {edit:?}, {} writes meanwhile", written.load(Ordering::SeqCst) - before);
@@ -723,7 +723,7 @@ fn taskkill_during_writes_leaves_a_sound_database() {
                 } else {
                     // an acknowledged edit is a revision row of its session and its event key names it: both committed before the answer
                     let who: (String, String) = db
-                        .query_row("SELECT actor, session_id FROM handoff_rev WHERE worktree_id=?1 AND revision=?2", params![wt, a.id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .query_row("SELECT actor, session_id FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id=?1) AND revision=?2", params![wt, a.id], |r| Ok((r.get(0)?, r.get(1)?)))
                         .unwrap_or_else(|e| panic!("acknowledged revision {} is missing: {e}", a.id));
                     assert_eq!((who.0.as_str(), who.1.as_str()), ("agent", a.session.as_str()));
                     let key = membaton::policy::event_key(a.args["event_id"].as_str().unwrap());
@@ -732,7 +732,7 @@ fn taskkill_during_writes_leaves_a_sound_database() {
                 }
             }
             // the document row and its newest revision row were committed together
-            let (doc_rev, newest): (i64, i64) = db.query_row("SELECT (SELECT revision FROM handoff WHERE worktree_id=?1), (SELECT max(revision) FROM handoff_rev WHERE worktree_id=?1)", [&wt], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let (doc_rev, newest): (i64, i64) = db.query_row("SELECT (SELECT revision FROM handoff WHERE worktree_id=?1), (SELECT max(revision) FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id=?1))", [&wt], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
             assert_eq!(doc_rev, newest);
             assert!(all.iter().filter(|a| a.tool == "handoff_edit").all(|a| a.id <= doc_rev));
         }
@@ -1550,7 +1550,7 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
     let open = t.elapsed();
     eprintln!("0012 P7 (d): the migrating open, backup included: {:.1} s", open.as_secs_f64());
     assert!(open <= Duration::from_secs(120), "the migrating open took {open:?}");
-    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("15"));
+    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("16"));
 
     // exactly the direct sources remain
     let mut want = BTreeSet::new();
@@ -1993,7 +1993,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         // the document read by a plain query, not through the read under test: its revision, goal and items
         let (rev, goal): (i64, String) = c.query_row("SELECT revision, goal FROM handoff WHERE worktree_id = ?1 AND project_id = ?2", [&mine, &project], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         let items: BTreeSet<String> = {
-            let mut st = c.prepare("SELECT text FROM handoff_item WHERE worktree_id = ?1").unwrap();
+            let mut st = c.prepare("SELECT text FROM handoff_item WHERE work_id = (SELECT id FROM handoff WHERE worktree_id = ?1)").unwrap();
             st.query_map([&mine], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
         };
         assert_eq!((doc.revision, doc.goal.as_str()), (rev, goal.as_str()));
@@ -2254,7 +2254,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     // and every client edit of the worktree's document: a revision row each (the fixture's own edit is the 21st session's)
     let revisions = l.revisions.lock().unwrap().clone();
     assert_eq!((revisions.len(), revisions.iter().collect::<BTreeSet<_>>().len()), (CLIENTS * 50, CLIENTS * 50));
-    assert_eq!(count(&format!("SELECT count(*) FROM handoff_rev WHERE worktree_id='{mine}' AND session_id LIKE 't__'")), (CLIENTS * 50) as i64, "every client edit is kept");
+    assert_eq!(count(&format!("SELECT count(*) FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='{mine}') AND session_id LIKE 't__'")), (CLIENTS * 50) as i64, "every client edit is kept");
     let (db_mib, wal_mib) = file_mib(&dir);
     assert!(db_mib + wal_mib >= CAP_MIB, "{} MiB at the end", db_mib + wal_mib);
     let ic: String = l.core.conn().query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();

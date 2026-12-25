@@ -69,6 +69,11 @@ const FACT_PATHS: usize = 50;
 const FACT_COMMITS: usize = 20;
 const FACT_COMMIT_PATHS: usize = 60;
 
+/// A prompt or a new start of one session marks the other sessions of its worktree that wait: their work is handed off (`?1`, `?2`: the
+/// session itself, `?3`: the worktree). Pinned so a test can read its plan.
+pub const HANDOFF_MARK_SQL: &str = "UPDATE session SET handoff=1 WHERE worktree_id=?3 AND NOT (host=?1 AND session_id=?2)
+  AND turn_open=0 AND pending_ms IS NOT NULL";
+
 pub const NO_BACKEND: &str = "MemBaton edits no handoff document by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`.";
 
 /// The hold and position companions of the saved offset: gone at a rebase, a shrink below the offset and the
@@ -897,13 +902,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
             params![key.0, key.1, end, p, fresh],
         )?;
     }
-    let handoff = |tx: &Connection| {
-        tx.execute(
-            "UPDATE session SET handoff=1 WHERE worktree_id=?3 AND NOT (host=?1 AND session_id=?2)
-               AND turn_open=0 AND pending_ms IS NOT NULL",
-            params![key.0, key.1, ses.worktree_id],
-        )
-    };
+    let handoff = |tx: &Connection| tx.execute(HANDOFF_MARK_SQL, params![key.0, key.1, ses.worktree_id]);
     match r.event.as_str() {
         "prompt" => {
             tx.execute("UPDATE session SET turn_open=1 WHERE host=?1 AND session_id=?2", key)?;

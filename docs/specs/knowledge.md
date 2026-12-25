@@ -2,7 +2,7 @@
 
 The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U246](decisions.md#u246).
 
-**Status: T1 is built, and of T2 the [summarizer's items](summarizer-runs.md#items); the rest of T2 and T3 to T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds but `work`, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
+**Status: T1 is built, and of T2 the [summarizer's items](summarizer-runs.md#items); the rest of T2 and T3 to T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
 
 ## Units
 
@@ -17,7 +17,6 @@ The contract for MemBaton's long-term memory: what is stored, how it is checked,
 | `lesson` | What failed or worked, under which condition, and when to try again |
 | `reference` | Where an answer is (path, commit, address) and what it answers |
 | `preference` | How the user wants to work; always standing |
-| `work` | Unfinished work of one worktree: goal, changed, agreed, tried, open, next |
 
 An item has a kind, a scope, an optional topic, a title, a body, search words, a state, a verification, a standing mark, a revision, a writer, its anchors, the time the claim holds from and to when known (from T2), and its recorded, verified and expiry times.
 
@@ -50,13 +49,11 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 | Memory | Without verification | When verified | Longest |
 | --- | --- | --- | --- |
 | Turn excerpt | Until used, at most 30 days | Not extended | 30 days |
-| `work` | 30 days from its own last edit | An edit of that item only | None |
 | `decision`, `fact`, `lesson`, `reference` | 90 days from the first record | 90 days from then | 365 days from the first record |
 | Standing `decision`, `preference` | No time limit | | Until the user changes or retires it |
 
-- Except for `work`, a new revision that is not verified inherits its predecessor's expiry, so rewriting alone never extends a claim. A record after expiry starts anew.
+- A new revision that is not verified inherits its predecessor's expiry, so rewriting alone never extends a claim. A record after expiry starts anew.
 - The 30 days are the default of `retention.checkpoint` and the 90 days of `retention.decision` ([settings](settings.md)); the 365 days are fixed.
-- An edit of one `work` item renews that item and no other. Adding text an item already holds is not an edit.
 - Grace after expiry or forget (7 days), standing grace (90 days), backups (7 days, one copy), the clock rule and the deletion hold are those of [storage](storage.md#lifetime-rules).
 
 ## Writing and correcting
@@ -81,7 +78,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 
 ## Scope
 
-- An item belongs to one project; `work` also to one worktree. Injection and an ordinary search cover the session's project only.
+- An item belongs to one project. Injection and an ordinary search cover the session's project only.
 - **Another project, on request (T3).** `memory_recall` may name one other project when the user typed that project's name in the current session. The answer carries the project's name and each entry's date. It is read-only: nothing is copied, renewed or changed.
   - A project's name is the final folder name of its main worktree, or of the folder that holds its `.membaton` marker, compared after NFC and without case; a name of one character never matches.
   - It must stand in the spans that count as [typed user text](transcript.md#typed-user-text), without the length limit of a quote. The character before it and the one after it must not be a letter, a digit, `_` or `-`, except that Hangul may directly follow a name that does not itself end in Hangul, as a particle does. A name in pasted text, a tool result other than [typed user text](transcript.md#typed-user-text) or only in the call does not count.
@@ -107,7 +104,7 @@ Until T4 the handoff document stays, with the changes the owner placed at T1 and
 - **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting, retiring or correcting the item removes the entry in the same transaction; a new revision with the same text takes it over. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
 - **T2, corrections.** The summarizer records the item each entry restates, and an edit that brings a new value removes the entry holding the old one. Built of it: a goal [ends](summarizer-runs.md#goal-end), and the summarizer's [instruction](summarizer-runs.md#input) asks to remove the entry a new value replaces, and [answers of Claude's question tool](summarizer-runs.md#answers) are captured, so a choice made there reaches it.
 
-From T4 the document a session starts with is rendered from the worktree's `work` items and the project's standing items, so it holds no second copy, within the budgets of [injection](injection.md). It never states that work is finished because a section is empty. Whether `work` needs a named task boundary is decided there, on evaluation E10.
+From T4 the document a session starts with is rendered from its work, which stays in the handoff's own tables and is no item ([U273](decisions.md#u273)). It never states that work is finished because a section is empty. Whether a work needs a named task boundary is decided there, on evaluation E10.
 
 ## Cost
 
@@ -121,8 +118,8 @@ From T4 the document a session starts with is rendered from the worktree's `work
 
 | Stage | Kinds written, and by whom | Replaces or extends |
 | --- | --- | --- |
-| T1 | All but `work`, by agents and the CLI (`preference` by agents only, since the CLI makes no standing item) | Decision rows, their lifetime and forget rules ([storage](storage.md)), except the standing rules, which stay; the record, detail and forget tools and the wordings of a recall ([mcp-tools](mcp-tools.md)); indexed text ([search](search.md)); renewal and copies in the handoff document |
+| T1 | All, by agents and the CLI (`preference` by agents only, since the CLI makes no standing item) | Decision rows, their lifetime and forget rules ([storage](storage.md)), except the standing rules, which stay; the record, detail and forget tools and the wordings of a recall ([mcp-tools](mcp-tools.md)); indexed text ([search](search.md)); renewal and copies in the handoff document |
 | T2 | `decision`, `fact`, `lesson`, `reference`, also by the summarizer | What a run reads and changes ([summarizer-runs](summarizer-runs.md)) |
 | T3 | As before | Index entries and their detail; the block on other projects ([network-auth](network-auth.md), [scope-session](scope-session.md)) |
-| T4 | `work` | Handoff documents ([storage](storage.md#handoff-documents)), [injection](injection.md), [delivery](delivery.md); legacy checkpoint reading |
+| T4 | As before | Handoff documents ([storage](storage.md#handoff-documents)), [injection](injection.md), [delivery](delivery.md); legacy checkpoint reading |
 | T5 | Personal items | Personal scope and allow-listed sources |

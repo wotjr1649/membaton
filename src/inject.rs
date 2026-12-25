@@ -442,7 +442,7 @@ pub fn cited(conn: &Connection, ses: &Session, s: &Settings, w: i64, start: bool
             }
         }
     }
-    if let Some(d) = handoff::load(conn, &ses.project_id, &ses.worktree_id)? {
+    if let Some(d) = handoff::load_at(conn, &ses.project_id, &ses.worktree_id, policy::rule_now(conn, w)?)? {
         ids.extend(handoff::sources(&d));
     }
     ids.sort_unstable();
@@ -480,7 +480,7 @@ fn read_doc(conn: &Connection, home: &std::path::Path, ses: &Session, w: i64) ->
         handoff::Read::Doc(Some(d)) if d.is_empty() => Doc::Empty(d),
         handoff::Read::Doc(Some(d)) => Doc::Live(d),
         handoff::Read::Doc(None) => {
-            if handoff::load(conn, &ses.project_id, &ses.worktree_id)?.is_some() {
+            if handoff::load_at(conn, &ses.project_id, &ses.worktree_id, policy::clock(conn, w)?.now)?.is_some() {
                 Doc::Expired
             } else {
                 Doc::Absent
@@ -651,7 +651,7 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
     // 0044 spec 3: a take-over says that git is elsewhere than where the document's last writer stopped, after the count of turns
     let mut moved = false;
     if let Some(here) = rec.here.filter(|_| !compact)
-        && let Some(was) = handoff::writer_stop(&tx, rec.home(), &cx.session.worktree_id, (cx.session.host.as_str(), &cx.session.session_id))?
+        && let Some(was) = handoff::writer_stop(&tx, rec.home(), &cx.session.worktree_id, (cx.session.host.as_str(), &cx.session.session_id), w)?
         && was != *here
     {
         let alike = was.branch != here.branch && cut(&was.branch, POSITION_BRANCH_CHARS) == cut(&here.branch, POSITION_BRANCH_CHARS);
@@ -880,20 +880,20 @@ pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite:
     prompt_answer_with(conn, cx, w, None)
 }
 
-/// Whether a `handoff_rev` row of the range `seen < revision <= rev` names an actor other than the session (rows read by primary key, at most
+/// Whether a `handoff_rev` row of `work` in the range `seen < revision <= rev` names an actor other than the session (rows read by primary key, at most
 /// 64; more, or a range that starts below the oldest kept row, counts as found). The summarizer's and an agent's row name the session they
 /// were made for; `user` and `migration` name none, so they are always another's.
-fn found_in_range(conn: &Connection, ses: &Session, seen: i64, rev: i64) -> rusqlite::Result<bool> {
+fn found_in_range(conn: &Connection, ses: &Session, work: i64, seen: i64, rev: i64) -> rusqlite::Result<bool> {
     type R = (String, Option<String>, Option<String>);
     let rows: Vec<R> = conn
-        .prepare_cached("SELECT actor, host, session_id FROM handoff_rev WHERE worktree_id=?1 AND revision > ?2 AND revision <= ?3 ORDER BY revision LIMIT 65")?
-        .query_map(params![ses.worktree_id, seen, rev], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .prepare_cached("SELECT actor, host, session_id FROM handoff_rev WHERE work_id=?1 AND revision > ?2 AND revision <= ?3 ORDER BY revision LIMIT 65")?
+        .query_map(params![work, seen, rev], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     if rows.len() > 64 {
         return Ok(true);
     }
     if seen > 0 {
-        let oldest: Option<i64> = conn.query_row("SELECT min(revision) FROM handoff_rev WHERE worktree_id=?1", [&ses.worktree_id], |r| r.get(0))?;
+        let oldest: Option<i64> = conn.query_row("SELECT min(revision) FROM handoff_rev WHERE work_id=?1", [work], |r| r.get(0))?;
         if oldest.is_none_or(|o| seen < o) {
             return Ok(true);
         }
@@ -901,10 +901,10 @@ fn found_in_range(conn: &Connection, ses: &Session, seen: i64, rev: i64) -> rusq
     Ok(rows.iter().any(|(actor, host, sid)| !(matches!(actor.as_str(), "agent" | "summarizer") && host.as_deref() == Some(ses.host.as_str()) && sid.as_deref() == Some(ses.session_id.as_str()))))
 }
 
-/// Whether the edit that made `rev` the revision was this session's own.
-fn own_edit(conn: &Connection, ses: &Session, rev: i64) -> rusqlite::Result<bool> {
+/// Whether the edit that made `rev` the revision of `work` was this session's own.
+fn own_edit(conn: &Connection, ses: &Session, work: i64, rev: i64) -> rusqlite::Result<bool> {
     let row: Option<(String, Option<String>, Option<String>)> = conn
-        .query_row("SELECT actor, host, session_id FROM handoff_rev WHERE worktree_id=?1 AND revision=?2", params![ses.worktree_id, rev], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row("SELECT actor, host, session_id FROM handoff_rev WHERE work_id=?1 AND revision=?2", params![work, rev], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     Ok(row.is_some_and(|(actor, host, sid)| matches!(actor.as_str(), "agent" | "summarizer") && host.as_deref() == Some(ses.host.as_str()) && sid.as_deref() == Some(ses.session_id.as_str())))
 }
@@ -956,9 +956,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     let docs = missed.iter().any(|m| m.kind == "prompt" && m.source.as_deref() == Some(DOC_SOURCE));
     let with_recent = late || starts.iter().any(|m| m.source.as_deref() != Some("compact"));
     // the document item is looked at only when it can matter: a newer live revision, or the document is owed
-    let live_rev: Option<i64> = tx
-        .query_row("SELECT revision FROM handoff WHERE worktree_id=?1 AND project_id=?2 AND expires_ms > ?3", params![ses.worktree_id, ses.project_id, now], |r| r.get(0))
-        .optional()?;
+    let live_rev = handoff::work_of(&tx, &ses.worktree_id, now)?.filter(|h| h.project == ses.project_id && h.expires_ms > now).map(|h| h.revision);
     let watching = owed || live_rev.is_some_and(|r| r > seen);
     let j = if late || !starts.is_empty() || docs || watching {
         match judged(&tx, ses, s, cx.record, w, now, with_recent)? {
@@ -1076,7 +1074,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                             None => continue,
                         }
                     }
-                    Doc::Empty(d) if doc_carried.is_none() && !own_edit(&tx, ses, d.revision)? => {
+                    Doc::Empty(d) if doc_carried.is_none() && !own_edit(&tx, ses, d.work, d.revision)? => {
                         let t = sanitize::data_block(CLEARED_LINE);
                         if !fits(&parts, &t) {
                             continue;
@@ -1136,7 +1134,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     tx.execute("UPDATE session SET doc_owed = 0 WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id])?;
                 }
             }
-            Doc::Live(d) if doc_carried.is_none() && (owed || (d.revision > seen && found_in_range(&tx, ses, seen, d.revision)?)) => {
+            Doc::Live(d) if doc_carried.is_none() && (owed || (d.revision > seen && found_in_range(&tx, ses, d.work, seen, d.revision)?)) => {
                 let mut view = DocView { doc: (**d).clone(), mark: j.mark.clone() };
                 if let Some(t) = doc_block(&mut view, true, &|t| fits(&parts, t)) {
                     delivery::insert(&tx, ses, &t, &Entry { kind: "prompt", source: Some(DOC_SOURCE), attempt: 1, due: true, seqs: None, doc_rev: Some(d.revision) }, cx.record, w)?;
@@ -1148,7 +1146,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                 }
             }
             Doc::Empty(d) if doc_carried.is_none() && (d.revision > seen || owed) => {
-                let other = d.revision > seen && found_in_range(&tx, ses, seen, d.revision)? && !own_edit(&tx, ses, d.revision)?;
+                let other = d.revision > seen && found_in_range(&tx, ses, d.work, seen, d.revision)? && !own_edit(&tx, ses, d.work, d.revision)?;
                 if other && seen > 0 {
                     let t = sanitize::data_block(CLEARED_LINE);
                     if fits(&parts, &t) {

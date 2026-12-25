@@ -1779,7 +1779,7 @@ fn document_input(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<Option<(
         handoff::Read::Doc(d) => d,
     };
     let now = policy::clock(&conn, w)?.now;
-    let state = handoff::load(&conn, &p.project_id, &p.stop_worktree)?.map(|d| (d.base_rev, d.revision, !d.live(now)));
+    let state = handoff::load_at(&conn, &p.project_id, &p.stop_worktree, now)?.map(|d| (d.base_rev, d.revision, !d.live(now)));
     let Some(doc) = doc.filter(|d| !d.is_empty()) else {
         return Ok(Some(("Handoff document:\n(empty)".into(), Shown { state, goal: String::new(), ids: vec![] })));
     };
@@ -1803,12 +1803,10 @@ fn document_holds(core: &Core, tx: &Connection, p: &Pending, shown: &Shown, w: i
         return Ok(false);
     }
     let now = policy::clock(tx, w)?.now;
-    let head: Option<(i64, i64, i64)> = tx
-        .query_row("SELECT base_rev, revision, expires_ms FROM handoff WHERE worktree_id=?1 AND project_id=?2", params![p.stop_worktree, p.project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    match (shown.state, head) {
+    let head = handoff::work_of(tx, &p.stop_worktree, now)?.filter(|h| h.project == p.project_id);
+    match (shown.state, head.map(|h| (h.id, (h.base_rev, h.revision, h.expires_ms)))) {
         (None, None) => Ok(true),
-        (Some((base, rev, expired)), Some((b, r, exp))) => {
+        (Some((base, rev, expired)), Some((work, (b, r, exp)))) => {
             if b != base || (exp <= now) != expired {
                 return Ok(false);
             }
@@ -1817,9 +1815,9 @@ fn document_holds(core: &Core, tx: &Connection, p: &Pending, shown: &Shown, w: i
             }
             // the edits since must be readable (a revision's row can be gone) and only additions
             let (known, flagged): (bool, bool) = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM handoff_rev WHERE worktree_id=?1 AND revision=?3),
-                        EXISTS(SELECT 1 FROM handoff_rev WHERE worktree_id=?1 AND revision>?2 AND (removed=1 OR goal_changed=1 OR cleared=1))",
-                params![p.stop_worktree, rev, r],
+                "SELECT EXISTS(SELECT 1 FROM handoff_rev WHERE work_id=?1 AND revision=?3),
+                        EXISTS(SELECT 1 FROM handoff_rev WHERE work_id=?1 AND revision>?2 AND (removed=1 OR goal_changed=1 OR cleared=1))",
+                params![work, rev, r],
                 |x| Ok((x.get(0)?, x.get(1)?)),
             )?;
             Ok(known && !flagged)
@@ -1867,7 +1865,7 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, last_turn: 
             return Ok(false);
         }
         let by: Option<String> = tx
-            .query_row("SELECT actor FROM handoff_rev WHERE worktree_id=?1 AND revision<?2 ORDER BY revision DESC LIMIT 1", params![p.stop_worktree, id], |r| r.get(0))
+            .query_row("SELECT actor FROM handoff_rev WHERE work_id=?1 AND revision<?2 ORDER BY revision DESC LIMIT 1", params![doc.as_ref().map(|d| d.work), id], |r| r.get(0))
             .optional()?;
         Ok(by.as_deref() == Some("agent"))
     };

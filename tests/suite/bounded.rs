@@ -713,7 +713,7 @@ fn the_migration_and_the_tick_refresh_the_planner_statistics() {
     }
     let stats = |c: &Connection| c.query_row::<i64, _, _>("SELECT count(*) FROM sqlite_stat1 WHERE idx LIKE 'memory_ckpt_%'", [], |r| r.get(0)).unwrap_or(0);
     let c = membaton::db::open(&path).unwrap();
-    assert_eq!(stats(&c), 3, "the migration that creates the indexes analyzes them");
+    assert_eq!(stats(&c), 1, "the migration that creates the indexes analyzes them");
     drop(c);
     let home = TempDir::new("statshome");
     let core = Core::open(home.path(), TOKEN.into(), Settings::default(), loaded_git("git"), home.path().join("user")).unwrap();
@@ -722,7 +722,7 @@ fn the_migration_and_the_tick_refresh_the_planner_statistics() {
     }
     assert_eq!(stats(&core.conn()), 0);
     core.tick(&membaton::daemon::Home { dir: home.path().to_path_buf(), test: true }, policy::wall_ms());
-    assert_eq!(stats(&core.conn()), 3, "the tick refreshes them, outside any hook request");
+    assert_eq!(stats(&core.conn()), 1, "the tick refreshes them, outside any hook request");
 }
 
 fn plan(c: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> String {
@@ -736,10 +736,7 @@ fn with_statistics_each_bounded_read_takes_its_ordered_partial_index_and_sorts_n
     let d = world(600);
     let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
     let cases = [
-        // the index holds the worktree's legacy rows in work order (one group since the protected one went with the tasks): newest first with no sort
-        ("memory_ckpt_worktree", "(m.kind = 'checkpoint' AND m.worktree_id = ?3) ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1", vec![&"w" as &dyn rusqlite::ToSql]),
-        ("memory_ckpt_branch", "(m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.branch = ?4) ORDER BY m.seq DESC LIMIT 1", vec![&"w", &"main"]),
-        ("memory_dec_trust", "(m.kind = 'decision' AND m.trust = ?3) ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 5", vec![&"agent"]),
+        ("memory_dec_trust", "(m.kind = 'decision' AND m.trust = ?3) ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 5", vec![&"agent" as &dyn rusqlite::ToSql]),
         ("memory_ckpt_session", "(m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5) ORDER BY m.seq DESC LIMIT 1", vec![&"w", &"codex", &"old"]),
     ];
     for (index, tail, extra) in cases {
@@ -830,7 +827,7 @@ fn retention_counts_and_applies_by_the_write_rules_without_reading_a_row_and_lea
     // and one far beyond it; each last edit at a time of its own
     for (wt, age, expires) in [("d0", 10 * D, T0 - 10 * D + keep + 5 * D), ("d1", 5 * D, T0 - 5 * D + keep - 5 * D), ("d2", 2 * D, T0 - 2 * D + keep), ("d3", D, T0 + 400 * D)] {
         d.conn.execute("UPDATE handoff SET updated_ms = ?2, expires_ms = ?3, goal_ms = ?2, goal_expires_ms = ?3 WHERE worktree_id = ?1", params![wt, T0 - age, expires]).unwrap();
-        d.conn.execute("UPDATE handoff_item SET written_ms = ?2, expires_ms = ?3 WHERE worktree_id = ?1", params![wt, T0 - age, expires]).unwrap();
+        d.conn.execute("UPDATE handoff_item SET written_ms = ?2, expires_ms = ?3 WHERE work_id = (SELECT id FROM handoff WHERE worktree_id = ?1)", params![wt, T0 - age, expires]).unwrap();
     }
     let docs_before: Vec<(String, i64)> = d.conn.prepare("SELECT worktree_id, expires_ms FROM handoff ORDER BY worktree_id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
     let cps_before: Vec<(i64, i64)> = d.conn.prepare("SELECT id, expires_ms FROM memory WHERE kind = 'checkpoint' ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();

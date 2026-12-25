@@ -13,7 +13,7 @@ def rows(sql):
 
 
 print(json.dumps({
-    "handoff": rows("SELECT h.worktree_id, h.revision, length(h.goal) AS goal_chars, (SELECT count(*) FROM handoff_item i WHERE i.worktree_id = h.worktree_id) AS items FROM handoff h ORDER BY h.worktree_id"),
+    "handoff": rows("SELECT h.worktree_id, h.revision, length(h.goal) AS goal_chars, (SELECT count(*) FROM handoff_item i WHERE i.work_id = h.id) AS items FROM handoff h ORDER BY h.worktree_id"),
     "delivery": rows("SELECT session_id, kind, source, attempt, state, doc_rev FROM delivery ORDER BY served_ms"),
     "summary_log": rows("SELECT session_id, backend, outcome FROM summary_log ORDER BY at_ms"),
     "metrics": rows("SELECT point, latency_ms FROM metrics WHERE point IN ('session_start', 'prompt', 'session_resume_skip')"),

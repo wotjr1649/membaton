@@ -2449,7 +2449,7 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
         let set: Vec<i64> = affected.iter().map(|r| r.id).collect();
         if !set.is_empty() {
             reach.entries_removed = tx.query_row(
-                &format!("SELECT count(*) FROM handoff_item i JOIN handoff h USING (worktree_id) WHERE h.project_id = ?1 AND i.source_memory_id IN ({})", id_list(&set)),
+                &format!("SELECT count(*) FROM handoff_item i JOIN handoff h ON h.id = i.work_id WHERE h.project_id = ?1 AND i.source_memory_id IN ({})", id_list(&set)),
                 [project],
                 |r| r.get::<_, i64>(0),
             )? as usize;
@@ -2907,12 +2907,12 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
         let mut st = tx.prepare(
             "SELECT CASE WHEN new = ?1 THEN 0 WHEN new < old THEN 1 ELSE 2 END, count(*)
              FROM (SELECT coalesce(i.expires_ms, h.expires_ms) AS old, max(i.written_ms + ?2, ?1) AS new
-                     FROM handoff_item i JOIN handoff h ON h.worktree_id = i.worktree_id WHERE h.expires_ms > ?1 AND coalesce(i.expires_ms, h.expires_ms) > ?1
+                     FROM handoff_item i JOIN handoff h ON h.id = i.work_id WHERE h.expires_ms > ?1 AND coalesce(i.expires_ms, h.expires_ms) > ?1
                    UNION ALL SELECT coalesce(goal_expires_ms, expires_ms), max(coalesce(goal_ms, updated_ms) + ?2, ?1)
                      FROM handoff WHERE goal <> '' AND expires_ms > ?1 AND coalesce(goal_expires_ms, expires_ms) > ?1
                    UNION ALL SELECT expires_ms, max(updated_ms + ?2, ?1) FROM handoff h
                      WHERE expires_ms > ?1 AND (goal = '' OR coalesce(goal_expires_ms, expires_ms) <= ?1)
-                       AND NOT EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id AND coalesce(i.expires_ms, h.expires_ms) > ?1))
+                       AND NOT EXISTS (SELECT 1 FROM handoff_item i WHERE i.work_id = h.id AND coalesce(i.expires_ms, h.expires_ms) > ?1))
              WHERE new <> old GROUP BY 1",
         )?;
         let mut counts = st.query(params![n.now, ms(s.retention_checkpoint)])?;
@@ -2934,7 +2934,7 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
             let keep = params![n.now, ms(s.retention_checkpoint)];
             tx.execute(
                 "UPDATE handoff_item SET expires_ms = max(written_ms + ?2, ?1)
-                  WHERE EXISTS (SELECT 1 FROM handoff h WHERE h.worktree_id = handoff_item.worktree_id AND h.expires_ms > ?1 AND coalesce(handoff_item.expires_ms, h.expires_ms) > ?1)",
+                  WHERE EXISTS (SELECT 1 FROM handoff h WHERE h.id = handoff_item.work_id AND h.expires_ms > ?1 AND coalesce(handoff_item.expires_ms, h.expires_ms) > ?1)",
                 keep,
             )?;
             tx.execute(
@@ -2944,7 +2944,7 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
             tx.execute(
                 // what was just worked out is at or after now; a row that had expired before is not held
                 "UPDATE handoff SET expires_ms = max(coalesce(nullif(max(CASE WHEN goal_expires_ms >= ?1 THEN goal_expires_ms ELSE 0 END,
-                   coalesce((SELECT max(i.expires_ms) FROM handoff_item i WHERE i.worktree_id = handoff.worktree_id AND i.expires_ms >= ?1), 0)), 0), updated_ms + ?2), ?1)
+                   coalesce((SELECT max(i.expires_ms) FROM handoff_item i WHERE i.work_id = handoff.id AND i.expires_ms >= ?1), 0)), 0), updated_ms + ?2), ?1)
                   WHERE expires_ms > ?1",
                 keep,
             )?;

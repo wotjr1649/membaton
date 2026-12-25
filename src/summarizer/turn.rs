@@ -243,7 +243,7 @@ pub(crate) fn consume_closed(tx: &Connection, within: &crate::handoff::Within, k
     use crate::handoff::Within;
     const WHERE: &str = "coalesce(stop_worktree, worktree_id)";
     let (cond, arg) = match within {
-        Within::Worktree(w) => (format!("{WHERE} = ?1"), *w),
+        Within::Worktree(_, w) => (format!("{WHERE} = ?1"), *w),
         Within::Project(p) => (format!("{WHERE} IN (SELECT id FROM scope WHERE project_id = ?1)"), *p),
         Within::Everywhere => ("?1 IS NOT NULL".to_string(), ""),
     };

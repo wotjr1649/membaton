@@ -108,13 +108,13 @@ impl Core {
 
     /// Where the session's worktree stands at this start (0044 spec 3): the branch the start read and HEAD, read without the connection held
     /// and only when the document's last writer has a position to compare it with. None when there is none, or git gave no HEAD.
-    fn head_here(&self, ses: &Session, start: &GitState, began: Instant) -> rusqlite::Result<Option<GitState>> {
+    fn head_here(&self, ses: &Session, start: &GitState, began: Instant, w: i64) -> rusqlite::Result<Option<GitState>> {
         if [scope::UNKNOWN_BRANCH, scope::NO_GIT_BRANCH].contains(&start.branch.as_str()) {
             return Ok(None);
         }
         let path = {
             let conn = self.conn();
-            if handoff::writer_stop(&conn, &self.summarizer.home, &ses.worktree_id, (ses.host.as_str(), &ses.session_id))?.is_none() {
+            if handoff::writer_stop(&conn, &self.summarizer.home, &ses.worktree_id, (ses.host.as_str(), &ses.session_id), w)?.is_none() {
                 return Ok(None);
             }
             scope::worktree_path(&conn, &ses.worktree_id)?
@@ -295,7 +295,7 @@ impl Core {
                 }
                 // the cited files are read before the last exclusion look, as on the prompt path
                 let drifted = self.drifted(ses, true, w)?;
-                let here = if r.source.as_deref() == Some("compact") { None } else { self.head_here(ses, &git, began)? };
+                let here = if r.source.as_deref() == Some("compact") { None } else { self.head_here(ses, &git, began, w)? };
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
                 }

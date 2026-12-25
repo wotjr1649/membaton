@@ -24,10 +24,11 @@ A **work** is one row of the table `handoff`. Names of the code that already exi
    | `session(work_id)` where it is set | The unbinding of 1.5 |
    | `session(host_pid, host_ctime)` where the pid is set | The binding of a tool call, and `/clear` in 0051 |
    | `session(worktree_id)` where `pending_ms` is set | The hand-off mark, which scans every session today |
-   | `memory(project_id, seq)` where the state is `active` | `memory_recall` without a query, which sorts the whole project today |
+   | `memory(project_id, seq)` where the state is `active` and `seq > 0` | `memory_recall` without a query, which sorts the whole project today |
 
    1. The other indexes of the handoff tables are made again as they were.
    2. The last index does not help by itself: on the test database the planner stayed with the index by expiry and its sort. The list names the index in its statement, as other bounded reads of the product do.
+      Its second condition is always true and keeps the other statements of the product off it: without it, statistics taken on an empty table made the planner scan it for the search of conflicts, and the load test failed.
    3. `memory_ckpt_worktree` and `memory_ckpt_branch` go; no read of the product uses them.
 4. **Reads and writes.**
    1. Every read and edit first finds the work of its worktree, then goes on by its id. The work of a worktree is the one that is not ended; were there several, one that holds something live comes first, then the one with the greatest revision. No path fails because there are several.
@@ -39,7 +40,7 @@ A **work** is one row of the table `handoff`. Names of the code that already exi
 
    | Case | Result |
    | --- | --- |
-   | The process ends or a statement fails before the commit | Schema 15 as it was, with the backup beside it; the updater puts the old executable back, as for every step |
+   | The process ends or a statement fails before the commit | Schema 15 as it was, with the backup beside it; the updater puts the old executable back, as for every step. The cause is in `hook.log`. Known limit: each failed attempt leaves a copy, which the old version neither shows nor deletes; the next version that opens the database does |
    | It ends after the commit | Schema 16 is whole; the next start goes on |
    | The new daemon fails after the commit | The new executable stays and the update names the backup, as today. Going back means the backup, and loses what was written since |
    | Two processes open the old database | The second finds schema 16 under the lock, changes nothing and removes its own backup |

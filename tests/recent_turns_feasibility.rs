@@ -789,7 +789,7 @@ fn run_shape(label: &str, c: &Connection, jd: &Judged, path: &Path, sh: &Shape, 
 }
 
 /// What every prompt and session-start hook already runs in the capture transaction (src/summarizer/mod.rs, the handoff mark): an
-/// UPDATE by `worktree_id` over the session table, which has no index for it. Its plan and time are the existing cost that the candidate
+/// UPDATE by `worktree_id` over the session table, which had no index for it before schema 16. Its plan and time are the existing cost that the candidate
 /// read (a) is compared with. It changes no row here (no session of this database is pending).
 fn precedent(label: &str, c: &Connection, wt: &str) {
     const SQL: &str = "UPDATE session SET handoff=1 WHERE worktree_id=?3 AND NOT (host=?1 AND session_id=?2) AND turn_open=0 AND pending_ms IS NOT NULL";
@@ -942,7 +942,7 @@ fn item_5_reads_are_bounded_on_the_product_schema_and_fit_the_hook_budgets() {
         )
     };
     eprintln!("P1F load database: {sizes}; schema {}", membaton::db::SCHEMA_VERSION);
-    assert_eq!(membaton::db::SCHEMA_VERSION, "15", "the proof read bounds hold on schema 15: it changes none of the tables the reads use");
+    assert_eq!(membaton::db::SCHEMA_VERSION, "16", "the proof read bounds hold on schema 16: the columns it adds to the tables the reads use are read by none of them");
     {
         let c = core.conn();
         print_plans("load, statistics as left by the open", &c, &project, &w1);

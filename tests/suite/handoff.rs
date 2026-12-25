@@ -90,7 +90,7 @@ fn migrated_document(c: &mut Connection, id: i64, at: i64) {
     let e = Edit { goal: Some("Goal X"), add: vec![(Section::Changed, "Changed X"), (Section::Open, "Open X"), (Section::Next, "Next X")], ..Edit::default() };
     applied(&put(c, &A, e, at));
     c.execute("UPDATE handoff SET goal_source = ?1 WHERE worktree_id = 'w'", [id]).unwrap();
-    c.execute("UPDATE handoff_item SET source_memory_id = ?1 WHERE worktree_id = 'w'", [id]).unwrap();
+    c.execute("UPDATE handoff_item SET source_memory_id = ?1 WHERE work_id = (SELECT id FROM handoff WHERE worktree_id = 'w')", [id]).unwrap();
 }
 
 fn texts_of(d: &Document, s: Section) -> Vec<String> {
@@ -120,10 +120,10 @@ fn an_edit_adds_skips_exact_duplicates_keeps_case_removes_sets_the_goal_and_a_no
     let first = doc(&d.conn).section(Section::Changed).next().unwrap().id;
     let r3 = applied(&put(&mut d.conn, &A, Edit { remove: vec![first], ..Edit::default() }, T0 + 4000));
     assert_eq!(texts(&d.conn, Section::Changed), ["parser rewritten"]);
-    assert_eq!(n(&d.conn, &format!("SELECT removed FROM handoff_rev WHERE worktree_id='w' AND revision={r3}")), 1);
+    assert_eq!(n(&d.conn, &format!("SELECT removed FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='w') AND revision={r3}")), 1);
     // the goal: set once, the same goal and an empty one change nothing
     let r4 = applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship the parser"), ..Edit::default() }, T0 + 5000));
-    assert_eq!(n(&d.conn, &format!("SELECT goal_changed FROM handoff_rev WHERE worktree_id='w' AND revision={r4}")), 1);
+    assert_eq!(n(&d.conn, &format!("SELECT goal_changed FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='w') AND revision={r4}")), 1);
     for g in ["Ship the parser", ""] {
         assert_eq!(put(&mut d.conn, &A, Edit { goal: Some(g), ..Edit::default() }, T0 + 6000).outcome, Outcome::Unchanged);
     }
@@ -290,7 +290,7 @@ fn the_summarizers_empty_goal_ends_the_goal_in_one_revision_and_an_agents_change
     let now = doc(&d.conn);
     assert_eq!((now.goal.as_str(), now.goal_by.as_ref(), now.goal_expires_ms, now.revision), ("", None, None, r));
     assert_eq!((&now.items, now.base_rev, now.expires_ms), (&before.items, before.base_rev, T0 + 2 + MONTH), "no entry touched or renewed");
-    assert_eq!(n(&d.conn, &format!("SELECT removed * 100 + goal_changed * 10 + cleared FROM handoff_rev WHERE worktree_id='w' AND revision={r}")), 10);
+    assert_eq!(n(&d.conn, &format!("SELECT removed * 100 + goal_changed * 10 + cleared FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='w') AND revision={r}")), 10);
     // the end is part of the event's payload
     assert_eq!(put(&mut d.conn, &SUM, end("sum-1"), T0 + D).outcome, Outcome::Replayed);
     assert_eq!(put(&mut d.conn, &SUM, Edit { event_id: Some("sum-1"), ..Edit::default() }, T0 + D).outcome, Outcome::Conflict);
@@ -386,7 +386,7 @@ fn a_document_expires_retention_apply_recomputes_it_and_prune_deletes_it_after_t
     d.conn.execute("DELETE FROM meta WHERE k='prune_hold_until_ms'", []).unwrap();
     assert!(matches!(policy::prune(&mut d.conn, &loaded(), at + grace + H, false).unwrap(), PruneOutcome::Done { .. }));
     assert_eq!(rows(&d.conn).0 + rows(&d.conn).1, 0);
-    assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff_rev WHERE worktree_id='w'"), 0, "the revision rows went with the document");
+    assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff_rev"), 0, "the revision rows went with the document");
 }
 
 #[test]
@@ -508,7 +508,7 @@ impl Rig {
     fn last_rev(&self) -> (String, i64, i64, i64) {
         self.core
             .conn()
-            .query_row("SELECT actor, removed, goal_changed, cleared FROM handoff_rev WHERE worktree_id=?1 ORDER BY revision DESC LIMIT 1", [&self.worktree], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_row("SELECT actor, removed, goal_changed, cleared FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id=?1) ORDER BY revision DESC LIMIT 1", [&self.worktree], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
     }
 }
@@ -685,7 +685,7 @@ fn a_forget_removes_the_goal_and_items_that_name_its_checkpoint_as_their_source_
     let after = doc(&d.conn);
     assert_eq!((after.goal.as_str(), after.items.len(), texts_of(&after, Section::Agreed)), ("", 2, vec!["Manual note".to_string(), "Item of another checkpoint".to_string()]));
     assert_eq!(after.base_rev, before.base_rev, "a cut keeps the content's beginning");
-    let last: (String, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed FROM handoff_rev WHERE worktree_id='w' ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    let last: (String, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='w') ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!(last, ("user".to_string(), 1, 1));
 }
 
@@ -814,7 +814,7 @@ fn a_deleting_edit_on_an_expired_document_restarts_it_and_uses_the_current_reten
     assert!(now.is_empty(), "the rest of an expired document is not exposed again: {now:?}");
     assert_eq!((now.base_rev, now.expires_ms - now.updated_ms), (now.revision, 7 * D), "a new base_rev and the current retention, not the old length");
     assert!(now.base_rev > old.base_rev && handoff::get(&d.conn, "p", "w", late).unwrap().is_some_and(|d| d.is_empty()));
-    let rev: (String, i64, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed, cleared FROM handoff_rev WHERE worktree_id='w' ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+    let rev: (String, i64, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed, cleared FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='w') ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
     assert_eq!(rev, ("user".to_string(), 1, 1, 1));
     // a live document keeps its base_rev and lasts as long as what is left of it: a cut renews nothing
     let mut d = db();
@@ -869,7 +869,7 @@ fn an_exclusion_finds_documents_through_the_author_indexes_among_many_unrelated_
         c.execute_batch("BEGIN").unwrap();
         for i in 0..3000 {
             c.execute("INSERT INTO handoff(worktree_id, project_id, goal, goal_host, goal_session, goal_ms, revision, base_rev, updated_ms, expires_ms, host) VALUES (?1, ?2, 'g', 'codex', ?3, 1, 1, 1, 1, 9999999999999, 'codex')", params![format!("u{i}"), format!("proj{}", i % 50), format!("other{i}")]).unwrap();
-            c.execute("INSERT INTO handoff_item(id, worktree_id, section, text, host, session_id, written_ms) VALUES (?1, ?2, 'open', 'x', 'codex', ?3, 1)", params![10_000_000 + i, format!("u{i}"), format!("other{i}")]).unwrap();
+            c.execute("INSERT INTO handoff_item(id, work_id, section, text, host, session_id, written_ms) VALUES (?1, (SELECT id FROM handoff WHERE worktree_id = ?2), 'open', 'x', 'codex', ?3, 1)", params![10_000_000 + i, format!("u{i}"), format!("other{i}")]).unwrap();
         }
         c.execute_batch("COMMIT").unwrap();
         // the plan of the query that finds the author's documents: both indexes, no scan of the documents
@@ -882,7 +882,7 @@ fn an_exclusion_finds_documents_through_the_author_indexes_among_many_unrelated_
             .collect();
         let plan = plan.join(" | ");
         assert!(plan.contains("handoff_goal_author") && plan.contains("handoff_item_author") && !plan.contains("SCAN handoff") && !plan.contains("SCAN h"), "{plan}");
-        assert_eq!(c.prepare(handoff::AUTHOR_DOCS).unwrap().query_map(["codex", "S1"], |r| r.get::<_, String>(0)).unwrap().count(), 1, "only the author's document is a candidate");
+        assert_eq!(c.prepare(handoff::AUTHOR_DOCS).unwrap().query_map(["codex", "S1"], |r| r.get::<_, i64>(0)).unwrap().count(), 1, "only the author's document is a candidate");
     }
     // the adoption of a marker at render is within the budget and touches only the author's document
     rig.mark("S1");
@@ -1038,7 +1038,7 @@ fn a_migration_creates_no_document_whatever_the_checkpoints_and_task_heads_and_r
     let rows = |c: &Connection| n(c, "SELECT (SELECT count(*) FROM handoff) + (SELECT count(*) FROM handoff_item) + (SELECT count(*) FROM handoff_rev) + (SELECT count(*) FROM handoff_event)");
     assert_eq!(rows(&c), 0, "no document, item or revision");
     assert!(!hook_log(&home).contains("schema 13"), "{}", hook_log(&home));
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("15"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("16"));
     let held = |c: &Connection| ["Task one", "Task closed", "Held work"].map(|t| n(c, &format!("SELECT expires_ms FROM memory WHERE title = '{t}'")));
     let released = held(&c);
     assert_eq!(n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", policy::HELD_EXPIRES)), 0, "no row keeps the sentinel");
@@ -1057,7 +1057,7 @@ fn a_migration_of_a_store_without_checkpoints_creates_no_document_and_logs_nothi
     });
     assert_eq!(n(&c, "SELECT count(*) FROM handoff") + n(&c, "SELECT count(*) FROM handoff_item") + n(&c, "SELECT count(*) FROM handoff_rev"), 0);
     assert!(!hook_log(&home).contains("schema 13"), "{}", hook_log(&home));
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("15"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("16"));
 }
 
 #[test]
@@ -1134,9 +1134,9 @@ fn the_schema_13_objects_are_the_same_on_a_fresh_and_a_migrated_database() {
     assert_eq!(idx(&fresh), idx(&migrated));
     assert_eq!(
         idx(&fresh).into_iter().filter(|i| !i.starts_with("sqlite_")).collect::<Vec<_>>(),
-        ["handoff_event_at", "handoff_goal_author", "handoff_item_author", "handoff_item_source", "handoff_item_worktree", "handoff_project", "handoff_rev_at"]
+        ["handoff_event_at", "handoff_goal_author", "handoff_item_author", "handoff_item_source", "handoff_item_work", "handoff_project", "handoff_rev_at", "handoff_worktree"]
     );
-    let doc_cols: Vec<_> = cols(&fresh, "session").into_iter().rev().take(3).map(|c| (c.0, c.1, c.2, c.3)).collect();
+    let doc_cols: Vec<_> = cols(&fresh, "session").into_iter().rev().skip(1).take(3).map(|c| (c.0, c.1, c.2, c.3)).collect();
     assert_eq!(doc_cols, [("doc_owed".to_string(), "INTEGER".to_string(), 1, Some("0".to_string())), ("doc_served".to_string(), "INTEGER".to_string(), 1, Some("0".to_string())), ("doc_seen".to_string(), "INTEGER".to_string(), 1, Some("0".to_string()))]);
     assert_eq!(cols(&fresh, "delivery").last().map(|c| (c.0.clone(), c.1.clone(), c.2)), Some(("doc_rev".to_string(), "INTEGER".to_string(), 0)));
 }
@@ -1231,4 +1231,158 @@ fn the_commands_show_the_document_or_why_there_is_none_and_clear_only_with_yes()
     // an incomplete file cleanup is the purge message
     let mut half = |_: &str, _: Value| -> Result<Value, String> { Ok(json!({"cleared": false, "turns": 0, "complete": false})) };
     assert_eq!(memcli::handoff_clear(&mut half, &mut Lines::default(), "D:/p", true), Err(policy::PURGE_INCOMPLETE.to_string()));
+}
+
+// ---- 0050: a key for each work (schema 16, spec 7.5) ----
+
+/// Ends a work by hand, and takes the end back: no build ends one yet.
+fn end(c: &Connection, work: i64, ended: bool) {
+    c.execute("UPDATE handoff SET ended_ms = ?2, ended_by = ?3 WHERE id = ?1", params![work, ended.then_some(T0), ended.then_some("user")]).unwrap();
+}
+
+/// The goal of a work and how many entries it has.
+fn held(c: &Connection, work: i64) -> (String, i64) {
+    c.query_row("SELECT goal, (SELECT count(*) FROM handoff_item i WHERE i.work_id = h.id) FROM handoff h WHERE id = ?1", [work], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+/// Two works of one worktree: one of S1 with a goal and an entry that both record `source`, ended by hand, and the one an edit then opens.
+fn an_ended_work_beside_a_current_one(c: &mut Connection, project: &str, worktree: &str, source: Option<i64>, at: i64) -> (i64, i64) {
+    let edit = |c: &mut Connection, who: &Who, e: Edit, at: i64| applied(&handoff::edit(c, project, worktree, who, &e, &ctx(), at).unwrap());
+    let work = |c: &Connection| handoff::load(c, project, worktree).unwrap().unwrap().work;
+    edit(c, &A, Edit { goal: Some("ended goal"), ..add(Section::Open, "ended entry") }, at);
+    let ended = work(c);
+    c.execute("UPDATE handoff SET goal_source = ?2 WHERE id = ?1", params![ended, source]).unwrap();
+    c.execute("UPDATE handoff_item SET source_memory_id = ?2 WHERE work_id = ?1", params![ended, source]).unwrap();
+    end(c, ended, true);
+    edit(c, &B, add(Section::Next, "current entry"), at + 1000);
+    let current = work(c);
+    assert_ne!(ended, current);
+    (ended, current)
+}
+
+#[test]
+fn two_edits_at_once_in_an_empty_worktree_make_one_work() {
+    let dir = TempDir::new("hrace");
+    let path = dir.path().join("membaton.db");
+    let holder = db::open(&path).unwrap();
+    let writers = [(db::open(&path).unwrap(), A, "first"), (db::open(&path).unwrap(), B, "second")];
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let threads = writers.map(|(mut c, who, text)| std::thread::spawn(move || applied(&handoff::edit(&mut c, "p", "w", &who, &add(Section::Open, text), &ctx(), T0).unwrap())));
+    // both now wait for the write lock: what either read before it showed an empty worktree
+    std::thread::sleep(Duration::from_millis(700));
+    holder.execute_batch("COMMIT").unwrap();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!((n(&holder, "SELECT count(*) FROM handoff"), n(&holder, "SELECT count(*) FROM handoff_item")), (1, 2));
+}
+
+#[test]
+fn of_two_works_the_newer_is_read_and_edited_unless_it_holds_nothing_or_has_ended() {
+    let mut d = db();
+    let (older, newer) = an_ended_work_beside_a_current_one(&mut d.conn, "p", "w", None, T0);
+    end(&d.conn, older, false);
+    // both hold something: the greater revision
+    assert_eq!(doc(&d.conn).work, newer);
+    applied(&put(&mut d.conn, &A, add(Section::Open, "into the newer"), T0 + 2000));
+    assert_eq!((held(&d.conn, older).1, held(&d.conn, newer).1), (1, 2));
+    // the newer holds nothing: the one that holds something comes first, whatever the revisions
+    d.conn.execute("DELETE FROM handoff_item WHERE work_id = ?1", [newer]).unwrap();
+    assert_eq!(doc(&d.conn).work, older);
+    applied(&put(&mut d.conn, &A, add(Section::Open, "into the older"), T0 + 3000));
+    assert_eq!((held(&d.conn, older).1, held(&d.conn, newer).1), (2, 0));
+    // an ended one is neither read nor edited, though it holds the most
+    end(&d.conn, older, true);
+    assert_eq!(doc(&d.conn).work, newer);
+    applied(&put(&mut d.conn, &A, add(Section::Open, "not into the ended"), T0 + 4000));
+    assert_eq!((held(&d.conn, older).1, held(&d.conn, newer).1), (2, 1));
+    end(&d.conn, newer, true);
+    assert_eq!(handoff::load(&d.conn, "p", "w").unwrap(), None);
+    applied(&put(&mut d.conn, &A, add(Section::Open, "a third"), T0 + 5000));
+    assert!(doc(&d.conn).work > newer);
+    assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff"), 3);
+}
+
+#[test]
+fn an_event_key_records_the_work_its_edit_was_judged_against() {
+    let mut d = db();
+    let keyed = |k: &'static str| Edit { event_id: Some(k), ..Edit::default() };
+    assert_eq!(put(&mut d.conn, &A, keyed("in-an-empty-worktree"), T0).outcome, Outcome::Unchanged);
+    applied(&put(&mut d.conn, &A, Edit { event_id: Some("an-edit"), ..add(Section::Open, "x") }, T0 + 1000));
+    assert_eq!(put(&mut d.conn, &A, keyed("changes-nothing"), T0 + 2000).outcome, Outcome::Unchanged);
+    let works: Vec<Option<i64>> = d.conn.prepare("SELECT work_id FROM handoff_event ORDER BY at_ms").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let work = doc(&d.conn).work;
+    assert_eq!(works, [None, Some(work), Some(work)]);
+}
+
+#[test]
+fn a_work_is_ended_only_with_both_the_time_and_who() {
+    let mut d = db();
+    applied(&put(&mut d.conn, &A, add(Section::Open, "x"), T0));
+    for half in ["UPDATE handoff SET ended_ms = 1", "UPDATE handoff SET ended_by = 'user'", "UPDATE handoff SET ended_ms = 1, ended_by = 'agent'"] {
+        assert!(d.conn.execute(half, []).is_err(), "{half}");
+    }
+    d.conn.execute("UPDATE handoff SET ended_ms = 1, ended_by = 'summarizer'", []).unwrap();
+}
+
+#[test]
+fn deleting_a_work_unbinds_its_sessions_and_leaves_a_turn_its_number() {
+    let mut d = db();
+    applied(&put(&mut d.conn, &A, add(Section::Open, "x"), T0));
+    let work = doc(&d.conn).work;
+    session_row(&d.conn, "s", "w", "p");
+    closed_turn(&d.conn, "s", 1, "r", "w");
+    d.conn.execute("UPDATE session SET work_id = ?1", [work]).unwrap();
+    d.conn.execute("UPDATE turn SET work_id = ?1", [work]).unwrap();
+    d.conn.execute("DELETE FROM handoff WHERE id = ?1", [work]).unwrap();
+    let bound = |sql: &str| -> Option<i64> { d.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!((bound("SELECT work_id FROM session"), bound("SELECT work_id FROM turn")), (None, Some(work)));
+}
+
+#[test]
+fn memory_off_and_clear_reach_an_ended_work() {
+    let rig = Rig::new();
+    let at = policy::wall_ms();
+    let (ended, current) = an_ended_work_beside_a_current_one(&mut rig.core.conn(), &rig.project, &rig.worktree, None, at);
+    exclusion::turn_off(&rig.core, "codex", "S1").unwrap();
+    // one guard for both reads: the core's connection is behind a lock
+    let both = |rig: &Rig, a: i64, b: i64| {
+        let c = rig.core.conn();
+        (held(&c, a), held(&c, b))
+    };
+    assert_eq!(both(&rig, ended, current), ((String::new(), 0), (String::new(), 1)));
+    let rig = Rig::new();
+    let (ended, current) = an_ended_work_beside_a_current_one(&mut rig.core.conn(), &rig.project, &rig.worktree, None, at);
+    rig.call("handoff-clear", json!({})).unwrap();
+    assert_eq!(both(&rig, ended, current), ((String::new(), 0), (String::new(), 0)));
+}
+
+#[test]
+fn forget_and_purge_reach_an_ended_work_and_prune_deletes_it() {
+    let source = |c: &mut Connection| ckpt(c, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
+    let mut d = db();
+    let id = source(&mut d.conn);
+    let (ended, current) = an_ended_work_beside_a_current_one(&mut d.conn, "p", "w", Some(id), T0 + 500);
+    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &st(), T0 + 2000).unwrap();
+    assert_eq!((held(&d.conn, ended), held(&d.conn, current)), ((String::new(), 0), (String::new(), 1)));
+
+    let mut d = db();
+    let id = source(&mut d.conn);
+    let (ended, current) = an_ended_work_beside_a_current_one(&mut d.conn, "p", "w", None, T0 + 500);
+    let plan = policy::purge_plan(&mut d.conn, "p", Target::Id(id), &st(), T0 + 2000).unwrap().unwrap();
+    // two works of one worktree are two lines of the plan
+    assert_eq!(plan.documents.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["w", "w"]);
+    let PurgeOutcome::Done(p) = policy::purge_planned(&mut d.conn, "p", Target::Id(id), &[id], &plan.documents, &st(), T0 + 3000).unwrap() else { panic!("done") };
+    assert_eq!(p.documents, 2);
+    assert_eq!((held(&d.conn, ended), held(&d.conn, current)), ((String::new(), 0), (String::new(), 0)));
+
+    let mut d = db();
+    let (ended, current) = an_ended_work_beside_a_current_one(&mut d.conn, "p", "w", None, T0);
+    d.conn.execute("UPDATE handoff SET expires_ms = ?2 WHERE id = ?1", params![ended, T0 + D]).unwrap();
+    let after = T0 + D + policy::ms(st().retention_grace) + H;
+    walk(&d.conn, after);
+    policy::prune(&mut d.conn, &loaded(), after, false).unwrap();
+    let left: Vec<i64> = d.conn.prepare("SELECT id FROM handoff").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(left, [current]);
+    assert_eq!(n(&d.conn, &format!("SELECT (SELECT count(*) FROM handoff_item WHERE work_id = {ended}) + (SELECT count(*) FROM handoff_rev WHERE work_id = {ended})")), 0);
 }

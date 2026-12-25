@@ -215,8 +215,13 @@ pub fn reread(conn: &Connection, ids: &[i64], p: &Params) -> rusqlite::Result<Ve
 
 /// `memory_recall` without a query: the live rows that pass the filters, newest (largest seq) first.
 pub fn list(conn: &Connection, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
-    let sql = format!("SELECT {COLS} FROM memory m WHERE {} ORDER BY m.seq DESC LIMIT :limit", f.sql());
-    collect(conn, &sql, p, f, &[])
+    collect(conn, &list_sql(f), p, f, &[])
+}
+
+/// The statement of [`list`], pinned so a test can read its plan.
+pub fn list_sql(f: &Filter) -> String {
+    // without the name the planner takes the index by expiry and sorts the whole project
+    format!("SELECT {COLS} FROM memory m INDEXED BY memory_newest WHERE {} AND m.seq > 0 ORDER BY m.seq DESC LIMIT :limit", f.sql())
 }
 
 #[cfg(test)]

@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 15"),
+        ("[ok] database:", "integrity ok, schema 16"),
         ("[ok] last prune:", "not yet"),
         ("[ok] backups:", "no migration backups; the daemon's hourly tick keeps only the newest backup and deletes it once its name time and its file time are both more than 7d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
@@ -1112,7 +1112,7 @@ fn the_documents_line_counts_live_and_expired_documents_per_project_and_shows_no
     put("p1", "w6", Section::Tried, "PRIVATE-gone-tried");
     conn.execute("UPDATE handoff SET expires_ms = ?1 WHERE worktree_id IN ('w3', 'w4')", [now - 1000]).unwrap();
     // a live document whose goal and entry are expired counts as neither live nor expired
-    conn.execute("UPDATE handoff_item SET expires_ms = ?1 WHERE worktree_id = 'w6'", [now - 1000]).unwrap();
+    conn.execute("UPDATE handoff_item SET expires_ms = ?1 WHERE work_id = (SELECT id FROM handoff WHERE worktree_id = 'w6')", [now - 1000]).unwrap();
     conn.execute("UPDATE handoff SET goal = 'PRIVATE-gone-goal', goal_expires_ms = ?1 WHERE worktree_id = 'w6'", [now - 1000]).unwrap();
     // a document without a goal and items holds nothing
     conn.execute("INSERT INTO handoff(worktree_id, project_id, goal, revision, base_rev, updated_ms, expires_ms, host) VALUES ('w5', 'proj-empty', '', 1, 1, ?1, ?2, 'user')", [now, now + 86_400_000]).unwrap();

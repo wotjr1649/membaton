@@ -823,6 +823,11 @@ pub fn parse_host_process(v: &str) -> Option<Vec<(i64, i64)>> {
     (!pairs.is_empty() && pairs.len() <= MAX_HOST_PROCESSES).then_some(pairs)
 }
 
+/// The statement of [`bind`] for a host process (`?1` pid, `?2` creation time), pinned so a test can read its plan.
+pub fn bind_sql() -> String {
+    format!("SELECT {SESSION_COLS} FROM session WHERE host='claude' AND host_pid=?1 AND host_ctime=?2 ORDER BY hook_seq DESC LIMIT 1")
+}
+
 /// Binds an MCP tool call to exactly one session. With the header the Claude rule applies (the
 /// nearest live ancestor that a hook registered; among its sessions the largest `hook_seq`),
 /// otherwise `_meta.sessionId` selects a Codex session. `alive` checks that a process with this pid
@@ -836,16 +841,7 @@ pub fn bind(
     if let Some(h) = host_process {
         let pairs = parse_host_process(h).ok_or(BindError::SessionNotRegistered)?;
         for (pid, ctime) in pairs {
-            let s = conn
-                .query_row(
-                    &format!(
-                        "SELECT {SESSION_COLS} FROM session WHERE host='claude' AND host_pid=?1 AND host_ctime=?2
-                         ORDER BY hook_seq DESC LIMIT 1"
-                    ),
-                    params![pid, ctime],
-                    session_row,
-                )
-                .optional()?;
+            let s = conn.query_row(&bind_sql(), params![pid, ctime], session_row).optional()?;
             if let Some(s) = s.filter(|_| alive(pid, ctime)) {
                 return Ok(s);
             }

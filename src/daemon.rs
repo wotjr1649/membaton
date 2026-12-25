@@ -292,7 +292,8 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     {
         git.timeout = Duration::from_millis(ms);
     }
-    let mut core = Core::open(&home.dir, token.clone(), settings, git, profile_dir()?)?;
+    // the daemon's stderr goes nowhere when `ensure` or an update starts it: the cause stays in the log
+    let mut core = Core::open(&home.dir, token.clone(), settings, git, profile_dir()?).inspect_err(|e| crate::hooklog::append(&home.dir, "daemon", "start", e))?;
     core.start_errors = loaded.errors;
     let listener = match bind_with_retry(port, bind_retry) {
         Ok(l) => l,

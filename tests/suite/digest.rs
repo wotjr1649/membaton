@@ -709,7 +709,7 @@ fn a_closed_turn_pending_at_the_upgrade_is_kept_by_the_migration_and_the_first_e
         to_schema_12(&c);
     }
     lab.reopen();
-    assert_eq!(membaton::db::meta_get(&lab.core.conn(), "schema_version").unwrap().as_deref(), Some("15"));
+    assert_eq!(membaton::db::meta_get(&lab.core.conn(), "schema_version").unwrap().as_deref(), Some("16"));
     assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM handoff")), (1, 0), "the migration keeps the closed turn and makes no document");
     // the existing trigger and guards take it from here: a run whose backend returns a non-empty edit writes the document from that turn
     lab.check(t + 20 * MIN);

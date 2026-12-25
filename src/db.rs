@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "15";
+pub const SCHEMA_VERSION: &str = "16";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -296,6 +296,105 @@ ALTER TABLE summary_log ADD COLUMN items_unchanged INTEGER;
 ALTER TABLE summary_log ADD COLUMN items_refused INTEGER;
 UPDATE meta SET v='15' WHERE k='schema_version';
 ";
+
+/// Schema 15 to 16 (0050 a key for each work, spec 1 to 3): every handoff document becomes a row with an id, the work, and its entries and
+/// revisions hang on that id. It runs with foreign keys off; [`migrate_16`] compares the rows and checks the keys before the commit. A fresh
+/// database runs it after schema 15, on empty tables.
+///
+/// - `handoff`: `id` from `meta.next_seq`, given to the documents in the order of their revisions; `worktree_id` an ordinary column;
+///   `branch`, `ended_ms` and `ended_by` (the last two only together), NULL until a build that ends works.
+/// - `handoff_item`, `handoff_rev`: `work_id` instead of `worktree_id`; `handoff_item.basis` (NULL: unknown). A revision whose document does
+///   not exist is not copied; no path of the product leaves one.
+/// - `handoff_event` keeps its key and gains `work_id`, without a reference; `session.work_id` is unbound by the database when its work is
+///   deleted, `turn.work_id` keeps the number. Nothing writes either yet.
+/// - Indexes: the works of a worktree, the entries of a work, the sessions of a work, of a host process and the waiting ones of a worktree,
+///   and the live items of a project in `seq` order. The two checkpoint indexes no read uses go.
+#[doc(hidden)]
+pub const MIGRATE_16: [&str; 31] = [
+    "CREATE TABLE handoff_16(id INTEGER PRIMARY KEY, worktree_id TEXT NOT NULL, project_id TEXT NOT NULL,
+       goal TEXT NOT NULL DEFAULT '', goal_host TEXT, goal_session TEXT, goal_ms INTEGER, goal_source INTEGER,
+       revision INTEGER NOT NULL, base_rev INTEGER NOT NULL, updated_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, host TEXT NOT NULL,
+       goal_expires_ms INTEGER, lapsed INTEGER NOT NULL DEFAULT 0,
+       branch TEXT, ended_ms INTEGER, ended_by TEXT CHECK(ended_by IN ('user','summarizer')),
+       CHECK((ended_ms IS NULL) = (ended_by IS NULL)))",
+    "INSERT INTO handoff_16(id, worktree_id, project_id, goal, goal_host, goal_session, goal_ms, goal_source, revision, base_rev, updated_ms,
+       expires_ms, host, goal_expires_ms, lapsed)
+     SELECT (SELECT CAST(v AS INTEGER) FROM meta WHERE k='next_seq') - 1 + row_number() OVER (ORDER BY revision), worktree_id, project_id, goal,
+       goal_host, goal_session, goal_ms, goal_source, revision, base_rev, updated_ms, expires_ms, host, goal_expires_ms, lapsed FROM handoff",
+    "UPDATE meta SET v = CAST(v AS INTEGER) + (SELECT count(*) FROM handoff_16) WHERE k='next_seq'",
+    "CREATE TABLE handoff_item_16(id INTEGER PRIMARY KEY, work_id INTEGER NOT NULL REFERENCES handoff_16(id) ON DELETE CASCADE,
+       section TEXT NOT NULL CHECK(section IN ('changed','agreed','tried','open','next')),
+       text TEXT NOT NULL, host TEXT NOT NULL, session_id TEXT, written_ms INTEGER NOT NULL, source_memory_id INTEGER, expires_ms INTEGER,
+       basis TEXT CHECK(basis IN ('user','agent')))",
+    "INSERT INTO handoff_item_16(id, work_id, section, text, host, session_id, written_ms, source_memory_id, expires_ms)
+     SELECT i.id, h.id, i.section, i.text, i.host, i.session_id, i.written_ms, i.source_memory_id, i.expires_ms
+     FROM handoff_item i JOIN handoff_16 h ON h.worktree_id = i.worktree_id",
+    "CREATE TABLE handoff_rev_16(work_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+       actor TEXT NOT NULL CHECK(actor IN ('agent','summarizer','user','migration')), host TEXT, session_id TEXT,
+       removed INTEGER NOT NULL DEFAULT 0, goal_changed INTEGER NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL,
+       PRIMARY KEY(work_id, revision)) WITHOUT ROWID",
+    "INSERT INTO handoff_rev_16(work_id, revision, actor, host, session_id, removed, goal_changed, cleared, at_ms)
+     SELECT h.id, r.revision, r.actor, r.host, r.session_id, r.removed, r.goal_changed, r.cleared, r.at_ms
+     FROM handoff_rev r JOIN handoff_16 h ON h.worktree_id = r.worktree_id",
+    "ALTER TABLE handoff_event ADD COLUMN work_id INTEGER",
+    "UPDATE handoff_event SET work_id = (SELECT id FROM handoff_16 h WHERE h.worktree_id = handoff_event.worktree_id)",
+    "DROP TABLE handoff_item",
+    "DROP TABLE handoff_rev",
+    "DROP TABLE handoff",
+    "ALTER TABLE handoff_16 RENAME TO handoff",
+    "ALTER TABLE handoff_item_16 RENAME TO handoff_item",
+    "ALTER TABLE handoff_rev_16 RENAME TO handoff_rev",
+    "CREATE INDEX handoff_worktree ON handoff(worktree_id, revision)",
+    "CREATE INDEX handoff_project ON handoff(project_id)",
+    "CREATE INDEX handoff_goal_author ON handoff(goal_host, goal_session) WHERE goal_session IS NOT NULL",
+    "CREATE INDEX handoff_item_work ON handoff_item(work_id, id)",
+    "CREATE INDEX handoff_item_author ON handoff_item(host, session_id) WHERE session_id IS NOT NULL",
+    "CREATE INDEX handoff_item_source ON handoff_item(source_memory_id) WHERE source_memory_id IS NOT NULL",
+    "CREATE INDEX handoff_rev_at ON handoff_rev(at_ms)",
+    "ALTER TABLE session ADD COLUMN work_id INTEGER REFERENCES handoff(id) ON DELETE SET NULL",
+    "ALTER TABLE turn ADD COLUMN work_id INTEGER",
+    "CREATE INDEX session_work ON session(work_id) WHERE work_id IS NOT NULL",
+    "CREATE INDEX session_process ON session(host_pid, host_ctime) WHERE host_pid IS NOT NULL",
+    "CREATE INDEX session_waiting ON session(worktree_id) WHERE pending_ms IS NOT NULL",
+    // `seq > 0` holds for every row. It is there so that no other statement of the product takes this index (one that binds 0 to `seq > ?`
+    // could; the delta, which does, names its own): statistics taken on an empty table call a partial index empty, and the planner then
+    // scanned it for any statement that asks for active rows
+    "CREATE INDEX memory_newest ON memory(project_id, seq) WHERE state='active' AND seq > 0",
+    "DROP INDEX memory_ckpt_worktree",
+    "DROP INDEX memory_ckpt_branch",
+    "UPDATE meta SET v='16' WHERE k='schema_version'",
+];
+
+/// Schema 15 to 16 inside the caller's transaction, which runs with foreign keys off: a document, entry, revision or event lost, or a key left
+/// dangling, is an error, which rolls it back. `stop` ends it with an error before the statement of that number, as a process that ends there
+/// would (tests); the product passes `usize::MAX`.
+#[doc(hidden)]
+pub fn migrate_16(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
+    let refused = |m: &str| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(m.into()));
+    let rows = |revisions: &str| {
+        tx.query_row(
+            &format!(
+                "SELECT json_array((SELECT count(*) FROM handoff), (SELECT count(*) FROM handoff_item), (SELECT count(*) FROM handoff_rev{revisions}),
+                   (SELECT count(*) FROM handoff_event))"
+            ),
+            [],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    let before = rows(" WHERE worktree_id IN (SELECT worktree_id FROM handoff)")?;
+    for (i, sql) in MIGRATE_16.iter().enumerate() {
+        if i == stop {
+            return Err(refused("schema 16 stopped"));
+        }
+        tx.execute_batch(sql)?;
+    }
+    let dangling: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    let after = rows("")?;
+    if after != before || dangling != 0 {
+        return Err(refused(&format!("schema 16 would lose or orphan rows: {before} became {after}, {dangling} dangling keys")));
+    }
+    Ok(())
+}
 
 /// The expiries of a migrated document (0034 spec 1; `?1` `retention.checkpoint`, `?2` `:now + retention.grace`): a goal or entry keeps its own
 /// last edit plus the retention, at least the grace, never past its document; the document then holds the latest of them, or, holding nothing,
@@ -713,21 +812,8 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
 fn create(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !has_meta(&tx)? {
-        tx.execute_batch(SCHEMA)?;
-        tx.execute_batch(SUMMARY_LOG)?;
-        tx.execute_batch(DELIVERY)?;
-        tx.execute_batch(MIGRATE_4)?;
-        migrate_5(&tx)?;
-        tx.execute_batch(MIGRATE_7)?;
-        tx.execute_batch(MIGRATE_8)?;
-        tx.execute_batch(MIGRATE_9)?;
-        tx.execute_batch(MIGRATE_10)?;
-        tx.execute_batch(MIGRATE_11)?;
-        tx.execute_batch(MIGRATE_12)?;
-        tx.execute_batch(MIGRATE_13)?;
-        finish_13(&tx, 0)?;
-        migrate_14(&tx, 0, 0)?;
-        tx.execute_batch(MIGRATE_15)?;
+        steps_to_15(&tx)?;
+        migrate_16(&tx, usize::MAX)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -742,12 +828,33 @@ fn create(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Every step of a new database up to schema 15, inside the caller's transaction, which runs with foreign keys off (tests: a schema 15
+/// database made by the product's own steps).
+#[doc(hidden)]
+pub fn steps_to_15(tx: &Connection) -> rusqlite::Result<()> {
+    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(SUMMARY_LOG)?;
+    tx.execute_batch(DELIVERY)?;
+    tx.execute_batch(MIGRATE_4)?;
+    migrate_5(tx)?;
+    tx.execute_batch(MIGRATE_7)?;
+    tx.execute_batch(MIGRATE_8)?;
+    tx.execute_batch(MIGRATE_9)?;
+    tx.execute_batch(MIGRATE_10)?;
+    tx.execute_batch(MIGRATE_11)?;
+    tx.execute_batch(MIGRATE_12)?;
+    tx.execute_batch(MIGRATE_13)?;
+    finish_13(tx, 0)?;
+    migrate_14(tx, 0, 0)?;
+    tx.execute_batch(MIGRATE_15)
+}
+
 /// The version of a database that has `meta`, when this build supports it. A newer, malformed or missing version is refused with
 /// one error, wherever a read or write that depends on the schema is about to happen (storage spec: unknown versions are refused
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -791,7 +898,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 15, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 16, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -922,6 +1029,10 @@ fn migration_steps(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("14") {
         tx.execute_batch(MIGRATE_15)?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("15") {
+        migrate_16(&tx, usize::MAX)?;
         indexed = true;
     }
     tx.commit()?;
@@ -1091,11 +1202,11 @@ mod guard_tests {
     fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
         let d = Dir::new();
         let c = open(&d.db()).unwrap();
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"] {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
-        for v in BAD.into_iter().chain([Some("0"), Some("16")]) {
+        for v in BAD.into_iter().chain([Some("0"), Some("17")]) {
             set_version(&d.db(), v);
             assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
         }
@@ -1118,7 +1229,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);

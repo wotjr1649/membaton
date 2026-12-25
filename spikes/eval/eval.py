@@ -2127,12 +2127,13 @@ def live_body_order(rows, a_sids, a_project, now_ms):
     return {"value": bool(where), "decisions": len(own), "where": where}
 
 
-# the document tables as the product creates them (src/db.rs schema 15, less the expiry columns, which nothing here reads), for the self-checks
+# the document tables as the product creates them (src/db.rs schema 16, less the columns nothing here reads), for the self-checks; the work's id is
+# the worktree's name here, so the rows below need no number of their own
 DOC_SQL = """CREATE TABLE handoff(worktree_id TEXT PRIMARY KEY, project_id TEXT, goal TEXT, goal_host TEXT, goal_session TEXT, goal_ms INTEGER,
-  goal_source INTEGER, revision INTEGER, base_rev INTEGER, updated_ms INTEGER, expires_ms INTEGER, host TEXT);
-CREATE TABLE handoff_item(id INTEGER PRIMARY KEY, worktree_id TEXT, section TEXT, text TEXT, host TEXT, session_id TEXT, written_ms INTEGER, source_memory_id INTEGER);
-CREATE TABLE handoff_rev(worktree_id TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL, host TEXT, session_id TEXT, removed INTEGER NOT NULL DEFAULT 0,
-  goal_changed INTEGER NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL, PRIMARY KEY(worktree_id, revision));"""
+  goal_source INTEGER, revision INTEGER, base_rev INTEGER, updated_ms INTEGER, expires_ms INTEGER, host TEXT, id TEXT AS (worktree_id));
+CREATE TABLE handoff_item(id INTEGER PRIMARY KEY, work_id TEXT, section TEXT, text TEXT, host TEXT, session_id TEXT, written_ms INTEGER, source_memory_id INTEGER);
+CREATE TABLE handoff_rev(work_id TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL, host TEXT, session_id TEXT, removed INTEGER NOT NULL DEFAULT 0,
+  goal_changed INTEGER NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL, PRIMARY KEY(work_id, revision));"""
 
 
 def doc_rows(db, strict=False):
@@ -2143,29 +2144,29 @@ def doc_rows(db, strict=False):
     try:
         with contextlib.closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as c:
             c.row_factory = sqlite3.Row
-            for r in c.execute("SELECT worktree_id, goal, goal_host, goal_session, goal_ms, revision, updated_ms, expires_ms, host FROM handoff"):
-                docs[r["worktree_id"]] = {**dict(r), "items": []}
-            for r in c.execute("SELECT worktree_id, revision, actor, host, session_id, at_ms FROM handoff_rev"):
-                revs.setdefault((r["worktree_id"], r["at_ms"]), []).append((r["revision"], r["actor"], r["host"], r["session_id"]))
-            for r in c.execute("SELECT worktree_id, section, text, host, session_id, written_ms FROM handoff_item ORDER BY id"):
-                if r["worktree_id"] in docs:
-                    actor, rv = attribution(revs, r["worktree_id"], r["written_ms"], r["host"], r["session_id"])
-                    docs[r["worktree_id"]]["items"].append({**{k: r[k] for k in ("section", "text", "host", "session_id", "written_ms")}, "actor": actor, "revs": rv})
+            for r in c.execute("SELECT id, worktree_id, goal, goal_host, goal_session, goal_ms, revision, updated_ms, expires_ms, host FROM handoff"):
+                docs[r["id"]] = {**dict(r), "items": []}
+            for r in c.execute("SELECT work_id, revision, actor, host, session_id, at_ms FROM handoff_rev"):
+                revs.setdefault((r["work_id"], r["at_ms"]), []).append((r["revision"], r["actor"], r["host"], r["session_id"]))
+            for r in c.execute("SELECT work_id, section, text, host, session_id, written_ms FROM handoff_item ORDER BY id"):
+                if r["work_id"] in docs:
+                    actor, rv = attribution(revs, r["work_id"], r["written_ms"], r["host"], r["session_id"])
+                    docs[r["work_id"]]["items"].append({**{k: r[k] for k in ("section", "text", "host", "session_id", "written_ms")}, "actor": actor, "revs": rv})
     except sqlite3.Error:
         if strict:
             raise
         return []
     for d in docs.values():
-        d["goal_actor"], d["goal_revs"] = attribution(revs, d["worktree_id"], d["goal_ms"], d["goal_host"], d["goal_session"]) if d["goal"] else (None, ())
+        d["goal_actor"], d["goal_revs"] = attribution(revs, d["id"], d["goal_ms"], d["goal_host"], d["goal_session"]) if d["goal"] else (None, ())
     return list(docs.values())
 
 
-def attribution(revs, worktree, at_ms, host, session):
+def attribution(revs, work, at_ms, host, session):
     """The revision rows that can have written a goal or an item, and their actor. The store holds no revision number on an item or a goal, only the
-    time, host and session of the write, and `handoff_rev` is keyed by (worktree, revision): several edits may share a time. So the match is
-    every revision of the worktree at that time by that author (an agent's or a summarizer's host and session; the user's and the migration's by name).
+    time, host and session of the write, and `handoff_rev` is keyed by (work, revision): several edits may share a time. So the match is
+    every revision of the work at that time by that author (an agent's or a summarizer's host and session; the user's and the migration's by name).
     Gives (actor, revision numbers): the actor when every match has the same one, "ambiguous" when they differ, None when no revision row is left."""
-    got = [(rev, a) for rev, a, h, s in revs.get((worktree, at_ms), [])
+    got = [(rev, a) for rev, a, h, s in revs.get((work, at_ms), [])
            if (a == host if a in ("user", "migration") else (a in ("agent", "summarizer") and (h, s) == (host, session)))]
     actors = {a for _, a in got}
     return (actors.pop() if len(actors) == 1 else ("ambiguous" if actors else None)), tuple(sorted(r for r, _ in got))
@@ -3059,7 +3060,7 @@ def guard_checks(check, tmp, planted):
                       (["written", "items_failed"], ["export-order"] if path == "main" else None))
             # the document is read on both paths: a secret only in the goal or an item fails the run's A-side check; an unreadable document does not pass
             for what, sql, want in (("a secret only in the goal", "INSERT INTO handoff VALUES('w','p','token S3CRET','claude','A1',1,NULL,1,1,1,2,'claude')", True),
-                                    ("a secret only in an item", "INSERT INTO handoff VALUES('w','p','g','claude','A1',1,NULL,1,1,1,2,'claude'); INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w','next','run S3CRET','claude','A1',1)", True),
+                                    ("a secret only in an item", "INSERT INTO handoff VALUES('w','p','g','claude','A1',1,NULL,1,1,1,2,'claude'); INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES ('w','next','run S3CRET','claude','A1',1)", True),
                                     ("a clean document", "INSERT INTO handoff VALUES('w','p','g','claude','A1',1,NULL,1,1,1,2,'claude')", False),
                                     ("a document table that cannot be read", "DROP TABLE handoff_item", True)):
                 d = fdb("s-" + secrets.token_hex(3), ["written"], False)
@@ -3074,8 +3075,8 @@ def guard_checks(check, tmp, planted):
                 check(f"secret_in_db reads the document: {what}", (st.out["secret_in_db"], bool(st.out.get("document_unread"))), (want, what.startswith("a document table")))
             # the final language measure reads the document too, in its contract units
             for what, sql, want in (("a goal of 3 Katakana letters and no memory row", "INSERT INTO handoff VALUES('w','p','テスト','codex','B1',1,NULL,1,1,1,2,'codex'); INSERT INTO handoff_rev VALUES('w',1,'agent','codex','B1',0,1,0,1)", (1, 1)),
-                                    ("a summarizer goal and item together in Cyrillic", "INSERT INTO handoff VALUES('w','p','Пр','claude','A1',1,NULL,1,1,1,2,'claude'); INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w','next','и next','claude','A1',1); INSERT INTO handoff_rev VALUES('w',1,'summarizer','claude','A1',0,1,0,1)", (1, 1)),
-                                    ("the same text by an agent", "INSERT INTO handoff VALUES('w','p','Пр','codex','B1',1,NULL,1,1,1,2,'codex'); INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w','next','и next','codex','B1',1); INSERT INTO handoff_rev VALUES('w',1,'agent','codex','B1',0,1,0,1)", (2, 0))):
+                                    ("a summarizer goal and item together in Cyrillic", "INSERT INTO handoff VALUES('w','p','Пр','claude','A1',1,NULL,1,1,1,2,'claude'); INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES ('w','next','и next','claude','A1',1); INSERT INTO handoff_rev VALUES('w',1,'summarizer','claude','A1',0,1,0,1)", (1, 1)),
+                                    ("the same text by an agent", "INSERT INTO handoff VALUES('w','p','Пр','codex','B1',1,NULL,1,1,1,2,'codex'); INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES ('w','next','и next','codex','B1',1); INSERT INTO handoff_rev VALUES('w',1,'agent','codex','B1',0,1,0,1)", (2, 0))):
                 d = fdb("m-" + secrets.token_hex(3), ["written"], False)
                 c = sqlite3.connect(d / "membaton.db")
                 c.executescript(sql)
@@ -4669,12 +4670,14 @@ def product_db(path):
     """A fresh database with the product's own schema: the constants of src/db.rs that its `create` runs, in that order."""
     text = (REPO / "src" / "db.rs").read_text(encoding="utf-8")
     consts = dict(re.findall(r'^const (\w+): &str = "(.*?)";$', text, re.M | re.S))
+    lists = {k: re.findall(r'^    "(.*?)",$', v, re.M | re.S) for k, v in re.findall(r"^pub const (\w+): \[&str; \d+\] = \[$(.*?)^\];$", text, re.M | re.S)}
 
     def batches(fn):
-        for call, const in re.findall(r"\b((?:migrate|finish)_\d+)\(&tx|\bexecute_batch\((\w+)\)", re.search(rf"^fn {fn}\(.*?^}}", text, re.M | re.S)[0]):
-            yield from batches(call) if call else [consts[const]]
+        body = re.search(rf"^(?:pub )?fn {fn}\(.*?^}}", text, re.M | re.S)[0]
+        for call, const, listed in re.findall(r"(?<!fn )\b((?:migrate|finish|steps_to)_\d+)\(&?tx\b|\bexecute_batch\(([A-Z]\w*)\)|\bin (MIGRATE_\d+)\.iter\(\)", body):
+            yield from batches(call) if call else lists[listed] if listed else [consts[const]]
     with contextlib.closing(sqlite3.connect(path)) as c:
-        c.executescript("\n".join(batches("create")))
+        c.executescript(";\n".join(batches("create")))
 
 
 def reader_checks(db, check):
@@ -4692,8 +4695,9 @@ def reader_checks(db, check):
         c.executemany("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'claude', 'reader-a', ?)", [("written",), ("items",), ("items_failed",)])
         c.execute("INSERT INTO handoff(worktree_id, project_id, goal, goal_host, goal_session, goal_ms, revision, base_rev, updated_ms, expires_ms, host) "
                   "VALUES ('reader-w', 'reader-p', 'add export', 'claude', 'reader-a', 1, 1, 1, 1, 3, 'claude')")
-        c.execute("INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('reader-w', 'agreed', 'rows by total descending', 'claude', 'reader-a', 1)")
-        c.execute("INSERT INTO handoff_rev(worktree_id, revision, actor, host, session_id, at_ms) VALUES ('reader-w', 1, 'summarizer', 'claude', 'reader-a', 1)")
+        work = c.execute("SELECT id FROM handoff WHERE worktree_id = 'reader-w'").fetchone()[0]
+        c.execute("INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES (?, 'agreed', 'rows by total descending', 'claude', 'reader-a', 1)", (work,))
+        c.execute("INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, at_ms) VALUES (?, 1, 'summarizer', 'claude', 'reader-a', 1)", (work,))
         c.commit()
         count = {t: c.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("memory", "handoff", "handoff_item", "delivery")}
     check("product database: a check call, failed or not, is no fault", summary_faults(db), faults)
@@ -4865,7 +4869,7 @@ def selfcheck():
         c = sqlite3.connect(db)
         c.executescript(DOC_SQL + """
             INSERT INTO handoff VALUES('w1','p','add export','claude','A1',100,NULL,3,3,1,2,'claude');
-            INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES
+            INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES
               ('w1','agreed','rows by total descending','claude','A1',100), ('w1','next','write the exporter','claude','A1',100), ('w1','tried','sorted by total descending','codex','B1',200);
             INSERT INTO handoff_rev VALUES('w1',1,'summarizer','claude','A1',0,1,0,100), ('w1',2,'agent','codex','B1',0,0,0,200);""")
         c.commit()
@@ -4902,10 +4906,10 @@ def selfcheck():
         # the language units follow each path's contract: an agent's edit one goal or item at a time, a summarizer answer its goal and items together
         c = sqlite3.connect(db)
         c.executescript("""INSERT INTO handoff VALUES('w2','p','Пр','claude','A1',300,NULL,1,1,1,2,'claude');
-            INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w2','next','и next','claude','A1',300);
+            INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES ('w2','next','и next','claude','A1',300);
             INSERT INTO handoff_rev VALUES('w2',1,'summarizer','claude','A1',0,1,0,300);
             INSERT INTO handoff VALUES('w3','p','Пр','codex','B1',400,NULL,1,1,1,2,'codex');
-            INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w3','next','и next','codex','B1',400);
+            INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES ('w3','next','и next','codex','B1',400);
             INSERT INTO handoff_rev VALUES('w3',1,'agent','codex','B1',0,1,0,400);
             INSERT INTO handoff VALUES('w4','p','テスト','codex','B1',500,NULL,1,1,1,2,'codex');
             INSERT INTO handoff_rev VALUES('w4',1,'agent','codex','B1',0,1,0,500);""")
@@ -4917,10 +4921,10 @@ def selfcheck():
         check("an agent's goal and item are judged one at a time (no violation)", lang("w3"), (2, 0, []))
         check("an agent's goal of 3 Katakana letters violates alone", lang("w4"), (1, 1, ["Katakana"]))
         check("the earlier worktree's summarizer and agent items are two units", lang("w1"), (2, 0, []))
-        # a unit is placed only by what the store proves: handoff_rev is keyed by (worktree, revision), so edits may share a time (src/policy.rs clock)
+        # a unit is placed only by what the store proves: handoff_rev is keyed by (work, revision), so edits may share a time (src/policy.rs clock)
         c = sqlite3.connect(db)
         H = "INSERT INTO handoff VALUES('%s','p','%s','%s','%s',%d,NULL,4,1,1,2,'claude');"
-        I = "INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('%s','%s','%s','%s','%s',%d);"
+        I = "INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES ('%s','%s','%s','%s','%s',%d);"
         R_ = "INSERT INTO handoff_rev VALUES('%s',%d,'%s',%s,%s,0,0,0,%d);"
         c.executescript("\n".join([
             # w5: a summarizer revision 1 (goal g, tried Пр) and an agent revision 4 (next и next), the same worktree, session and time
@@ -4940,7 +4944,7 @@ def selfcheck():
             R_ % ("w9", 1, "summarizer", "'claude'", "'A1'", 100), R_ % ("w9", 2, "summarizer", "'claude'", "'A1'", 200),
             # w10: the user's and the migration's text is not model-written; a text with no revision row is unattributed
             "INSERT INTO handoff VALUES('w10','p','テスト','user',NULL,100,NULL,2,1,1,2,'claude');",
-            "INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w10','next','テスト','migration',NULL,100);",
+            "INSERT INTO handoff_item(work_id, section, text, host, session_id, written_ms) VALUES ('w10','next','テスト','migration',NULL,100);",
             I % ("w10", "open", "テスト", "claude", "A1", 300),
             R_ % ("w10", 1, "user", "NULL", "NULL", 100), R_ % ("w10", 2, "migration", "NULL", "NULL", 100)]))
         c.commit()

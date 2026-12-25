@@ -258,8 +258,52 @@ pub const DROPPED_12: [(&str, &str); 13] = [
     ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
 ];
 
+/// Turns a database holding one work per worktree back into schema 15 (0050 P1): the handoff tables keyed by the worktree again, and what
+/// schema 16 added or dropped, for migration fixtures.
+pub fn to_schema_15(conn: &Connection) {
+    if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("16") {
+        return;
+    }
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP INDEX session_work; DROP INDEX session_process; DROP INDEX session_waiting; DROP INDEX memory_newest;
+         ALTER TABLE session DROP COLUMN work_id; ALTER TABLE turn DROP COLUMN work_id; ALTER TABLE handoff_event DROP COLUMN work_id;
+         CREATE TABLE handoff_15(worktree_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+           goal TEXT NOT NULL DEFAULT '', goal_host TEXT, goal_session TEXT, goal_ms INTEGER, goal_source INTEGER,
+           revision INTEGER NOT NULL, base_rev INTEGER NOT NULL, updated_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, host TEXT NOT NULL,
+           goal_expires_ms INTEGER, lapsed INTEGER NOT NULL DEFAULT 0);
+         INSERT INTO handoff_15 SELECT worktree_id, project_id, goal, goal_host, goal_session, goal_ms, goal_source, revision, base_rev,
+           updated_ms, expires_ms, host, goal_expires_ms, lapsed FROM handoff;
+         CREATE TABLE handoff_item_15(id INTEGER PRIMARY KEY, worktree_id TEXT NOT NULL REFERENCES handoff(worktree_id) ON DELETE CASCADE,
+           section TEXT NOT NULL CHECK(section IN ('changed','agreed','tried','open','next')),
+           text TEXT NOT NULL, host TEXT NOT NULL, session_id TEXT, written_ms INTEGER NOT NULL, source_memory_id INTEGER, expires_ms INTEGER);
+         INSERT INTO handoff_item_15 SELECT i.id, h.worktree_id, i.section, i.text, i.host, i.session_id, i.written_ms, i.source_memory_id, i.expires_ms
+           FROM handoff_item i JOIN handoff h ON h.id = i.work_id;
+         CREATE TABLE handoff_rev_15(worktree_id TEXT NOT NULL, revision INTEGER NOT NULL,
+           actor TEXT NOT NULL CHECK(actor IN ('agent','summarizer','user','migration')), host TEXT, session_id TEXT,
+           removed INTEGER NOT NULL DEFAULT 0, goal_changed INTEGER NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL,
+           PRIMARY KEY(worktree_id, revision)) WITHOUT ROWID;
+         INSERT INTO handoff_rev_15 SELECT h.worktree_id, r.revision, r.actor, r.host, r.session_id, r.removed, r.goal_changed, r.cleared, r.at_ms
+           FROM handoff_rev r JOIN handoff h ON h.id = r.work_id;
+         DROP TABLE handoff_item; DROP TABLE handoff_rev; DROP TABLE handoff;
+         ALTER TABLE handoff_15 RENAME TO handoff; ALTER TABLE handoff_item_15 RENAME TO handoff_item; ALTER TABLE handoff_rev_15 RENAME TO handoff_rev;
+         CREATE INDEX handoff_project ON handoff(project_id);
+         CREATE INDEX handoff_goal_author ON handoff(goal_host, goal_session) WHERE goal_session IS NOT NULL;
+         CREATE INDEX handoff_item_worktree ON handoff_item(worktree_id, id);
+         CREATE INDEX handoff_item_author ON handoff_item(host, session_id) WHERE session_id IS NOT NULL;
+         CREATE INDEX handoff_item_source ON handoff_item(source_memory_id) WHERE source_memory_id IS NOT NULL;
+         CREATE INDEX handoff_rev_at ON handoff_rev(at_ms);
+         CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, occurred_ms, seq, expires_ms) WHERE kind='checkpoint' AND state='active';
+         CREATE INDEX memory_ckpt_branch ON memory(project_id, worktree_id, branch, seq) WHERE kind='checkpoint' AND state='active';
+         UPDATE meta SET v='15' WHERE k='schema_version';
+         PRAGMA foreign_keys=ON;",
+    )
+    .unwrap();
+}
+
 /// Turns a database whose new columns hold their defaults back into schema 14 (0041 P1), for migration fixtures.
 pub fn to_schema_14(conn: &Connection) {
+    to_schema_15(conn);
     if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("15") {
         return;
     }

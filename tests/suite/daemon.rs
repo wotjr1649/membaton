@@ -385,6 +385,20 @@ fn start_is_rejected_without_daemon_port_in_a_test_home() {
 }
 
 #[test]
+fn a_refused_migration_leaves_its_cause_in_hook_log_and_no_text_of_a_row() {
+    let h = home(true);
+    let c = membaton::db::open(&h.dir.path().join("membaton.db")).unwrap();
+    common::to_schema_15(&c);
+    c.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO memory_source(memory_id, source_id, source_title) VALUES (999999, 1, 'words of a row')").unwrap();
+    drop(c);
+    let (ok, _, err) = cli(&h, &["daemon", "run"]);
+    assert!(!ok && err.contains("schema 16 would lose or orphan rows"), "{err}");
+    let log = log_text(&h);
+    let line = " daemon start cannot open the database: schema 16 would lose or orphan rows: [0,0,0,0] became [0,0,0,0], 1 dangling keys";
+    assert!(log.contains(line) && !log.contains("words of a row"), "{log}");
+}
+
+#[test]
 fn start_is_rejected_without_a_valid_token() {
     let h = home(true);
     std::fs::write(h.dir.path().join("token"), &TOKEN[..60]).unwrap();
