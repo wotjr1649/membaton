@@ -1,0 +1,22 @@
+# 0047 Release 0.21.0: Spec
+
+The release rules are [distribution](../../specs/distribution.md#release) (Release, Dependencies, Plugins) and [process](../../specs/process.md#release); this spec names only what this release does. It follows [0043](../0043-release-0-20-0/spec.md), but the database format stays at schema 15, so no migration and no recovery copy is made.
+
+1. **Dependencies**: every direct dependency is at its newest non-pre-release version on crates.io (checked at P0, private evidence) and is checked again right before commit A. One that moved is updated by the rules of distribution with the checks they name before A, and the review is told; otherwise the lock file changes only in the package's own version.
+2. **API level**: it stays 3. Since v0.20.0 no `/hook` or `/admin` shape lost or changed a field, and the MCP tool list is the same. `decision_upsert` and the CLI's writes refuse a topic that holds a secret, `/hook` confirms `memory off` also for a session that cannot be registered, and the relay's header names one process; a daemon and a relay of either version accept each other.
+3. **Commit A**: `Cargo.toml` and `Cargo.lock` version 0.21.0, both plugin manifests' `version`, both `release.json` `version` and `url`; `sha256` stays until commit B. `python -I scripts/release.py --check` passes before the commit. At it, all before it is pushed: `cargo test`, once as it is and once with `MEMBATON_TEST_LOCALE=en-US`, `cargo clippy --all-targets` without warnings and the load tests pass, the exe names 0.21.0, and c8 passes for both hosts on that build. The breakaway tests ran in 0046 on the same start-path files and are not repeated.
+4. **Release notes** (written before the publication, English, private until then):
+   - what is stored as the user's word and what no longer is, and that the summarizer can still err;
+   - that memory keeps the user's language, and that secrets are masked in more places;
+   - that a session is told when the branch or commit differs from the one the handoff was written on;
+   - that what an agent has just written stays, with its limits;
+   - what doctor newly shows;
+   - the other corrections of 0046 in one line each, `memory off` and uninstall above all;
+   - the handoff evaluation of [0045](../0045-handoff-measurement/status.md) in counts, with its one failure, that it ran before 0046, and that no paid run checked 0046;
+   - known limit: on Claude the summarizer still stores items that were not needed;
+   - that the database format stays, so 0.20.0 can open the database again (shown once on a test home before A is pushed), and how to go back by hand; that an update from 0.19.0 or older migrates, with a link to the notes of 0.20.0;
+   - the commit A link. No claim that no check of 0044, 0045, 0046 or this change supports.
+5. **Review** of commit A, the notes, items 1 and 2 and the whole change together: ACCEPT before A is pushed.
+6. **Release** (approved by the owner, [U272](../../specs/decisions.md#u272); it runs without another question once items 1 to 5 pass): A is pushed; `audit.yml`, started by hand on main at A, passes; then the release workflow on main at A, `python -I scripts/release.py 0.21.0`, push of B, the draft published as tag `v0.21.0` on B, both catalogs' `membaton` entry in `wotjr1649/marketplace` at sha B. No other commit lands on main between A and B; status lines are committed after B. A failed verification stops the release; nothing published is replaced or deleted without the owner's word.
+7. **Local upgrade** (same approval): after the publication, the counts of sessions, turns, memory rows and documents are read; then `membaton update` ([distribution](../../specs/distribution.md#update)) from a job that allows breakaway. Then doctor shows 0.21.0, API 3, schema 15 and integrity ok, and the counts changed only by what the contracts prune or running sessions add (ids, states and counts only). No file beside the database goes, except a recovery copy past its time by the [contract](../../specs/storage.md#backups-and-logs). If the update fails it is reported with its state.
+8. **Close**: after the first summaries of the new version, their outcomes, the `fit:fresh` count and doctor's lines are read (counts only). Status records what ran and what did not, the re-measurement of [U86](../../specs/decisions.md#u86) after a release included: a paid run this change has no approval for.
