@@ -206,11 +206,16 @@ fn a_new_daemon_that_exits_at_once_is_rolled_back_and_the_old_one_started() {
     assert_eq!(lab.guard().outcome.as_deref(), Some("rolled_back"));
 }
 
-/// cargo test's job kills on close and refuses breakaway, so a handoff that asks for breakaway can start neither daemon: the cause names
-/// the job and where to run the command, once.
+/// A child process of the test below (this test executable run again): it enters a job of its own that kills on close and refuses
+/// breakaway, so what the job of the test runner allows does not matter.
 #[test]
-fn a_handoff_in_a_job_that_refuses_breakaway_is_rolled_back_and_says_where_to_run_it() {
-    assert!(ensure::job_refuses_breakaway(), "run this through cargo test: outside its job the start is not refused");
+#[ignore = "a child process of a_handoff_in_a_job_that_refuses_breakaway_is_rolled_back_and_says_where_to_run_it"]
+fn refused_breakaway_child() {
+    if std::env::var_os("REFUSED_BREAKAWAY_CHILD").is_none() {
+        return;
+    }
+    proc::join_own_job().unwrap();
+    assert!(ensure::job_refuses_breakaway());
     let lab = Lab::new("ok");
     lab.start_old();
     let r = lab.upgrade_with(&fake("9.2.0", "ok", 0), &Limits { breakaway: true, ..limits() });
@@ -222,6 +227,19 @@ fn a_handoff_in_a_job_that_refuses_breakaway_is_rolled_back_and_says_where_to_ru
     );
     assert_eq!(cause(&r), want);
     assert_eq!(lab.live_version(), "membaton 0.1.0", "the old exe is swapped back");
+}
+
+/// In a job that kills on close and refuses breakaway a handoff that asks for breakaway can start neither daemon: the cause names the job
+/// and where to run the command, once.
+#[test]
+fn a_handoff_in_a_job_that_refuses_breakaway_is_rolled_back_and_says_where_to_run_it() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "upgrade::refused_breakaway_child", "--ignored", "--test-threads=1", "--nocapture"])
+        .env("REFUSED_BREAKAWAY_CHILD", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
