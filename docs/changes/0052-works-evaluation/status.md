@@ -1,0 +1,8 @@
+# 0052 Evaluation of several works: Status
+
+- State: open; opened on 2026-12-26 under [U275](../../specs/decisions.md#u275), after 0051 was closed; see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- P0: the independent [U15](../../specs/decisions.md#u15) spec audit is PASS in its fourth round, on two corrections of the call caps; both are in spec and harness, each with a self-check seen failing first. The [evaluation](../../specs/evaluation.md) rules are changed as spec 8 says.
+- P1: the case runner, E10 and the parts' caps, stops and resumption are built; right and wrong stub answers on 0051's build, and E10 and E11 with fake hosts, came out as meant. The patterns of the judged cases and the rule patterns of E10 were tried on wordings of an author who had not seen them, and corrected. E10's had missed eight, six of them on the orders by amount, and now judge all rightly; those of the judged cases still hit wrong wordings of twelve facts that no pattern can tell, which go to both readers. Reviewed in two rounds: REJECT with five findings, then ACCEPT; all are corrected, each fault with a self-check seen failing first. The whole suite and the push come at the end of the change ([U276](../../specs/decisions.md#u276)).
+- Waits for the owner, before the first paid call: the size of six marks that allow three to five faulty runs, where U275 says once or twice (spec 2.5: corrections missed in documents and in items, works ended too early, entries lost, typed rules not shown as `user`, false `user` labels); the Codex model and effort, and the Claude model.
+- No provider has been called.
+- Next: the owner's answers, the Codex test home with its own login, then the drafts (P2) on a build from P1's commit.

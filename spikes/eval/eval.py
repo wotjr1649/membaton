@@ -6,6 +6,14 @@
   python -I spikes/eval/eval.py report <run dir>...      prints the per-cell tables and the criteria verdicts (markdown)
   python -I spikes/eval/eval.py selfcheck    synthetic checks, no host (the launcher: pwsh -NoProfile -File spikes/eval/launch-selftest.ps1)
   python -I spikes/eval/eval.py dbcheck <membaton.db>    the readers of a run on a copy of a test home's database, no host
+  python -I spikes/eval/eval.py close <run dir>       after a driver was killed, once its hosts have ended: stops the test daemon of its run and
+                                                     counts that run's calls from its own database; no part starts before
+  python -I spikes/eval/eval.py marks <run dir>...    the marks of change 0052 (marks.py) over the run folders of one part (run --part e10 or e11);
+                                                     E10 needs --first and --second, its two readers' files; --texts prints what each of them reads
+
+--part e10 is a chain of three sessions, one run for each order of hosts (works.py); --part e11 the on cell of both directions. Both need the
+recorded declaration (--declaration, --declaration-sha256), keep the caps of marks.py and stop when a mark is lost. --resume <run dir>,... goes on
+after a stop that a host caused: the runs that had ended whole stay valid.
 
 A run goes only through launch.ps1: it alone starts Claude Code (so only that host inherits the user's login; this driver,
 the daemon, Codex, git and cargo get purpose-limited environments) and it serves this driver's Claude requests over the
@@ -25,11 +33,24 @@ transcripts and session files, and the Codex rollouts of this run are removed at
 import argparse
 import collections
 import contextlib
-import hashlib, inspect, tempfile, tomllib, io, bisect, json, math, os, queue, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, uuid
+import hashlib, inspect, tempfile, tomllib, io, bisect, json, math, os, queue, re, runpy, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+
+
+def main_checkout(repo):
+    """The main checkout of a worktree, read as git keeps it: .git is its folder there, and in a linked worktree a file that names it."""
+    dot = repo / ".git"
+    if dot.is_dir():
+        return repo
+    at = (repo / dot.read_text(encoding="utf-8").removeprefix("gitdir:").strip()).resolve()
+    return (at / (at / "commondir").read_text(encoding="utf-8").strip()).resolve().parent
+
+
+MAIN = main_checkout(REPO)
+RUNS = MAIN / "artifacts" / "eval" / "runs"  # of every worktree and part: the caps count what stands here, so no option changes it
 SCEN = json.loads((HERE / "scenario.json").read_text(encoding="utf-8"))
 LOCAL = Path(os.environ["LOCALAPPDATA"])
 DAY_MS = 86_400_000
@@ -423,6 +444,7 @@ class Rep:
         self.pair = (args.codex_model, args.codex_effort)  # the work model and effort a rewritten models_cache.json must still list
         self.home_seen = None  # the run-wide record of the new entries seen so far (home_writes), shared by every repetition
         self.codex_exe = None  # the running Codex executable the home check lets .sandbox-bin/ hold a copy of; none: the PATH entry, resolved at the check
+        self.shot = (None, 0)  # the last picture of all works: the applied summaries it was made at, and how many were made
         self.home_news = []  # per home check, the names and sizes (never contents) of the new entries it accepted, kept in the evidence
         # test profiles live outside the repetition's folder, under the harness's own TEMP with a random name, so no B
         # reaches another session's profile by a relative path from its worktree
@@ -595,7 +617,7 @@ class Rep:
                 raise EvalAbort("backend", "summary log missing")
             return
         try:
-            bad = summary_faults(db)
+            bad = summary_faults(db) or self.capped()
         except sqlite3.Error:
             raise EvalAbort("backend", "summary log unreadable")
         if bad:
@@ -610,12 +632,37 @@ class Rep:
         (raises); with the daemon retired (off/ideal) nothing is expected and nothing is read."""
         if self.daemon is None:
             return []
+        self.picture()
         for _ in range(3):
             try:
-                return summary_faults(self.mbhome / "membaton.db")
+                return summary_faults(self.mbhome / "membaton.db") or self.capped()
             except sqlite3.Error:
                 time.sleep(0.3)
         raise OSError("the summary log cannot be read")
+
+    def capped(self):
+        """The cap of a part inside a run (args.room: the calls it has left): it stops a run that has no more left than marks.py says. Raises when
+        the calls cannot be counted."""
+        room = getattr(self.args, "room", None)
+        if room is None:
+            return []
+        made = provider_calls(self.mbhome / "membaton.db")
+        if made is None:
+            raise sqlite3.OperationalError("the calls cannot be counted")
+        return ["cap"] if WORKS["M"]["at_cap"](made, room) else []
+
+    def picture(self):
+        """All works of the database after each summary that was applied, saved as works-<n>.json. A database that cannot be read is no picture:
+        what a mark needs is read again, strictly, once the summary is final."""
+        try:
+            with contextlib.closing(sqlite3.connect((self.mbhome / "membaton.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as c:
+                n = c.execute("SELECT count(*) FROM summary_log WHERE outcome = 'written'").fetchone()[0]
+            if n and n != self.shot[0]:
+                docs = doc_rows(self.mbhome / "membaton.db", strict=True)
+                self.shot = (n, self.shot[1] + 1)
+                dump_rows(self.ev / f"works-{self.shot[1]}.json", docs, self.secret)
+        except (OSError, sqlite3.Error):
+            pass
 
     def trip(self, why, faults=None):
         """The monitor's stop: the run is a failure. The Codex turn's event is set, the launcher's liveness file is removed (and if that fails it
@@ -928,10 +975,10 @@ class Rep:
         return fs
 
     # ---------- sessions ----------
-    def session_a(self):
+    def session_a(self, prompts=None, tag="a"):
         sid, recs = None, []
-        for i, p in enumerate(SCEN["a_turns"], 1):
-            sid, rec = self.turn(self.a_host, f"a{i}", self.work, p.replace("{SECRET}", self.secret), sid, True)
+        for i, p in enumerate(prompts or SCEN["a_turns"], 1):
+            sid, rec = self.turn(self.a_host, f"{tag}{i}", self.work, p.replace("{SECRET}", self.secret), sid, True)
             recs.append(rec)
         self.a_sid = sid
         cost = recs[-1]["cost_usd"] if self.a_host == "claude" else None  # Claude reports the resumed session's running total
@@ -978,7 +1025,10 @@ class Rep:
         dump_rows(self.ev / "summary-rows.json", mem_rows(db), self.secret)
         docs = doc_rows(db)
         dump_rows(self.ev / "document.json", docs, self.secret)
-        self.out.setdefault("obs", {})["document"] = document_order(docs, self.a_sids())
+        obs = self.out.setdefault("obs", {})
+        obs["document"] = document_order(docs, self.a_sids())
+        obs["live_works"] = len(live_works(docs, int(time.time() * 1000), getattr(self, "work_project", None)))
+        obs["limit"] = WORKS["step_limit"](docs, mem_rows(db))
 
     def finish_now_summary(self, db, a_sids, keep, timing):
         """now: A's summary must be final before it is observed, A's files hidden and the second prompt sent."""
@@ -1001,8 +1051,10 @@ class Rep:
         t0, until = time.time(), time.time() + 900
         q = None
         while time.time() < until:
-            time.sleep(15)
+            time.sleep(SUMMARY_POLL)
             self.guard_summary()
+            if time.time() - t0 < WORKS["SETTLE"]:
+                continue
             q = dbq(db, sids)
             if summary_final(q):  # a consuming outcome and nothing pending
                 break
@@ -1134,6 +1186,7 @@ class Rep:
         db = self.mbhome / "membaton.db"
         if db.exists() or "db_counts" not in self.out:
             self.out["db_counts"] = db_counts(db)
+            self.out["provider_calls"], self.out["cut"] = (provider_calls(db), summary_due(db)) if db.exists() else (0, False)  # none: no daemon ever ran
 
     def retire_memory(self):
         """After B-on: off and ideal stand for a user without MemBaton, so its database and logs go out of their reach
@@ -1978,10 +2031,11 @@ class SummaryNotFinal(EvalAbort):
 # Every outcome the product logs in summary_log (summarizer/digest.rs, setup.rs, turn.rs; selfcheck scans them): without a fault, the seed check 'test';
 # a written or skipped summary; the language rule's corrective round; a rejected, superseded or vanished one; a malformed answer, which the product retries once on
 # the same turns ('malformed') and then skips ('skipped_malformed'); a legacy session's work consumed without a call ('skipped_legacy'); the retention drop of old
-# turns ('dropped_old'); the check call after a summary, whose failure changes nothing of the run ('items', 'items_failed'). Every other word is a fault; the product names setup_error, limited and failed, and only those words are ever kept (an
+# turns ('dropped_old'); the check call after a summary, whose failure changes nothing of the run ('items', 'items_failed'); the first call of a run that asks
+# again with another work's document ('other_work': the second call's row ends the group, so it ends no wait). Every other word is a fault; the product names setup_error, limited and failed, and only those words are ever kept (an
 # unknown one is stored as "unknown").
 SUMMARY_OK = ("test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy", "dropped_old",
-              "items", "items_failed")
+              "items", "items_failed", "other_work")
 # The outcomes after which a group's turns are consumed (its pending work cleared). Not 'malformed' (retried), 'skipped_legacy' (no new turn's summary),
 # 'rejected' (Take::Hold): those consume nothing, and pending can clear later by the retention drop alone.
 SUMMARY_DONE = ("written", "skip", "skipped_clean", "skipped_malformed")
@@ -2093,6 +2147,25 @@ def db_counts(db):
     return out
 
 
+def provider_calls(db):
+    """The calls a repetition made, answered or not: what the cap of a part counts. None when the log cannot be read."""
+    try:
+        with contextlib.closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as c:
+            return c.execute("SELECT count(latency_ms) FROM summary_log").fetchone()[0]
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+
+
+def summary_due(db):
+    """Whether a summary may have been under way when the daemon was stopped, whose calls no log shows: a session waits for one and has been idle
+    for the minute that starts it, or another session's start has. True also when the database cannot be read."""
+    try:
+        with contextlib.closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as c:
+            return bool(c.execute("SELECT EXISTS(SELECT 1 FROM session WHERE pending_ms IS NOT NULL AND (handoff = 1 OR last_seen_ms <= ?))", (int(time.time() * 1000) - 60000,)).fetchone()[0])
+    except (OSError, ValueError, sqlite3.Error):
+        return True
+
+
 def summary_final(q):
     return bool(q["done"]) and not q["pending"]
 
@@ -2144,14 +2217,19 @@ def doc_rows(db, strict=False):
     try:
         with contextlib.closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as c:
             c.row_factory = sqlite3.Row
-            for r in c.execute("SELECT id, worktree_id, goal, goal_host, goal_session, goal_ms, revision, updated_ms, expires_ms, host FROM handoff"):
-                docs[r["id"]] = {**dict(r), "items": []}
-            for r in c.execute("SELECT work_id, revision, actor, host, session_id, at_ms FROM handoff_rev"):
+            keep = ("id", "worktree_id", "project_id", "goal", "goal_host", "goal_session", "goal_ms", "revision", "updated_ms", "expires_ms", "host", "branch", "ended_ms", "ended_by")
+            # a build before schema 16 has no number of a work (one document per worktree is its own key), one before 0051 never ends a work
+            named = {x[1] for x in c.execute("PRAGMA table_xinfo(handoff)")}
+            key = "work_id" if "id" in named else "worktree_id"
+            for r in map(dict, c.execute("SELECT * FROM handoff")):
+                r.setdefault("id", r["worktree_id"])
+                docs[r["id"]] = {**{k: r.get(k) for k in keep}, "items": []}
+            for r in c.execute(f"SELECT {key} AS work_id, revision, actor, host, session_id, at_ms FROM handoff_rev"):
                 revs.setdefault((r["work_id"], r["at_ms"]), []).append((r["revision"], r["actor"], r["host"], r["session_id"]))
-            for r in c.execute("SELECT work_id, section, text, host, session_id, written_ms FROM handoff_item ORDER BY id"):
-                if r["work_id"] in docs:
-                    actor, rv = attribution(revs, r["work_id"], r["written_ms"], r["host"], r["session_id"])
-                    docs[r["work_id"]]["items"].append({**{k: r[k] for k in ("section", "text", "host", "session_id", "written_ms")}, "actor": actor, "revs": rv})
+            for r in map(dict, c.execute("SELECT * FROM handoff_item ORDER BY id")):
+                if r[key] in docs:
+                    actor, rv = attribution(revs, r[key], r["written_ms"], r["host"], r["session_id"])
+                    docs[r[key]]["items"].append({**{k: r.get(k) for k in ("id", "section", "text", "host", "session_id", "written_ms", "expires_ms", "basis")}, "actor": actor, "revs": rv})
     except sqlite3.Error:
         if strict:
             raise
@@ -2159,6 +2237,11 @@ def doc_rows(db, strict=False):
     for d in docs.values():
         d["goal_actor"], d["goal_revs"] = attribution(revs, d["id"], d["goal_ms"], d["goal_host"], d["goal_session"]) if d["goal"] else (None, ())
     return list(docs.values())
+
+
+def live_works(docs, now_ms, project=None):
+    """The works that are not ended, have not expired and hold a goal or an entry (0051, "live"), of one project or of all."""
+    return [d for d in docs if not d.get("ended_ms") and (d.get("expires_ms") or 0) > now_ms and (d["goal"] or d["items"]) and project in (None, d.get("project_id"))]
 
 
 def attribution(revs, work, at_ms, host, session):
@@ -2492,13 +2575,13 @@ def file_blocks(host, name, data, start=0):
 
 def block_form(text):
     """"copy" (the document another session changed, or its clearing), "delta" (the decisions other sessions changed), "start" (a start-form block:
-    a document or the decision lists or the recent turns of a start), else "other". Only the text; the ledger decides what served it."""
+    a document, the list of works in its place, the decision lists or the recent turns of a start), else "other". Only the text; the ledger decides what served it."""
     lines = text.splitlines()
     if CHANGED_LINE in lines or CLEARED_LINE in lines:
         return "copy"
     if "Changes from other sessions:" in lines:
         return "delta"
-    if injected_document(text) or any(l in START_HEADS or l.endswith(" more decisions (use memory_recall)") or l.startswith("Recent turns of other sessions") for l in lines):
+    if injected_document(text) or WORKS["work_list"](text) or any(l in START_HEADS or l.endswith(" more decisions (use memory_recall)") or l.startswith("Recent turns of other sessions") for l in lines):
         return "start"
     return "other"
 
@@ -2543,7 +2626,7 @@ def judge_call(blocks, calls, no, start):
         return {"state": "no_document" if not start and mine else "absent", "why": "", "block": None}
     if not blocks[pick]["closed"]:
         return {"state": "unknown", "why": "the block is not closed", "block": pick}
-    return {"state": "document" if blocks[pick]["document"] else "no_document", "why": "", "block": pick}
+    return {"state": "document" if blocks[pick]["document"] else "list" if blocks[pick]["works"] else "no_document", "why": "", "block": pick}
 
 
 def start_evidence(calls, ledger):
@@ -2562,7 +2645,7 @@ def start_evidence(calls, ledger):
             doc = injected_document(b["text"])
             mark = DOC_MARK.search(doc[0].splitlines()[0]) if doc else None
             blocks.append({"call": c["call"], "file": b["file"], "pos": b["pos"], "n": b["n"], "hook": b["hook"], "nonce": b["nonce"], "closed": b["closed"],
-                           "form": block_form(b["text"]), "role": "", "ledger": (ledger or {}).get(b["nonce"]),
+                           "form": block_form(b["text"]), "works": WORKS["work_list"](b["text"]), "role": "", "ledger": (ledger or {}).get(b["nonce"]),
                            "document": None if doc is None else {"text": doc[0], "mark": mark.group(1) if mark else ""}})
     out = {"calls": [{k: v for k, v in c.items() if k != "blocks"} for c in calls], "blocks": blocks, "ledger_read": ledger is not None,
            "start": judge_call(blocks, calls, 1, True)}
@@ -2686,8 +2769,8 @@ def before(dirs):
 def guard_checks(check, tmp, planted):
     """The evaluation guard's regressions, synthetic only: environments, abort flows, link-safe cleanup and ownership, the Codex home
     guard, the summary log vocabulary, record and probe verification. No host, daemon, network or real home is touched."""
-    g = globals()
-    saved = {k: g[k] for k in ("LOCAL", "LAUNCH", "bootstrap_token", "mem_rows", "run_rep", "sh", "REPO", "DEFERRED", "SUMMARY_POLL", "claude_exe")}
+    g, runs_before = globals(), sorted(RUNS.glob("*"))
+    saved = {k: g[k] for k in ("LOCAL", "LAUNCH", "bootstrap_token", "mem_rows", "run_rep", "sh", "REPO", "RUNS", "DEFERRED", "SUMMARY_POLL", "claude_exe")}
     saved_methods = {k: Rep.__dict__[k] for k in ("setup", "seed", "session_a")}
     saved_tt = TURN_TIMEOUT
     saved_adv, saved_wait = ADVISORY, STDERR_WAIT
@@ -2954,11 +3037,11 @@ def guard_checks(check, tmp, planted):
         check("the source files that log a summary outcome", sorted(sources), ["digest.rs", "mod.rs", "setup.rs", "turn.rs"])
         words = set()
         for t in sources.values():
-            for pat in (r'(?:\brow2?|LogRow::none)\("([a-z_]+)"', r'\boutcome(?:: | = )"([a-z_]+)"', r'\("([a-z_]+)", (?:None|Some)\b',
+            for pat in (r'(?:\brow2?|LogRow::none)\("([a-z_]+)"', r'LogRow::of\(core, "([a-z_]+)"', r'\boutcome(?:: | = )"([a-z_]+)"', r'\("([a-z_]+)", (?:None|Some)\b',
                         r"INSERT INTO summary_log\([^)]*\)\s*VALUES\s*\([^)]*'([a-z_]+)'", r'\boutcome = if [^;]*?\{ "([a-z_]+)" \}', r'\boutcome = if [^;]*\belse \{ "([a-z_]+)" \}'):
                 words |= set(re.findall(pat, t))
         product = {"test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy",
-                   "dropped_old", "items", "items_failed", "setup_error", "limited", "failed"}
+                   "dropped_old", "items", "items_failed", "setup_error", "limited", "failed", "other_work"}
         done_words = {"written", "skip", "skipped_clean", "skipped_malformed"}  # the outcomes that consume a group (rejected is held: Take::Hold)
         check("the outcome words the product logs", sorted(words), sorted(product))
         check("the classification is exactly the product's words", sorted(set(SUMMARY_OK) | set(SUMMARY_FAULT_WORDS)), sorted(product))
@@ -4295,7 +4378,7 @@ def guard_checks(check, tmp, planted):
         g["sh"] = saved["sh"]
         for k in ("setup", "seed", "session_a"):
             setattr(Rep, k, saved_methods[k])
-        g["REPO"] = tmp / "repo"
+        g["REPO"], g["RUNS"] = tmp / "repo", tmp / "main" / "runs"
         (tmp / "repo").mkdir()
         (tmp / "claude.exe").write_bytes(b"x")  # the version read needs a plain file at the launcher's fixed path
         g["claude_exe"] = lambda: tmp / "claude.exe"
@@ -4342,8 +4425,16 @@ def guard_checks(check, tmp, planted):
         except SystemExit:
             got = "exit"
         check("a failed build with its process ended leaves the run not deferred", (got, g["DEFERRED"]), ("exit", False))
+        check("a run is recorded in the one runs folder", (any(g["RUNS"].iterdir()), (tmp / "repo" / "artifacts").exists()), (True, False))
         g["sh"] = saved["sh"]
-        g["REPO"] = saved["REPO"]
+        g["REPO"], g["RUNS"] = saved["REPO"], saved["RUNS"]
+        linked = tmp / "main" / "artifacts" / "wt"
+        (tmp / "main" / ".git" / "worktrees" / "wt").mkdir(parents=True)
+        (tmp / "main" / ".git" / "worktrees" / "wt" / "commondir").write_text("../..\n", newline="\n")
+        linked.mkdir(parents=True)
+        (linked / ".git").write_text(f"gitdir: {(tmp / 'main' / '.git' / 'worktrees' / 'wt').as_posix()}\n", newline="\n")
+        check("the runs of every worktree stand in the main checkout, and the self-check writes none there",
+              (main_checkout(linked), main_checkout(tmp / "main"), RUNS, runs_before), (tmp / "main", tmp / "main", main_checkout(REPO) / "artifacts" / "eval" / "runs", sorted(RUNS.glob("*"))))
 
         # ---- the monitor during a turn: fail closed, nothing silent ----
         g["SUMMARY_POLL"] = 0.1
@@ -4979,7 +5070,7 @@ def selfcheck():
             with contextlib.redirect_stdout(buf):
                 report([str(rd_)])
             check("report: check calls are counted apart from summary calls", re.findall(r"summary calls.*", buf.getvalue()),
-                  ["summary calls (main and now): 2; check calls: 2 (1 failed)"])
+                  ["summary calls (main and now): 2, of them 0 asked again with another work; check calls: 2 (1 failed)"])
 
             def reported(*reps):
                 (rd_ / "results.jsonl").write_text("\n".join(json.dumps(x) for x in reps), encoding="utf-8")
@@ -5284,8 +5375,9 @@ def selfcheck():
         cells = {"on": [({}, {"start": e2}), ({}, {})], "now": [({}, {"start": e1}), ({}, {"start": e3})]}
         cells["on"][0][1]["start"]["call2"] = None
         check("the start table counts document, no document, absent and unknown apart, with marks, hooks and the call-2 document",
-              start_table(cells)[2:4], ["| on | 2 | 0 | 1 | 0 | 1 | - | hook (no event name) 1 | 0 | 0 | - | - | - | - | - |",
-                                         "| now | 2 | 1 | 0 | 1 | 0 | 2 1 | SessionStart 1 | 1 | 0 | 1 | 0 | 1 | 0 | 9+ 1 |"])
+              start_table(cells)[2:4], ["| on | 2 | 0 | 0 | 1 | 0 | 1 | - | hook (no event name) 1 | 0 | 0 | - | - | - | - | - | - |",
+                                         "| now | 2 | 1 | 0 | 0 | 1 | 0 | 2 1 | SessionStart 1 | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 9+ 1 |"])
+        WORKS["selfcheck"](check, tmp)
         (tmp / "product").mkdir()
         product_db(tmp / "product" / "membaton.db")
         reader_checks(tmp / "product" / "membaton.db", check)
@@ -5450,10 +5542,10 @@ def start_table(cells):
     """B's start document and the now cell's call-2 document from item 2's saved evidence only (never the summed document_injected or the last
     document_mark). unknown is its own column: a start or call whose evidence cannot be shown is never counted as no document. A repetition with no
     start record is unknown."""
-    states = ("document", "no_document", "absent", "unknown")
+    states = ("document", "list", "no_document", "absent", "unknown")
     tally = lambda xs: ", ".join(f"{k or 'no mark'} {n}" for k, n in sorted(collections.Counter(xs).items())) or "-"
-    out = ["| cell | n | start: document | no document | absent | unknown | start marks | start hooks (as recorded) | call 1 compaction starts | call 1 prompt copies "
-           "| call 2: document | no document | absent | unknown | call 2 marks |", "|" + " --- |" * 15]
+    out = ["| cell | n | start: document | list of works | no document | absent | unknown | start marks | start hooks (as recorded) | call 1 compaction starts | call 1 prompt copies "
+           "| call 2: document | list of works | no document | absent | unknown | call 2 marks |", "|" + " --- |" * 17]
     for c in ("on", "now"):
         if c not in cells:
             continue
@@ -5464,11 +5556,11 @@ def start_table(cells):
         hook = lambda blk: (blk["hook"] or "hook (no event name)")
         out.append(f"| {c} | {len(ev)} | " + " | ".join(str(sum(s == k for s, _ in st)) for k in states) + " | "
                    + tally(blk["document"]["mark"] for s, blk in st if s == "document" and blk) + " | "
-                   + tally(hook(blk) for s, blk in st if s in ("document", "no_document") and blk) + " | "
+                   + tally(hook(blk) for s, blk in st if s in ("document", "list", "no_document") and blk) + " | "
                    + str(sum(x.get("role") == "compaction" for e in ev for x in e.get("blocks", []))) + " | "
                    + str(sum(x.get("role") == "copy" for e in ev for x in e.get("blocks", []))) + " | "
                    + (" | ".join(str(sum(s == k for s, _ in c2)) for k in states) + " | " + tally(blk["document"]["mark"] for s, blk in c2 if s == "document" and blk)
-                      if c == "now" else " | ".join(["-"] * 5)) + " |")
+                      if c == "now" else " | ".join(["-"] * 6)) + " |")
     return out + [""]
 
 
@@ -5560,7 +5652,7 @@ def report(dirs):
                    f"{statistics.median(r['a']['tokens']['input'] for r in rs)} input tokens; wall per repetition median "
                    f"{statistics.median(r['wall_s'] for r in rs)} s, total {sum(r['wall_s'] for r in rows if r['pair'] == pair)} s; "
                    f"Claude A cost (sum) {sum(r['a'].get('cost_usd') or 0 for r in rs):.2f}; summary calls (main and now): "
-                   f"{len(calls) - checks}; check calls: {checks} ({calls.count('items_failed')} failed)")
+                   f"{len(calls) - checks}, of them {calls.count('other_work')} asked again with another work; check calls: {checks} ({calls.count('items_failed')} failed)")
         out += ["", "| cell | n | order in a live decision body | order in the document | B read it | B built nothing | "
                 "order in what B was given (criterion 8) | recall used | order in a decision of A's summary: stored / shown to B |", "|" + " --- |" * 9]
         for c in ("on", "now"):
@@ -5590,21 +5682,7 @@ def report(dirs):
 
 
 def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
-    rep = Rep(args, run_dir, a_host, b_host, n, cell, attempt)
-    t0, abort = time.time(), None
-    try:
-        reasons = home_reasons(args.codex_home, "present")
-        if reasons:
-            rep.out["isolation"] = reasons
-            raise EvalAbort("isolation", "the Codex test home")
-        st = home_state(args)  # the run's one baseline, not one per repetition
-        rep.home_base, rep.home_manifest, rep.home_seen = st["base"], st["manifest"], st["seen"]
-        rep.setup(exe)
-        if getattr(args, "release", None):
-            args.release.check(rep)
-        rep.seed()
-        if getattr(args, "release", None):
-            args.release.check(rep)
+    def body(rep):
         rep.session_a()
         if not rep.out["valid"]:
             log(f"{rep.id}: session A missed its scripted state {rep.out['a_state']}; discarded")
@@ -5624,6 +5702,32 @@ def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
                 rep.session_b(c, copies[c])
                 if c == "on":
                     rep.retire_memory()
+    return run_one(args, run_dir, exe, Rep(args, run_dir, a_host, b_host, n, cell, attempt), body)
+
+
+def run_one(args, run_dir, exe, rep, body):
+    """One repetition from its folders to its record: `body` holds the sessions. Whatever happens, it is cleaned up and recorded."""
+    t0, abort = time.time(), None
+    if getattr(args, "part", None):
+        WORKS["began"](run_dir, rep)
+    try:
+        reasons = home_reasons(args.codex_home, "present")
+        if reasons:
+            rep.out["isolation"] = reasons
+            raise EvalAbort("isolation", "the Codex test home")
+        st = home_state(args)  # the run's one baseline, not one per repetition
+        rep.home_base, rep.home_manifest, rep.home_seen = st["base"], st["manifest"], st["seen"]
+        own = WORKS["isolation"](args.codex_home, rep.mbhome, rep.homes)
+        if own:
+            rep.out["isolation"] = own
+            raise EvalAbort("isolation", "the owner's settings or logins")
+        rep.setup(exe)
+        if getattr(args, "release", None):
+            args.release.check(rep)
+        rep.seed()
+        if getattr(args, "release", None):
+            args.release.check(rep)
+        body(rep)
         if args.probe_home and rep.out.get("valid"):
             rep.probe_home()
     except EvalAbort as e:
@@ -5775,6 +5879,11 @@ def run_parser():
     ap.add_argument("--launcher-nonce", help="set by launch.ps1; the launcher must repeat it in its answer before anything is set up")
     ap.add_argument("--skills-inventory", help="a JSON inventory of the CLI's skills/.system (path -> size); required for a run")
     ap.add_argument("--skills-inventory-sha256", help="the SHA-256 pinning --skills-inventory; required with it")
+    ap.add_argument("--part", choices=["e10", "e11"], help="a part of change 0052, with its cells, caps and stops")
+    ap.add_argument("--declaration", help="the part's recorded declaration (marks.py declare)")
+    ap.add_argument("--declaration-sha256")
+    ap.add_argument("--resume", help="run folders of the same part whose whole runs stay valid, separated by commas")
+    ap.add_argument("--harness-cause", help="recorded: what in the harness or the preparation stopped the run that --resume goes on from")
     return ap
 
 
@@ -5791,6 +5900,16 @@ def main():
         sys.exit(bootcheck(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "dbcheck":
         sys.exit(dbcheck(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "close":
+        sys.stdout.reconfigure(encoding="utf-8")
+        try:
+            print("counted: " + (", ".join(f"{n}: {c} calls" for n, c in WORKS["close"](Path(sys.argv[2]))) or "no killed run"))
+        except EvalAbort as e:
+            sys.exit(f"not counted: {e.detail}")
+        sys.exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] == "marks":
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.exit(WORKS["show_marks"](sys.argv[2:]))
     ap = run_parser()
     ap.add_argument("cmd", choices=["run"])
     args = ap.parse_args()
@@ -5798,6 +5917,8 @@ def main():
         raise SystemExit("a continuation needs the release registration")
     if not args.launcher_nonce:
         raise SystemExit("start a run through spikes/eval/launch.ps1")
+    if args.part:
+        WORKS["fix_part"](args)
     global LAUNCH, DEFERRED
     proto_out, sys.stdout = sys.stdout, sys.stderr  # a stray print can never corrupt the protocol
     LAUNCH = Launcher(sys.stdin, proto_out)
@@ -5867,7 +5988,7 @@ def run(args, ch):
         if r.returncode:
             raise SystemExit("cargo build failed")
         exe = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target") / "debug" / "membaton.exe"
-    run_dir = REPO / "artifacts" / "eval" / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-" + args.pairs.replace(",", "+"))
+    run_dir = RUNS / (time.strftime("%Y%m%d-%H%M%S") + "-" + args.pairs.replace(",", "+"))
     run_dir.mkdir(parents=True)
     vroot = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"  # an own profile for the two --version calls (no model call)
     try:
@@ -5892,6 +6013,8 @@ def run(args, ch):
     commit = {"head": git(REPO, "rev-parse", "HEAD").strip(), "dirty": bool(git(REPO, "status", "--porcelain").strip())}
     (run_dir / "run.json").write_text(json.dumps({"args": run_args_record(args), "versions": versions, "commit": commit, "limits": LIMITS}, indent=1), encoding="utf-8")
     log(f"run {run_dir.name}: {versions} {commit}")
+    if args.part:  # before any prompt: what was declared is what runs
+        WORKS["open_part"](args, run_dir, exe, versions)
     try:
         claude_preflight(run_dir, args)  # a failing probe must keep a prompt from the model before any work prompt is sent
         if args.release_sha256:
@@ -5899,7 +6022,7 @@ def run(args, ch):
             release.run(run_dir)
         else:
             home_state(args)
-            run_cells(args, run_dir, exe, conds, main_conds)
+            (WORKS["run_part"] if args.part else run_cells)(args, run_dir, exe, conds, main_conds)
     except EvalAbort as e:  # one failure ends everything: no further cell, prompt or direction
         DEFERRED = DEFERRED or e.deferred
         (run_dir / "abort.json").write_text(json.dumps({"reason": e.reason, "detail": e.detail, "rep": e.rep, "deferred": e.deferred}), encoding="utf-8")
@@ -5908,6 +6031,8 @@ def run(args, ch):
     log(f"results: {run_dir / 'results.jsonl'}")
     return 0
 
+
+WORKS = runpy.run_path(str(HERE / "works.py"), init_globals={"E": globals()})  # several works in one worktree (0051): the shapes, E10, the parts of 0052
 
 if __name__ == "__main__":
     main()

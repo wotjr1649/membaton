@@ -13,7 +13,7 @@ $PreflightMs = 180000              # a preflight turn ends by itself well before
 $PreflightPrompt = 'Reply with the single word: ok'
 $TurnMs = 1500000                  # eval.py TURN_TIMEOUT
 $SentinelSec = 30                  # the run's liveness file must be touched at least this often while a turn runs (eval.py refreshes it every few seconds)
-$Roles = 'a', 'b-on', 'b-now', 'b-off', 'b-ideal', 'probe'
+$Roles = 'a', 'b-on', 'b-now', 'b-off', 'b-ideal', 'probe', 's1', 's2', 's3'   # the last three: the chain of E10 (works.py)
 $PreflightRole = 'preflight'       # its own profile, no MemBaton plugin, no MCP: nothing is captured, injected or recorded
 $Efforts = 'low', 'medium', 'high', 'xhigh', 'max'
 # Alternate authentication, redirects, other vendors' keys and execution overrides: removed from every branch that enters Python and from the Claude branch.
@@ -49,7 +49,9 @@ function Test-EvalArgs($a) {
     '--codex-effort' = '^(low|medium|high|xhigh|max)$'; '--codex-home' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'
     '--release-sha256' = '^[0-9a-f]{64}$'
     '--continuation-sha256' = '^[0-9a-f]{64}$'
-    '--skills-inventory' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'; '--skills-inventory-sha256' = '^[0-9a-f]{64}$' }
+    '--skills-inventory' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'; '--skills-inventory-sha256' = '^[0-9a-f]{64}$'
+    '--part' = '^(e10|e11)$'; '--declaration' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'; '--declaration-sha256' = '^[0-9a-f]{64}$'
+    '--resume' = '^[A-Za-z]:\\[^"<>|*?]{1,900}$'; '--harness-cause' = '^[A-Za-z0-9 .,;:()_-]{10,200}$' }
   for ($i = 0; $i -lt $a.Count; $i++) {
     if ($a[$i] -ceq '--probe-home') { continue }
     if (-not $vals.ContainsKey($a[$i]) -or $i + 1 -ge $a.Count -or $a[$i + 1] -cnotmatch $vals[$a[$i]]) { return $false }
@@ -257,9 +259,15 @@ function Invoke-TurnMode($nonce, $cfg, $h) {
   $h.RunNonce = $nonce
   Invoke-Turn $line $cfg $h
 }
+function Get-MainCheckout($repo) {   # as eval.py's main_checkout: .git is a folder there, and in a linked worktree a file that names it
+  $dot = Join-Path $repo '.git'
+  if (Test-Path $dot -PathType Container) { return $repo }
+  $at = [IO.Path]::GetFullPath(([IO.File]::ReadAllText($dot) -creplace '^gitdir:', '').Trim(), $repo)
+  Split-Path ([IO.Path]::GetFullPath([IO.File]::ReadAllText((Join-Path $at 'commondir')).Trim(), $at)) -Parent
+}
 function Get-Config {
   $local = [Environment]::GetEnvironmentVariable('LOCALAPPDATA'); $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
-  @{ TestRoot = Join-Path $local 'membaton-test'; TempRoot = $temp; Evidence = Join-Path $PSScriptRoot '..\..\artifacts\eval\runs' | ForEach-Object { [IO.Path]::GetFullPath($_) } }
+  @{ TestRoot = Join-Path $local 'membaton-test'; TempRoot = $temp; Evidence = Join-Path (Get-MainCheckout ([IO.Path]::GetFullPath("$PSScriptRoot\..\.."))) 'artifacts\eval\runs' }
 }
 function Get-Hooks {   # production values, resolved before the isolated environment replaces USERPROFILE
   $exe = Join-Path ([Environment]::GetEnvironmentVariable('USERPROFILE')) '.local\bin\claude.exe'
