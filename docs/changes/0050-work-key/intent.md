@@ -1,0 +1,5 @@
+# 0050 A key for each work: Intent
+
+- **Why.** The handoff document is stored under its worktree, so a worktree can hold one only. Two works in one worktree then share a goal and lose each other's entries. The next change, 0051, gives each work a document of its own. Its schema step is the first one of the handoff that is not additive, and a step cannot be taken back ([U273](../../specs/decisions.md#u273), [storage](../../specs/storage.md#data-model)). So it comes first and alone, while nothing else changes.
+- **What.** Schema 16: every document becomes a row with an id, and its entries and revisions hang on that id. All columns that 0051 needs are in this step, so no second step follows it. Three reads that the performance review found without a fitting index get one, and two indexes that nothing reads go. The contract says that works stay in the handoff's own tables.
+- **Not in it.** Still one work per worktree. No start, answer, instruction, tool, command, route or setting changes, so there is no paid run.

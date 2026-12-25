@@ -1,5 +1,7 @@
 # 0049 Release 0.22.0: Status
 
-- State: open; opened on 2026-12-25 on the owner's word ([U274](../../specs/decisions.md#u274)), after 0048 was closed; see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- State: **paused**: published and installed; only the measured hour of spec 9 is left; opened on 2026-12-25 on the owner's word ([U274](../../specs/decisions.md#u274)), after 0048 was closed; see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - P0 done: the independent [U15](../../specs/decisions.md#u15) spec audit is PASS in its second round (the first was HOLD: 3 false sentences in the release notes, 8 minor; all taken).
-- Next: P1.
+- P1 done: no direct dependency moved; commit A `a18e624` sets 0.22.0 in the six files. At it `release.py --check`, `cargo clippy --all-targets` without warnings, `cargo test`, the same with the workflow's toolchain and an English locale, the load tests and c8 for both hosts pass, and 0.21.0 opened and used a test database of this version with a captured turn. Two tests of the English run and one load test failed first, all on time limits while other programs loaded the PC; alone and in a second whole run they pass. The review is ACCEPT.
+- P2 done: `audit.yml` and the release workflow passed on A at the first try; `release.py` verified the hash, the installer and the build attestation and made commit B `f85e619`; [v0.22.0](https://github.com/wotjr1649/membaton/releases/tag/v0.22.0) was published on B with its notes, its files checked again after the publication, and both [catalogs](https://github.com/wotjr1649/marketplace/commit/c7253c0) pin it at B.
+- P3: `membaton update` updated both plugins and the exe with the attestation verified. Doctor: 0.22.0, API 3, schema 15, integrity ok; sessions, memory rows, documents and entries unchanged in number, no file beside the database gone.
