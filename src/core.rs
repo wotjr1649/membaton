@@ -175,13 +175,33 @@ impl Core {
             return Ok(HookResponse::default());
         }
         let known = scope::load_session(&self.conn(), host, &r.session_id)?.is_some();
-        if r.event == "stop" && !known {
-            return Err(HookFail::Log("stop for an unknown session; not registered".into()));
-        }
         // the host process: Claude's parent, Codex's nearest `codex` ancestor (section 4)
         let parent = r.host_pid.zip(r.host_ctime);
+        // 0046 spec 6: the switch needs the host and the session id only, so it is recorded also where the session cannot be
+        // registered, and a Claude hook that carries it takes its process from the other sessions
+        let switch_off = || exclusion::turn_off_by_hook(self, host.as_str(), &r.session_id, parent.filter(|_| host == Host::Claude));
+        if r.off && !known {
+            // recorded before the lookup, which a git that does not answer can hold past the hook's wait; once it is recorded the
+            // session is answered without one
+            let recorded = exclusion::is_marked(&self.conn(), host.as_str(), &r.session_id)?;
+            switch_off()?;
+            if recorded {
+                return Ok(HookResponse { excluded: true, ..Default::default() });
+            }
+        }
+        let unregistered = |why: &str| -> Result<HookResponse, HookFail> {
+            if !r.off {
+                return Err(HookFail::Log(why.into()));
+            }
+            switch_off()?;
+            Ok(HookResponse { log: Some(why.into()), excluded: true, ..Default::default() })
+        };
+        if r.event == "stop" && !known {
+            return unregistered("stop for an unknown session; not registered");
+        }
         let call = HookCall { host, session_id: &r.session_id, cwd: &r.cwd, claude_project_dir: r.claude_project_dir.as_deref(), parent, clear_host: r.shared_host };
         // reading (U25): every hook git runs without the connection held, as for MCP writes
+        self.summarizer.probe("lookup");
         let mut pre = scope::prepare(&self.scoper, &call, !known);
         let reg = loop {
             // the guard ends with this statement: a session gone since the check is prepared again without it
@@ -191,20 +211,21 @@ impl Core {
                 r => break r,
             }
         };
-        let reg = reg.map_err(|e| match e {
-            RegisterError::NoProjectDir => HookFail::Log("CLAUDE_PROJECT_DIR is not set; session not registered".into()),
-            RegisterError::NoScope => HookFail::Log("no scope for the project path (no Git repository, no .membaton marker, or the home folder); session not registered".into()),
-            RegisterError::NoAnswer => HookFail::Log("scope unknown: git did not answer".into()),
-            RegisterError::BadSessionId => HookFail::Log("bad session_id".into()),
+        let reg = match reg {
+            Ok(reg) => reg,
+            Err(RegisterError::NoProjectDir) => return unregistered("CLAUDE_PROJECT_DIR is not set; session not registered"),
+            Err(RegisterError::NoScope) => return unregistered("no scope for the project path (no Git repository, no .membaton marker, or the home folder); session not registered"),
+            Err(RegisterError::NoAnswer) => return unregistered("scope unknown: git did not answer"),
+            Err(RegisterError::BadSessionId) => return Err(HookFail::Log("bad session_id".into())),
             // a session prepared as new never gives it
-            RegisterError::Unprepared => HookFail::Log("session not registered: it disappeared during registration".into()),
-            RegisterError::Db(e) => HookFail::Db(e),
-        })?;
+            Err(RegisterError::Unprepared) => return unregistered("session not registered: it disappeared during registration"),
+            Err(RegisterError::Db(e)) => return Err(HookFail::Db(e)),
+        };
         let log = reg.ignored_cwd.as_ref().map(|c| format!("cwd ignored (another project or no scope): {c}"));
         let ses = &reg.session;
         // U120: an explicit request switches the session off durably before anything of it is served or summarized
         if r.off {
-            exclusion::turn_off(self, host.as_str(), &r.session_id)?;
+            switch_off()?;
         }
         summarizer::on_hook(self, ses, reg.new, r, w)?;
         // U120: a Codex copy of a session that is switched off is excluded by its own first header before anything is served
@@ -392,9 +413,15 @@ impl Core {
             Err(BindError::SessionNotRegistered) if host_process.is_some() => Err(
                 "session_not_registered: no registered, running Claude session matches this process; start a new session so that the SessionStart hook registers it".into(),
             ),
-            Err(BindError::SessionNotRegistered) => Err(
-                "session_not_registered: this Codex session is not registered; the Codex hooks must be approved in /hooks so that the SessionStart hook registers it".into(),
-            ),
+            Err(BindError::SessionNotRegistered) => {
+                // a session switched off can have no row (pruned, or never made): it is told that memory is off, not to approve its hooks
+                if let Some(sid) = meta_session_id
+                    && exclusion::gate(self, Host::Codex, sid).map_err(|e| format!("database error: {e}"))?
+                {
+                    return Err(exclusion::DENIED.into());
+                }
+                Err("session_not_registered: this Codex session is not registered; the Codex hooks must be approved in /hooks so that the SessionStart hook registers it".into())
+            }
             Err(BindError::Db(e)) => Err(format!("database error: {e}")),
         }
     }

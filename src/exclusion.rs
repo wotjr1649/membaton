@@ -319,6 +319,19 @@ pub fn turn_off(core: &Core, host: &'static str, session_id: &str) -> rusqlite::
     turn_off_bound(core, host, session_id, None).map(drop)
 }
 
+/// `turn_off` by a hook that carries the switch. `process`, a Claude hook's, is taken from every other session that holds it in the
+/// same transaction, so that no tool call of the excluded session reaches an earlier session of its process (0046 spec 6); that
+/// session's next hook records it again.
+pub fn turn_off_by_hook(core: &Core, host: &'static str, session_id: &str, process: Option<(i64, i64)>) -> rusqlite::Result<()> {
+    turn_off_if(core, host, session_id, &|tx| {
+        if let Some((pid, ctime)) = process {
+            tx.execute("UPDATE session SET host_pid=NULL, host_ctime=NULL WHERE host=?1 AND host_pid=?2 AND host_ctime=?3 AND session_id<>?4", params![host, pid, ctime, session_id])?;
+        }
+        Ok(true)
+    })
+    .map(drop)
+}
+
 /// `turn_off` for a conclusion drawn from the file of `bound` (a copy's first header): nothing is recorded, here under the write lock,
 /// unless the session still stands bound to it. False when it does not.
 fn turn_off_bound(core: &Core, host: &'static str, session_id: &str, bound: Option<&Binding>) -> rusqlite::Result<bool> {

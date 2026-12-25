@@ -1289,3 +1289,127 @@ fn a_shutdown_a_forget_or_memory_off_between_the_calls_applies_no_change() {
         assert_eq!(s.body_of("Shop hours"), HOURS, "{stage} {how}");
     }
 }
+
+// ---- 0046 spec 3: one clock for turns ----
+
+/// An agent's item written at `w` and shown to session A.
+fn shown_item(s: &S, title: &str, body: &str, w: i64) -> i64 {
+    let git = GitState::unknown();
+    let project = s.project();
+    let o = Origin { project_id: &project, worktree_id: "w", host: "claude", session_id: Some("earlier"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
+    let d = ItemInput { kind: Some("decision"), title, body, ..ItemInput::default() };
+    let id = written(policy::write_item(&mut s.lab.core.conn(), &o, &d, &policy::Intent::default(), &s.lab.core.settings, w).unwrap()).0;
+    policy::record_shown(&s.lab.core.conn(), "claude", "A", &[id]).unwrap();
+    id
+}
+
+#[test]
+fn a_correction_typed_after_a_clock_hours_ahead_was_set_right_replaces_the_item_saved_before() {
+    let s = S::new();
+    let id = shown_item(&s, "Cache", "64 MB", s.lab.t + 8 * 60 * MIN);
+    s.run("the cache is 128 MB", answer(&[correct(id, "Cache", "128 MB")]));
+    assert_eq!((s.counts(), s.live()), (counted(0, 1, 0, 0), vec!["128 MB".to_string()]));
+}
+
+#[test]
+fn a_turn_left_open_two_days_ago_does_not_replace_an_item_written_since() {
+    let s = S::new();
+    let w = s.now();
+    s.lab.prompt(Host::Claude, "A", &s.tp, "p", "the cache is 128 MB", w);
+    append(&s.tp, &[typed("A", "the cache is 128 MB"), json!({"type": "system", "subtype": "turn_duration", "durationMs": 1})]);
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(w as u64);
+    std::fs::File::options().write(true).open(&s.tp).unwrap().set_modified(at).unwrap();
+    walk(&s.lab.core.conn(), s.lab.t + D);
+    let id = shown_item(&s, "Cache", "64 MB", s.lab.t + D);
+    walk(&s.lab.core.conn(), s.lab.t + 2 * D);
+    s.lab.fake.push(Step::Answer(answer(&[correct(id, "Cache", "128 MB")])));
+    s.lab.sql("UPDATE session SET handoff=1");
+    s.lab.check(s.lab.t + 2 * D);
+    assert_eq!((s.counts(), s.live()), (counted(0, 0, 1, 0), vec!["64 MB".to_string()]));
+}
+
+// ---- 0046 spec 3.4: equal times ----
+
+/// `:now` stands still from here: a hook came while the clock ran hours ahead, and the clock was set right.
+fn stands_still(s: &S) {
+    policy::clock(&s.lab.core.conn(), s.lab.t + 8 * 60 * MIN).unwrap();
+}
+
+#[test]
+fn with_now_standing_still_an_older_turn_replaces_nothing_an_agent_stored_after_it_closed() {
+    let s = S::new();
+    stands_still(&s);
+    s.turn("the cache is 128 MB", "done");
+    let id = shown_item(&s, "Cache", "64 MB", s.lab.t);
+    s.lab.fake.push(Step::Answer(answer(&[correct(id, "Cache", "128 MB")])));
+    s.check();
+    assert_eq!((s.counts(), s.live()), (counted(0, 0, 1, 0), vec!["64 MB".to_string()]));
+    // one stored before the turn is replaced, as before
+    let s = S::new();
+    stands_still(&s);
+    let id = shown_item(&s, "Cache", "64 MB", s.lab.t);
+    s.run("the cache is 128 MB", answer(&[correct(id, "Cache", "128 MB")]));
+    assert_eq!((s.counts(), s.live()), (counted(0, 1, 0, 0), vec!["128 MB".to_string()]));
+}
+
+#[test]
+fn with_now_standing_still_an_older_turn_replaces_nothing_a_later_turn_stored() {
+    let s = S::new();
+    stands_still(&s);
+    let id = shown_item(&s, "Cache", "64 MB", s.lab.t);
+    let tp = s.lab.transcript("b");
+    s.lab.start(Host::Claude, "B", &tp, s.now());
+    policy::record_shown(&s.lab.core.conn(), "claude", "B", &[id]).unwrap();
+    s.turn("the cache is 128 MB", "done");
+    let w = s.now();
+    s.lab.prompt(Host::Claude, "B", &tp, "q", "the cache is 256 MB", w);
+    append(&tp, &[typed("B", "the cache is 256 MB")]);
+    s.lab.stop(Host::Claude, "B", &tp, "q", Some("done"), w + 1000);
+    // one look summarizes the newest Stop first: the later turn stores the next id, which the older turn's answer then names
+    let new = id + 1;
+    policy::record_shown(&s.lab.core.conn(), "claude", "A", &[new]).unwrap();
+    s.lab.fake.push(Step::Answer(answer(&[correct(id, "Cache", "256 MB")])));
+    s.lab.fake.push(Step::Answer(answer(&[correct(new, "Cache", "128 MB")])));
+    s.check();
+    assert_eq!((s.id_of("Cache"), s.counts(), s.live()), (new, counted(0, 0, 1, 0), vec!["256 MB".to_string()]));
+}
+
+#[test]
+fn with_now_standing_still_a_turn_closed_by_the_stand_in_replaces_nothing_stored_before_that_close() {
+    let s = S::new();
+    stands_still(&s);
+    let w = s.now();
+    s.lab.prompt(Host::Claude, "A", &s.tp, "p", "the cache is 128 MB", w);
+    append(&s.tp, &[typed("A", "the cache is 128 MB"), json!({"type": "system", "subtype": "turn_duration", "durationMs": 1})]);
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(w as u64);
+    std::fs::File::options().write(true).open(&s.tp).unwrap().set_modified(at).unwrap();
+    // another agent writes while the turn is open
+    let id = shown_item(&s, "Cache", "64 MB", s.lab.t);
+    s.lab.fake.push(Step::Answer(answer(&[correct(id, "Cache", "128 MB")])));
+    s.lab.sql("UPDATE session SET handoff=1");
+    s.lab.check(w + 60 * MIN);
+    assert_eq!((s.counts(), s.live()), (counted(0, 0, 1, 0), vec!["64 MB".to_string()]));
+}
+
+#[test]
+fn with_now_standing_still_the_later_turn_replaces_what_an_older_turn_stored_after_it_closed() {
+    let s = S::new();
+    stands_still(&s);
+    let id = shown_item(&s, "Cache", "64 MB", s.lab.t);
+    let tp = s.lab.transcript("b");
+    s.lab.start(Host::Claude, "B", &tp, s.now());
+    policy::record_shown(&s.lab.core.conn(), "claude", "B", &[id]).unwrap();
+    s.turn("the cache is 128 MB", "done");
+    let w = s.now();
+    s.lab.prompt(Host::Claude, "B", &tp, "q", "the cache is 256 MB", w);
+    append(&tp, &[typed("B", "the cache is 256 MB")]);
+    s.lab.stop(Host::Claude, "B", &tp, "q", Some("done"), w + 1000);
+    // one look summarizes the older turn first, once both closed: it stores the next id, which the later turn's answer then names
+    s.lab.sql("UPDATE session SET stop_seq = stop_seq + 1000000 WHERE session_id='A'");
+    let new = id + 1;
+    policy::record_shown(&s.lab.core.conn(), "claude", "B", &[new]).unwrap();
+    s.lab.fake.push(Step::Answer(answer(&[correct(id, "Cache", "128 MB")])));
+    s.lab.fake.push(Step::Answer(answer(&[correct(new, "Cache", "256 MB")])));
+    s.check();
+    assert_eq!((s.id_of("Cache"), s.counts(), s.live()), (new + 1, counted(0, 1, 0, 0), vec!["256 MB".to_string()]));
+}

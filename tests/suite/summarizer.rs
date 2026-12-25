@@ -10124,3 +10124,278 @@ fn the_cut_of_an_item_write_counts_as_its_writers_edit() {
     let line = lab.taken_over("B", "startup", t + 3000);
     assert!(line.ends_with(&moved(&stopped_c, &lab.at("main"))), "{line}");
 }
+
+// ---- 0046 spec 1: what an agent has just written stays ----
+
+/// A Codex session whose first turn is open at `at`: an entry written before its Stop stands after the user's last message.
+fn mid_turn(lab: &Lab, sid: &str, at: i64) -> PathBuf {
+    let tp = lab.transcript(sid);
+    append(&tp, &[xu("one")]);
+    lab.hook(Host::Codex, "session-start", sid, Some(&tp), at);
+    lab.hook(Host::Codex, "prompt", sid, Some(&tp), at);
+    tp
+}
+
+/// Closes the open turn of `mid_turn` and runs its summary, which answers `step`.
+fn summarize(lab: &Lab, sid: &str, tp: &Path, step: Step, at: i64) {
+    lab.fake.push(step);
+    lab.stop(Host::Codex, sid, tp, at);
+    lab.sql("UPDATE session SET handoff=1");
+    lab.check(at + MIN);
+    assert_eq!(lab.outcomes().last().map(String::as_str), Some("written"));
+}
+
+/// An edit of one section.
+fn section_edit(s: Section, add: &[&str], remove: &[i64]) -> Step {
+    let mut all = json!({"changed": [], "agreed": [], "tried": [], "open": [], "next": []});
+    all[s.name()] = json!(add);
+    Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": all, "remove": remove, "items": [], "conflicts": []}).to_string())
+}
+
+fn ids(lab: &Lab, s: Section) -> Vec<i64> {
+    lab.document().unwrap().section(s).map(|i| i.id).collect()
+}
+
+fn chars(texts: &[&str]) -> i64 {
+    texts.iter().map(|t| t.chars().count() as i64).sum()
+}
+
+#[test]
+fn a_summary_removes_no_entry_an_agent_wrote_in_the_last_turn() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = mid_turn(&lab, "A", t);
+    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, "written by this session")], &[], t);
+    lab.agent_edit(Host::Claude, "B", None, &[(Section::Next, "written by another")], &[], t);
+    summarize(&lab, "A", &tp, section_edit(Section::Next, &[], &ids(&lab, Section::Next)), t + MIN);
+    assert_eq!(lab.texts(Section::Next), ["written by this session", "written by another"]);
+    assert_eq!(fit_rows(&lab), [("fit:fresh".to_string(), 2, chars(&["written by this session", "written by another"]))]);
+}
+
+/// The clock ran ahead, so `:now` stands still and every time below is the same one: the sequence alone decides.
+#[test]
+fn with_now_standing_still_an_entry_written_after_the_last_message_stays() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    lab.hook(Host::Claude, "session-start", "ahead", None, t + 8 * 60 * MIN);
+    let tp = mid_turn(&lab, "A", t);
+    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, "after the message")], &[], t);
+    summarize(&lab, "A", &tp, section_edit(Section::Next, &[], &ids(&lab, Section::Next)), t + MIN);
+    assert_eq!(lab.texts(Section::Next), ["after the message"]);
+}
+
+#[test]
+fn with_now_standing_still_an_entry_written_before_the_last_message_is_removed() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    lab.hook(Host::Claude, "session-start", "ahead", None, t + 8 * 60 * MIN);
+    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, "before the message")], &[], t);
+    let tp = mid_turn(&lab, "A", t);
+    summarize(&lab, "A", &tp, section_edit(Section::Next, &[], &ids(&lab, Section::Next)), t + MIN);
+    assert!(lab.texts(Section::Next).is_empty());
+    assert!(fit_rows(&lab).is_empty());
+}
+
+#[test]
+fn an_entry_that_another_sessions_summary_added_after_the_last_turn_is_still_removed() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = mid_turn(&lab, "A", t);
+    pend(&lab, "B", "b work", t + MIN);
+    lab.fake.push(section_edit(Section::Next, &["from the other summary"], &[]));
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.texts(Section::Next), ["from the other summary"]);
+    summarize(&lab, "A", &tp, section_edit(Section::Next, &[], &ids(&lab, Section::Next)), t + 8 * MIN);
+    assert!(lab.texts(Section::Next).is_empty());
+}
+
+#[test]
+fn in_a_full_agreed_a_fresh_entry_that_a_live_item_holds_still_leaves_first() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let held = stored_item(&lab, "Order", "Sort the list by name");
+    let tp = mid_turn(&lab, "A", t);
+    let held = format!("mem:{held} held by its mark");
+    let seeded = ["u-one", &held, "u-three", "u-four", "u-five", "u-six"].map(|x| (Section::Agreed, x));
+    lab.agent_edit(Host::Codex, "A", Some("g"), &seeded, &[], t);
+    summarize(&lab, "A", &tp, section_edit(Section::Agreed, &["added"], &[]), t + MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["u-one", "u-three", "u-four", "u-five", "u-six", "added"]);
+}
+
+#[test]
+fn goal_done_ends_a_goal_set_in_the_last_turn() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = mid_turn(&lab, "A", t);
+    lab.agent_edit(Host::Codex, "A", Some("the goal of this turn"), &[(Section::Next, "n")], &[], t);
+    summarize(&lab, "A", &tp, edit_answer("", true, &[], &[]), t + MIN);
+    assert_eq!(lab.goal(), "");
+}
+
+/// `next` holds 300 characters.
+#[test]
+fn a_reworded_copy_takes_no_room_from_the_entries_of_a_section_whose_removal_was_not_applied() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (older, fresh, copy) = ("o".repeat(150), "f".repeat(150), "c".repeat(100));
+    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, &older)], &[], t);
+    let tp = mid_turn(&lab, "A", t);
+    lab.agent_edit(Host::Codex, "A", None, &[(Section::Next, &fresh)], &[], t);
+    let id = ids(&lab, Section::Next)[1];
+    summarize(&lab, "A", &tp, section_edit(Section::Next, &[&copy], &[id]), t + MIN);
+    assert_eq!(lab.texts(Section::Next), [older, fresh]);
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 100), ("fit:dropped:next".to_string(), 1, 100), ("fit:fresh".to_string(), 1, 150)]);
+}
+
+#[test]
+fn no_fresh_entry_leaves_a_full_section_for_an_added_item() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = mid_turn(&lab, "A", t);
+    let four = ["f1", "f2", "f3", "f4"].map(|x| (Section::Next, x));
+    lab.agent_edit(Host::Codex, "A", Some("g"), &four, &[], t);
+    summarize(&lab, "A", &tp, section_edit(Section::Next, &["f5"], &[]), t + MIN);
+    assert_eq!(lab.texts(Section::Next), ["f1", "f2", "f3", "f4"]);
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 2), ("fit:dropped:next".to_string(), 1, 2)]);
+}
+
+#[test]
+fn an_added_item_with_no_room_beside_the_fresh_entries_costs_no_older_one() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (older, fresh, added) = ("o".repeat(40), ["a", "b", "c"].map(|x| x.repeat(80)), "n".repeat(100));
+    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, &older)], &[], t);
+    let tp = mid_turn(&lab, "A", t);
+    lab.agent_edit(Host::Codex, "A", None, &fresh.each_ref().map(|x| (Section::Next, x.as_str())), &[], t);
+    summarize(&lab, "A", &tp, section_edit(Section::Next, &[&added], &[]), t + MIN);
+    assert_eq!(lab.texts(Section::Next), [vec![older], fresh.to_vec()].concat());
+}
+
+/// The time of a hook is stored from the clock that idle time is measured with.
+#[test]
+fn a_session_seen_after_a_clock_hours_ahead_was_set_right_is_idle_after_the_idle_time() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    lab.hook(Host::Claude, "session-start", "ahead", None, t + 8 * 60 * MIN);
+    pend(&lab, "A", "work", t + 60 * MIN);
+    lab.fake.push(section_edit(Section::Next, &["n"], &[]));
+    lab.check(t + 66 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+}
+
+// ---- 0046 spec 2: no paid call again while its result cannot be stored ----
+
+/// Every insert into the ledger fails, so neither an outcome nor the `failed` record can be stored.
+const NO_LEDGER: &str = "CREATE TEMP TRIGGER no_ledger BEFORE INSERT ON summary_log BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;";
+
+#[test]
+fn while_no_outcome_can_be_stored_no_call_repeats_for_5_then_15_minutes_and_a_stored_one_ends_it() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = pend(&lab, "A", "work", t);
+    lab.sql(NO_LEDGER);
+    let calls = |w: i64| {
+        lab.check(w);
+        lab.fake.inputs().len()
+    };
+    let t0 = t + 6 * MIN;
+    assert_eq!(calls(t0), 1);
+    assert_eq!([calls(t0 + MIN / 2), calls(t0 + 4 * MIN)], [1, 1], "held for 5 minutes");
+    assert_eq!(calls(t0 + 6 * MIN), 2);
+    // the second failure in a row holds for 15
+    assert_eq!(calls(t0 + 20 * MIN), 2);
+    lab.sql("DROP TRIGGER no_ledger");
+    assert_eq!(calls(t0 + 22 * MIN), 3);
+    assert_eq!(lab.outcomes(), ["written"]);
+    // a stored outcome ends it: the next failure holds for 5 minutes again
+    append(&tp, &[xu("more work")]);
+    lab.stop(Host::Codex, "A", &tp, t0 + 23 * MIN);
+    lab.sql(NO_LEDGER);
+    assert_eq!([calls(t0 + 30 * MIN), calls(t0 + 34 * MIN), calls(t0 + 36 * MIN)], [4, 4, 5]);
+}
+
+#[test]
+fn an_unstored_outcome_holds_until_the_later_deadline_that_the_provider_gave() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pend(&lab, "A", "work", t);
+    lab.sql(NO_LEDGER);
+    lab.fake.push(Step::Limit(Some(t + 100 * MIN)));
+    let calls = |w: i64| {
+        lab.check(w);
+        lab.fake.inputs().len()
+    };
+    assert_eq!([calls(t + 6 * MIN), calls(t + 99 * MIN), calls(t + 101 * MIN)], [1, 1, 2]);
+}
+
+#[test]
+fn a_summarizer_test_is_not_held_while_outcomes_cannot_be_stored() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pend(&lab, "A", "work", t);
+    lab.sql(NO_LEDGER);
+    lab.check(t + 6 * MIN);
+    lab.sql("DROP TRIGGER no_ledger");
+    let v = summarizer::setup::admin_test(&lab.core, &test_body("anthropic", json!(1_830_000))).unwrap();
+    assert_eq!((v["ok"].clone(), lab.fake.inputs().len()), (json!(true), 2), "{v}");
+}
+
+// ---- 0046 spec 5: a decomposed path ----
+
+#[test]
+fn git_facts_are_read_in_a_repository_below_a_decomposed_hangul_folder() {
+    use unicode_normalization::UnicodeNormalization;
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    // conjoining jamo, a name of its own to NTFS
+    let below = lab.dir.path().join("한글 폴더".nfd().collect::<String>());
+    std::fs::create_dir(&below).unwrap();
+    std::fs::rename(&lab.repo, below.join("repo")).unwrap();
+    lab.repo = below.join("repo");
+    std::fs::write(lab.repo.join("x.txt"), "x").unwrap();
+    let start = lab.t + 10 * MIN;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    lab.pending(Host::Codex, "A", &tp, start);
+    lab.check(start + 6 * MIN);
+    let input = lab.fake.inputs().remove(0);
+    assert!(input.contains("\n\nGit facts:\nUncommitted:\n- x.txt\n"), "{input}");
+}
+
+// ---- 0046 fix round: added items of a blocked section, and a summarizer test during the hold ----
+
+#[test]
+fn in_a_section_whose_removal_was_not_applied_each_added_item_that_still_fits_stays() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = mid_turn(&lab, "A", t);
+    let [old, a, b, c] = [("o", 200), ("a", 20), ("b", 60), ("c", 60)].map(|(x, n)| x.repeat(n));
+    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, old.as_str())], &[], t);
+    summarize(&lab, "A", &tp, section_edit(Section::Next, &[&a, &b, &c], &ids(&lab, Section::Next)), t + MIN);
+    assert_eq!(lab.texts(Section::Next), [old, a, b]);
+    // the items' own order in `agreed` too, where elsewhere what a live item holds leaves first
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    stored_item(&lab, "Order", "Sort the list by name");
+    let tp = mid_turn(&lab, "A", t);
+    let five = ["u-one", "u-two", "u-three", "u-four", "u-five"];
+    lab.agent_edit(Host::Codex, "A", Some("g"), &five.map(|x| (Section::Agreed, x)), &[], t);
+    let id = ids(&lab, Section::Agreed)[4];
+    lab.fake.push(section_edit(Section::Agreed, &["said in this turn only", "Sort the list by name"], &[id]));
+    lab.stop(Host::Codex, "A", &tp, t + MIN);
+    lab.sql("UPDATE session SET handoff=1");
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.texts(Section::Agreed), [&five[..], &["said in this turn only"]].concat());
+}
+
+#[test]
+fn a_stored_summarizer_test_ends_the_hold() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pend(&lab, "A", "work", t);
+    lab.sql(NO_LEDGER);
+    lab.check(t + 6 * MIN);
+    lab.sql("DROP TRIGGER no_ledger");
+    summarizer::setup::admin_test(&lab.core, &test_body("anthropic", json!(1_830_000))).unwrap();
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3, "the run, the test, the run again");
+}

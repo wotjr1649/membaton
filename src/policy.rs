@@ -801,6 +801,8 @@ pub fn valid_event_id(s: &str) -> bool {
 
 pub const SECRET_EVENT_ID: &str = "event_id looks like a secret; use a non-secret id";
 
+pub const SECRET_TOPIC_KEY: &str = "topic_key looks like a secret; use a non-secret topic";
+
 /// The `event_id` check of both write paths and of the scrub at open (0014 spec 3): the form, and no change by the
 /// topic key's redaction (entropy off, with the daemon token). No prefix is exempt.
 pub fn event_id_problem(e: &str, token: Option<&str>) -> Option<&'static str> {
@@ -819,6 +821,12 @@ pub fn event_key(event_id: &str) -> String {
 /// event id (at most 64) can be.
 pub fn is_event_key(k: &str) -> bool {
     k.len() == 71 && k.strip_prefix("sha256:").is_some_and(|h| h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Whether a topic holds a secret, as written or in its normal form, by the topic key's redaction (entropy off).
+fn topic_is_secret(t: &str, token: Option<&str>) -> bool {
+    let holds = |s: &str| redact::redact(s, &Opts { entropy: false, daemon_token: token }) != s;
+    holds(t) || normalize_topic_key(t).is_some_and(|n| holds(&n))
 }
 
 fn stored_topic(s: &str, token: Option<&str>) -> Option<String> {
@@ -1593,6 +1601,8 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_in(tx: &Connection, o: &Origin, d: &ItemInput, it: &Intent, s: &Settings, w: i64, by: Option<&Summary>) -> rusqlite::Result<Outcome> {
     let given_topic = match d.topic_key {
+        // normalization turns `_` and `.` into `-`, so the key's redaction after it would pass the secret on (0046 spec 8)
+        Some(t) if topic_is_secret(t, o.daemon_token) => return Ok(Outcome::Rejected(SECRET_TOPIC_KEY.into())),
         Some(t) => match stored_topic(t, o.daemon_token) {
             Some(t) => Some(t),
             None => return Ok(Outcome::Rejected("invalid topic_key".into())),

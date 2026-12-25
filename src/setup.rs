@@ -1583,6 +1583,16 @@ fn uninstall_change(c: &Ctx, ui: &mut dyn Ui, what: &str, by_hand: &str, act: &d
 
 const CLOSE_SESSIONS: &str = "Close running Claude Code and Codex sessions first: their hooks could install MemBaton again.";
 
+/// The words that delete the home by hand. A command is printed only for a path that no shell reads as another folder (0046 spec 7),
+/// and as `cmd /d /c`, so that one line works in cmd and in both PowerShells.
+fn delete_by_hand(home: &str) -> String {
+    if home.chars().all(|c| c.is_alphanumeric() || " \\:._-".contains(c)) {
+        format!("`cmd /d /c rmdir /s /q \"{home}\"`")
+    } else {
+        format!("delete the folder {home} by hand")
+    }
+}
+
 /// `membaton uninstall` (0003 spec section 6, U55, U56): its plan, one question (proceed or cancel), then every
 /// effect; `--purge` asks its own question at the end. False when a step failed or it was cancelled (exit 1).
 pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
@@ -1784,14 +1794,14 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         ui.say(&format!("- {}", table_line(&t)));
     }
     let home = c.home.dir.display();
-    let rm = format!("rmdir /s /q \"{home}\"");
+    let rm = delete_by_hand(&home.to_string());
     if !c.purge {
-        ui.say(&format!("- Kept {home} (your memory). To delete it: `{rm}`"));
+        ui.say(&format!("- Kept {home} (your memory). To delete it: {rm}"));
         return ok;
     }
     // --purge (U56): its own question, which --yes and MEMBATON_YES do not answer
     if !ui.console() {
-        ui.say(&format!("- --purge skipped: no console to answer its question. To delete {home} yourself: `{rm}`"));
+        ui.say(&format!("- --purge skipped: no console to answer its question. To delete {home} yourself: {rm}"));
         return ok;
     }
     let q = format!("Delete {home} for good? Its memory database, token, .env keys and logs cannot be restored. [y/N] ");
@@ -1800,7 +1810,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         return ok;
     }
     if !stopped || !matches!(daemon::read_lock(&c.home.dir), Ok(LockState::Free)) {
-        ui.say(&format!("- Kept {home}: the daemon did not stop. Stop it with `membaton daemon stop`, then: `{rm}`"));
+        ui.say(&format!("- Kept {home}: the daemon did not stop. Stop it with `membaton daemon stop`, then: {rm}"));
         return false;
     }
     drop(lock);
@@ -1816,7 +1826,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
             ok
         }
         Err(e) => {
-            ui.say(&format!("- Could not delete all of {home}: {e}. To finish: `{rm}`"));
+            ui.say(&format!("- Could not delete all of {home}: {e}. To finish: {rm}"));
             false
         }
     }

@@ -391,7 +391,8 @@ impl Section {
 /// text read by primary key only while the row is still the version read. None when no turn qualifies.
 pub fn section(conn: &Connection, read: &Read, now: i64) -> rusqlite::Result<Option<Section>> {
     let mut pick: Vec<&Eligible> = read.turns.iter().filter(|t| !t.own && t.closed_ms >= now - RECENT_TURNS_WINDOW).collect();
-    pick.sort_by(|a, b| b.closed_ms.cmp(&a.closed_ms).then_with(|| a.host.cmp(&b.host)).then_with(|| a.session_id.cmp(&b.session_id)).then_with(|| a.turn.cmp(&b.turn)));
+    // turn numbers are of one sequence: at one close time the greater is the later turn (0046 spec 3.4)
+    pick.sort_by(|a, b| b.closed_ms.cmp(&a.closed_ms).then_with(|| b.turn.cmp(&a.turn)));
     pick.truncate(SHOWN_TURNS);
     if pick.is_empty() {
         return Ok(None);

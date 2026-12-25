@@ -1,8 +1,11 @@
 # 0013 era spike: which MCP protocol era a logged-in Claude Code uses. Run in a pwsh 7 terminal where claude is logged in:
 #   pwsh -File spikes/host-check/era-check.ps1 -Out <new folder under %LOCALAPPDATA%\membaton-test> [-Model haiku]
-# Isolated as claude-check.ps1 (--setting-sources project, --strict-mcp-config, test folders only). Each MCP server runs behind
-# relaylog.py, whose <case>-mcp.jsonl holds methods, ids, protocol versions and error codes (no content).
-#   era1: the debug membaton relay (--home <test home>) with the test plugin copy's hooks (they start the test daemon), as c8.
+# Isolated as claude-check.ps1 (--setting-sources project, --strict-mcp-config, test folders only).
+#   era1: the debug membaton relay through the plugin's cmd.exe line (--home <test home> added) with the test plugin copy's hooks
+#         (they start the test daemon), as c8. Nothing may stand between Claude and the relay, which names its host process: the
+#         protocol version is read from doctor's mcp line.
+# The era2 and era3 servers run behind relaylog.py, whose <case>-mcp.jsonl holds methods, ids, protocol versions and error codes
+# (no content).
 #   era2: mcpstub.py legacy (server/discover -32601, initialize 2025-11-25).  era3: mcpstub.py modern (2026-07-28 only).
 # Needs target\debug\membaton.exe (cargo build first). Ends by printing the test home's membaton doctor mcp lines (doctor-mcp.txt).
 param([Parameter(Mandatory)][string]$Out, [string]$Model = 'haiku')
@@ -49,8 +52,9 @@ function Run-Era($tag, $server, $prompt, [string[]]$Extra = @()) {
 $env:MEMBATON_TEST_HOME = $mbHome
 $savedLa = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $la
 try {
-  $relay = @('-I', $relaylog, (Join-Path $Out 'era1-mcp.jsonl'), (Join-Path $la 'membaton\bin\membaton.exe'), 'mcp-relay', '--host', 'claude', '--home', $mbHome)
-  Run-Era 'era1' @{ membaton = @{ command = $py; args = $relay } } 'Harness test. Call the membaton memory_recall tool once with query era and print whether it succeeded or its exact error, then reply DONE.' @('--plugin-dir', $plug)
+  $mcp1 = Get-Content -Raw -LiteralPath (Join-Path $plug '.mcp.json') | ConvertFrom-Json -AsHashtable
+  $mcp1.mcpServers.membaton.args[3] += " --home $mbHome"
+  Run-Era 'era1' $mcp1.mcpServers 'Harness test. Call the membaton memory_recall tool once with query era and print whether it succeeded or its exact error, then reply DONE.' @('--plugin-dir', $plug)
   foreach ($c in @(@('era2', 'legacy'), @('era3', 'modern'))) {
     $args2 = @('-I', $relaylog, (Join-Path $Out "$($c[0])-mcp.jsonl"), $py, '-I', $stub, $c[1])
     Run-Era $c[0] @{ mbera = @{ command = $py; args = $args2 } } 'Harness test. Call the mbera ping_era tool once and print its exact result or exact error, then reply DONE.'

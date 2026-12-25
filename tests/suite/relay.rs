@@ -8,7 +8,7 @@ use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -60,7 +60,23 @@ impl Relay {
     }
 
     fn spawn(host: &str, home: &Path, stderr_unread: bool) -> Relay {
+        Relay::spawn_under(None, host, home, stderr_unread)
+    }
+
+    /// `under`: a `cmd.exe`, or a copy of it, that stands between this test and the relay.
+    fn spawn_under(under: Option<&Path>, host: &str, home: &Path, stderr_unread: bool) -> Relay {
         let mut c = m2c::membaton(home);
+        if let Some(under) = under {
+            let mut w = std::process::Command::new(under);
+            w.args(["/d", "/c"]).arg(c.get_program());
+            for (k, v) in c.get_envs() {
+                match v {
+                    Some(v) => w.env(k, v),
+                    None => w.env_remove(k),
+                };
+            }
+            c = w;
+        }
         c.env_remove(daemon::TEST_HOME_VAR).args(["mcp-relay", "--host", host, "--home"]).arg(home);
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if stderr_unread { Stdio::piped() } else { Stdio::null() }).spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -661,15 +677,14 @@ fn a_connection_idle_5_seconds_is_replaced_by_a_new_proven_one() {
 }
 
 #[test]
-fn claude_s_host_process_header_is_the_relay_s_real_ancestor_chain() {
+fn claude_s_host_process_header_is_the_relay_s_host_process() {
     let home = TestHome::new(true);
     let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
     let mut r = Relay::start("claude", home.path());
     r.ok(&req(1, "tools/call", json!({"name": "memory_status"})));
-    // the relay's parent is this test process, then this process's own ancestors: nearest first, at most 8
+    // the relay names one process, its nearest ancestor that is no hook shell: this test process, the relay's parent (0046 spec 4)
     let me = i64::from(std::process::id());
-    let mut want = vec![proc::Ancestor { pid: me, ctime: proc::creation_time(me).unwrap(), image: String::new() }];
-    want.extend(proc::ancestors(proc::MAX_WALK - 1));
+    let want = [proc::Ancestor { pid: me, ctime: proc::creation_time(me).unwrap(), image: String::new() }];
     let posts = fake.posts();
     assert_eq!(header(&posts[0].1, "x-membaton-host-process"), Some(proc::host_process_header(&want).as_str()));
     r.close();
@@ -1723,4 +1738,48 @@ fn a_connection_got_after_a_cancellation_is_dropped_unused_even_for_an_unsupport
     r.silent(Duration::from_millis(300));
     r.close();
     assert!(!home.log().contains("mcp-refused"), "{}", home.log());
+}
+
+// ---- 0046 spec 4: a nested Claude session ----
+
+/// The daemon with one Claude session registered by this test process, and what a relay under `under` is answered for an edit.
+fn edit_under(under: impl Fn(&Path) -> PathBuf) -> (Value, Env) {
+    let env = Env::start();
+    let repo = env.dir.path().join("repo");
+    common::new_repo(&repo);
+    let me = i64::from(std::process::id());
+    let mut start = hreq("claude", "session-start", "outer", &repo);
+    start["claude_project_dir"] = json!(repo.to_string_lossy());
+    start["host_pid"] = json!(me);
+    start["host_ctime"] = json!(proc::creation_time(me).unwrap());
+    env.hook_ok("session-start", &start);
+    let r = Relay::spawn_under(Some(&under(env.dir.path())), "claude", env.dir.path(), false);
+    r.reads.send(Reading::All).unwrap();
+    let mut r = r;
+    let answer = r.ask(&req(1, "tools/call", json!({"name": "handoff_edit", "arguments": {"goal": "written through the relay"}})));
+    r.close();
+    (answer, env)
+}
+
+fn system_cmd() -> PathBuf {
+    Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe")
+}
+
+#[test]
+fn a_relay_under_a_process_no_hook_registered_binds_no_outer_session() {
+    // a process that is no hook shell, as a nested Claude that registered nothing is
+    let (answer, env) = edit_under(|dir| {
+        let inner = dir.join("claude-inner.exe");
+        std::fs::copy(system_cmd(), &inner).unwrap();
+        inner
+    });
+    assert!(answer.to_string().contains("session_not_registered"), "{answer}");
+    assert_eq!(env.db().query_row("SELECT count(*) FROM handoff_rev", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn a_relay_started_through_cmd_exe_still_binds_its_session() {
+    let (answer, env) = edit_under(|_| system_cmd());
+    assert!(!answer.to_string().contains("session_not_registered"), "{answer}");
+    assert_eq!(env.db().query_row("SELECT session_id FROM handoff_rev", [], |r| r.get::<_, String>(0)).unwrap(), "outer");
 }

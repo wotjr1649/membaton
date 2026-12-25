@@ -836,3 +836,66 @@ fn the_confirmation_plan_of_a_forget_has_no_document_sentence_and_the_confirmed_
     assert_eq!(done["cascade"], json!([{"id": b, "title": "b"}]), "{done}");
     note_of(&done);
 }
+
+// ---- 0046 spec 5: a decomposed path ----
+
+#[test]
+fn a_repository_below_a_decomposed_hangul_folder_has_its_branch_head_and_anchors() {
+    use unicode_normalization::UnicodeNormalization;
+    let env = Env::start();
+    let t = TempDir::new("m6");
+    // the folder as a macOS archive leaves it: conjoining jamo, a name of its own to NTFS
+    let below: String = "한글 폴더".nfd().collect();
+    let r = t.path().join(&below).join("repo");
+    new_repo(&r);
+    commit(&r, "a.txt");
+    let head = git(&r, &["rev-parse", "HEAD"]);
+    codex(&env, "d", &r);
+    let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "letters", "title": "t", "body": "b", "anchors": [{"path": "a.txt", "line": 1, "lines": 1}]}), None, Some("d"));
+    let db = env.db();
+    let (branch, sha): (String, String) = db.query_row("SELECT branch, head_sha FROM memory WHERE id=?1", [d["id"].as_i64().unwrap()], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
+    assert_eq!((branch.as_str(), sha.as_str()), ("main", head.as_str()));
+    let g = env.call_ok(Era::Init, "memory_get", json!({"id": d["id"]}), None, Some("d"));
+    assert_eq!(g["anchors"][0]["holds"], true, "{g}");
+    let stored = || db.query_row("SELECT display_path FROM scope WHERE kind='worktree'", [], |x| x.get::<_, String>(0)).unwrap();
+    let kept = stored();
+    assert!(kept.contains(&below), "{kept}");
+    // a path an older build stored in the composed form is replaced by the next hook of the worktree
+    db.execute("UPDATE scope SET display_path=?1 WHERE kind='worktree'", [kept.nfc().collect::<String>()]).unwrap();
+    env.hook_ok("prompt", &hreq("codex", "prompt", "d", &r));
+    assert_eq!(stored(), kept);
+}
+
+// ---- 0046 spec 8: a secret as topic ----
+
+#[test]
+fn a_topic_that_holds_a_secret_is_refused_with_a_fixed_reason_and_nothing_is_stored() {
+    let env = Env::start();
+    let (_t, r) = repo("m15");
+    codex(&env, "w", &r);
+    // every kind that redaction knows by its prefix and whose shortest form fits in a topic: (prefix, tail length)
+    let kinds: [(&str, usize); 52] = [
+        ("sk-", 20), ("ghp_", 36), ("gho_", 36), ("ghu_", 36), ("ghs_", 36), ("ghr_", 36), ("github_pat_", 22),
+        ("AKIA", 16), ("ASIA", 16), ("AGPA", 16), ("AIDA", 16), ("AROA", 16), ("ANPA", 16), ("ANVA", 16), ("AIPA", 16),
+        ("AIza", 35), ("ya29.", 30), ("xoxb-", 10), ("xoxa-", 10), ("xoxp-", 10), ("xoxr-", 10), ("xoxs-", 10), ("xapp-", 10),
+        ("sk_live_", 16), ("sk_test_", 16), ("rk_live_", 16), ("rk_test_", 16), ("glpat-", 20), ("npm_", 36), ("pypi-", 50),
+        ("hf_", 30), ("gsk_", 40), ("xai-", 40), ("nvapi-", 40), ("pplx-", 32), ("r8_", 30), ("SG.", 60), ("shpat_", 32),
+        ("xoxe-", 10), ("whsec_", 32), ("gldt-", 20), ("glrt-", 20), ("dckr_pat_", 27), ("lin_api_", 40), ("ntn_", 46), ("secret_", 43),
+        ("shpca_", 32), ("shppa_", 32), ("shpss_", 32), ("dapi", 32), ("rc_live_", 24), ("sbp_", 40),
+    ];
+    let more: [(&str, usize); 5] = [("glsa_", 41), ("glc_", 32), ("PMAK-", 59), ("pul-", 40), ("dp.pt.", 43)];
+    let key = |prefix: &str, n: usize| format!("{prefix}{}", "0123456789ABCDEF".chars().cycle().take(n).collect::<String>());
+    let mut topics: Vec<String> = kinds.iter().chain(&more).map(|&(p, n)| key(p, n)).collect();
+    // found only in the normal form: capitals and spaces that normalization turns into the prefix
+    topics.extend([key("SK-", 20), key("XOXB ", 10)]);
+    topics.push(TOKEN.to_string());
+    for t in &topics {
+        let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": t, "title": "x", "body": "b"}), None, Some("w"));
+        assert!(err && text == membaton::policy::SECRET_TOPIC_KEY, "{}: {}", &t[..4], if text.contains(t.as_str()) { "the topic repeated" } else { &text });
+    }
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0, "nothing stored");
+    // an ordinary topic passes, and a lookup by a secret topic answers as before
+    env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "sk rotation of the AKIA keys", "title": "x", "body": "b"}), None, Some("w"));
+    let (err, text) = env.call(Era::Init, "memory_forget", json!({"topic_key": topics[0]}), None, Some("w"));
+    assert!(text != membaton::policy::SECRET_TOPIC_KEY, "{err}: {text}");
+}

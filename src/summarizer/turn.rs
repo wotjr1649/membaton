@@ -462,11 +462,13 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
         return Ok(true);
     }
     tx.execute("UPDATE session SET turn_gen=?3 WHERE host=?1 AND session_id=?2", params![host, sid, generation])?;
+    // the turn's times are compared with items' and expiries, which run on the clock rule's time (0046 spec 3)
+    let now = policy::clock(&tx, w)?.now;
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)", params![host, sid], |x| x.get::<_, bool>(0))? {
         let cg = policy::next_seq(&tx)?;
         tx.execute(
             "UPDATE turn SET closed_ms=max(?3, captured_ms), close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL",
-            params![host, sid, w, cg, end],
+            params![host, sid, now, cg, end],
         )?;
         // the older turn is unsent work now; the session stays open for the new prompt (no Stop is made for it)
         tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![host, sid, w])?;
@@ -481,7 +483,7 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     tx.execute(
         "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, quiet, captured_ms, worktree_id, anchor, anchor_path)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![host, sid, turn, r.rid, d.text, d.spans, quiet, w, worktree, anchor, anchor.and(path)],
+        params![host, sid, turn, r.rid, d.text, d.spans, quiet, now, worktree, anchor, anchor.and(path)],
     )?;
     tx.commit()?;
     Ok(true)
@@ -533,7 +535,8 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
         return Ok(());
     }
     if closing {
-        tx.execute("UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, w, ses.hook_seq, end])?;
+        let now = policy::clock(&tx, w)?.now;
+        tx.execute("UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, now, ses.hook_seq, end])?;
         // a closed turn is unsent work whatever the session stores for a path
         tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![host, sid, w])?;
     }
@@ -674,13 +677,16 @@ pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Resul
         let cg = policy::next_seq(&tx)?;
         // the file as scanned: a host that wrote since has not been looked at
         let same = std::fs::metadata(p).is_ok_and(|m| (m.len(), m.modified().ok()) == scanned);
+        // the close keeps the time of the last activity, never after the clock rule's time (read without recording a jump; while it gives none, the
+        // machine's clock bounds it) and never before the capture, also where the capture is later than that bound
+        let bound = policy::peek_now(&tx, w)?.unwrap_or(w).max(captured);
         let n = if same {
             tx.execute(
                 "UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1
                   WHERE host=?1 AND session_id=?2 AND turn=?3 AND closed_ms IS NULL
                     AND EXISTS (SELECT 1 FROM session WHERE host=?1 AND session_id=?2 AND hook_seq=?7 AND transcript_path IS ?8
                                 AND (transcript_path IS NOT NULL OR worktree_id=?9))",
-                params![h, sid, turn, active.clamp(captured, w.max(captured)), cg, end, hook_seq, stored, worktree],
+                params![h, sid, turn, active.clamp(captured, bound), cg, end, hook_seq, stored, worktree],
             )?
         } else {
             0

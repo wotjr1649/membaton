@@ -414,6 +414,13 @@ fn judge_under(core: &Core, conn: &rusqlite::Connection, ses: &Session) -> Resul
     // switched off decides, and the earlier session is never used in its place. A newer normal one changes nothing for a bound call.
     if let (crate::scope::Host::Claude, Some(pid), Some(ct)) = (ses.host, ses.host_pid, ses.host_ctime) {
         use rusqlite::OptionalExtension;
+        // a session that no longer holds its process lost it to one that switched memory off (0046 spec 6)
+        let holds: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM session WHERE host=?1 AND session_id=?2 AND host_pid=?3 AND host_ctime=?4)", rusqlite::params![host, ses.session_id, pid, ct], |r| r.get(0))
+            .map_err(db_err)?;
+        if !holds {
+            return Err(crate::exclusion::DENIED.into());
+        }
         let newest: Option<String> = conn
             .query_row("SELECT session_id FROM session WHERE host=?1 AND host_pid=?2 AND host_ctime=?3 ORDER BY hook_seq DESC LIMIT 1", rusqlite::params![host, pid, ct], |r| r.get(0))
             .optional()

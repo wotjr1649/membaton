@@ -317,6 +317,8 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         .map_err(db)?;
         tx.commit().map_err(db)?;
     }
+    // a stored outcome ends the hold of outcomes that could not be stored (0046 spec 2)
+    core.summarizer.note_stored();
     Ok(json!({
         "ok": outcome == "test", "backend": b, "outcome": outcome, "error": stop.map(String::from).or(error),
         "answer": a.filter(|_| judged.is_ok()).map(|a| super::shown_answer(&a.text)), "in_tokens": a.and_then(|a| a.in_tokens), "out_tokens": a.and_then(|a| a.out_tokens),

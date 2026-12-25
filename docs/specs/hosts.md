@@ -22,8 +22,8 @@ Both hosts run MemBaton's plugin hooks, a fixed line in the host's hook shell th
 
 ## Claude Code
 
-- Claude starts the plugin's MCP relay for each session; the relay sends the (pid, creation time) pairs of its ancestors as `X-MemBaton-Host-Process` ([network-auth.md](network-auth.md)), and the daemon binds the call to the session whose Claude process is among them ([scope-session.md](scope-session.md)). The model cannot change the relay's process tree.
-- Claude's string hooks run in Git Bash, so a hook's parent is a shell. The hook's host process is its nearest ancestor whose image name is none of `bash.exe`, `sh.exe`, `cmd.exe`, `powershell.exe`, `pwsh.exe`, within 8 ancestors; with none, it is logged and not recorded. The hook records that process's (pid, creation time) in the session.
+- Claude starts the plugin's MCP relay for each session; the relay sends the (pid, creation time) pair of one process, its [host process](#host-process), as `X-MemBaton-Host-Process` ([network-auth.md](network-auth.md)), and the daemon binds the call to the session whose Claude process it is ([scope-session.md](scope-session.md)). The model cannot change the relay's process tree.
+- <a id="host-process"></a>Claude's string hooks run in Git Bash, so a hook's parent is a shell. The hook's host process is its nearest ancestor whose image name is none of `bash.exe`, `sh.exe`, `cmd.exe`, `powershell.exe`, `pwsh.exe`, within 8 ancestors; with none, it is logged and not recorded. The hook records that process's (pid, creation time) in the session.
 - Injection is plain text on standard output, and the model sees it. MemBaton's Stop hook prints nothing ([summarizer-runs.md](summarizer-runs.md)).
 
 ## Codex

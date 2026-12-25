@@ -167,6 +167,11 @@ impl Lab {
         self.core.conn().query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
+    /// The clock rule's high water is forgotten, so that a case which starts its times over is stamped with them.
+    fn times_over(&self) {
+        self.core.conn().execute("DELETE FROM meta WHERE k='high_water_ms'", []).unwrap();
+    }
+
     fn hook_seq(&self, host: Host, sid: &str) -> i64 {
         self.core.conn().query_row("SELECT hook_seq FROM session WHERE host=?1 AND session_id=?2", [host.as_str(), sid], |r| r.get(0)).unwrap()
     }
@@ -269,6 +274,7 @@ fn a_prompt_while_a_turn_is_open_closes_it_as_a_stand_in_and_a_late_stop_still_s
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     for host in HOSTS {
+        lab.times_over();
         lab.start(host, "S", None, t);
         lab.prompt(host, "S", Some("p1"), "MARK-PROMPT-1", t + 1000);
         lab.prompt(host, "S", Some("p2"), "MARK-PROMPT-2", t + 9000);
@@ -1294,6 +1300,7 @@ fn the_messages_of_one_turn_are_rows_in_order_and_the_answer_stands_on_the_newes
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     for host in HOSTS {
+        lab.times_over();
         two_messages(&lab, host, "S");
         let rows = lab.rows(host, "S");
         assert_eq!((rows[0].closed, rows[1].closed), (Some(t + 2000), None), "{host:?}");
@@ -1443,6 +1450,7 @@ fn a_closing_event_closes_the_newest_message_only_and_once() {
     for host in HOSTS {
         // StopFailure and Interrupt carry no answer, a Stop does
         for (sid, answer) in [("F", None), ("S", Some("MARK-ANSWER"))] {
+            lab.times_over();
             two_messages(&lab, host, sid);
             let first = lab.rows(host, sid).remove(0);
             lab.stop(host, sid, Some("p1"), answer, None, t + 5000);
@@ -1678,7 +1686,8 @@ fn answer(lab: &Lab, host: Host, sid: &str, id: Option<&str>, text: &str, w: i64
     lab.core.hook_at(host, &answer_req(lab, host, sid, id, text), w)
 }
 
-/// Everything stored but the turns, the counter and the two columns a capture may move: the order guard and the pending mark.
+/// Everything stored but the turns, the counter, the clock rule's high water and the two columns a capture may move: the order guard and the
+/// pending mark.
 fn all_but_the_capture(lab: &Lab) -> Vec<String> {
     let c = lab.core.conn();
     let tables: Vec<String> = c
@@ -1696,7 +1705,8 @@ fn all_but_the_capture(lab: &Lab) -> Vec<String> {
             let mut row = t.clone();
             let first: rusqlite::types::Value = r.get(0)?;
             for (i, n) in names.iter().enumerate() {
-                let moved = (t == "session" && (n == "turn_gen" || n == "pending_ms")) || (t == "meta" && n == "v" && first == rusqlite::types::Value::Text("next_seq".into()));
+                let key = |k: &str| first == rusqlite::types::Value::Text(k.into());
+                let moved = (t == "session" && (n == "turn_gen" || n == "pending_ms")) || (t == "meta" && n == "v" && (key("next_seq") || key("high_water_ms")));
                 if !moved {
                     row += &format!(" {n}={:?}", r.get::<_, rusqlite::types::Value>(i)?);
                 }
@@ -2058,4 +2068,41 @@ fn a_daemon_without_the_answer_route_leaves_one_line_and_nothing_shown() {
     assert_eq!(sent(&fake, "answer").len(), 1);
     let log = read_log(h.path());
     assert!(log.contains("/hook/answer answered HTTP 404") && !log.contains("MARK-"), "{log}");
+}
+
+// ---- 0046 spec 3: one clock for turns ----
+
+const DAY: i64 = 86_400_000;
+
+#[test]
+fn a_turn_closed_while_the_clock_is_days_behind_is_stamped_with_now_and_kept() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let host = Host::Claude;
+    lab.start(host, "S", None, t);
+    lab.prompt(host, "S", Some("p1"), "work", t - 40 * DAY);
+    lab.stop(host, "S", Some("p1"), Some("done"), None, t - 40 * DAY + 1000);
+    // the clock is right again
+    lab.start(host, "S", None, t + 20 * MIN);
+    assert_eq!(summarizer::turn::drop_old(&lab.core, t + 20 * MIN).unwrap(), 0);
+    let r = lab.rows(host, "S").remove(0);
+    assert!(r.captured >= t && r.closed.is_some_and(|c| c >= t), "{r:?}");
+}
+
+#[test]
+fn a_turn_open_while_the_clock_is_days_behind_is_closed_by_the_stand_in_at_its_captures_time() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (host, tp) = (Host::Claude, lab.dir.path().join("a.jsonl"));
+    let behind = t - 40 * DAY;
+    std::fs::write(&tp, "").unwrap();
+    lab.start(host, "S", Some(&tp), t);
+    lab.prompt_at(host, "S", Some("p1"), "work", Some(&tp), &lab.repo, behind);
+    append(&tp, &[cu("work"), cend()]);
+    // the file's time is of the same clock
+    let at = std::time::UNIX_EPOCH + Duration::from_millis(behind as u64);
+    std::fs::File::options().write(true).open(&tp).unwrap().set_modified(at).unwrap();
+    summarizer::turn::stand_ins(&lab.core, &lab.core.summarizer.settings(), behind + 10 * MIN).unwrap();
+    let r = lab.rows(host, "S").remove(0);
+    assert!(r.captured >= t && r.closed == Some(r.captured), "{r:?}");
 }

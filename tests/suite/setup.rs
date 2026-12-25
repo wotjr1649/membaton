@@ -1730,3 +1730,59 @@ fn uninstall_does_not_count_a_daemon_it_cannot_open_as_stopped() {
     assert!(!ok && ui.has("The daemon did not stop; stop it with"), "{}", ui.text());
     assert!(alive, "not asked to stop");
 }
+
+// ---- 0046 spec 7: the command that deletes the home ----
+
+/// The line as a user types it at cmd, Windows PowerShell and PowerShell 7.
+fn typed(shell: &str, line: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(shell);
+    if shell == "cmd" {
+        c.raw_arg(format!("/d /s /c \"{line}\""));
+    } else {
+        c.args(["-NoProfile", "-NonInteractive", "-Command", line]);
+    }
+    c
+}
+
+/// Uninstalls with the home at `root\name`; the home and what was said.
+fn uninstall_at(lab: &Lab, root: &Path, name: &str) -> (PathBuf, Script) {
+    let home = root.join(name);
+    std::fs::create_dir_all(home.join("install")).unwrap();
+    std::fs::write(home.join("install").join("membaton.exe"), fake_exe(daemon::VERSION, "ok")).unwrap();
+    let c = Ctx { home: daemon::Home { dir: home.clone(), test: true }, ..lab.yes() };
+    let mut ui = Script::default();
+    assert!(setup::uninstall(&c, &mut ui), "{name}: {}", ui.text());
+    (home, ui)
+}
+
+#[test]
+fn the_printed_command_deletes_exactly_the_home_in_each_shell() {
+    let lab = Lab::new();
+    for shell in ["cmd", "powershell", "pwsh"] {
+        for name in ["a b", "Jo.do_e-1", "한글 폴더"] {
+            let root = TempDir::new("rm");
+            // the folders an unquoted or misread path would delete
+            for other in ["a", "b", "Jo", "한글"] {
+                std::fs::create_dir(root.path().join(other)).unwrap();
+            }
+            let (home, ui) = uninstall_at(&lab, root.path(), name);
+            let line = &ui.lines[ui.at("To delete it:")];
+            let command = line.split('`').nth(1).unwrap_or_else(|| panic!("no command: {line}"));
+            let o = typed(shell, command).current_dir(root.path()).output().unwrap();
+            assert!(!home.exists(), "{shell}: {command}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 4, "{shell}: {command}: the other folders stay");
+        }
+    }
+}
+
+#[test]
+fn a_home_whose_path_a_shell_could_read_as_another_folder_gets_no_command() {
+    let lab = Lab::new();
+    for name in ["a&b", "a$b", "a^b", "a%b%", "a(1)", "a'b"] {
+        let root = TempDir::new("rm");
+        let (home, ui) = uninstall_at(&lab, root.path(), name);
+        assert!(!ui.text().contains("rmdir"), "{name}: {}", ui.text());
+        assert!(ui.has(&format!("delete the folder {} by hand", home.display())), "{name}: {}", ui.text());
+    }
+}

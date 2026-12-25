@@ -111,7 +111,7 @@ Measured read-only on this PC from recent Claude and Codex transcripts and the c
 - Hooks: each published plugin runs a fixed line in the host's hook shell (Git Bash for Claude's string hooks, PowerShell for Codex's `commandWindows`) that runs the installed exe ([distribution.md](distribution.md)); the plugins are published, not generated ([U42](decisions.md#u42)).
 - Tool approval: Claude needs `mcp__plugin_membaton_membaton__*` in `permissions.allow`. Codex asks for each call of a plugin's MCP tools unless the entry declares an approval mode, so the Codex plugin declares `"approve"` ([U57](decisions.md#u57)).
 - Token: no host configuration holds a secret; the MCP relay reads the token file and sends a derived credential with each request ([network-auth.md](network-auth.md)).
-- How each host connects and runs hooks and how each identifies sessions was observed on both hosts (Claude through the relay's ancestor processes, Codex through the request's `_meta.sessionId`).
+- How each host connects and runs hooks and how each identifies sessions was observed on both hosts (Claude through the relay's host process, Codex through the request's `_meta.sessionId`).
 
 ### No merge-base check (U26)
 

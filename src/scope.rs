@@ -28,7 +28,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
-/// Display form of a path: dunce (no `\\?` prefix), `/` separators, uppercase drive letter, NFC.
+/// Stored form of a path: dunce (no `\\?` prefix), `/` separators, uppercase drive letter. The characters stay as the file
+/// system has them, so that the path opens; only `scope_id` composes them.
 pub fn display_path(path: &str) -> String {
     let p = dunce::canonicalize(path).unwrap_or_else(|_| dunce::simplified(Path::new(path)).to_path_buf());
     let mut s = p.to_string_lossy().replace('\\', "/");
@@ -38,11 +39,10 @@ pub fn display_path(path: &str) -> String {
     if s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic() {
         s[..1].make_ascii_uppercase();
     }
-    use unicode_normalization::UnicodeNormalization;
-    s.nfc().collect()
+    s
 }
 
-/// Scope ID: the first 16 bytes of SHA-256 (32 hex characters) of the case-folded display form.
+/// Scope ID: the first 16 bytes of SHA-256 (32 hex characters) of the NFC, case-folded stored form.
 /// shortcut: `to_lowercase` stands in for full Unicode case folding (differs for a few letters such as ß); upgrade if such paths matter.
 pub fn scope_id(path: &str) -> String {
     let folded = crate::search::bigram::normalize(&display_path(path));
@@ -738,7 +738,8 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
                     call.session_id,
                     moved.map_or(&s.worktree_id, |c| &c.worktree_id),
                     if moved.is_some() { call.cwd } else { &s.cwd },
-                    now,
+                    // idle time is measured with the machine's clock (0046 spec 3)
+                    w,
                     hook_seq,
                     call.parent.map(|p| p.0),
                     call.parent.map(|p| p.1),
@@ -768,7 +769,7 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
             upsert_scope(&tx, &scope, now)?;
             tx.execute(
                 &format!(
-                    "INSERT INTO session({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 0, ?10)"
+                    "INSERT INTO session({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?11, ?9, 0, ?10)"
                 ),
                 params![
                     call.host.as_str(),
@@ -780,7 +781,8 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
                     call.parent.map(|p| p.1),
                     now,
                     cursor,
-                    hook_seq
+                    hook_seq,
+                    w
                 ],
             )?;
             // U120: the host's default of this worktree applies at the first registration only, in the same transaction

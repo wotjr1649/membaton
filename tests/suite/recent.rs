@@ -1849,3 +1849,20 @@ fn a_document_that_stopped_being_carriable_is_gone_whatever_the_fit_and_one_that
     assert!(!out.contains("ITEM-OF-WRITER"), "{out}");
     assert_eq!(doc_ledger(&fx, "me").iter().map(|l| l.1.clone()).collect::<Vec<_>>(), ["missed"], "still carriable after the adoption (the items of ok remain), so it still waits");
 }
+
+// ---- 0046 spec 3.4: equal times ----
+
+#[test]
+fn turns_closed_in_one_millisecond_are_shown_newest_by_their_number() {
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.session(Host::Claude, "other", "w", NOW - MIN, true);
+    // while `:now` stands still every close is stamped alike
+    for k in 1..=6 {
+        fx.turn_at(Host::Claude, "other", "w", MIN, Some(&format!("PROMPT-{k}")), Some("done"));
+    }
+    let out = fx.start(&me);
+    let at = |k: i64| out.find(&format!("PROMPT-{k}"));
+    assert_eq!((at(1), at(2), at(3), shown(&out)), (None, None, None, 3), "{out}");
+    assert!(at(6) < at(5) && at(5) < at(4), "newest first: {out}");
+}

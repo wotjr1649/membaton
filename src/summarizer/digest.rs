@@ -1259,16 +1259,27 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             return Ok(());
         }
         let (rows, seen_all, hint_all) = (fin.rows.clone(), fin.seen.clone(), fin.hint);
+        // the provider's deadline, which an unstored wait or pause would lose
+        let given = hint_all.max(fin.limit.flatten());
+        let reached = rows.iter().any(|r| r.latency_ms.is_some());
         let r = match finish(core, s, b, c, fin, now()) {
-            // a call that reached the backend still counts toward the cap and backs off, so a repeating database error cannot resend paid calls
-            Err(e) if rows.iter().any(|r| r.latency_ms.is_some()) => {
+            // a call that reached the backend still backs off, so a repeating database error cannot resend paid calls; when that record
+            // cannot be stored either, the wait is kept in memory
+            Err(e) if reached => {
                 log(core, host, &format!("cannot store the run's result (database error: {e}); retried later"));
                 next = false;
                 let rows = rows.into_iter().map(|r| LogRow { outcome: "failed", ..r }).collect();
-                finish(core, s, b, c, Fin { seen: seen_all, hint: hint_all, ..Fin::new(rows, Fails::Bump) }, now())
+                let r = finish(core, s, b, c, Fin { seen: seen_all, hint: hint_all, ..Fin::new(rows, Fails::Bump) }, now());
+                if r.is_err() {
+                    core.summarizer.note_unstored(now(), given);
+                }
+                r
             }
             r => r,
         };
+        if reached && r.is_ok() {
+            core.summarizer.note_stored();
+        }
         if let Some(c) = after {
             set_stop(core, &core.conn(), host, b, c, now())?;
         }
@@ -1412,7 +1423,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         // a refusal of the edit path (a conflicting event key or a limit the fitting should have kept: no real run reaches it): the rows are
         // kept and the call backs off like a failed one
         let edited = match &f.write {
-            Some(wr) => Some((wr, apply_edit(core, &tx, p, wr, w)?)),
+            Some(wr) => Some((wr, apply_edit(core, &tx, p, wr, c.rows.iter().map(|r| r.turn).max().unwrap_or(0), w)?)),
             None => None,
         };
         let refused = matches!(edited, Some((_, Edited::Refused)));
@@ -1588,10 +1599,11 @@ enum Edited {
 }
 
 /// Applies a summary's edit to the document of the group's worktree inside the outcome transaction. `remove` acts only on the ids the input
-/// showed (any other is ignored and counted `fit:unknown_id`); an added item equal to one of its section is not added (`fit:duplicate`);
-/// a section over its count or characters after the edit drops its oldest items, `agreed` first those that a live item holds
+/// showed (any other is ignored and counted `fit:unknown_id`) and no entry that is fresh after `last_turn`, the group's (`fit:fresh`); an
+/// added item equal to one of its section is not added (`fit:duplicate`). A section over its count or characters after the edit drops first the
+/// added items that find no room beside the entries that may not leave for them, then its oldest, `agreed` first those that a live item holds
 /// (`fit:dropped`, and `fit:dropped:<section>`). Conflicts are verified and flagged as ever.
-fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> rusqlite::Result<Edited> {
+fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, last_turn: i64, w: i64) -> rusqlite::Result<Edited> {
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     let now = policy::clock(tx, w)?.now;
     let tok = Some(core.token.as_str());
@@ -1608,6 +1620,27 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
     // an item removed and added again in the same words was meant to stay: it keeps its id, writer and age, and the added one is a duplicate
     if let Some(d) = &doc {
         remove.retain(|id| !d.items.iter().any(|i| i.id == *id && a.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text)));
+    }
+    // fresh: an agent added it after the group's last turn. Turn numbers, entry ids and revisions are of one sequence, so no time is compared: the
+    // revision that added an entry is the greatest below its id
+    let fresh = |id: i64| -> rusqlite::Result<bool> {
+        if id <= last_turn {
+            return Ok(false);
+        }
+        let by: Option<String> = tx
+            .query_row("SELECT actor FROM handoff_rev WHERE worktree_id=?1 AND revision<?2 ORDER BY revision DESC LIMIT 1", params![p.stop_worktree, id], |r| r.get(0))
+            .optional()?;
+        Ok(by.as_deref() == Some("agent"))
+    };
+    // the removals not applied, their characters and their sections
+    let mut spared = (0i64, 0i64);
+    let mut blocked: Vec<Section> = Vec::new();
+    for i in doc.iter().flat_map(|d| &d.items) {
+        if remove.contains(&i.id) && fresh(i.id)? {
+            remove.retain(|id| *id != i.id);
+            spared = (spared.0 + 1, spared.1 + i.text.chars().count() as i64);
+            blocked.push(i.section);
+        }
     }
     // the items and characters that left each section for space
     let mut dropped = [(0i64, 0i64); Section::ALL.len()];
@@ -1636,11 +1669,37 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
         }
         let mut items = list.len();
         let mut chars: usize = list.iter().map(|x| x.2.chars().count()).sum();
-        // the order in which entries leave: oldest first; in `agreed` those that a live item holds before the others (0044 spec 2.1)
         let mut order: Vec<usize> = (0..list.len()).collect();
-        if s == Section::Agreed && (items > max_items || chars > max_chars) {
-            let held = list.iter().map(|x| handoff::item_holds(tx, &p.project_id, x.1, &x.2, now)).collect::<rusqlite::Result<Vec<_>>>()?;
-            order.sort_by_key(|&i| !held[i]);
+        if items > max_items || chars > max_chars {
+            // `stays`: no added item costs it, which is every entry of a section whose removal was not applied, else a fresh one that no live
+            // item holds
+            let (mut held, mut stays) = (vec![false; list.len()], vec![false; list.len()]);
+            for (i, x) in list.iter().enumerate() {
+                let new = x.0.map(&fresh).transpose()?.unwrap_or(false);
+                if new || s == Section::Agreed {
+                    held[i] = handoff::item_holds(tx, &p.project_id, x.1, &x.2, now)?;
+                }
+                stays[i] = x.0.is_some() && (blocked.contains(&s) || new && !held[i]);
+            }
+            let room = list.iter().zip(&stays).filter(|x| *x.1).fold((0, 0), |a, x| (a.0 + 1, a.1 + x.0.2.chars().count()));
+            let no_room = |i: usize| list[i].0.is_none() && (room.0 >= max_items || room.1 + list[i].2.chars().count() > max_chars);
+            order.retain(|&i| !stays[i]);
+            if blocked.contains(&s) {
+                // a removal not applied leaves only the free room: the added items take it in their own order, each if it still fits
+                let (mut n, mut used) = room;
+                order.retain(|&i| {
+                    let chars = list[i].2.chars().count();
+                    let fits = n < max_items && used + chars <= max_chars;
+                    if fits {
+                        (n, used) = (n + 1, used + chars);
+                    }
+                    !fits
+                });
+            } else {
+                // first the added items with no room beside those, then oldest first; in `agreed` those that a live item holds before the others
+                // (0044 spec 2.1)
+                order.sort_by_key(|&i| (!no_room(i), s != Section::Agreed || !held[i]));
+            }
         }
         let mut gone = vec![false; list.len()];
         for i in order {
@@ -1687,6 +1746,7 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
             ("fit:language".to_string(), wr.left_out.map_or(0, |l| l.1), 0),
             ("fit:duplicate".to_string(), duplicates, 0),
             ("fit:unknown_id".to_string(), unknown, 0),
+            ("fit:fresh".to_string(), spared.0, spared.1),
         ]);
         for (point, items, chars) in points {
             if items > 0 {

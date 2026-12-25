@@ -8,7 +8,7 @@
 use crate::client::{self, Probe};
 use crate::daemon::{self, Home};
 use crate::scope::Host;
-use crate::{auth, hooklog, mcp, proc, settings};
+use crate::{auth, hookcli, hooklog, mcp, proc, settings};
 use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -236,7 +236,9 @@ fn unsupported(id: Value, requested: &str) -> Value {
 impl Relay {
     pub fn new(host: Host, home: Result<Home, String>) -> Relay {
         let walk = if host == Host::Claude { proc::ancestors(proc::MAX_WALK) } else { Vec::new() };
-        let header = (!walk.is_empty()).then(|| proc::host_process_header(&walk));
+        // only the process that the hook registers by, so that a Claude inside a Claude that registered nothing binds no outer session
+        // (0046 spec 4); without one, the nearest ancestor, so that Claude's rule still decides
+        let header = hookcli::claude_host(&walk).or(walk.first()).map(|a| proc::host_process_header(std::slice::from_ref(a)));
         let test = home.as_ref().ok().filter(|h| cfg!(debug_assertions) && h.test).map(|h| h.dir.clone());
         let (log_tx, lines) = mpsc::sync_channel::<LogLine>(LOG_QUEUE);
         let dropped = Arc::new(AtomicUsize::new(0));

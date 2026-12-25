@@ -510,19 +510,21 @@ fn judge_one(core: &Core, tx: &Connection, p: &Pending, all: &Proposals, x: &Pre
             return Ok(End::Unchanged);
         }
         // still the active item of its chain and as listed, not in conflict (which the listing's own conditions say), not from the CLI
-        let held: Option<(String, i64)> = tx
+        let held: Option<(String, i64, i64)> = tx
             .query_row(
-                &format!("SELECT m.trust, coalesce(m.source_ms, m.created_ms) FROM memory m JOIN ({LISTABLE} AND m.id = ?5) l ON l.id = m.id WHERE l.kind = ?6 AND l.title = ?7 AND l.body = ?8"),
+                &format!("SELECT m.trust, coalesce(m.source_ms, m.created_ms), coalesce(m.source_turn, m.seq) FROM memory m JOIN ({LISTABLE} AND m.id = ?5) l ON l.id = m.id WHERE l.kind = ?6 AND l.title = ?7 AND l.body = ?8"),
                 params![p.project_id, now, p.host.as_str(), p.session_id, old.id, old.kind, old.title, old.body],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((trust, since)) = held else { return Ok(End::Refused) };
+        let Some((trust, since, number)) = held else { return Ok(End::Refused) };
         let sure: bool = tx.query_row("SELECT verification = 'confirmed' FROM memory WHERE id = ?1", [old.id], |r| r.get(0))?;
         if trust == "user" || sure != old.confirmed {
             return Ok(End::Refused);
         }
-        if since > all.source.1 {
+        // at one time the later in the one sequence is the newer: the turn that a summary stored it from, else the item itself, against
+        // the group's last turn (0046 spec 3.4)
+        if (since, number) > (all.source.1, all.source.0) {
             return Ok(End::Older);
         }
         if sure && !x.user_value {

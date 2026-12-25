@@ -223,7 +223,8 @@ fn the_exclusion_survives_a_daemon_restart_and_a_pruned_session_row() {
     // the session row pruned away (its marker is not part of it); the same session returns on a resume
     env.db().execute("DELETE FROM session WHERE session_id='X'", []).unwrap();
     let v = env.hook_ok("session-start", &{
-        let mut b = hreq("codex", "session-start", "X", &r);
+        // the marker is on disk, so the hook sends the switch with the resume
+        let mut b = off("codex", "session-start", "X", &r);
         b["source"] = json!("resume");
         b
     });
@@ -2053,4 +2054,108 @@ fn a_claude_continuation_of_an_excluded_session_gives_its_quote_no_evidence_and_
         }
         assert_eq!(hits(env.dir.path(), "membaton.db", "PAYLOAD-orig"), 0, "the listed id is never stored");
     }
+}
+
+// ---- 0046 spec 6: memory off where the session cannot be registered ----
+
+#[test]
+fn memory_off_is_recorded_and_confirmed_where_the_session_cannot_be_registered() {
+    let env = Env::start();
+    let home = env.dir.path();
+    // no Git repository and no marker: no scope, so no session row
+    let bare = TempDir::new("so-bare");
+    let first = hook(home, "codex", "prompt", &prompt_in("B", bare.path(), "memory off"));
+    assert!(first.stdout.contains("memory is off for the rest of this session"), "{}", first.stdout);
+    for _ in 0..2 {
+        let next = hook(home, "codex", "prompt", &prompt_in("B", bare.path(), "continue"));
+        assert_eq!((next.code, next.stdout.as_str()), (Some(0), ""), "{}", next.stderr);
+    }
+    let recorded = |sid: &str| count_where(&env, &format!("SELECT count(*) FROM meta WHERE k='exclude_session_{}'", exclusion::digest(Host::Codex, sid)));
+    assert_eq!((recorded("B"), count_where(&env, "SELECT count(*) FROM session")), (1, 0));
+    // every event that carries the switch
+    for (i, event) in ["session-start", "prompt", "stop"].into_iter().enumerate() {
+        let sid = format!("E{i}");
+        let v = env.hook_ok(event, &off("codex", event, &sid, bare.path()));
+        assert_eq!((v["excluded"].clone(), out(&v)), (json!(true), ""), "{event}: {v}");
+        assert_eq!(recorded(&sid), 1, "{event}");
+    }
+    // a malformed session id confirms nothing
+    let v = env.hook_ok("prompt", &off("codex", "prompt", "bad\u{1}id", bare.path()));
+    assert!(v.get("excluded").is_none(), "{v}");
+    // and a session without the switch is still only refused
+    let v = env.hook_ok("prompt", &hreq("codex", "prompt", "N", bare.path()));
+    assert!(v.get("excluded").is_none(), "{v}");
+}
+
+#[test]
+fn with_memory_off_no_prompt_text_reaches_the_daemon_that_is_asked_to_record_it() {
+    let fake = Listener::start(Mode::Hook { api: membaton::daemon::API, delay_ms: 0, body: json!({"output": "", "excluded": true}).to_string() });
+    let h = TestHome::on_port(fake.port, true);
+    let (_t, r) = repo("so-text");
+    let text = ["memory off\nCANARYTASK", "CANARYTASK again"];
+    for text in text {
+        let o = hook(h.path(), "codex", "prompt", &prompt_in("T", &r, text));
+        assert_eq!(o.code, Some(0), "{}", o.stderr);
+    }
+    let sent: Vec<String> = fake.requests().into_iter().filter(|q| q.starts_with("POST /hook/prompt ")).collect();
+    assert_eq!(sent.len(), 2, "both prompts ask the daemon: {sent:?}");
+    assert!(sent.iter().all(|q| q.contains("\"off\":true") && !q.contains("CANARYTASK")), "{sent:?}");
+}
+
+#[test]
+fn with_a_git_that_does_not_answer_the_switch_is_recorded_before_the_lookup_and_the_next_prompt_needs_none() {
+    let mut lab = Lab::new();
+    Arc::get_mut(&mut lab.core).unwrap().scoper.git.timeout = Duration::ZERO;
+    // the records of the switch at each scope lookup
+    let at_lookup = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let (core, seen) = (Arc::downgrade(&lab.core), at_lookup.clone());
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "lookup" {
+            let core = core.upgrade().unwrap();
+            let n = core.conn().query_row("SELECT count(*) FROM meta WHERE k LIKE 'exclude_session_%'", [], |r| r.get(0)).unwrap();
+            seen.lock().unwrap().push(n);
+        }
+    }));
+    let mut q = lab.req(Host::Codex, "prompt", "G", None);
+    q.off = true;
+    for prompt in ["the first", "the second"] {
+        assert!(lab.core.hook_at(Host::Codex, &q, lab.t).excluded, "{prompt}");
+    }
+    assert_eq!(*at_lookup.lock().unwrap(), [1], "recorded before the one lookup; the second prompt needs none");
+    // without a row, a tool call of the session is still told that memory is off
+    assert_eq!(lab.core.bind(None, Some("G")).unwrap_err(), exclusion::DENIED);
+}
+
+#[test]
+fn memory_off_takes_the_claude_process_from_the_sessions_before_it() {
+    let lab = Lab::new();
+    let (t, p) = (lab.t, Proc::start());
+    let bare = TempDir::new("so-bare-claude");
+    let hook = |sid: &str, event: &str, at: Option<&Path>, off: bool| {
+        let mut q = lab.req(Host::Claude, event, sid, None);
+        if let Some(dir) = at {
+            q.cwd = dir.to_string_lossy().into_owned();
+            q.claude_project_dir = Some(q.cwd.clone());
+        }
+        (q.host_pid, q.host_ctime, q.off) = (Some(p.pid()), Some(p.ctime()), off);
+        lab.core.hook_at(Host::Claude, &q, t)
+    };
+    let refused = || assert!(lab.core.bind(Some(&p.pair()), None).unwrap_err().starts_with("session_not_registered"));
+    hook("A", "session-start", None, false);
+    let bound = lab.core.bind(Some(&p.pair()), None).unwrap();
+    // a /clear into a session without a scope, so without a row, in which the user switches memory off
+    hook("B", "session-start", Some(bare.path()), false);
+    assert!(hook("B", "prompt", Some(bare.path()), true).excluded);
+    refused();
+    assert_eq!(membaton::mcp::still_live(&lab.core, &bound).unwrap_err(), exclusion::DENIED, "bound before the switch");
+    // the earlier session resumed records its process again, and the excluded one resumed takes it again
+    hook("A", "session-start", None, false);
+    assert_eq!(lab.core.bind(Some(&p.pair()), None).unwrap().session_id, "A");
+    hook("B", "session-start", Some(bare.path()), true);
+    refused();
+    // a registered session takes it as well
+    hook("A", "session-start", None, false);
+    hook("C", "session-start", None, true);
+    let holders: Vec<String> = lab.core.conn().prepare("SELECT session_id FROM session WHERE host_pid IS NOT NULL").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(holders, ["C"]);
 }

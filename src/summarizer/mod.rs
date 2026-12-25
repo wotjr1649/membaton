@@ -459,6 +459,9 @@ pub struct State {
     tests: std::sync::atomic::AtomicUsize,
     /// One check, and so one run, at a time.
     pass: Mutex<()>,
+    /// The reached calls in a row whose outcome could not be stored, and the time until which no automatic call is made for that
+    /// (0046 spec 2). Memory only: the database that cannot be written is where every other wait is kept.
+    unstored: Mutex<(u32, i64)>,
     /// The unknown-record labels already logged, per session (memory only: a restart may log a label once more).
     labels: Mutex<HashSet<(&'static str, String, String)>>,
     /// What this process knows of a Codex rollout's first record (U120); never stored.
@@ -508,6 +511,7 @@ impl State {
             stop: (Mutex::new(false), Condvar::new()),
             tests: std::sync::atomic::AtomicUsize::new(0),
             pass: Mutex::new(()),
+            unstored: Mutex::default(),
             labels: Mutex::default(),
             heads: Mutex::default(),
             candidates: Arc::default(),
@@ -659,6 +663,28 @@ impl State {
         if c.0 != m || c.1.backends.is_err() || c.1.leftover_daily_stop {
             *c = (m, settings::load_from_env(&self.home).settings.summarizer);
         }
+    }
+
+    /// Neither the outcome of a reached call nor its `failed` record could be stored at `w`: the next automatic call waits 5 minutes, after a
+    /// second such failure in a row 15, from the third on 60, or until the later deadline `given` by the provider.
+    fn note_unstored(&self, w: i64, given: Option<i64>) {
+        let mut u = self.unstored.lock().unwrap_or_else(|e| e.into_inner());
+        u.0 = u.0.saturating_add(1);
+        let minutes = match u.0 {
+            1 => 5,
+            2 => 15,
+            _ => 60,
+        };
+        u.1 = (w + minutes * MINUTE).max(given.unwrap_or(0));
+    }
+
+    /// The outcome of a reached call was stored.
+    fn note_stored(&self) {
+        *self.unstored.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+    }
+
+    fn unstored_holds(&self, w: i64) -> bool {
+        w < self.unstored.lock().unwrap_or_else(|e| e.into_inner()).1
     }
 
     /// Asks the scheduler to check now.
@@ -1344,7 +1370,7 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
 
 /// Whether a call may be made now: a listed backend is available.
 fn calls_open(core: &Core, list: &[String], w: i64) -> rusqlite::Result<bool> {
-    if list.is_empty() {
+    if list.is_empty() || core.summarizer.unstored_holds(w) {
         return Ok(false);
     }
     let conn = core.conn();
