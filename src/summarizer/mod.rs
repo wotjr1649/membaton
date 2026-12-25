@@ -487,6 +487,9 @@ pub struct State {
     judge_after: Mutex<Option<Key>>,
     /// Sessions with a run in progress: no prune takes their rows.
     running: Mutex<Vec<Key>>,
+    /// The wait of a start for its catch-up, in milliseconds (debug builds only: a test sets it).
+    #[cfg(debug_assertions)]
+    catch_up_wait: std::sync::atomic::AtomicU64,
     #[cfg(debug_assertions)]
     pass_limit: std::sync::atomic::AtomicUsize,
     #[cfg(debug_assertions)]
@@ -518,11 +521,17 @@ impl State {
             round: Mutex::default(),
             examined: Mutex::default(),
             stale: Mutex::default(),
-            judged: crate::recent::Evidence::new(home),
+            judged: {
+                let e = crate::recent::Evidence::new(home);
+                e.set_listed(listed(s));
+                e
+            },
             judge: Mutex::new(()),
             judge_left: std::sync::atomic::AtomicU64::new(JUDGE_BYTES),
             judge_after: Mutex::default(),
             running: Mutex::default(),
+            #[cfg(debug_assertions)]
+            catch_up_wait: std::sync::atomic::AtomicU64::new(CATCH_UP_WAIT.as_millis() as u64),
             #[cfg(debug_assertions)]
             pass_limit: std::sync::atomic::AtomicUsize::new(RUNS_PER_CHECK),
             #[cfg(debug_assertions)]
@@ -589,6 +598,21 @@ impl State {
         let mut v: Vec<String> = self.heads.lock().unwrap_or_else(|e| e.into_inner()).keys().map(|k| k.1.clone()).collect();
         v.sort();
         v
+    }
+
+    /// The wait of a start for its catch-up: [CATCH_UP_WAIT] (debug builds: unless a test set another).
+    #[doc(hidden)]
+    pub fn catch_up_wait(&self) -> std::time::Duration {
+        #[cfg(debug_assertions)]
+        return std::time::Duration::from_millis(self.catch_up_wait.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(not(debug_assertions))]
+        CATCH_UP_WAIT
+    }
+
+    /// Debug builds only: the wait of a start for its catch-up.
+    #[cfg(debug_assertions)]
+    pub fn set_catch_up_wait(&self, wait: std::time::Duration) {
+        self.catch_up_wait.store(wait.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Runs per check: `RUNS_PER_CHECK` (debug builds: unless a test lowered it).
@@ -662,6 +686,7 @@ impl State {
         let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
         if c.0 != m || c.1.backends.is_err() || c.1.leftover_daily_stop {
             *c = (m, settings::load_from_env(&self.home).settings.summarizer);
+            self.judged.set_listed(listed(&c.1));
         }
     }
 
@@ -709,6 +734,14 @@ impl State {
 
     pub fn stopping(&self) -> bool {
         *self.stop.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Debug builds only: where the scan kept for `(host, sid)` goes on, and the transcript bytes it holds.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn kept_scan(&self, host: &str, sid: &str) -> Option<(u64, usize)> {
+        let kept = self.stale.lock().unwrap_or_else(|e| e.into_inner());
+        kept.iter().find(|(k, _)| k.0 == host && k.1 == sid).map(|(_, c)| (c.next, c.tail.len()))
     }
 
     /// Waits `d` unless the daemon stops first; false when it stops.
@@ -1115,6 +1148,14 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
 
 // ---- the scheduler ----
 
+/// The daemon's shutdown: waits for the summarizer thread and then for a catch-up of a start that is under way.
+#[doc(hidden)]
+pub fn join(core: &Core, thread: std::thread::JoinHandle<()>) {
+    let _ = thread.join();
+    // the catch-up holds the judge's lock from before its first source to its last write
+    drop(core.summarizer.judge.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
 /// The daemon's scheduler thread: the branch reads left from before a restart, then a check every
 /// 30 seconds and whenever woken (after every hook and every stored branch read).
 /// It ends once the daemon stops (`State::stop`); the daemon joins it before it releases its lock.
@@ -1205,6 +1246,60 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     }
     *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()) = round;
     r.and(judged)
+}
+
+/// Whether `summarizer.backends` names a backend: without one (a pause or a list error) no transcript is read.
+fn listed(s: &SummarizerSettings) -> bool {
+    s.backends.as_ref().is_ok_and(|l| !l.is_empty())
+}
+
+/// The wait of a start for the catch-up it begins.
+const CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The catch-up of a start of `(host, session)` (summarizer-runs.md, Source judgment): beside the start, which waits at most
+/// [CATCH_UP_WAIT] whatever a file, a lock or a commit does. The caller holds nothing of the daemon's: the work takes what it needs itself,
+/// and what ends later serves later starts.
+#[doc(hidden)]
+pub fn catch_up(core: &Core, host: Host, session: &str, project: &str) {
+    let Some(core) = core.shared_ref() else { return };
+    let wait = core.summarizer.catch_up_wait();
+    let (session, project) = (session.to_string(), project.to_string());
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let _done = done;
+        if let Err(e) = grown_sources(&core, host, &session, &project) {
+            log(&core, host.as_str(), &format!("catch-up failed: database error: {e}"));
+        }
+    });
+    if spawned.is_ok() {
+        let _ = ended.recv_timeout(wait);
+    }
+}
+
+/// Continues the finished judgments of the other candidate sources of the project that only grew, newest activity first.
+fn grown_sources(core: &Core, own: Host, session: &str, project: &str) -> rusqlite::Result<()> {
+    let st = &core.summarizer;
+    if !listed(&st.settings()) {
+        return Ok(());
+    }
+    // none runs while another judgment does
+    let _one = match st.judge.try_lock() {
+        Ok(one) => one,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+    };
+    let sources = crate::recent::candidates(&core.conn(), project)?.0;
+    let mut left = digest::Left::catch_up();
+    for (h, sid) in sources {
+        if st.stopping() || left.bytes == 0 {
+            break;
+        }
+        if h == own.as_str() && sid == session {
+            continue;
+        }
+        digest::judge_source(core, Host::parse(&h).unwrap_or(Host::Claude), &sid, &mut left, true)?;
+    }
+    Ok(())
 }
 
 /// The sources the judgment of one check works on at most (the ones whose evidence already holds cost nothing and are not counted).
@@ -1711,14 +1806,29 @@ struct StaleScan {
     skipping: bool,
     /// The unknown-record labels the windows so far consumed (stored when the scan completes).
     noted: digest::Noted,
+    /// The stored path, the rebase generation and the stored position the scan began with.
+    path: String,
+    bind: i64,
+    pos: Option<i64>,
+    /// The last 64 KiB of what was judged, up to `next`, while a look works on the scan.
+    tail: Vec<u8>,
+    /// A scan kept between looks holds no transcript bytes: the SHA-256 and the length of `tail` instead.
+    sealed: (String, u64),
+    /// The sessions the lineage records so far named.
+    named: exclusion::Named,
+    /// It went on across growth: the scans before a call and the legacy one never take it over.
+    grown: bool,
 }
 
-pub(crate) type FileAt = (Option<(u32, u64)>, u64, Option<i64>);
+/// Volume and file id, length, modification time and creation time.
+pub(crate) use digest::grew;
+
+pub(crate) type FileAt = (Option<(u32, u64)>, u64, Option<i64>, Option<std::time::SystemTime>);
 
 /// The file at `path` as the scan pins it; None for a missing one. Any other error says nothing.
 pub(crate) fn file_at(path: &Path) -> std::io::Result<Option<FileAt>> {
     match std::fs::metadata(path) {
-        Ok(m) => Ok(Some((evidence::file_state(path).map(|s| s.0), m.len(), mtime_ms(path)))),
+        Ok(m) => Ok(Some((evidence::file_state(path).map(|s| s.0), m.len(), mtime_ms(path), m.created().ok()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }

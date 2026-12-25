@@ -1,6 +1,6 @@
 """Run the #[ignore]d tests that need a real CREATE_BREAKAWAY_FROM_JOB start, outside Cargo.
 
-Cargo runs test processes in its own job, which refuses breakaway, so the tests that start a daemon through `ensure` are
+An older Cargo runs test processes in its own job, which refuses breakaway, so the tests that start a daemon through `ensure` are
 #[ignore]d (U24). This script builds the test binaries in target/breakaway and runs each binary's ignored tests itself (the merged
 integration binary tests/suite/main.rs in one pass, its child-mode tests return at once without their environment),
 except the load tests (tests/concurrency.rs: cargo test --test concurrency -- --ignored) and the measurements that need

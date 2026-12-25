@@ -268,7 +268,7 @@ pub struct Limits {
     /// Retries of a refused open or rename.
     pub retry: Duration,
     pub bind_retry: Duration,
-    /// `false` only in tests (cargo test's job refuses breakaway).
+    /// `false` only in tests (an older Cargo's test job refuses breakaway).
     pub breakaway: bool,
 }
 

@@ -306,7 +306,7 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     lock.publish(std::process::id(), port).map_err(|e| format!("cannot write daemon.lock: {e}"))?;
     eprintln!("membaton daemon {VERSION} listening on 127.0.0.1:{port}");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let core = Arc::new(core);
+    let core = core.shared();
     let thread = summarizer::spawn(core.clone());
     // 2. the HTTP server drains (`serve` returns after /admin/shutdown began the shutdown, or on its own)
     let served = rt.block_on(serve(listener, token, port, core.clone(), home.clone()));
@@ -315,7 +315,8 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     shutdown_step(RUNTIME);
     drop(rt);
     shutdown_step(THREAD);
-    let _ = thread.join();
+    // a start's catch-up runs on a thread of its own: its write under way ends before the lock is released, and it begins none after the stop flag
+    summarizer::join(&core, thread);
     drop(core);
     // debug builds, test home: the last step ends 150 ms before the deadline, after the watchdog's earliest old wake (0016 plan, Tests)
     if cfg!(debug_assertions) && home.test && home.dir.join("test-finish-late").exists()

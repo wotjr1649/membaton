@@ -324,7 +324,7 @@ fn the_summarizer_notice_is_shown_once_per_host() {
 }
 
 #[test]
-#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which an older Cargo's test job refuses; run the test executable with --ignored"]
 fn session_start_with_no_daemon_returns_within_its_wait_and_the_started_daemon_keeps_running() {
     let h = TestHome::new(false);
     let g = Guard::new(h.path());
@@ -366,7 +366,7 @@ fn hook_latency_of_codex_prompt() {
 /// 0016 spec 6: several prompt hooks on a cold home may each start a daemon, but only the one that takes the lock records
 /// a start; the others exit at the lock. (A daemon the unelevated start created has another parent and is not counted.)
 #[test]
-#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which an older Cargo's test job refuses; run the test executable with --ignored"]
 fn concurrent_prompt_hooks_on_a_cold_home_record_one_start_and_leave_one_daemon() {
     let h = TestHome::new(false);
     let g = Guard::new(h.path());

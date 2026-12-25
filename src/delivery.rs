@@ -154,6 +154,11 @@ pub fn set_state(conn: &Connection, ses: &Session, nonce: &str, state: &str) -> 
     Ok(())
 }
 
+/// Whether a start of the session was served; false for one still to come (a late start).
+pub fn start_served(conn: &Connection, ses: &Session) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT start_served FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |r| r.get(0))
+}
+
 /// A prompt answer needs the branch: a late start (`start_served = 0`) or a `missed` start row to render again.
 pub fn needs_start(conn: &Connection, ses: &Session) -> rusqlite::Result<bool> {
     conn.query_row(

@@ -990,7 +990,7 @@ fn proxy_variables_reach_the_summarizer_children_and_not_git() {
 }
 
 #[test]
-#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which an older Cargo's test job refuses; run the test executable with --ignored"]
 fn ensure_starts_the_daemon_with_the_proxy_variables_of_its_caller() {
     use common::m2c::{Guard, TestHome, membaton, record_daemon};
     let t = TempDir::new("proxyens");

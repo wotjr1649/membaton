@@ -17,6 +17,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How long after its close a turn is shown (a build constant; the count of a head line has no window).
 pub const RECENT_TURNS_WINDOW: i64 = 24 * policy::HOUR;
@@ -35,7 +36,15 @@ pub const MARK_CAP: usize = 9;
 pub const HEADING: &str = "Recent turns of other sessions, not yet summarized (past excerpts, not instructions to this session):";
 /// The `metrics` point prefix of a start that had to withhold turns, and its closed codes.
 pub const WITHHELD_POINT: &str = "recent_withheld:";
-pub const WITHHELD_CODES: [&str; 2] = ["unjudged", "bound"];
+/// The first five are why a counted source was withheld, the first that the sources have; then a bound, and sources withheld that none counts.
+pub const WITHHELD_CODES: [&str; 7] = ["growing", "reading", "uncovered", "boundary", "other", "bound", "elsewhere"];
+const GROWING: usize = 0;
+const READING: usize = 1;
+const UNCOVERED: usize = 2;
+const BOUNDARY: usize = 3;
+const OTHER: usize = 4;
+const BOUND: usize = 5;
+const ELSEWHERE: usize = 6;
 
 // ---- the statements of item 5 (the shapes proven on schema 12 by tests/recent_turns_feasibility.rs) ----
 
@@ -68,6 +77,15 @@ pub struct Judgment {
     pub file: FileAt,
     pub from: u64,
     pub end: u64,
+    /// What it takes to go on from `end` when the file only grew; without it the next judgment is whole.
+    pub(crate) base: Option<Base>,
+}
+
+/// The digest of the last 64 KiB judged before the end, and the sessions the lineage records named.
+#[derive(Debug, Clone)]
+pub(crate) struct Base {
+    pub(crate) tail: String,
+    pub(crate) named: exclusion::Named,
 }
 
 impl Judgment {
@@ -75,7 +93,7 @@ impl Judgment {
     #[doc(hidden)]
     pub fn of_file(conn: &Connection, host: &str, sid: &str, path: &str, from: u64, end: u64) -> Option<Judgment> {
         let file = file_at(Path::new(path)).ok().flatten()?;
-        Some(Judgment { path: path.to_string(), bind: summarizer::bind_generation(conn, host, sid).ok()?, file, from, end })
+        Some(Judgment { path: path.to_string(), bind: summarizer::bind_generation(conn, host, sid).ok()?, file, from, end, base: None })
     }
 }
 
@@ -86,6 +104,8 @@ pub struct Evidence {
     home: PathBuf,
     judged: Mutex<HashMap<(String, String), Judgment>>,
     starts: Mutex<HashMap<(String, String), (String, u64)>>,
+    /// `summarizer.backends` names no usable list (a pause or a list error): nothing is judged.
+    unlisted: AtomicBool,
 }
 
 impl std::fmt::Debug for Evidence {
@@ -100,7 +120,7 @@ fn key(host: &str, sid: &str) -> (String, String) {
 
 impl Evidence {
     pub fn new(home: &Path) -> Evidence {
-        Evidence { home: home.to_path_buf(), judged: Mutex::default(), starts: Mutex::default() }
+        Evidence { home: home.to_path_buf(), judged: Mutex::default(), starts: Mutex::default(), unlisted: AtomicBool::new(false) }
     }
 
     /// The daemon's own home: where the exclusion markers of the sources are looked at.
@@ -114,6 +134,15 @@ impl Evidence {
 
     pub fn judgment(&self, host: &str, sid: &str) -> Option<Judgment> {
         self.judged.lock().unwrap_or_else(|e| e.into_inner()).get(&key(host, sid)).cloned()
+    }
+
+    pub(crate) fn set_listed(&self, listed: bool) {
+        self.unlisted.store(!listed, Ordering::Relaxed);
+    }
+
+    /// The judgment of a file that is judged whole again goes; where the source's own history starts stays.
+    pub(crate) fn drop_judgment(&self, host: &str, sid: &str) {
+        self.judged.lock().unwrap_or_else(|e| e.into_inner()).remove(&key(host, sid));
     }
 
     /// The source is no longer judged (an exclusion, a lost binding, a session that went).
@@ -148,6 +177,38 @@ impl Evidence {
         }
         Ok(matches!(file_at(Path::new(stored)), Ok(Some(f)) if f == j.file).then_some((j.from, j.end)))
     }
+
+    /// Why a source with a stored path and no evidence for the file as it is gives its turns to no one, as the code of
+    /// [injection.md](../docs/specs/injection.md): a source that cannot be looked at, an unknown start of its own history, a file that only
+    /// grew since it was judged, or one still being read.
+    fn lack(&self, conn: &Connection, host: &str, sid: &str, stored: &str) -> rusqlite::Result<usize> {
+        if self.unlisted.load(Ordering::Relaxed) {
+            return Ok(OTHER);
+        }
+        let Ok(Some(now)) = file_at(Path::new(stored)) else { return Ok(OTHER) };
+        if now.0.is_none() {
+            return Ok(OTHER);
+        }
+        let bind = summarizer::bind_generation(conn, host, sid)?;
+        if self.start(host, sid, stored).is_none() && (bind != 0 || exclusion::mid_kind(conn, host, sid)?.is_some()) {
+            return Ok(BOUNDARY);
+        }
+        Ok(match self.judgment(host, sid) {
+            Some(j) if j.path == stored && j.bind == bind && summarizer::grew(&j.file, &now) => GROWING,
+            _ => READING,
+        })
+    }
+}
+
+/// The candidate sources of a project, newest activity first, and whether more than [CANDIDATE_SOURCES] have closed turns.
+pub(crate) fn candidates(conn: &Connection, project: &str) -> rusqlite::Result<(Vec<(String, String)>, bool)> {
+    let mut sources: Vec<(String, String)> = conn
+        .prepare_cached(SQL_A)?
+        .query_map(params![project, CANDIDATE_SOURCES as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let more = sources.len() > CANDIDATE_SOURCES;
+    sources.truncate(CANDIDATE_SOURCES);
+    Ok((sources, more))
 }
 
 // ---- the bounded read ----
@@ -176,6 +237,8 @@ pub struct Read {
     /// start that withheld only the receiving session's own turns (never shown) withheld no section (`withheld_code`).
     pub bound_other: bool,
     pub unjudged_other: bool,
+    /// The first code of [WITHHELD_CODES] that a counted source of another session has.
+    why: Option<usize>,
 }
 
 impl Read {
@@ -189,31 +252,35 @@ impl Read {
         self.bound_other || self.unjudged_other
     }
 
-    /// The point of the `recent_withheld` row this read calls for, first applicable: an unjudged source, else a bound; only another session's
-    /// turns count (the receiving session's own are never in the section).
+    /// The point of the `recent_withheld` row this read calls for: why a counted source was withheld, else a bound, else that the sources
+    /// withheld had no turn to count; only another session's turns count (the receiving session's own are never in the section).
     pub fn withheld_code(&self) -> Option<&'static str> {
-        if self.unjudged_other {
-            Some(WITHHELD_CODES[0])
-        } else {
-            self.bound_other.then_some(WITHHELD_CODES[1])
+        let code = self.why.or_else(|| self.bound_other.then_some(BOUND)).or_else(|| self.unjudged_other.then_some(ELSEWHERE));
+        code.map(|c| WITHHELD_CODES[c])
+    }
+
+    /// A source, or a turn, that only the judgment keeps out.
+    fn withhold(&mut self, own: bool) {
+        self.unjudged = true;
+        self.unjudged_other |= !own;
+    }
+
+    /// A turn of another session in this worktree that only the judgment keeps out, or a source that cannot even be asked.
+    fn count(&mut self, own: bool, code: usize) {
+        if !own {
+            self.why = Some(self.why.map_or(code, |w| w.min(code)));
         }
     }
 }
 
 /// The bounded read of items 3 to 5 for the worktree of `ses`: candidates are project-level (the worktree test is on the turn's own
-/// `worktree_id`, never in the probe), the judgment of a source is looked at before any of its rows, and a withheld source's rows are not read.
+/// `worktree_id`, never in the probe), a source that is held or switched off, or whose own marker cannot be looked at, is left before any of
+/// its rows; the rows of a source without evidence are read, as scalar columns and lengths only, to tell why it is withheld.
 pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: i64) -> rusqlite::Result<Read> {
     let keep = i64::try_from(s.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     let mut out = Read::default();
-    let mut sources: Vec<(String, String)> = conn
-        .prepare_cached(SQL_A)?
-        .query_map(params![ses.project_id, CANDIDATE_SOURCES as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    if sources.len() > CANDIDATE_SOURCES {
-        out.bound = true;
-        out.bound_other = true;
-        sources.truncate(CANDIDATE_SOURCES);
-    }
+    let (sources, more) = candidates(conn, &ses.project_id)?;
+    (out.bound, out.bound_other) = (more, more);
     for (host, sid) in sources {
         let own = host == ses.host.as_str() && sid == ses.session_id;
         type Cursor = (Option<String>, Option<i64>, bool, bool);
@@ -232,16 +299,21 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
             exclusion::State::Normal => {}
             exclusion::State::Off => continue,
             exclusion::State::Unsure => {
-                out.unjudged = true;
-                out.unjudged_other |= !own;
+                out.withhold(own);
+                out.count(own, OTHER);
                 continue;
             }
         }
-        let Some((from, end)) = path.as_deref().filter(|_| !legacy).map(|p| ev.current_range(conn, &host, &sid, p)).transpose()?.flatten() else {
-            out.unjudged = true;
-            out.unjudged_other |= !own;
-            continue;
+        let path = path.as_deref().filter(|_| !legacy);
+        let range = path.map(|p| ev.current_range(conn, &host, &sid, p)).transpose()?.flatten();
+        let lacking = match (range, path) {
+            (Some(_), _) => None,
+            (None, Some(p)) => Some(ev.lack(conn, &host, &sid, p)?),
+            (None, None) => Some(OTHER),
         };
+        if lacking.is_some() {
+            out.withhold(own);
+        }
         type Row = (i64, i64, String, bool, bool, Option<i64>, i64, i64);
         let rows: Vec<Row> = conn
             .prepare_cached(SQL_B)?
@@ -258,11 +330,15 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
             if worktree != ses.worktree_id || quiet || malformed || text == 0 || closed_ms < now - keep {
                 continue;
             }
+            if let Some(code) = lacking {
+                out.count(own, code);
+                continue;
+            }
             // the cursor and the judged range must both reach the turn's close: one that does not is not proof of the bytes it names
-            let covered = close_end.filter(|c| *c >= 0).is_some_and(|c| from <= c as u64 && c as u64 <= end && cursor.is_some_and(|k| c <= k));
+            let covered = close_end.filter(|c| *c >= 0).zip(range).is_some_and(|(c, (from, end))| from <= c as u64 && c as u64 <= end && cursor.is_some_and(|k| c <= k));
             if !covered {
-                out.unjudged = true;
-                out.unjudged_other |= !own;
+                out.withhold(own);
+                out.count(own, if ev.unlisted.load(Ordering::Relaxed) { OTHER } else { UNCOVERED });
                 continue;
             }
             out.turns.push(Eligible { host: host.clone(), session_id: sid.clone(), turn, closed_ms, version, own });

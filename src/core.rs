@@ -19,7 +19,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// One worktree's last known git state and when its read started.
@@ -49,6 +49,8 @@ pub struct Core {
     mcp_eras: Mutex<HashMap<&'static str, (String, i64)>>,
     /// Per live worktree the HEAD and the standing rows whose paths the tick last checked completely (0017 spec 6); a new daemon checks them again.
     pub(crate) drift_seen: Mutex<HashMap<String, crate::review::Seen>>,
+    /// This core as the daemon shares it ([Core::shared]): for the work that runs beside a hook. Empty while it is not shared.
+    me: Weak<Core>,
 }
 
 impl Core {
@@ -61,7 +63,19 @@ impl Core {
         conn.execute("INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", rusqlite::params![crate::handoff::RETENTION_KEY, policy::ms(settings.retention_checkpoint).to_string()])
             .map_err(|e| format!("cannot record the handoff retention: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), sound: OnceLock::new(), mcp_eras: Mutex::default(), drift_seen: Mutex::default() })
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), sound: OnceLock::new(), mcp_eras: Mutex::default(), drift_seen: Mutex::default(), me: Weak::new() })
+    }
+
+    /// The core as the daemon runs it: shared, and able to do work beside a hook (the catch-up of a start).
+    pub fn shared(mut self) -> Arc<Core> {
+        Arc::new_cyclic(|me| {
+            self.me = me.clone();
+            self
+        })
+    }
+
+    pub(crate) fn shared_ref(&self) -> Option<Arc<Core>> {
+        self.me.upgrade()
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -275,6 +289,10 @@ impl Core {
                 notice = (!text.is_empty()).then_some(text);
                 lost.extend(wait.map(|x| x.token));
                 lost.extend(eligible.into_iter().flat_map(|x| x.tokens));
+                // 0048: a normal or late start continues the judgments of the sources that only grew, beside it and before its transaction
+                if r.source.as_deref() != Some("compact") {
+                    summarizer::catch_up(self, host, &ses.session_id, &ses.project_id);
+                }
                 // the cited files are read before the last exclusion look, as on the prompt path
                 let drifted = self.drifted(ses, true, w)?;
                 let here = if r.source.as_deref() == Some("compact") { None } else { self.head_here(ses, &git, began)? };
@@ -291,6 +309,10 @@ impl Core {
                 }
                 // no git in the prompt's 1.5 s: a new session's registration read, else injection.md's unknown-branch rule
                 let git = delivery::needs_start(&self.conn(), ses)?.then(|| reg.start_git.clone().unwrap_or_else(GitState::unknown));
+                // a late start too; a block sent again is none
+                if git.is_some() && !delivery::start_served(&self.conn(), ses)? {
+                    summarizer::catch_up(self, host, &ses.session_id, &ses.project_id);
+                }
                 let drifted = self.drifted(ses, git.is_some(), w)?;
                 let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: Record { drifted: Some(&drifted), ..rec } };
                 // room for the lost-row notice too, which the answer may carry besides

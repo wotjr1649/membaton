@@ -19,7 +19,7 @@ fn exe() -> &'static Path {
 }
 
 /// Why a test that starts a daemon through the real breakaway start is ignored.
-// cargo test runs the tests in Cargo's own job, whose limit flags here are 0x2000 (no BREAKAWAY_OK), so
+// an older Cargo runs the tests in its own job, whose limit flags here are 0x2000 (no BREAKAWAY_OK), so
 // CREATE_BREAKAWAY_FROM_JOB is refused with ERROR_ACCESS_DENIED (evidence in the M2c report). These tests
 // pass when the test executable runs outside that job: `<test exe> --ignored`.
 /// The start of `ensure` without `CREATE_BREAKAWAY_FROM_JOB`: every other flag, the NUL handles and the
@@ -48,7 +48,7 @@ fn ensure_starts_the_daemon_with_home_and_creates_the_token() {
 }
 
 #[test]
-#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which an older Cargo's test job refuses; run the test executable with --ignored"]
 fn ensure_with_the_real_breakaway_start() {
     let h = TestHome::new(false);
     let g = Guard::new(h.path());
@@ -62,7 +62,7 @@ fn ensure_with_the_real_breakaway_start() {
 /// 0010 section 10 from an elevated caller: the daemon `ensure` starts runs with the shell's unelevated token, shows no
 /// window and proves the token this elevated test created.
 #[test]
-#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which an older Cargo's test job refuses; run the test executable with --ignored"]
 fn an_elevated_ensure_starts_an_unelevated_daemon_without_a_window() {
     if !elevated_or_skip("an_elevated_ensure_starts_an_unelevated_daemon_without_a_window") {
         return;
@@ -82,7 +82,7 @@ fn an_elevated_ensure_starts_an_unelevated_daemon_without_a_window() {
 
 /// A command line over the 1,024 characters `CreateProcessWithTokenW` takes: logged, then started as before.
 #[test]
-#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which an older Cargo's test job refuses; run the test executable with --ignored"]
 fn a_command_line_over_1024_characters_falls_back_and_still_starts() {
     if !elevated_or_skip("a_command_line_over_1024_characters_falls_back_and_still_starts") {
         return;
@@ -106,7 +106,7 @@ fn the_daemon_arguments_carry_home_only_for_a_test_home() {
 }
 
 #[test]
-#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which an older Cargo's test job refuses; run the test executable with --ignored"]
 fn membaton_ensure_exits_zero_when_the_daemon_answers() {
     let h = TestHome::new(false);
     let g = Guard::new(h.path());

@@ -412,7 +412,7 @@ fn record(tx: &Transaction, s: &Settings, ses: &Session, at: i64, point: &str, (
     Ok(())
 }
 
-/// The `metrics` row of a start that had to withhold recent turns (`recent_withheld:unjudged` or `:bound`, zero items, no text), beside its usual row.
+/// The `metrics` row of a start that had to withhold recent turns (`recent_withheld:<code>`, zero items, no text), beside its usual row.
 fn withheld_row(tx: &Transaction, s: &Settings, ses: &Session, at: i64, code: Option<&'static str>, t0: Instant) -> rusqlite::Result<()> {
     match code {
         Some(c) => record(tx, s, ses, at, &format!("{}{c}", crate::recent::WITHHELD_POINT), (0, ""), t0),

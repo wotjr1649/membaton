@@ -1132,6 +1132,20 @@ fn the_documents_line_counts_live_and_expired_documents_per_project_and_shows_no
     assert!(has(&r, "[ok] handoff documents:", "p6: 1 live (1 with no open or next items), 0 expired; and more projects") && !r.text().contains("p7:"), "{}", r.text());
 }
 
+/// 0048 spec 2.3: the codes of a start that withheld recent turns, the rows written before under the one code included.
+#[test]
+fn the_injection_line_counts_the_codes_of_withheld_recent_turns() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    for point in ["recent_withheld:elsewhere", "recent_withheld:unjudged", "recent_withheld:growing"] {
+        conn.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens) VALUES (?1, 'claude', 'S1', ?2, 0, 0, 0)", rusqlite::params![membaton::auth::now_ms(), point]).unwrap();
+    }
+    drop(conn);
+    let r = lab.run();
+    let line = "starts that withheld recent turns of other sessions in the last 7 days (event counts): claude: unjudged 1, growing 1, elsewhere 1; codex: none";
+    assert!(has(&r, "[ok] injection:", line), "{}", r.text());
+}
+
 /// 0028 spec 1: doctor counts the worktrees whose live document is withheld because an author's memory state cannot be read (a marker that
 /// cannot be looked at), without adopting a marker or changing the database.
 #[test]

@@ -1,6 +1,6 @@
 //! Update and handoff (0003 spec sections 7 and 8, plan D3): the guard, the swap and its restore, the sweep,
 //! the start storm guard, the session-start check and notices, and the upgrader's handoff and rollback with
-//! fake daemons (`examples/fake_daemon.rs`) started without breakaway (cargo test's job refuses it).
+//! fake daemons (`examples/fake_daemon.rs`) started without breakaway (an older Cargo's test job refuses it).
 // MEMBATON_TEST_HOME and --home work only in debug builds.
 #![cfg(debug_assertions)]
 use crate::common;
@@ -450,7 +450,7 @@ fn the_image_test_matches_only_a_process_running_the_current_exe() {
 }
 
 /// The real path: `membaton upgrade` started detached with breakaway, as session-start starts it, and its handoff
-/// starting the new daemon with breakaway too. Cargo's test job refuses breakaway, so this runs from
+/// starting the new daemon with breakaway too. An older Cargo's test job refuses breakaway, so this runs from
 /// `scripts/run_breakaway_tests.py` (U24, plan D8).
 #[test]
 #[ignore]

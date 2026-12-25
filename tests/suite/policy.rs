@@ -1524,3 +1524,58 @@ fn the_due_rows_are_relinked_in_ascending_seq_even_when_their_ids_run_the_other_
     assert_eq!(child_sources, [newer, parent], "the child keeps its row naming the deleted one and gains exactly the surviving ancestor");
     assert!(!child_sources.contains(&older));
 }
+
+// ---- 0048: the hourly prune leaves the index's segments alone ----
+
+fn segments(c: &Connection) -> i64 {
+    c.query_row("SELECT count(DISTINCT segid) FROM memory_fts_idx", [], |r| r.get(0)).unwrap()
+}
+
+/// Three decisions, each in a segment of its own; the first is long past its grace.
+fn three_segments(c: &Connection) {
+    for (seq, word) in [(1, "tickgoneword"), (2, "keptwordone"), (3, "keptwordtwo")] {
+        insert_decision(c, "p", seq, word, word, "body", if seq == 1 { T0 - 400 * D } else { T0 + 400 * D });
+    }
+    assert!(segments(c) > 1);
+}
+
+fn scrub(c: &Connection) -> Option<String> {
+    membaton::db::meta_get(c, "scrub_cleanup").unwrap()
+}
+
+#[test]
+fn a_tick_that_deleted_a_row_leaves_the_segments_of_the_index_and_no_word_of_it_in_the_files() {
+    let dir = TempDir::new("tickprune");
+    let mut c = membaton::db::open(&dir.path().join("m.db")).unwrap();
+    policy::clock(&c, T0).unwrap();
+    three_segments(&c);
+    let before = segments(&c);
+    assert!(hits(dir.path(), "m.db", "tickgoneword") > 0);
+    let o = policy::prune(&mut c, &loaded(st()), T0, false).unwrap();
+    assert!(matches!(o, PruneOutcome::Done { deleted: 1, complete: true }), "{o:?}");
+    assert_eq!(segments(&c), before, "no optimize at a tick");
+    assert_eq!(hits(dir.path(), "m.db", "tickgoneword"), 0, "the deleted words remain in .db or -wal");
+    // `membaton prune` rewrites the index
+    assert!(matches!(policy::prune(&mut c, &loaded(st()), T0, true).unwrap(), PruneOutcome::Done { complete: true, .. }));
+    assert_eq!(segments(&c), 1);
+}
+
+#[test]
+fn a_blocked_tick_says_so_and_only_a_complete_checkpoint_clears_an_owed_cleanup() {
+    let mut d = db();
+    three_segments(&d.conn);
+    d.conn.execute("INSERT INTO meta(k, v) VALUES ('scrub_cleanup', '1')", []).unwrap();
+    let reader = Connection::open(d.conn.path().unwrap()).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap();
+    let o = policy::prune(&mut d.conn, &loaded(st()), T0, false).unwrap();
+    assert!(matches!(o, PruneOutcome::Done { deleted: 1, complete: false }), "{o:?}");
+    assert_eq!(scrub(&d.conn), Some("1".into()));
+    let busy: i64 = d.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+    assert_eq!(busy, 5000);
+    drop(reader);
+    insert_decision(&d.conn, "p", 4, "gone", "gone", "body", T0 - 400 * D);
+    let o = policy::prune(&mut d.conn, &loaded(st()), T0, false).unwrap();
+    assert!(matches!(o, PruneOutcome::Done { deleted: 1, complete: true }), "{o:?}");
+    assert_eq!(scrub(&d.conn), None, "any complete checkpoint clears it");
+}

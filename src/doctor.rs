@@ -1107,9 +1107,10 @@ fn outcomes(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &m
         && !rows.is_empty()
     {
         let per_host = |host: &str| -> String {
-            let parts: Vec<String> = crate::recent::WITHHELD_CODES
-                .iter()
-                .filter_map(|code| rows.iter().find(|(h, p, _)| h == host && p.strip_prefix(crate::recent::WITHHELD_POINT) == Some(code)).map(|(_, _, n)| format!("{code} {n}")))
+            // rows written before 0048 carry the one code `unjudged`
+            let parts: Vec<String> = std::iter::once(&"unjudged")
+                .chain(crate::recent::WITHHELD_CODES.iter())
+                .filter_map(|code| rows.iter().find(|(h, p, _)| h == host && p.strip_prefix(crate::recent::WITHHELD_POINT) == Some(*code)).map(|(_, _, n)| format!("{code} {n}")))
                 .collect();
             if parts.is_empty() { format!("{host}: none") } else { format!("{host}: {}", parts.join(", ")) }
         };

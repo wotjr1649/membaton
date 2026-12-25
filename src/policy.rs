@@ -2649,12 +2649,19 @@ pub const CLEANUP_BUSY: Duration = Duration::from_millis(200);
 
 /// FTS5 `optimize` and `wal_checkpoint(TRUNCATE)` after a physical deletion, with the busy timeout at
 /// `CLEANUP_BUSY` and back at 5 s on every path; false when the cleanup was blocked or failed, so the caller's
-/// incomplete message (run `membaton prune`) follows a deletion that already committed. A complete cleanup also
+/// incomplete message (run `membaton prune`) follows a deletion that already committed. A complete checkpoint also
 /// clears `meta.scrub_cleanup` (0014 spec 3.2), whichever path ran it.
 pub fn finish_delete(conn: &Connection) -> rusqlite::Result<bool> {
+    cleanup_files(conn, true)
+}
+
+/// `finish_delete`, or with `optimize` false the checkpoint alone: the hourly tick leaves the index's segments alone (0048).
+fn cleanup_files(conn: &Connection, optimize: bool) -> rusqlite::Result<bool> {
     conn.busy_timeout(CLEANUP_BUSY)?;
     let done = (|| -> rusqlite::Result<bool> {
-        conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')", [])?;
+        if optimize {
+            conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')", [])?;
+        }
         let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         if busy == 0 && db::meta_get(conn, "scrub_cleanup")?.is_some() {
             conn.execute("DELETE FROM meta WHERE k='scrub_cleanup'", [])?;
@@ -2713,7 +2720,8 @@ pub fn stale_sessions(conn: &Connection, w: i64) -> rusqlite::Result<Vec<Idle>> 
 /// same session (its `hook_seq` unchanged), old and without unsent state inside the write lock; `None` (no daemon, tests) any session old
 /// and without unsent state.
 pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool, idle: Option<&[Idle]>) -> rusqlite::Result<PruneOutcome> {
-    let cleanup = |conn: &Connection, ran: bool| if accept || ran { finish_delete(conn) } else { Ok(true) };
+    // `membaton prune` cleans all; a tick that deleted something empties the write-ahead log and leaves the index's segments
+    let cleanup = |conn: &Connection, ran: bool| if accept || ran { cleanup_files(conn, accept) } else { Ok(true) };
     // reading: a settings stop comes before the clock rule, so it accepts no jump
     if !loaded.prune_allowed() {
         return Ok(PruneOutcome::Stopped { complete: cleanup(conn, false)? });

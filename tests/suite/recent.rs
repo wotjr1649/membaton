@@ -332,17 +332,17 @@ fn a_hold_or_an_exclusion_that_arrives_before_the_render_hides_the_turns_and_the
 fn a_source_whose_judgment_is_missing_or_no_longer_holds_withholds_text_and_count_and_the_start_says_so() {
     // every way the evidence can stop holding, one source each; the stored cursor covers every turn in all of them
     type Break = fn(&Fx, &str);
-    let cases: [(&str, Break); 5] = [
-        ("no evidence (a restart)", |fx, sid| fx.ev.forget("claude", sid)),
-        ("length changed", |fx, sid| {
+    let cases: [(&str, &str, Break); 5] = [
+        ("no evidence (a restart)", "reading", |fx, sid| fx.ev.forget("claude", sid)),
+        ("length changed", "growing", |fx, sid| {
             let mut f = std::fs::OpenOptions::new().append(true).open(fx.path(sid)).unwrap();
             std::io::Write::write_all(&mut f, b"{\"more\":1}\n").unwrap();
         }),
-        ("modification time changed", |fx, sid| {
+        ("modification time changed", "reading", |fx, sid| {
             let f = std::fs::OpenOptions::new().write(true).open(fx.path(sid)).unwrap();
             f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(7)).unwrap();
         }),
-        ("identity changed alone (a replacement of the same length and time)", |fx, sid| {
+        ("identity changed alone (a replacement of the same length and time)", "reading", |fx, sid| {
             let p = fx.path(sid);
             let before = std::fs::metadata(&p).unwrap().modified().unwrap();
             let other = fx.path(&format!("{sid}.new"));
@@ -351,9 +351,10 @@ fn a_source_whose_judgment_is_missing_or_no_longer_holds_withholds_text_and_coun
             std::fs::rename(&other, &p).unwrap();
             std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(before).unwrap();
         }),
-        ("file missing", |fx, sid| std::fs::remove_file(fx.path(sid)).unwrap()),
+        ("file missing", "other", |fx, sid| std::fs::remove_file(fx.path(sid)).unwrap()),
     ];
-    for (name, break_it) in cases {
+    for (name, code, break_it) in cases {
+        let point = format!("recent_withheld:{code}");
         let mut fx = Fx::new();
         let me = fx.session(Host::Claude, "me", "w", NOW, true);
         fx.session(Host::Claude, "other", "w", NOW - MIN, true);
@@ -362,8 +363,8 @@ fn a_source_whose_judgment_is_missing_or_no_longer_holds_withholds_text_and_coun
         break_it(&fx, "other");
         let out = fx.start(&me);
         assert_eq!(shown(&out), 0, "{name}: {out}");
-        assert_eq!(fx.withheld("me"), ["recent_withheld:unjudged"], "{name}");
-        assert_eq!(fx.points("me").last().unwrap(), &("recent_withheld:unjudged".to_string(), 0, 0), "{name}: zero items, no text");
+        assert_eq!(fx.withheld("me"), [point.as_str()], "{name}");
+        assert_eq!(fx.points("me").last().unwrap(), &(point.clone(), 0, 0), "{name}: zero items, no text");
         // no count either: the head line carries no mark, and there is nothing to call a lower bound of
         let me2 = scope::load_session(&fx.d.conn, Host::Claude, "me").unwrap().unwrap();
         assert_eq!(marks(&head(&mut fx, &me2)), None, "{name}");
@@ -385,7 +386,7 @@ fn a_binding_or_boundary_the_evidence_did_not_stand_on_withholds_the_source() {
     let bind = format!("summary_bind_{}", &scope::sha256_hex(b"membaton-session-label-v1\0claude\0rebased")[..32]);
     fx.d.conn.execute("INSERT INTO meta(k, v) VALUES (?1, '99')", [bind]).unwrap();
     assert_eq!(shown(&fx.start(&me)), 0);
-    assert_eq!(fx.withheld("me"), ["recent_withheld:unjudged"]);
+    assert_eq!(fx.withheld("me"), ["recent_withheld:reading"]);
 }
 
 #[test]
@@ -424,7 +425,7 @@ fn a_judgment_that_stops_short_of_a_turns_close_or_the_stored_cursor_withholds_t
     let out = fx.start(&me);
     assert_eq!(shown(&out), 1, "{out}");
     assert!(out.contains("PROMPT-other-1200000") && !out.contains("PROMPT-other-600000"), "{out}");
-    assert_eq!(fx.withheld("me"), ["recent_withheld:unjudged"]);
+    assert_eq!(fx.withheld("me"), ["recent_withheld:uncovered"]);
     // the range covers both, but the stored cursor stops at 500: the same result
     let mut fx2 = Fx::new();
     let me = fx2.session(Host::Claude, "me", "w", NOW, true);
@@ -435,7 +436,7 @@ fn a_judgment_that_stops_short_of_a_turns_close_or_the_stored_cursor_withholds_t
     let j = Judgment::of_file(&fx2.d.conn, "claude", "other", &fx2.path("other").to_string_lossy(), 0, 1_000_000).unwrap();
     fx2.ev.record("claude", "other", j);
     assert_eq!(shown(&fx2.start(&me)), 0);
-    assert_eq!(fx2.withheld("me"), ["recent_withheld:unjudged"]);
+    assert_eq!(fx2.withheld("me"), ["recent_withheld:uncovered"]);
 }
 
 // ---- counts and bounds ----
@@ -807,13 +808,94 @@ fn a_marker_state_that_cannot_be_looked_at_withholds_the_sources_text_and_count(
         assert!(!out.contains("PROMPT-unsure"), "{at}: {out}");
         if at == "start" {
             assert_eq!(shown(&out), 1, "{out}");
-            assert_eq!(fx.withheld("me"), ["recent_withheld:unjudged"], "{:?}", fx.points("me"));
+            assert_eq!(fx.withheld("me"), ["recent_withheld:other"], "{:?}", fx.points("me"));
         } else {
             assert_eq!(marks(&out).as_deref(), Some("1+"), "the clean source counts and the unsure one makes the count a lower bound: {out}");
         }
         // never recorded: an uncertain marker is not an exclusion
         assert!(!membaton::exclusion::is_marked(&fx.d.conn, "claude", "unsure").unwrap(), "{at}");
     }
+}
+
+// ---- 0048: why recent turns were withheld ----
+
+/// The codes of a start of "me" after `setup` of the one other source "s", which has a turn in worktree "w" closed at offset 500.
+fn code_of(setup: &dyn Fn(&mut Fx)) -> Vec<String> {
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.session(Host::Claude, "s", "w", NOW - MIN, true);
+    fx.turn(Host::Claude, "s", "w", 5 * MIN);
+    setup(&mut fx);
+    let out = fx.start(&me);
+    assert_eq!(shown(&out), 0, "{out}");
+    fx.withheld("me")
+}
+
+fn append_to(fx: &Fx, sid: &str) {
+    let mut f = std::fs::OpenOptions::new().append(true).open(fx.path(sid)).unwrap();
+    std::io::Write::write_all(&mut f, b"{}\n").unwrap();
+}
+
+#[test]
+fn each_reason_a_turn_is_withheld_has_its_own_code() {
+    type Case<'a> = (&'a str, &'a str, &'a dyn Fn(&mut Fx));
+    let sql = |fx: &mut Fx, q: &str| {
+        fx.d.conn.execute(q, []).unwrap();
+    };
+    let cases: [Case; 9] = [
+        ("growing", "appended", &|fx| append_to(fx, "s")),
+        ("reading", "no evidence", &|fx| fx.ev.forget("claude", "s")),
+        // shorter, so that it differs whatever the file's time says
+        ("reading", "rewritten", &|fx| std::fs::write(fx.path("s"), b"[]").unwrap()),
+        ("uncovered", "a range short of the close", &|fx| {
+            let j = Judgment::of_file(&fx.d.conn, "claude", "s", &fx.path("s").to_string_lossy(), 0, 100).unwrap();
+            fx.ev.record("claude", "s", j);
+        }),
+        ("boundary", "first seen midway", &|fx| {
+            fx.ev.forget("claude", "s");
+            let k = membaton::exclusion::mid_key("claude", "s");
+            fx.d.conn.execute("INSERT INTO meta(k, v) VALUES (?1, 'mid')", [k]).unwrap();
+        }),
+        ("other", "no file", &|fx| std::fs::remove_file(fx.path("s")).unwrap()),
+        ("other", "no path", &|fx| sql(fx, "UPDATE session SET transcript_path = NULL WHERE session_id = 's'")),
+        ("other", "legacy", &|fx| sql(fx, "UPDATE session SET legacy = 1 WHERE session_id = 's'")),
+        ("other", "marker unreadable", &|fx| marker(fx, "s", true)),
+    ];
+    for (code, how, setup) in cases {
+        assert_eq!(code_of(setup), [format!("recent_withheld:{code}")], "{how}");
+    }
+    // held or switched off is not withheld in this sense
+    assert!(code_of(&|fx| sql(fx, "UPDATE session SET hold_reason = 'policy' WHERE session_id = 's'")).is_empty());
+    assert!(code_of(&|fx| exclude(&fx.d.conn, "s")).is_empty());
+}
+
+#[test]
+fn a_start_takes_the_first_code_a_counted_source_has_else_a_bound_else_elsewhere() {
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    for (sid, ago) in [("unread", MIN), ("grown", 2 * MIN), ("gone", 3 * MIN)] {
+        fx.session(Host::Claude, sid, "w", NOW - ago, sid != "unread");
+        fx.turn(Host::Claude, sid, "w", ago);
+    }
+    append_to(&fx, "grown");
+    std::fs::remove_file(fx.path("gone")).unwrap();
+    fx.start(&me);
+    assert_eq!(fx.withheld("me"), ["recent_withheld:growing"]);
+    // a withheld source whose turns belong to another worktree counts for nothing
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.session(Host::Claude, "away", "x", NOW - MIN, false);
+    fx.turn(Host::Claude, "away", "x", MIN);
+    fx.start(&me);
+    assert_eq!(fx.withheld("me"), ["recent_withheld:elsewhere"]);
+    // beside a bound of another source, the bound
+    fx.session(Host::Claude, "many", "w", NOW - 2 * MIN, true);
+    for i in 0..21 {
+        fx.turn(Host::Claude, "many", "w", (i + 2) * MIN);
+    }
+    let again = fx.session(Host::Claude, "again", "w", NOW, true);
+    fx.start(&again);
+    assert_eq!(fx.withheld("again"), ["recent_withheld:bound"]);
 }
 
 // ---- the scheduler's source judgment, end to end (summarizer-runs.md, Source judgment) ----
@@ -886,12 +968,18 @@ mod sched {
         pub dir: TempDir,
     }
 
-    fn open(dir: &std::path::Path, fake: &Arc<Stub>) -> Arc<Core> {
+    fn opened(dir: &std::path::Path) -> Arc<Core> {
         let home = dir.join("home");
         let s = settings::load(&home, &|_| None).settings;
         let reg = git::registry_install_path().expect("Git for Windows is registered");
         let git = loaded_git(git::choose_git(Some(&reg), None).expect("git.exe"));
-        let core = Arc::new(Core::open(&home, DTOKEN.into(), s, git, dir.join("userhome")).unwrap());
+        Core::open(&home, DTOKEN.into(), s, git, dir.join("userhome")).unwrap().shared()
+    }
+
+    fn open(dir: &std::path::Path, fake: &Arc<Stub>) -> Arc<Core> {
+        let core = opened(dir);
+        // a start waits for its catch-up to end, so that no test depends on the machine's speed; the tests of the bound set their own wait
+        core.summarizer.set_catch_up_wait(std::time::Duration::from_secs(60));
         // the in-process fake: nothing a test does reaches a real provider
         for b in settings::BACKENDS {
             core.summarizer.set_test_backend(b, Arc::new(Doc(fake.clone())));
@@ -984,7 +1072,7 @@ mod sched {
         lab.work("A", &tp, "WORK-ONE of the first session", t);
         // B starts before A is judged: withheld, one row, and the next prompt never carries it
         let (out, rows) = lab.start_of("B", t + 10_000);
-        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:unjudged".to_string()]), "{out}");
+        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:reading".to_string()]), "{out}");
         lab.judge("A");
         let later = lab.hook(Host::Claude, "prompt", "B", None, t + 20_000).output;
         assert!(!later.contains("WORK-ONE"), "a delta never carries it, and nothing was sent again: {later}");
@@ -1018,20 +1106,17 @@ mod sched {
     }
 
     #[test]
-    fn records_appended_after_the_stop_withhold_the_turn_until_it_is_judged_again() {
+    fn records_appended_after_the_stop_are_caught_up_by_the_next_start() {
         let lab = Lab::new(true);
         let t = lab.t;
         let tp = lab.tp("a");
         lab.work("A", &tp, "WORK-APPENDED", t);
         lab.judge("A");
         assert_eq!(shown(&lab.start_of("B", t + 10_000).0), 1);
-        // the host appends records after Stop (a late system record): the file is not the one judged
+        // the host appends records after Stop (a late system record): the file is not the one judged, and the start catches the judgment up
         append(&tp, &[json!({"type": "system", "subtype": "late", "content": "LATE"})]);
         let (out, rows) = lab.start_of("C", t + 20_000);
-        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:unjudged".to_string()]), "{out}");
-        lab.judge("A");
-        let (out, rows) = lab.start_of("D", t + 30_000);
-        assert_eq!((shown(&out), rows.len()), (1, 0), "shown once re-judged: {out}");
+        assert_eq!((shown(&out), rows.len()), (1, 0), "{out}");
     }
 
     #[test]
@@ -1044,7 +1129,7 @@ mod sched {
         assert_eq!(shown(&lab.start_of("B", t + 10_000).0), 1);
         lab.restart();
         let (out, rows) = lab.start_of("C", t + 20_000);
-        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:unjudged".to_string()]), "{out}");
+        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:reading".to_string()]), "{out}");
         // no count either
         let n: i64 = lab.core.conn().query_row("SELECT count(*) FROM turn WHERE session_id = 'A'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "the turn is still unfolded: it is the evidence that is gone");
@@ -1090,7 +1175,7 @@ mod sched {
             lab.restart();
             // no text and no count before a new judgment
             let (out, rows) = lab.start_of("C", t + 20_000);
-            assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:unjudged".to_string()]), "{how}: {out}");
+            assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:reading".to_string()]), "{how}: {out}");
             lab.judge("A");
             let (out, _) = lab.start_of("D", t + 30_000);
             // an exclusion in the new file stands; one that is not whole (the equal case may cut the line) leaves nothing shown either way
@@ -1149,11 +1234,31 @@ mod sched {
         // the first header, naming an excluded session, is written late: the file is no longer the one judged
         let body = std::fs::read_to_string(&tp).unwrap();
         std::fs::write(&tp, json!({"type": "session_meta", "payload": {"id": "CX", "originator": "codex-tui", "forked_from_id": "PARENT-OFF"}}).to_string() + "\n" + &body).unwrap();
+        // the file grew, so the start's catch-up reads its header first: a copy of a switched-off session is simply out, with no row
         let (out, rows) = lab.start_of("C", t + 20_000);
-        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:unjudged".to_string()]), "{out}");
+        assert_eq!((shown(&out), rows.len()), (0, 0), "{out}");
         summarizer::judge_session(&lab.core, Host::Codex, "CX").unwrap();
         let (out, _) = lab.start_of("D", t + 30_000);
         assert_eq!(shown(&out), 0, "{out}");
+
+        // the header arrives in a new file, with another id: nothing goes on from the old one, and the check reads the header
+        let tp = lab.tp("c2");
+        std::fs::write(&tp, "").unwrap();
+        lab.hook(Host::Codex, "session-start", "CX2", Some(&tp), t + 40_000);
+        append(&tp, &[json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "WORK-CODEX-2"}]}}})]);
+        lab.hook(Host::Codex, "prompt", "CX2", Some(&tp), t + 41_000);
+        lab.hook(Host::Codex, "stop", "CX2", Some(&tp), t + 42_000);
+        summarizer::judge_session(&lab.core, Host::Codex, "CX2").unwrap();
+        assert_eq!(shown(&lab.start_of("E", t + 43_000).0), 1);
+        let (new, body) = (lab.tp("c2new"), std::fs::read_to_string(&tp).unwrap());
+        std::fs::write(&new, json!({"type": "session_meta", "payload": {"id": "CX2", "originator": "codex-tui", "forked_from_id": "PARENT-OFF"}}).to_string() + "\n" + &body).unwrap();
+        std::fs::rename(&new, &tp).unwrap();
+        let (out, rows) = lab.start_of("F", t + 50_000);
+        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:reading".to_string()]), "{out}");
+        summarizer::judge_session(&lab.core, Host::Codex, "CX2").unwrap();
+        assert!(exclusion::is_marked(&lab.core.conn(), "codex", "CX2").unwrap());
+        let (out, rows) = lab.start_of("G", t + 60_000);
+        assert_eq!((shown(&out), rows.len()), (0, 0), "{out}");
     }
 
     #[test]
@@ -1197,8 +1302,9 @@ mod sched {
                 append(&tp, &[json!({"type": "system", "subtype": "late", "content": "LATE"})]);
             }
             // no restart: the daemon's memory still holds the judgment of the old file, which no longer proves anything
+            let code = if how == "same length" { "reading" } else { "growing" };
             let (out, rows) = lab.start_of("C", t + 20_000);
-            assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:unjudged".to_string()]), "{how}: {out}");
+            assert_eq!((shown(&out), rows), (0, vec![format!("recent_withheld:{code}")]), "{how}: {out}");
             // the next judgment starts at the boundary, finds the record and excludes the source; it does not go on from the old end
             lab.judge("A");
             assert!(exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap(), "{how}: A is excluded by the record the old judgment never covered");
@@ -1208,7 +1314,7 @@ mod sched {
     }
 
     #[test]
-    fn a_file_that_only_grew_is_judged_again_from_the_boundary_never_from_where_the_last_judgment_ended() {
+    fn a_file_that_only_grew_is_judged_from_where_the_last_judgment_ended() {
         let lab = Lab::new(true);
         let t = lab.t;
         let tp = lab.tp("a");
@@ -1217,14 +1323,12 @@ mod sched {
         let first = lab.core.summarizer.judged.judgment("claude", "A").expect("judged");
         assert_eq!(first.from, 0);
         lab.work("A", &tp, "WORK-GROWN-AGAIN", t + 5_000);
-        // the grown file is not the judged one: withheld until it is judged whole
+        // the start catches the judgment up over the appended records
         let (out, rows) = lab.start_of("B", t + 10_000);
-        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:unjudged".to_string()]), "{out}");
-        lab.judge("A");
+        assert_eq!((shown(&out), rows.len()), (2, 0), "{out}");
         let again = lab.core.summarizer.judged.judgment("claude", "A").expect("judged again");
-        assert_eq!(again.from, 0, "the range starts at the boundary again, not at the old end {}", first.end);
+        assert_eq!(again.from, 0, "the range still starts at the boundary");
         assert!(again.end > first.end);
-        assert_eq!(shown(&lab.start_of("C", t + 20_000).0), 2);
     }
 
     /// Sources that hold unfolded closed turns (or, with `open`, an open turn row of a session that has gone quiet), in several projects, with
@@ -1347,7 +1451,7 @@ mod sched {
         append(&lab.tp(&ids[1]), &[cu("more")]);
         let n = check_reading(&lab, &reads, t + 60_000);
         let after = len_of(&lab, &ids[1]);
-        assert!(n >= after && n <= after + 64 * 1024, "only the changed source is read, from its boundary: {n} bytes of {after} ({before} before)");
+        assert!(n >= after - before && n <= after - before + 2 * 64 * 1024, "only the changed source is read, from where it was judged: {n} bytes of {after} ({before} before)");
         assert_eq!(lab.core.summarizer.judged.judgment("claude", &ids[1]).unwrap().end, after);
     }
 
@@ -1371,7 +1475,8 @@ mod sched {
             total += n;
         }
         assert_eq!(checks, 2, "40 MiB and the search of the end take two checks of 32 MiB");
-        assert_eq!(total, len_of(&lab, &ids[0]) + 64 * 1024, "the file is read once, and the end of its line once");
+        // a kept scan holds no bytes: the next check reads the 64 KiB before where it stood once more
+        assert_eq!(total, len_of(&lab, &ids[0]) + 2 * 64 * 1024, "the file is read once, the end of its line once, and the 64 KiB before the cut once");
         let j = lab.core.summarizer.judged.judgment("claude", &ids[0]).unwrap();
         assert_eq!((j.from, j.end), (0, len_of(&lab, &ids[0])));
     }
@@ -1644,11 +1749,736 @@ mod sched {
         let (mark, turns) = told(&lab, Host::Claude, "B4", t + 50_000);
         assert_eq!((mark, turns), (None, 0), "no judgment, no count");
         let rows: Vec<String> = lab.core.conn().prepare("SELECT point FROM metrics WHERE session_id = 'B4' AND point LIKE 'recent_withheld:%'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-        assert_eq!(rows, ["recent_withheld:unjudged"]);
+        assert_eq!(rows, ["recent_withheld:other"]);
         // the list is restored and the source judged again: the held turn is counted
         set_backends(&lab, &["anthropic"]);
         lab.judge("A");
         assert_eq!(told(&lab, Host::Claude, "B5", t + 60_000), (Some("1".into()), 1), "counted again after the list is restored");
+    }
+
+    // ---- 0048: a transcript that only grew ----
+
+    const KIB: usize = 1024;
+
+    /// A record of about `kib` KiB.
+    fn filler(kib: usize) -> Value {
+        cu(&"f".repeat(kib * KIB))
+    }
+
+    fn lineage(of: &str, ids: &[String]) -> Value {
+        let sessions: Vec<Value> = ids.iter().map(|i| json!({"type": "claude_code_session", "id": i, "via": "clear"})).collect();
+        json!({"type": "derived-from", "sessionId": of, "v": 1, "sessions": sessions})
+    }
+
+    fn one(id: &str) -> Value {
+        lineage("A", &[id.to_string()])
+    }
+
+    fn off(lab: &Lab, sid: &str) -> bool {
+        exclusion::is_marked(&lab.core.conn(), "claude", sid).unwrap()
+    }
+
+    /// One seeded source of `file`, judged by a check, with no provider to call.
+    fn seeded(file: &[u8]) -> (Lab, String, Arc<std::sync::atomic::AtomicU64>) {
+        let lab = Lab::new(true);
+        let ids = seed(&lab, 1, false, &|_| file.to_vec());
+        unavailable(&lab);
+        let reads = bytes_read(&lab);
+        (lab, ids[0].clone(), reads)
+    }
+
+    fn judged_end(lab: &Lab, sid: &str) -> Option<u64> {
+        lab.core.summarizer.judged.judgment("claude", sid).map(|j| j.end)
+    }
+
+    /// The bytes of the next check after `change` of a judged 1 MiB source.
+    fn after(change: &dyn Fn(&Lab, &str)) -> (Lab, String, u64) {
+        let (lab, sid, reads) = seeded(&lines(1));
+        check_reading(&lab, &reads, lab.t + 30_000);
+        assert!(judged(&lab, &sid));
+        change(&lab, &sid);
+        let n = check_reading(&lab, &reads, lab.t + 60_000);
+        (lab, sid, n)
+    }
+
+    /// What a continued judgment reads at most: the 64 KiB before the judged end, the search of the new end and a small appended part.
+    const SMALL: u64 = 256 * KIB as u64;
+
+    #[test]
+    fn a_small_append_is_judged_by_the_new_part_and_the_64_kib_before_the_judged_end() {
+        let (lab, sid, reads) = seeded(&lines(20));
+        check_reading(&lab, &reads, lab.t + 30_000);
+        append(&lab.tp(&sid), &[filler(10)]);
+        let n = check_reading(&lab, &reads, lab.t + 60_000);
+        assert!(n <= SMALL, "{n} bytes for an append of 10 KiB");
+        assert_eq!(judged_end(&lab, &sid), Some(len_of(&lab, &sid)));
+    }
+
+    #[test]
+    fn a_growing_file_over_the_budget_of_a_check_is_judged_to_its_end() {
+        let (lab, sid, reads) = seeded(&lines(40));
+        for k in 1..=3 {
+            assert!(check_reading(&lab, &reads, lab.t + k * 30_000) <= BUDGET);
+            if judged(&lab, &sid) {
+                break;
+            }
+            append(&lab.tp(&sid), &[cu("more")]);
+        }
+        assert_eq!(judged_end(&lab, &sid), Some(len_of(&lab, &sid)), "the progress was kept across growth");
+    }
+
+    #[test]
+    fn two_growing_sessions_under_one_budget_are_both_judged() {
+        let lab = Lab::new(true);
+        let ids = seed(&lab, 2, false, &|_| lines(20));
+        unavailable(&lab);
+        let reads = bytes_read(&lab);
+        for k in 1..=3 {
+            ids.iter().for_each(|s| append(&lab.tp(s), &[cu("more")]));
+            assert!(check_reading(&lab, &reads, lab.t + k * 30_000) <= BUDGET);
+        }
+        assert!(ids.iter().all(|s| judged(&lab, s)), "{:?}", ids.iter().map(|s| judged(&lab, s)).collect::<Vec<_>>());
+    }
+
+    /// Session A with a closed turn and a judgment.
+    fn worked(text: &str, before: &[Value]) -> (Lab, PathBuf) {
+        let lab = Lab::new(true);
+        let tp = lab.tp("a");
+        append(&tp, before);
+        lab.work("A", &tp, text, lab.t);
+        lab.judge("A");
+        assert!(judged(&lab, "A"));
+        (lab, tp)
+    }
+
+    #[test]
+    fn a_start_after_an_append_shows_the_turns_and_a_late_start_too() {
+        let (lab, tp) = worked("WORK-CAUGHT", &[filler(100)]);
+        append(&tp, &[cu("appended")]);
+        let (out, rows) = lab.start_of("B", lab.t + 10_000);
+        assert_eq!((shown(&out), rows.len()), (1, 0), "{out}");
+        assert_eq!(judged_end(&lab, "A"), Some(std::fs::metadata(&tp).unwrap().len()));
+        // a late start: the session's first hook is a prompt
+        append(&tp, &[cu("appended again")]);
+        let out = lab.hook(Host::Claude, "prompt", "C", None, lab.t + 20_000).output;
+        assert_eq!(shown(&out), 1, "{out}");
+    }
+
+    #[test]
+    fn a_start_while_another_judgment_runs_withholds_as_growing_without_waiting() {
+        let (lab, tp) = worked("WORK-BUSY", &[]);
+        let other = lab.tp("c");
+        lab.work("C", &other, "WORK-OTHER", lab.t + 3000);
+        append(&tp, &[cu("appended")]);
+        let (entered, wait) = std::sync::mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let once = std::sync::atomic::AtomicBool::new(false);
+        lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+            if what == "judge-commit" && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                entered.send(()).unwrap();
+                let _ = held.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60));
+            }
+        }));
+        let core = lab.core.clone();
+        let running = std::thread::spawn(move || summarizer::judge_session(&core, Host::Claude, "C").unwrap());
+        wait.recv().unwrap();
+        let began = std::time::Instant::now();
+        let (out, rows) = lab.start_of("B", lab.t + 10_000);
+        assert!(began.elapsed() < std::time::Duration::from_secs(30), "the start waited for the judgment");
+        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:growing".to_string()]), "{out}");
+        release.send(()).unwrap();
+        running.join().unwrap();
+    }
+
+    // ---- 0048: the guards of a judgment that goes on ----
+
+    /// Writes `bytes` over the file at `at`, keeping its length.
+    fn patch(p: &std::path::Path, at: u64, bytes: &[u8]) {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.seek(SeekFrom::Start(at)).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    fn whole(lab: &Lab, sid: &str, n: u64) -> bool {
+        n >= len_of(lab, sid)
+    }
+
+    #[test]
+    fn a_rewrite_within_the_64_kib_before_the_judged_end_is_judged_whole() {
+        let (lab, sid, n) = after(&|lab, sid| {
+            let p = lab.tp(sid);
+            patch(&p, len_of(lab, sid) - 1000, b"yyyy");
+            append(&p, &[cu("more")]);
+        });
+        assert!(whole(&lab, &sid, n), "{n}");
+    }
+
+    #[test]
+    fn a_file_of_the_same_length_is_judged_whole() {
+        let (lab, sid, n) = after(&|lab, sid| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            patch(&lab.tp(sid), 100, b"yyyy");
+        });
+        assert!(whole(&lab, &sid, n), "{n}");
+    }
+
+    /// Replaces the file by a copy of it with one record more, another file id and the same creation time.
+    fn replace(p: &std::path::Path) {
+        use std::os::windows::fs::FileTimesExt;
+        let created = std::fs::metadata(p).unwrap().created().unwrap();
+        let new = p.with_extension("new");
+        std::fs::copy(p, &new).unwrap();
+        append(&new, &[cu("more")]);
+        std::fs::rename(&new, p).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_created(created)).unwrap();
+    }
+
+    #[test]
+    fn a_longer_file_with_the_same_tail_and_another_id_is_judged_whole() {
+        let (lab, sid, n) = after(&|lab, sid| replace(&lab.tp(sid)));
+        assert!(whole(&lab, &sid, n), "{n}");
+    }
+
+    #[test]
+    fn a_file_with_another_creation_time_is_judged_whole() {
+        use std::os::windows::fs::FileTimesExt;
+        let (lab, sid, n) = after(&|lab, sid| {
+            let p = lab.tp(sid);
+            append(&p, &[cu("more")]);
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_created(std::time::SystemTime::UNIX_EPOCH)).unwrap();
+        });
+        assert!(whole(&lab, &sid, n), "{n}");
+    }
+
+    #[test]
+    fn a_position_taken_back_is_judged_whole() {
+        let (lab, sid, n) = after(&|lab, sid| {
+            lab.core.conn().execute("UPDATE session SET summary_offset = 0 WHERE session_id = ?1", [sid]).unwrap();
+            append(&lab.tp(sid), &[cu("more")]);
+        });
+        assert!(whole(&lab, &sid, n), "{n}");
+    }
+
+    #[test]
+    fn after_a_restart_the_judgment_is_whole() {
+        let (mut lab, sid, reads) = seeded(&lines(1));
+        check_reading(&lab, &reads, lab.t + 30_000);
+        append(&lab.tp(&sid), &[cu("more")]);
+        lab.restart();
+        let reads = bytes_read(&lab);
+        let n = check_reading(&lab, &reads, lab.t + 60_000);
+        assert!(whole(&lab, &sid, n), "{n}");
+    }
+
+    #[test]
+    fn a_scan_cut_off_goes_on_across_growth_only_over_the_bytes_it_judged() {
+        let (lab, sid, reads) = seeded(&lines(1));
+        let p = lab.tp(&sid);
+        let (at, probed, once) = (len_of(&lab, &sid) - 1000, p.clone(), std::sync::atomic::AtomicBool::new(false));
+        // an edit of the judged bytes and growth, after the last read and before the digest is taken
+        lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+            if what == "judge-end" && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                patch(&probed, at, b"yyyy");
+                append(&probed, &[cu("more")]);
+            }
+        }));
+        check_reading(&lab, &reads, lab.t + 30_000);
+        assert!(!judged(&lab, &sid), "growth during a scan gives no evidence");
+        let reads = bytes_read(&lab);
+        let n = check_reading(&lab, &reads, lab.t + 60_000);
+        assert!(whole(&lab, &sid, n), "the edited bytes are not the judged ones: {n}");
+    }
+
+    #[test]
+    fn growth_during_a_scan_keeps_the_progress_and_gives_no_evidence() {
+        let (lab, sid, _) = seeded(&lines(20));
+        let (p, once) = (lab.tp(&sid), std::sync::atomic::AtomicBool::new(false));
+        lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+            if what == "judge-end" && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                append(&p, &[cu("more")]);
+            }
+        }));
+        summarizer::check(&lab.core, &|| lab.t + 30_000);
+        assert!(!judged(&lab, &sid));
+        let reads = bytes_read(&lab);
+        let n = check_reading(&lab, &reads, lab.t + 60_000);
+        assert!(n <= SMALL, "{n}");
+        assert_eq!(judged_end(&lab, &sid), Some(len_of(&lab, &sid)));
+    }
+
+    #[test]
+    fn a_source_or_its_parent_switched_off_after_the_judged_end_is_excluded_when_the_judgment_goes_on() {
+        for who in ["A", "PARENT"] {
+            let (lab, tp) = worked("WORK-OFF", &[one("PARENT"), filler(100)]);
+            exclusion::turn_off(&lab.core, "claude", who).unwrap();
+            append(&tp, &[cu("appended")]);
+            lab.judge("A");
+            assert!(off(&lab, "A") && !judged(&lab, "A"), "{who}");
+            let (out, rows) = lab.start_of("B", lab.t + 10_000);
+            assert_eq!((shown(&out), rows.len()), (0, 0), "{who}: {out}");
+        }
+        // switched off by a local marker the daemon has not recorded yet, so its turns and its judgment are still there: nothing of it is read
+        let (lab, tp) = worked("WORK-OFF", &[filler(100)]);
+        let marker = exclusion::marker_path(&lab.dir.path().join("home"), Host::Claude, "A");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, "").unwrap();
+        append(&tp, &[cu("appended")]);
+        let reads = bytes_read(&lab);
+        let (out, rows) = lab.start_of("B", lab.t + 10_000);
+        assert_eq!((shown(&out), rows.len(), total(&reads)), (0, 0, 0), "{out}");
+        assert!(off(&lab, "A"));
+    }
+
+    #[test]
+    fn a_parent_switched_off_during_a_catch_up_is_met_after_its_last_read() {
+        let (lab, tp) = worked("WORK-RACE", &[one("PARENT"), filler(100)]);
+        append(&tp, &[cu("appended")]);
+        let core = Arc::downgrade(&lab.core);
+        let once = std::sync::atomic::AtomicBool::new(false);
+        lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+            if what == "judge-end" && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                exclusion::turn_off(&core.upgrade().unwrap(), "claude", "PARENT").unwrap();
+            }
+        }));
+        let (out, _) = lab.start_of("B", lab.t + 10_000);
+        assert_eq!(shown(&out), 0, "{out}");
+        assert!(off(&lab, "A"));
+    }
+
+    #[test]
+    fn a_parent_switched_off_during_an_unfinished_scan_excludes_the_source() {
+        let file = [(one("PARENT").to_string() + "\n").into_bytes(), lines(40)].concat();
+        let (lab, sid, reads) = seeded(&file);
+        check_reading(&lab, &reads, lab.t + 30_000);
+        assert!(!judged(&lab, &sid));
+        exclusion::turn_off(&lab.core, "claude", "PARENT").unwrap();
+        check_reading(&lab, &reads, lab.t + 60_000);
+        assert!(off(&lab, &sid));
+    }
+
+    #[test]
+    fn a_parent_whose_marker_cannot_be_looked_at_withholds_the_source_when_the_judgment_goes_on() {
+        let (lab, tp) = worked("WORK-UNSURE", &[one("PARENT"), filler(100)]);
+        std::fs::create_dir_all(exclusion::marker_path(&lab.dir.path().join("home"), Host::Claude, "PARENT")).unwrap();
+        append(&tp, &[cu("appended")]);
+        lab.judge("A");
+        let (out, rows) = lab.start_of("B", lab.t + 10_000);
+        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:growing".to_string()]), "{out}");
+        assert!(!off(&lab, "A"));
+    }
+
+    #[test]
+    fn with_more_than_64_sessions_named_the_judgment_does_not_go_on() {
+        for (n_ids, continued) in [(64, true), (65, false)] {
+            let ids: Vec<String> = (0..n_ids).map(|i| format!("P{i}")).collect();
+            // a whole record of the seeded session, so that the ids are all it gives
+            let file = [(lineage("S000", &ids).to_string() + "\n").into_bytes(), lines(1)].concat();
+            let (lab, sid, reads) = seeded(&file);
+            check_reading(&lab, &reads, lab.t + 30_000);
+            append(&lab.tp(&sid), &[cu("more")]);
+            let n = check_reading(&lab, &reads, lab.t + 60_000);
+            assert_eq!(!whole(&lab, &sid, n), continued, "{n_ids}: {n}");
+        }
+    }
+
+    #[test]
+    fn a_scan_that_went_on_across_growth_is_never_taken_over_by_a_call() {
+        let (lab, sid, reads) = seeded(&lines(70));
+        check_reading(&lab, &reads, lab.t + 30_000);
+        append(&lab.tp(&sid), &[cu("more")]);
+        check_reading(&lab, &reads, lab.t + 60_000);
+        assert!(!judged(&lab, &sid));
+        // a call may be made now: its scan starts at the position, not where the scan across growth stands
+        lab.core.conn().execute("DELETE FROM meta WHERE k = 'summary_limit_until_anthropic'", []).unwrap();
+        lab.sql("UPDATE session SET handoff = 1");
+        summarizer::check(&lab.core, &|| lab.t + 90_000);
+        let pos: Option<i64> = lab.core.conn().query_row("SELECT summary_offset FROM session", [], |r| r.get(0)).unwrap();
+        assert_eq!((lab.fake.inputs().len(), pos), (0, Some(0)));
+    }
+
+    /// The limit of spec 1.7: an edit that keeps the length, further than 64 KiB before the judged end and followed by growth, is not seen
+    /// until a whole judgment.
+    #[test]
+    fn a_rewrite_further_back_than_64_kib_followed_by_growth_is_not_seen() {
+        let (lab, tp) = worked("WORK-LIMIT", &[filler(1), filler(100)]);
+        exclusion::turn_off(&lab.core, "claude", "X-OFF").unwrap();
+        let mut record = one("X-OFF").to_string().into_bytes();
+        record.resize(filler(1).to_string().len(), b' ');
+        patch(&tp, 0, &record);
+        append(&tp, &[cu("appended")]);
+        let (out, _) = lab.start_of("B", lab.t + 10_000);
+        assert_eq!(shown(&out), 1, "{out}");
+        assert!(!off(&lab, "A"));
+    }
+
+    // ---- 0048: the catch-up of a start ----
+
+    /// A judged session A whose file grew, and the reads counted from then on.
+    fn grown() -> (Lab, PathBuf, Arc<std::sync::atomic::AtomicU64>) {
+        let (lab, tp) = worked("WORK-GUARD", &[filler(100)]);
+        append(&tp, &[cu("appended")]);
+        let reads = bytes_read(&lab);
+        (lab, tp, reads)
+    }
+
+    fn total(reads: &std::sync::atomic::AtomicU64) -> u64 {
+        reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_blocked_read_holds_no_start_longer_than_its_wait() {
+        let (lab, _tp, _) = grown();
+        lab.core.summarizer.set_catch_up_wait(std::time::Duration::from_millis(50));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+            if what.starts_with("read ") {
+                let _ = held.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60));
+            }
+        }));
+        let began = std::time::Instant::now();
+        let (out, rows) = lab.start_of("B", lab.t + 10_000);
+        assert!(began.elapsed() < std::time::Duration::from_secs(30));
+        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:growing".to_string()]), "{out}");
+        drop(release);
+    }
+
+    #[test]
+    fn a_locked_file_holds_no_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (lab, tp, _) = grown();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&tp).unwrap();
+        let (out, rows) = lab.start_of("B", lab.t + 10_000);
+        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:other".to_string()]), "{out}");
+        drop(lock);
+    }
+
+    #[test]
+    fn a_held_connection_holds_no_start_longer_than_its_wait() {
+        let (lab, _tp, _) = grown();
+        lab.core.summarizer.set_catch_up_wait(std::time::Duration::from_millis(50));
+        let project: String = lab.core.conn().query_row("SELECT project_id FROM session LIMIT 1", [], |r| r.get(0)).unwrap();
+        let conn = lab.core.conn();
+        let core = lab.core.clone();
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            summarizer::catch_up(&core, Host::Claude, "B", &project);
+            done.send(()).unwrap();
+        });
+        let ended = ended.recv_timeout(std::time::Duration::from_secs(30));
+        drop(conn);
+        assert!(ended.is_ok(), "the catch-up held its caller while the connection was held");
+    }
+
+    #[test]
+    fn more_than_1_mib_appended_is_left_to_the_scheduler() {
+        let (lab, tp) = worked("WORK-LARGE", &[filler(100)]);
+        let end = judged_end(&lab, "A");
+        append(&tp, &[filler(700), filler(700)]);
+        let reads = bytes_read(&lab);
+        let (out, rows) = lab.start_of("B", lab.t + 10_000);
+        assert_eq!((shown(&out), rows), (0, vec!["recent_withheld:growing".to_string()]), "{out}");
+        assert!(total(&reads) <= 1024 * KIB as u64, "{}", total(&reads));
+        assert_eq!(judged_end(&lab, "A"), end);
+        lab.judge("A");
+        assert_eq!(shown(&lab.start_of("C", lab.t + 20_000).0), 1);
+    }
+
+    #[test]
+    fn a_pause_a_hold_a_legacy_range_a_block_sent_again_and_a_compact_start_read_nothing() {
+        for how in ["pause", "hold", "legacy", "resent", "compact"] {
+            let (lab, tp) = worked("WORK-QUIET", &[filler(100)]);
+            if how == "resent" {
+                lab.hook(Host::Claude, "session-start", "B", None, lab.t + 5_000);
+            }
+            append(&tp, &[cu("appended")]);
+            match how {
+                "pause" => {
+                    std::fs::write(lab.dir.path().join("home").join("settings.json"), json!({"summarizer": {"backends": []}}).to_string()).unwrap();
+                    lab.core.summarizer.reload();
+                }
+                "hold" => lab.sql("UPDATE session SET hold_reason = 'policy' WHERE session_id = 'A'"),
+                "legacy" => lab.sql("UPDATE session SET legacy = 1 WHERE session_id = 'A'"),
+                "resent" => lab.sql("UPDATE delivery SET state = 'missed' WHERE session_id = 'B' AND kind = 'start'"),
+                _ => {}
+            }
+            let reads = bytes_read(&lab);
+            match how {
+                "resent" => {
+                    lab.hook(Host::Claude, "prompt", "B", None, lab.t + 10_000);
+                }
+                "compact" => {
+                    let mut r = lab.req(Host::Claude, "session-start", "B", None);
+                    r.source = Some("compact".into());
+                    lab.core.hook_at(Host::Claude, &r, lab.t + 10_000);
+                }
+                _ => {
+                    lab.start_of("B", lab.t + 10_000);
+                }
+            }
+            assert_eq!(total(&reads), 0, "{how}");
+        }
+    }
+
+    /// A backend whose first call runs a closure.
+    struct Tap(Arc<Stub>, std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl Backend for Tap {
+        fn call(&self, req: &Request) -> Reply {
+            if let Some(f) = self.1.lock().unwrap().take() {
+                f();
+            }
+            Doc(self.0.clone()).call(req)
+        }
+    }
+
+    #[test]
+    fn a_source_with_a_run_in_progress_is_not_caught_up() {
+        let (lab, tp) = worked("WORK-RUN", &[filler(100)]);
+        lab.sql("UPDATE session SET handoff = 1 WHERE session_id = 'A'");
+        let (core, req) = (Arc::downgrade(&lab.core), lab.req(Host::Claude, "session-start", "B", None));
+        let (w, seen) = (lab.t + 20_000, Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)));
+        let (s, grow) = (seen.clone(), tp.clone());
+        let tap = move || {
+            let core = core.upgrade().unwrap();
+            append(&grow, &[cu("appended during the run")]);
+            let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let c = n.clone();
+            core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+                if what.starts_with("read ") {
+                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+            core.hook_at(Host::Claude, &req, w);
+            s.store(n.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+        };
+        for b in settings::BACKENDS {
+            lab.core.summarizer.set_test_backend(b, Arc::new(Tap(lab.fake.clone(), std::sync::Mutex::new(None))));
+        }
+        lab.core.summarizer.set_test_backend("anthropic", Arc::new(Tap(lab.fake.clone(), std::sync::Mutex::new(Some(Box::new(tap))))));
+        summarizer::check(&lab.core, &|| lab.t + 10_000);
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "the catch-up read the source of a run in progress");
+    }
+
+    // ---- 0048 review 1 ----
+
+    fn position(lab: &Lab, sid: &str) -> i64 {
+        lab.core.conn().query_row("SELECT summary_offset FROM session WHERE session_id = ?1", [sid], |r| r.get(0)).unwrap()
+    }
+
+    fn project(lab: &Lab) -> String {
+        lab.core.conn().query_row("SELECT project_id FROM session LIMIT 1", [], |r| r.get(0)).unwrap()
+    }
+
+    fn a_minute() -> std::time::Duration {
+        std::time::Duration::from_secs(60)
+    }
+
+    /// A catch-up on a thread of its own, held the first time it says `at`: what lets it go on, and what tells that it ended.
+    type Held = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+    fn held_catch_up(lab: &Lab, at: &'static str, also: impl Fn(&str) + Send + Sync + 'static) -> (std::sync::mpsc::Receiver<()>, Held) {
+        use std::sync::{Mutex, mpsc::channel};
+        let ((entered, at_it), (release, held), (done, ended)) = (channel::<()>(), channel::<()>(), channel::<()>());
+        let (entered, held) = (Mutex::new(Some(entered)), Mutex::new(held));
+        lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+            let first = if what == at { entered.lock().unwrap().take() } else { None };
+            if let Some(entered) = first {
+                entered.send(()).unwrap();
+                let _ = held.lock().unwrap().recv_timeout(a_minute());
+            }
+            also(what);
+        }));
+        let (core, project) = (lab.core.clone(), project(lab));
+        std::thread::spawn(move || {
+            summarizer::catch_up(&core, Host::Claude, "B", &project);
+            let _ = done.send(());
+        });
+        (at_it, (release, ended))
+    }
+
+    #[test]
+    fn the_daemons_shutdown_waits_for_a_catch_up_under_way_and_a_later_one_writes_nothing() {
+        let (lab, tp, _) = grown();
+        let (at_it, (release, ended)) = held_catch_up(&lab, "judge-commit", |_| {});
+        at_it.recv_timeout(a_minute()).unwrap();
+        lab.core.summarizer.stop();
+        let (done, waited) = std::sync::mpsc::channel::<()>();
+        let core = lab.core.clone();
+        std::thread::spawn(move || {
+            // the daemon's own wait, with a summarizer thread that has ended
+            summarizer::join(&core, std::thread::spawn(|| {}));
+            let _ = done.send(());
+        });
+        assert!(waited.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "the shutdown did not wait for the catch-up");
+        release.send(()).unwrap();
+        waited.recv_timeout(a_minute()).unwrap();
+        ended.recv_timeout(a_minute()).unwrap();
+        // one that gets the lock later sees the stop before its first source
+        append(&tp, &[cu("after the stop")]);
+        let (before, reads) = ((judged_end(&lab, "A"), position(&lab, "A")), bytes_read(&lab));
+        summarizer::catch_up(&lab.core, Host::Claude, "B", &project(&lab));
+        assert_eq!(((judged_end(&lab, "A"), position(&lab, "A")), total(&reads)), (before, 0));
+    }
+
+    /// Gives `sid` a start boundary at 100 KiB, then cuts its file to one line, shorter than that, and has it judged.
+    fn cut_below_the_boundary(lab: &Lab, sid: &str, tp: &std::path::Path) {
+        let path: String = lab.core.conn().query_row("SELECT transcript_path FROM session WHERE session_id = ?1", [sid], |r| r.get(0)).unwrap();
+        lab.core.summarizer.judged.set_start("claude", sid, &path, 100 * KIB as u64);
+        std::fs::write(tp, cu("cut").to_string() + "\n").unwrap();
+        lab.judge(sid);
+        assert_eq!(judged_end(lab, sid), Some(std::fs::metadata(tp).unwrap().len()));
+    }
+
+    #[test]
+    fn a_file_cut_below_the_start_boundary_and_grown_is_judged_whole_by_the_check() {
+        let (lab, tp) = worked("WORK-CUT", &[filler(100)]);
+        cut_below_the_boundary(&lab, "A", &tp);
+        append(&tp, &[cu("more")]);
+        lab.judge("A");
+        let j = lab.core.summarizer.judged.judgment("claude", "A").expect("judged");
+        assert_eq!((j.from, j.end), (100 * KIB as u64, std::fs::metadata(&tp).unwrap().len()));
+    }
+
+    #[test]
+    fn a_file_cut_below_the_start_boundary_and_grown_stops_no_catch_up() {
+        let lab = Lab::new(true);
+        let (other, cut) = (lab.tp("c"), lab.tp("a"));
+        lab.work("C", &other, "WORK-OTHER", lab.t);
+        lab.judge("C");
+        append(&cut, &[filler(100)]);
+        lab.work("A", &cut, "WORK-CUT", lab.t + 5_000);
+        lab.judge("A");
+        cut_below_the_boundary(&lab, "A", &cut);
+        append(&other, &[cu("more")]);
+        append(&cut, &[cu("more")]);
+        // the source with the newest activity comes first: the one after it is caught up all the same
+        let (out, rows) = lab.start_of("B", lab.t + 20_000);
+        assert_eq!((shown(&out), rows), (1, vec!["recent_withheld:growing".to_string()]), "{out}");
+    }
+
+    #[test]
+    fn a_kept_scan_holds_no_transcript_bytes_and_a_rewrite_inside_its_tail_is_judged_whole() {
+        let (lab, sid, _) = seeded(&lines(40));
+        let p = lab.tp(&sid);
+        summarizer::check(&lab.core, &|| lab.t + 30_000);
+        let (next, held) = lab.core.summarizer.kept_scan("claude", &sid).expect("cut off by the budget");
+        assert_eq!(held, 0, "bytes of the transcript stay in memory between looks");
+        assert!(next > 30 * MIB && next < len_of(&lab, &sid), "{next}");
+        // the same length and the same time, so only the bytes tell
+        let at = std::fs::metadata(&p).unwrap().modified().unwrap();
+        patch(&p, next - 1000, b"yyyy");
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+        summarizer::check(&lab.core, &|| lab.t + 60_000);
+        assert!(!judged(&lab, &sid), "the scan went on over bytes that are not the judged ones");
+        summarizer::check(&lab.core, &|| lab.t + 90_000);
+        assert!(judged(&lab, &sid));
+    }
+
+    #[test]
+    fn a_catch_up_begins_no_whole_judgment_when_the_bytes_of_a_kept_scan_changed() {
+        let (lab, sid, _) = seeded(&lines(1));
+        let p = lab.tp(&sid);
+        summarizer::check(&lab.core, &|| lab.t + 30_000);
+        assert!(judged(&lab, &sid));
+        // more than a check reads: the judgment that goes on is cut off and kept
+        std::fs::File::options().append(true).open(&p).unwrap().write_all(&lines(40)).unwrap();
+        summarizer::check(&lab.core, &|| lab.t + 60_000);
+        let (next, _) = lab.core.summarizer.kept_scan("claude", &sid).expect("cut off by the budget");
+        assert!(next > 30 * MIB, "{next}");
+        // other bytes before where it stood, under the same length and time
+        let time = std::fs::metadata(&p).unwrap().modified().unwrap();
+        patch(&p, next - 1000, b"yyyy");
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(time).unwrap();
+        summarizer::catch_up(&lab.core, Host::Claude, "B", &project(&lab));
+        assert_eq!(lab.core.summarizer.kept_scan("claude", &sid), Some((next, 0)), "a whole judgment was begun");
+    }
+
+    #[test]
+    fn a_catch_up_that_a_run_begins_beside_moves_no_position() {
+        let (lab, tp) = worked("WORK-RUN", &[filler(100)]);
+        lab.sql("UPDATE session SET handoff = 1 WHERE session_id = 'A'");
+        // held after it looked for a run, before it reads anything
+        let (at_it, (release, ended)) = held_catch_up(&lab, "judge-source", |_| {});
+        at_it.recv_timeout(a_minute()).unwrap();
+        let (before, seen) = (position(&lab, "A"), Arc::new(std::sync::atomic::AtomicI64::new(-1)));
+        let (core, s, grow) = (Arc::downgrade(&lab.core), seen.clone(), tp.clone());
+        // while the call is in flight: the file grows and the catch-up goes on to its commit
+        let tap = move || {
+            append(&grow, &[cu("appended during the run")]);
+            release.send(()).unwrap();
+            ended.recv_timeout(a_minute()).unwrap();
+            let at = core.upgrade().unwrap().conn().query_row("SELECT summary_offset FROM session WHERE session_id = 'A'", [], |r| r.get(0)).unwrap();
+            s.store(at, std::sync::atomic::Ordering::SeqCst);
+        };
+        for b in settings::BACKENDS {
+            lab.core.summarizer.set_test_backend(b, Arc::new(Tap(lab.fake.clone(), std::sync::Mutex::new(None))));
+        }
+        lab.core.summarizer.set_test_backend("anthropic", Arc::new(Tap(lab.fake.clone(), std::sync::Mutex::new(Some(Box::new(tap))))));
+        summarizer::check(&lab.core, &|| lab.t + 10_000);
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), before, "the catch-up moved the position of a run in progress");
+    }
+
+    #[test]
+    fn a_catch_up_beside_the_scan_of_a_run_does_not_make_the_run_wait() {
+        released_in_a_run("judge-end");
+    }
+
+    #[test]
+    fn a_catch_up_between_the_row_a_run_reads_and_its_scan_does_not_make_the_run_wait() {
+        released_in_a_run("row-read");
+    }
+
+    /// A catch-up that looked for a run before there was one goes on when the run's look says `at`: the run makes its call all the same.
+    fn released_in_a_run(at: &'static str) {
+        let (lab, tp) = worked("WORK-SCAN", &[filler(100)]);
+        lab.sql("UPDATE session SET handoff = 1 WHERE session_id = 'A'");
+        append(&tp, &[cu("appended before the run")]);
+        let go: Arc<std::sync::Mutex<Option<Held>>> = Arc::default();
+        let (mine, main) = (go.clone(), std::thread::current().id());
+        let (at_it, held) = held_catch_up(&lab, "judge-source", move |what: &str| {
+            if what == at && std::thread::current().id() == main {
+                let waiting = mine.lock().unwrap().take();
+                if let Some((release, ended)) = waiting {
+                    release.send(()).unwrap();
+                    ended.recv_timeout(a_minute()).unwrap();
+                }
+            }
+        });
+        at_it.recv_timeout(a_minute()).unwrap();
+        *go.lock().unwrap() = Some(held);
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = called.clone();
+        for b in settings::BACKENDS {
+            let c = c.clone();
+            lab.core.summarizer.set_test_backend(b, Arc::new(Tap(lab.fake.clone(), std::sync::Mutex::new(Some(Box::new(move || c.store(true, std::sync::atomic::Ordering::SeqCst)))))));
+        }
+        summarizer::check(&lab.core, &|| lab.t + 10_000);
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst), "the run's scan was refused and its call waits");
+    }
+
+    #[test]
+    fn a_start_waits_50_ms_for_its_catch_up() {
+        let lab = Lab::new(true);
+        assert_eq!(opened(lab.dir.path()).summarizer.catch_up_wait(), std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_catch_up_beside_another_writer_gives_up_its_commit_at_once() {
+        let (lab, _tp, _) = grown();
+        let (project, before) = (project(&lab), (judged_end(&lab, "A"), position(&lab, "A")));
+        let other = rusqlite::Connection::open(lab.dir.path().join("home").join("membaton.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let began = std::time::Instant::now();
+        // the lab's catch-up wait is a minute, so this returns when the work has ended
+        summarizer::catch_up(&lab.core, Host::Claude, "B", &project);
+        assert!(began.elapsed() < std::time::Duration::from_secs(3), "the catch-up waited for the writer: {:?}", began.elapsed());
+        assert_eq!((judged_end(&lab, "A"), position(&lab, "A")), before);
+        drop(other);
     }
 }
 
@@ -1702,7 +2532,7 @@ fn the_receiving_sessions_own_unjudged_or_over_bound_turns_write_no_withheld_row
     fx.document("w");
     fx.ev.forget("claude", "other");
     fx.start(&me);
-    assert_eq!(fx.withheld("me"), ["recent_withheld:unjudged"]);
+    assert_eq!(fx.withheld("me"), ["recent_withheld:reading"]);
     assert_eq!(marks(&head(&mut fx, &me)), None, "the withheld source adds nothing to count");
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);

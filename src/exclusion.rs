@@ -29,7 +29,15 @@ fn digest_of(host: &str, session_id: &str) -> String {
 }
 
 pub(crate) fn key(host: &str, session_id: &str) -> String {
-    format!("exclude_session_{}", digest_of(host, session_id))
+    key_of(&digest_of(host, session_id))
+}
+
+fn key_of(digest: &str) -> String {
+    format!("exclude_session_{digest}")
+}
+
+fn marked(conn: &Connection, digest: &str) -> rusqlite::Result<bool> {
+    Ok(conn.query_row("SELECT 1 FROM meta WHERE k=?1", [key_of(digest)], |_| Ok(())).optional()?.is_some())
 }
 
 /// The worktree default of a host for new sessions (CLI `memory <host> exclude|normal`).
@@ -49,7 +57,11 @@ pub fn marker_path(home: &Path, host: Host, session_id: &str) -> PathBuf {
 }
 
 fn marker_of(home: &Path, host: &str, session_id: &str) -> PathBuf {
-    home.join("state").join(format!("session-off-{}", digest_of(host, session_id)))
+    marker_at(home, &digest_of(host, session_id))
+}
+
+fn marker_at(home: &Path, digest: &str) -> PathBuf {
+    home.join("state").join(format!("session-off-{digest}"))
 }
 
 /// The marker that records that the user was shown the acknowledgement.
@@ -118,7 +130,7 @@ pub fn is_off(conn: &Connection, home: &Path, host: &str, session_id: &str) -> r
 
 /// The daemon's own record alone (inside the serving transactions, after `is_off` has looked at the disk).
 pub fn is_marked(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<bool> {
-    Ok(conn.query_row("SELECT 1 FROM meta WHERE k=?1", [key(host, session_id)], |_| Ok(())).optional()?.is_some())
+    marked(conn, &digest_of(host, session_id))
 }
 
 /// The meta key of a session first seen inside a conversation (its position never restarts before the end of its file): a digest
@@ -139,12 +151,12 @@ pub fn peek(conn: &Connection, home: &Path, host: &str, original: &str) -> rusql
     if is_marked(conn, host, original)? {
         return Ok(State::Off);
     }
-    Ok(marker_state(home, host, original))
+    Ok(marker_state(home, &digest_of(host, original)))
 }
 
 /// What the local marker of another session says (one `stat`): never adopted, never recorded.
-fn marker_state(home: &Path, host: &str, id: &str) -> State {
-    match local(&marker_of(home, host, id)) {
+fn marker_state(home: &Path, digest: &str) -> State {
+    match local(&marker_at(home, digest)) {
         Local::Present => State::Off,
         Local::Absent => State::Normal,
         Local::Unknown => State::Unsure,
@@ -167,17 +179,47 @@ pub fn inherit(core: &Core, host: Host, session_id: &str, ids: &[String]) -> rus
 /// What `inherit` concludes from the ids, recording nothing: a caller that read them from a file it may have to abandon records the exclusion
 /// itself, over the binding it judged (`turn_off_if`).
 pub fn inherit_state(core: &Core, host: Host, ids: &[String]) -> rusqlite::Result<State> {
-    let (h, home) = (host.as_str(), &core.summarizer.home);
+    named_state(core, &ids.iter().map(|id| digest(host, id)).collect::<Vec<_>>())
+}
+
+/// `inherit_state` of sessions known only by the [digest]s that name their markers.
+pub(crate) fn named_state(core: &Core, digests: &[String]) -> rusqlite::Result<State> {
     let mut unsure = false;
-    for id in ids {
-        let known = is_marked(&core.conn(), h, id)?;
-        match if known { State::Off } else { marker_state(home, h, id) } {
+    for d in digests {
+        let known = marked(&core.conn(), d)?;
+        match if known { State::Off } else { marker_state(&core.summarizer.home, d) } {
             State::Off => return Ok(State::Off),
             State::Unsure => unsure = true,
             State::Normal => {}
         }
     }
     Ok(if unsure { State::Unsure } else { State::Normal })
+}
+
+/// The most distinct sessions a judgment keeps of its lineage records; with more it does not continue (summarizer-runs.md, Source judgment).
+const NAMED_MAX: usize = 64;
+
+/// The sessions a judgment's lineage records named, in daemon memory only and as the digests that name their markers, never as ids.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Named {
+    pub(crate) digests: Vec<String>,
+    /// More than [NAMED_MAX] distinct ones were named: the list is not whole.
+    pub(crate) over: bool,
+}
+
+impl Named {
+    pub(crate) fn add(&mut self, host: Host, ids: &[String]) {
+        for d in ids.iter().map(|id| digest(host, id)) {
+            if self.digests.contains(&d) {
+                continue;
+            }
+            if self.digests.len() == NAMED_MAX {
+                self.over = true;
+                return;
+            }
+            self.digests.push(d);
+        }
+    }
 }
 
 /// What this process knows of a Codex session's first record: the file it read it from and, when it proved nothing yet, the length at which
@@ -236,6 +278,16 @@ pub fn attribute(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<
 /// source for one, or when the binding did not hold after the file was read. A caller that goes on to read the same file of a session with no
 /// stored path (the stand-in check of a turn, 0022) reads exactly this one, and asks `binding_holds` again where it writes.
 pub(crate) fn judge(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<(State, Option<Binding>)> {
+    judge_within(core, host, session_id, None)
+}
+
+/// Whether a gate must hold back this session, when its first header may be read only within `left` bytes (the catch-up of a start):
+/// a header that does not fit decides nothing and holds the session back.
+pub(crate) fn gate_within(core: &Core, host: Host, session_id: &str, left: &mut u64) -> rusqlite::Result<bool> {
+    Ok(judge_within(core, host, session_id, Some(left))?.0 != State::Normal)
+}
+
+fn judge_within(core: &Core, host: Host, session_id: &str, left: Option<&mut u64>) -> rusqlite::Result<(State, Option<Binding>)> {
     let (h, home) = (host.as_str(), &core.summarizer.home);
     let bound = {
         let conn = core.conn();
@@ -261,7 +313,15 @@ pub(crate) fn judge(core: &Core, host: Host, session_id: &str) -> rusqlite::Resu
         return normal(&bound);
     }
     core.summarizer.probe(&format!("header {session_id}"));
-    let (origin, read) = evidence::codex_origin(Path::new(path), session_id);
+    let max = left.as_ref().map_or(evidence::HEADER_MAX, |l| evidence::HEADER_MAX.min(**l));
+    let (origin, read, bytes) = evidence::codex_origin(Path::new(path), session_id, max);
+    if let Some(l) = left {
+        *l -= bytes.min(*l);
+        // cut short by the budget: unproven would be a conclusion drawn from part of the line
+        if origin == Origin::Unproven && max < evidence::HEADER_MAX && len > max {
+            return Ok((State::Unsure, None));
+        }
+    }
     // the binding after the read: a path that moved, or a file that was not the one looked at, decides nothing
     if read.is_some_and(|r| r != ident) || !binding_holds(core, &core.conn(), h, session_id, &bound)? {
         return Ok((State::Normal, None));

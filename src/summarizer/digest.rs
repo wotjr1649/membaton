@@ -43,6 +43,28 @@ pub(super) fn next_key(core: &Core, seen: &HashSet<Key>, calls: bool) -> rusqlit
     Ok(None)
 }
 
+/// A look that may end in a run of the session, marked as running: taken back when the look ends any other way.
+struct Mark<'a> {
+    core: &'a Core,
+    key: Key,
+    run: bool,
+}
+
+impl<'a> Mark<'a> {
+    fn set(core: &'a Core, key: Key) -> Mark<'a> {
+        core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).push(key.clone());
+        Mark { core, key, run: false }
+    }
+}
+
+impl Drop for Mark<'_> {
+    fn drop(&mut self) {
+        if !self.run {
+            self.core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.key);
+        }
+    }
+}
+
 /// The next session of the round that is due, with its turn taken: each one looked at is marked examined for the round, due or not. The check
 /// looks at `looks` candidates in all; it ends, the examined set kept, when they are used up, when the daemon stops or when a `summarizer test`
 /// waits, which is read between candidates.
@@ -68,10 +90,13 @@ pub(super) fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut 
             Some(false) if !calls => continue,
             Some(false) => {}
         }
+        // from the row the run stands on: its scan moves the position, and the catch-up of a start must move it no more
+        let mut mark = Mark::set(core, (host.as_str(), sid.clone()));
         let row = core
             .conn()
             .query_row(&format!("SELECT {PENDING_COLUMNS} FROM session WHERE host=?1 AND session_id=?2"), params![host.as_str(), sid], pending_of)
             .optional()?;
+        core.summarizer.probe("row-read");
         let Some(mut p) = row else { continue };
         // a shorter source restarts its position first, whatever else decides whether the session is called now
         if !rebase_seen(core, &mut p)? {
@@ -85,6 +110,7 @@ pub(super) fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut 
         if !scanned(core, &mut call)? {
             continue;
         }
+        mark.run = true;
         return Ok(Some(Work::Call(Box::new(call))));
     }
     Ok(None)
@@ -225,8 +251,8 @@ fn held(core: &Core, p: &mut Pending, w: i64) -> rusqlite::Result<bool> {
 // ---- the lineage-only scan ----
 
 pub(super) enum Judged {
-    /// The range up to this end was judged on the file in this state: nothing in it excludes the session.
-    Done(u64, FileAt, Noted),
+    /// The range up to the scan's end was judged on the file in its state: nothing in it excludes the session.
+    Done(Box<StaleScan>),
     /// Not finished at this look (a scan under way, a change, a marker that cannot be looked at, a database that said no).
     Wait,
     /// The lineage excludes the session, or a marker of a listed session cannot be looked at.
@@ -309,32 +335,170 @@ fn announce(core: &Core, host: Host, sid: &str, noted: &Noted, fresh: Vec<String
 pub(super) struct Left {
     pub(super) windows: usize,
     pub(super) bytes: u64,
+    /// The most bytes one read takes.
+    piece: u64,
 }
 
 impl Left {
     /// The look of a call's scan or of the legacy one: `WINDOWS_PER_LOOK` windows, no limit of bytes beyond them.
     pub(super) fn look() -> Left {
-        Left { windows: WINDOWS_PER_LOOK, bytes: u64::MAX }
+        Left { windows: WINDOWS_PER_LOOK, bytes: u64::MAX, piece: u64::MAX }
     }
 
     /// The background judgment: no limit of windows, `bytes` in all.
     pub(super) fn background(bytes: u64) -> Left {
-        Left { windows: usize::MAX, bytes }
+        Left { windows: usize::MAX, bytes, piece: u64::MAX }
+    }
+
+    /// The catch-up of a start: 1 MiB in all, in pieces of at most 64 KiB.
+    pub(super) fn catch_up() -> Left {
+        Left { windows: usize::MAX, bytes: CATCH_UP_BYTES, piece: CHUNK }
     }
 }
 
 /// The chunk in which the end of a file and the rest of an over-long line are looked for.
 const CHUNK: u64 = 64 * 1024;
+/// The bytes before the judged end whose digest must hold for a judgment to go on across growth.
+const TAIL: u64 = CHUNK;
+/// What one catch-up may read.
+const CATCH_UP_BYTES: u64 = 1024 * 1024;
 
 /// Exactly `n` bytes of the file at `from` (the one place the judgment reads a transcript from: a debug build reports each read to the test probe).
-fn read_at(core: &Core, p: &Path, from: u64, n: u64) -> std::io::Result<Vec<u8>> {
+fn read_at(core: &Core, p: &Path, from: u64, n: u64, piece: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    core.summarizer.probe(&format!("read {n}"));
-    let mut f = std::fs::File::open(p)?;
-    f.seek(SeekFrom::Start(from))?;
     let mut buf = vec![0u8; n as usize];
-    f.read_exact(&mut buf)?;
+    let mut f = None;
+    for part in buf.chunks_mut(piece.min(n).max(1) as usize) {
+        core.summarizer.probe(&format!("read {}", part.len()));
+        let f = match &mut f {
+            Some(f) => f,
+            None => {
+                let mut open = std::fs::File::open(p)?;
+                open.seek(SeekFrom::Start(from))?;
+                f.insert(open)
+            }
+        };
+        f.read_exact(part)?;
+    }
     Ok(buf)
+}
+
+/// Whether `new` is the very file `old` was (volume, file id and creation time, all readable), now longer.
+pub(crate) fn grew(old: &FileAt, new: &FileAt) -> bool {
+    old.0.is_some() && old.3.is_some() && old.0 == new.0 && old.3 == new.3 && new.1 > old.1
+}
+
+/// Keeps the last [TAIL] bytes of what was judged.
+fn keep_tail(tail: &mut Vec<u8>, judged: &[u8]) {
+    tail.extend_from_slice(&judged[judged.len().saturating_sub(TAIL as usize)..]);
+    tail.drain(..tail.len().saturating_sub(TAIL as usize));
+}
+
+/// What a judgment for the recent turns may go on from across growth (summarizer-runs.md, Source judgment). The scans before a call and the
+/// legacy one have none.
+pub(super) struct Grow {
+    /// The session's rebase generation now.
+    pub(super) bind: i64,
+    /// The finished judgment of this binding and boundary, when it holds what it takes to go on.
+    pub(super) base: Option<crate::recent::Judgment>,
+    /// The catch-up of a start: only the finished judgment (or a scan that goes on from one) is continued, never a whole one begun, and the
+    /// finished judgment stays.
+    pub(super) catch_up: bool,
+}
+
+/// Keeps `c` for the next look, its tail as a digest.
+fn keep(core: &Core, key: Key, mut c: StaleScan) {
+    c.sealed = (scope::sha256_hex(&c.tail), c.tail.len() as u64);
+    c.tail = Vec::new();
+    core.summarizer.stale.lock().unwrap_or_else(|e| e.into_inner()).insert(key, c);
+}
+
+/// `c` with its tail read again from `path`: the bytes before `next` that were judged, which must be what they were. Err(Some): the look
+/// waits; Err(None): they differ.
+fn restore(core: &Core, mut c: StaleScan, path: &str, left: &mut Left) -> Result<StaleScan, Option<()>> {
+    let n = c.sealed.1;
+    if left.bytes < n {
+        return Err(Some(()));
+    }
+    left.bytes -= n;
+    let Ok(buf) = read_at(core, Path::new(path), c.next - n, n, left.piece) else { return Err(Some(())) };
+    if scope::sha256_hex(&buf) != c.sealed.0 {
+        return Err(None);
+    }
+    c.tail = buf;
+    Ok(c)
+}
+
+/// The scan that goes on where `c` (a scan cut off, or one made of a finished judgment) stood, on the grown file: its file is the same one,
+/// now longer, and the bytes before the judged end are what they were.
+fn go_on(core: &Core, c: StaleScan, path: &str, file: FileAt, left: &mut Left) -> Result<StaleScan, Option<()>> {
+    let mut c = restore(core, c, path, left)?;
+    (c.locate, c.file, c.grown) = (Some(file.1), file, true);
+    Ok(c)
+}
+
+/// The scan of `key` this look goes on with, or a new one; Err: the look waits and nothing changes.
+#[allow(clippy::too_many_arguments)]
+fn scan_of(core: &Core, key: &Key, b: &Basis, from: u64, file: FileAt, left: &mut Left, grow: Option<&Grow>) -> Result<StaleScan, ()> {
+    let kept = core.summarizer.stale.lock().unwrap_or_else(|e| e.into_inner()).get(key).filter(|c| c.from == from).cloned();
+    let fresh = |grown| StaleScan {
+        from,
+        end: 0,
+        file,
+        next: from,
+        locate: Some(file.1),
+        skipping: false,
+        noted: Noted::default(),
+        path: b.path.clone(),
+        bind: grow.map_or(0, |g| g.bind),
+        pos: b.pos,
+        tail: Vec::new(),
+        sealed: Default::default(),
+        named: exclusion::Named::default(),
+        grown,
+    };
+    // a scan under way stands on the very file it began on; one that went on across growth is the recent turns' alone
+    if let Some(c) = &kept
+        && c.file == file
+        && (grow.is_some() || !c.grown)
+    {
+        return match restore(core, c.clone(), &b.path, left) {
+            Ok(c) => Ok(c),
+            Err(Some(())) => Err(()),
+            // the same file by its time and length, other bytes: judged whole, which a catch-up begins never
+            Err(None) if grow.is_some_and(|g| g.catch_up) => Err(()),
+            Err(None) => Ok(fresh(false)),
+        };
+    }
+    let Some(g) = grow else { return Ok(fresh(false)) };
+    // the file only grew: the scan under way first, else the finished judgment; the position, which moves only when a judgment is whole, must
+    // not lie before where it stood
+    if let Some(c) = kept.filter(|c| c.path == b.path && c.bind == g.bind && !c.named.over && b.pos >= c.pos && grew(&c.file, &file)) {
+        match go_on(core, c, &b.path, file, left) {
+            Ok(c) => return Ok(c),
+            Err(Some(())) => return Err(()),
+            Err(None) => {}
+        }
+    }
+    if let Some(j) = &g.base
+        && let Some(base) = &j.base
+        && b.pos.is_some_and(|p| p >= j.end as i64)
+        && grew(&j.file, &file)
+    {
+        let sealed = (base.tail.clone(), j.end.saturating_sub(j.from).min(TAIL));
+        let c = StaleScan { end: j.end, next: j.end, sealed, named: base.named.clone(), ..fresh(true) };
+        match go_on(core, c, &b.path, file, left) {
+            Ok(c) => return Ok(c),
+            Err(Some(())) => return Err(()),
+            Err(None) => {}
+        }
+    }
+    // a whole judgment: the finished one says nothing of this file any more
+    if g.catch_up {
+        return Err(());
+    }
+    core.summarizer.judged.drop_judgment(key.0, &key.1);
+    Ok(fresh(false))
 }
 
 /// Reads `[from, E)` of the transcript, E the end of the last complete line when the look began, and judges every line: a lineage record of any
@@ -343,7 +507,7 @@ fn read_at(core: &Core, p: &Path, from: u64, n: u64) -> std::io::Result<Vec<u8>>
 /// chunks), each window of at most 8 MiB and the rest of an over-long line, which is left out, as a run does. A scan that has no more to spend
 /// keeps where it stands (what it located, how far it judged, whether it is inside an over-long line) and resumes there at the next look while the
 /// file is the same one; an unfinished line is never taken as judged, and neither the boundary nor a lineage record is passed over to save reads.
-pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from: u64, left: &mut Left) -> rusqlite::Result<Judged> {
+pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from: u64, left: &mut Left, grow: Option<&Grow>) -> rusqlite::Result<Judged> {
     let (key, path): (Key, &str) = ((host.as_str(), sid.to_string()), &b.path);
     let scans = || core.summarizer.stale.lock().unwrap_or_else(|e| e.into_inner());
     let abandon = |r: Judged| {
@@ -357,14 +521,24 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
         return abandon(Judged::Wait);
     }
     let Ok(Some(file)) = file_at(p) else { return abandon(Judged::Wait) };
-    // a scan under way stands only on the very file it began on: any change of identity, length or time (an append, a rewrite of the same
-    // length, a larger replacement) makes what was judged no evidence, and the range is judged again from its start
-    let kept = scans().get(&key).filter(|c| c.from == from && c.file == file).cloned();
     // a file that cannot be opened (a folder, a file the host holds locked) waits, whatever its length says
-    if kept.is_none() && std::fs::File::open(p).is_err() {
+    if std::fs::File::open(p).is_err() {
         return abandon(Judged::Wait);
     }
-    let mut c = kept.unwrap_or(StaleScan { from, end: 0, file, next: from, locate: Some(file.1), skipping: false, noted: Noted::default() });
+    // any other change of identity, length or time makes what was judged no evidence, and the range is judged again from its start
+    let Ok(mut c) = scan_of(core, &key, b, from, file, left, grow) else { return Ok(Judged::Wait) };
+    // the exclusion is irreversible: it lands only over the binding and the file this judgment stands on
+    let exclude = |file: &FileAt| exclusion::turn_off_if(core, host.as_str(), sid, &|tx| judgment_stands(core, tx, host, sid, b, file));
+    // the sessions earlier records named are looked at before the judgment goes on, and again after its last read
+    let named = |c: &StaleScan| match grow {
+        Some(_) => exclusion::named_state(core, &c.named.digests),
+        None => Ok(exclusion::State::Normal),
+    };
+    match named(&c)? {
+        exclusion::State::Normal => {}
+        exclusion::State::Unsure => return abandon(Judged::Wait),
+        exclusion::State::Off => return abandon(if exclude(&c.file)? { Judged::Off } else { Judged::Wait }),
+    }
     let stop = || core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0;
     // E: the end of the last complete line (0 when there is none), searched backwards from where the search stands
     while let Some(at) = c.locate {
@@ -373,13 +547,13 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
             break;
         }
         if left.bytes == 0 || stop() {
-            scans().insert(key, c);
+            keep(core, key, c);
             return Ok(Judged::Wait);
         }
         let n = at.min(CHUNK).min(left.bytes);
         // the bytes are reserved before the read, so a read that fails partway has been charged all the same
         left.bytes -= n;
-        let Ok(buf) = read_at(core, p, at - n, n) else { return abandon(Judged::Wait) };
+        let Ok(buf) = read_at(core, p, at - n, n, left.piece) else { return abandon(Judged::Wait) };
         match buf.iter().rposition(|&x| x == b'\n') {
             Some(i) => (c.end, c.locate) = (at - n + i as u64 + 1, None),
             None => c.locate = Some(at - n),
@@ -390,18 +564,23 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
     while c.next < c.end {
         // the rest of an over-long line belongs to the window that began it
         if (left.windows == 0 && !c.skipping) || left.bytes == 0 || stop() {
-            scans().insert(key, c);
+            keep(core, key, c);
             return Ok(Judged::Wait);
         }
         if c.skipping {
             // inside an over-long line: on to its LF (it is a complete line, so E lies beyond it), the line left out
             let n = (c.end - c.next).min(CHUNK).min(left.bytes);
             left.bytes -= n;
-            let Ok(buf) = read_at(core, p, c.next, n) else { return abandon(Judged::Wait) };
-            match buf.iter().position(|&x| x == b'\n') {
-                Some(i) => (c.next, c.skipping) = (c.next + i as u64 + 1, false),
-                None => c.next += n,
-            }
+            let Ok(buf) = read_at(core, p, c.next, n, left.piece) else { return abandon(Judged::Wait) };
+            let taken = match buf.iter().position(|&x| x == b'\n') {
+                Some(i) => {
+                    c.skipping = false;
+                    i + 1
+                }
+                None => buf.len(),
+            };
+            keep_tail(&mut c.tail, &buf[..taken]);
+            c.next += taken as u64;
             continue;
         }
         left.windows -= 1;
@@ -411,10 +590,11 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
         }
         let n = (c.end - c.next).min(transcript::WINDOW).min(left.bytes);
         left.bytes -= n;
-        let Ok(text) = read_at(core, p, c.next, n) else { return abandon(Judged::Wait) };
+        let Ok(text) = read_at(core, p, c.next, n, left.piece) else { return abandon(Judged::Wait) };
         let Some(last) = text.iter().rposition(|&x| x == b'\n') else {
             if n == transcript::WINDOW {
                 // 8 MiB without an LF: an over-long line, left out as a run does, up to its LF
+                keep_tail(&mut c.tail, &text);
                 (c.next, c.skipping) = (c.next + n, true);
                 continue;
             }
@@ -430,14 +610,12 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
         for line in body.strip_suffix(b"\n").unwrap_or(body).split(|&x| x == b'\n') {
             let unknown = match transcript::scan_class(host, sid, line, &|t: &str| t.to_string()) {
                 Scanned::Lineage(record) => match exclusion::inherit_state(core, host, &record.ids.0)? {
-                    exclusion::State::Normal => !record.whole,
-                    exclusion::State::Unsure => return abandon(Judged::Wait),
-                    // the exclusion is irreversible: it lands only over the binding and the file this judgment stands on
-                    exclusion::State::Off => {
-                        let file = c.file;
-                        let landed = exclusion::turn_off_if(core, host.as_str(), sid, &|tx| judgment_stands(core, tx, host, sid, b, &file))?;
-                        return abandon(if landed { Judged::Off } else { Judged::Wait });
+                    exclusion::State::Normal => {
+                        c.named.add(host, &record.ids.0);
+                        !record.whole
                     }
+                    exclusion::State::Unsure => return abandon(Judged::Wait),
+                    exclusion::State::Off => return abandon(if exclude(&c.file)? { Judged::Off } else { Judged::Wait }),
                 },
                 Scanned::Other(class) => {
                     debug_assert!(!matches!(class, Class::Derived(_)), "a lineage record is judged above, never passed here");
@@ -448,14 +626,28 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
                 note_label(core, host, sid, transcript::unknown_label(host, sid, line, &unchanged), &mut c.noted);
             }
         }
+        keep_tail(&mut c.tail, body);
         c.next += last as u64 + 1;
     }
-    // the file the judgment stood on is still the one there: otherwise nothing was judged
-    if !matches!(file_at(p), Ok(Some(f)) if f == c.file) {
-        return abandon(Judged::Wait);
+    core.summarizer.probe("judge-end");
+    match named(&c)? {
+        exclusion::State::Normal => {}
+        exclusion::State::Unsure => return abandon(Judged::Wait),
+        exclusion::State::Off => return abandon(if exclude(&c.file)? { Judged::Off } else { Judged::Wait }),
+    }
+    // the file the judgment stood on is still the one there: otherwise nothing was judged. One that only grew meanwhile keeps the progress of
+    // a judgment for the recent turns, which the next look goes on with
+    match file_at(p) {
+        Ok(Some(f)) if f == c.file => {}
+        Ok(Some(f)) if grow.is_some() && grew(&c.file, &f) => {
+            c.grown = true;
+            keep(core, key, c);
+            return Ok(Judged::Wait);
+        }
+        _ => return abandon(Judged::Wait),
     }
     scans().remove(&key);
-    Ok(Judged::Done(c.end, c.file, c.noted))
+    Ok(Judged::Done(Box::new(c)))
 }
 
 /// The session as a judgment read it: what its conclusions and its position move stand on (spec section 4).
@@ -518,7 +710,8 @@ fn scan_source(core: &Core, host: Host, sid: &str, b: &Basis) -> rusqlite::Resul
     }
     let from = b.pos.map_or(0, |o| o.max(0) as u64);
     let mut left = Left::look();
-    let Judged::Done(end, file, noted) = judge_lineage(core, host, sid, b, from, &mut left)? else { return Ok(None) };
+    let Judged::Done(scan) = judge_lineage(core, host, sid, b, from, &mut left, None)? else { return Ok(None) };
+    let StaleScan { end, file, noted, .. } = *scan;
     if end <= from && (b.pos.is_some() || end == 0) {
         return Ok(Some(Src::At { file, from: b.pos, to: b.pos }));
     }
@@ -684,14 +877,27 @@ pub(super) fn source_holds(core: &Core, c: &Call) -> rusqlite::Result<bool> {
 /// the judged range) is kept in this process's memory for the hook to recheck; a restart drops it, so a cursor an earlier daemon left proves
 /// nothing. It commits the cursor as a scan does but only forward, never moves the summarizer's progress back, and stands aside while the
 /// session has a run in progress. A source whose boundary cannot be recovered stays withheld. A file that changed in any way (an append
-/// included) is judged again from the boundary, never from where an earlier judgment ended: a cursor is no proof of the bytes before it. `left`
+/// included) is judged again from the boundary, never from where an earlier judgment ended, unless it only grew under the conditions of
+/// summarizer-runs.md (Source judgment): a cursor alone is no proof of the bytes before it. `left`
 /// is the windows the caller's look still may read; a judgment the budget cuts off resumes at the next look.
 pub(super) fn judge_recent(core: &Core, host: Host, sid: &str, left: &mut Left) -> rusqlite::Result<()> {
-    let (h, ev) = (host.as_str(), &core.summarizer.judged);
     let _one = core.summarizer.judge.lock().unwrap_or_else(|e| e.into_inner());
+    judge_source(core, host, sid, left, false)
+}
+
+/// `judge_recent` under the judge's lock, which the caller holds. `catch_up`: the catch-up of a start, which only continues a finished
+/// judgment of a file that only grew and on any failure drops no evidence, boundary or position.
+pub(super) fn judge_source(core: &Core, host: Host, sid: &str, left: &mut Left, catch_up: bool) -> rusqlite::Result<()> {
+    let (h, ev) = (host.as_str(), &core.summarizer.judged);
+    let forget = || {
+        if !catch_up {
+            ev.forget(h, sid);
+        }
+    };
     if core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).contains(&(h, sid.to_string())) {
         return Ok(());
     }
+    core.summarizer.probe("judge-source");
     type Row = (Option<String>, Option<i64>, i64, String, bool, bool);
     let row: Option<Row> = core
         .conn()
@@ -703,16 +909,20 @@ pub(super) fn judge_recent(core: &Core, host: Host, sid: &str, left: &mut Left) 
         )
         .optional()?;
     let Some((path, pos, hook_seq, project, held, legacy)) = row else {
-        ev.forget(h, sid);
+        forget();
         return Ok(());
     };
     // a held session has no eligible turn, and a flagged one is consumed by its own look
     if held || legacy {
         return Ok(());
     }
+    // the catch-up continues only a finished judgment of this very file that has only grown since: looked at before anything is read
+    if catch_up && !matches!((ev.judgment(h, sid), path.as_deref().map(|p| file_at(Path::new(p)))), (Some(j), Some(Ok(Some(f)))) if j.base.is_some() && grew(&j.file, &f)) {
+        return Ok(());
+    }
     // U120: the marker, then a Codex copy's own first header, before the file of the session is read for anything
-    if exclusion::gate(core, host, sid)? {
-        ev.forget(h, sid);
+    if if catch_up { exclusion::gate_within(core, host, sid, &mut left.bytes)? } else { exclusion::gate(core, host, sid)? } {
+        forget();
         return Ok(());
     }
     let (bind, mid) = {
@@ -721,21 +931,23 @@ pub(super) fn judge_recent(core: &Core, host: Host, sid: &str, left: &mut Left) 
     };
     let boundary = path.as_deref().and_then(|p| ev.start(h, sid, p)).or_else(|| (mid.is_none() && bind == 0).then_some(0));
     let (Some(path), Some(pos), Some(boundary)) = (path, pos, boundary) else {
-        ev.forget(h, sid);
+        forget();
         return Ok(());
     };
     let Ok(Some(now)) = file_at(Path::new(&path)) else {
-        ev.forget(h, sid);
+        forget();
         return Ok(());
     };
-    // any change of the file (identity, length or time, an append included) leaves the earlier judgment no proof of the bytes before its end:
-    // the range is judged again from the allowed start boundary, and the source is withheld until that judgment is whole
-    if ev.judgment(h, sid).is_some_and(|j| j.path == path && j.bind == bind && j.from <= boundary && j.file == now) {
+    // a file that changed in any way is no longer the one judged, and the source is withheld until it is judged again: from where the judgment
+    // ended when the file only grew, else whole, from the allowed start boundary
+    let last = ev.judgment(h, sid).filter(|j| j.path == path && j.bind == bind);
+    if last.as_ref().is_some_and(|j| j.from <= boundary && j.file == now) {
         return Ok(());
     }
+    let grow = Grow { bind, base: last.filter(|j| j.from == boundary), catch_up };
     let b = Basis { path: path.clone(), hook_seq, project, pos: Some(pos), legacy: false };
-    let (end, file, noted) = match judge_lineage(core, host, sid, &b, boundary, left)? {
-        Judged::Done(end, file, noted) => (end, file, noted),
+    let scan = match judge_lineage(core, host, sid, &b, boundary, left, Some(&grow))? {
+        Judged::Done(scan) => scan,
         Judged::Off => {
             ev.forget(h, sid);
             return Ok(());
@@ -743,27 +955,54 @@ pub(super) fn judge_recent(core: &Core, host: Host, sid: &str, left: &mut Left) 
         Judged::Wait => return Ok(()),
     };
     core.summarizer.probe("judge-commit");
+    let (end, file) = (scan.end, scan.file);
     let mut conn = core.conn();
+    // the catch-up never waits for another writer while it holds the one connection, which the start is about to use
+    if catch_up {
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+    }
+    let landed = (|| -> rusqlite::Result<Option<Vec<String>>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // the judgment stands only while the file is the one judged, the session is the one read and the binding generation is the one it stood on
     if !judgment_stands(core, &tx, host, sid, &b, &file)? || bind_of(&tx, h, sid)? != bind {
-        return Ok(());
+        return Ok(None);
     }
     if (pos as u64) < end {
+        // a run may have begun since this judgment looked: the move would keep it from taking its own scan back, and its reply would be void.
+        // (An exclusion this judgment concludes is meant to drop the run's result.)
+        if core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).contains(&(h, sid.to_string())) {
+            return Ok(None);
+        }
         let n = tx.execute(
             "UPDATE session SET summary_offset=?4, summary_item=0 WHERE host=?1 AND session_id=?2 AND transcript_path=?3 AND summary_offset IS ?5 AND legacy=0
                AND hook_seq=?6 AND project_id=?7",
             params![h, sid, b.path, end as i64, b.pos, b.hook_seq, b.project],
         )?;
         if n != 1 {
-            return Ok(());
+            return Ok(None);
         }
     }
-    let fresh = store_labels(&tx, host, sid, &noted)?;
+    let fresh = store_labels(&tx, host, sid, &scan.noted)?;
     tx.commit()?;
+    Ok(Some(fresh))
+    })();
+    if catch_up {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    }
     drop(conn);
-    announce(core, host, sid, &noted, fresh);
-    ev.record(h, sid, crate::recent::Judgment { path, bind, file, from: boundary, end });
+    let Some(fresh) = landed? else {
+        // growth between the last read and here keeps the progress, as growth during the scan does
+        if matches!(file_at(Path::new(&path)), Ok(Some(f)) if grew(&file, &f)) {
+            let mut scan = *scan;
+            scan.grown = true;
+            keep(core, (h, sid.to_string()), scan);
+        }
+        return Ok(());
+    };
+    announce(core, host, sid, &scan.noted, fresh);
+    // nothing to go on from where the file ends before the start boundary
+    let base = (!scan.named.over && end >= boundary).then(|| crate::recent::Base { tail: scope::sha256_hex(&scan.tail), named: scan.named });
+    ev.record(h, sid, crate::recent::Judgment { path, bind, file, from: boundary, end, base });
     Ok(())
 }
 
@@ -795,10 +1034,10 @@ pub(super) fn legacy(core: &Core, host: Host, sid: &str, w: i64) -> rusqlite::Re
                 let from = offset.map_or(0, |o| o.max(0) as u64);
                 let basis = Basis { path: p.to_string(), hook_seq, project: project.clone(), pos: offset, legacy: true };
                 (to, pinned) = if from < end {
-                    match judge_lineage(core, host, sid, &basis, from, &mut Left::look())? {
-                        Judged::Done(e, f, n) => {
-                            noted = n;
-                            (Some(e), Some(Some(f)))
+                    match judge_lineage(core, host, sid, &basis, from, &mut Left::look(), None)? {
+                        Judged::Done(scan) => {
+                            noted = scan.noted;
+                            (Some(scan.end), Some(Some(scan.file)))
                         }
                         Judged::Wait | Judged::Off => return Ok(()),
                     }
@@ -1755,4 +1994,19 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, last_turn: 
         }
     }
     Ok(Edited::Applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grew;
+    use std::time::SystemTime;
+
+    #[test]
+    fn only_the_same_file_now_longer_has_grown_and_an_unreadable_id_or_creation_time_is_never_the_same() {
+        let (id, at) = (Some((1, 2)), Some(SystemTime::UNIX_EPOCH));
+        assert!(grew(&(id, 1, None, at), &(id, 2, None, at)));
+        assert!(!grew(&(None, 1, None, at), &(None, 2, None, at)));
+        assert!(!grew(&(id, 1, None, None), &(id, 2, None, None)));
+        assert!(!grew(&(id, 2, None, at), &(id, 2, None, at)));
+    }
 }

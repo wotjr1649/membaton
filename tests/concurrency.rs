@@ -834,7 +834,8 @@ impl L7 {
         let (t, r) = repo(tag);
         // git's 20-s test limit: these runs do not exercise it, and each tick clears the scope cache (0016 P0 row 7), so the
         // next hooks of all 20 clients look their folder up again at once
-        let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), common::loaded_git("git"), home.path().join("user")).unwrap());
+        // shared, as the daemon holds it: a start then runs its catch-up
+        let core = Core::open(home.path(), "t".repeat(64), s.clone(), common::loaded_git("git"), home.path().join("user")).unwrap().shared();
         let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
         let mut l = L7 { core, mh, s, r, seeds: Vec::new(), revisions: Mutex::new(Vec::new()), progress: AtomicUsize::new(0), _dirs: (home, t) };
         for c in 0..CLIENTS {
@@ -1651,7 +1652,7 @@ fn scheduler_rounds_and_session_prune_beside_hook_clients() {
     let mut file_json = limits();
     file_json["summarizer"] = json!({"backends": ["anthropic"]});
     std::fs::write(home.path().join("settings.json"), file_json.to_string()).unwrap();
-    let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
+    let core = Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap().shared();
     let fake = Fake::new([]);
     core.summarizer.set_test_backend("anthropic", Arc::new(Doc(fake.clone())));
     let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
@@ -1690,9 +1691,29 @@ fn scheduler_rounds_and_session_prune_beside_hook_clients() {
         core.conn().execute("UPDATE session SET last_seen_ms=?2, summary_offset=?3 WHERE session_id=?1", rusqlite::params![sid, w - old, std::fs::metadata(&tp).unwrap().len() as i64]).unwrap();
         std::fs::File::options().write(true).open(&tp).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(40 * 86_400)).unwrap();
     }
+    // a source of its own, judged, whose turn no run takes (it waits for a retry): it grows between starts, and each start catches it up (0048)
+    let grown = file("G");
+    turn_hooks(&core, &r, "G", &grown, "turn-G", true, w);
+    summarizer::turn::attribute(&core).unwrap();
+    core.conn().execute("UPDATE session SET retry_ms=?1, retry_reason='transient' WHERE session_id='G'", [w + 365 * policy::DAY]).unwrap();
+    summarizer::judge_session(&core, Host::Codex, "G").unwrap();
+    let judged_end = || core.summarizer.judged.judgment("codex", "G").expect("judged").end;
+    let grow_then_start = |n: usize| {
+        use std::io::Write;
+        writeln!(std::fs::OpenOptions::new().append(true).open(&grown).unwrap(), "{}", rec(&format!("more {n}"))).unwrap();
+        core.hook_at(Host::Codex, &req("session-start", &format!("g{n}"), None), policy::wall_ms());
+    };
     let stop = AtomicBool::new(false);
     let slowest_hook = AtomicU64::new(0);
     std::thread::scope(|sc| {
+        let starter = sc.spawn(|| {
+            let mut n = 0;
+            while !stop.load(Ordering::SeqCst) {
+                grow_then_start(n);
+                n += 1;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
         for c in 0..6 {
             let (core, req, stop, slowest_hook) = (&core, &req, &stop, &slowest_hook);
             sc.spawn(move || {
@@ -1717,7 +1738,12 @@ fn scheduler_rounds_and_session_prune_beside_hook_clients() {
         }
         stop.store(true, Ordering::SeqCst);
         pruner.join().unwrap();
+        starter.join().unwrap();
     });
+    // one more, with nothing else running: the start itself takes the judgment to the end of the file
+    core.summarizer.set_catch_up_wait(Duration::from_secs(60));
+    grow_then_start(1_000_000);
+    assert_eq!(judged_end(), std::fs::metadata(&grown).unwrap().len(), "the catch-up of the last start");
     let n = |sql: &str| -> i64 { core.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'I%'"), 0, "the long-idle sessions are pruned");
     assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'P%'"), PENDING as i64, "no pending session is pruned");
@@ -2207,10 +2233,17 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         starts.load(Ordering::SeqCst),
         all.len()
     );
+    // one search of a rare and of a common word over the index the tick left unmerged (0048 spec 5.6)
+    for q in [word(0), "title".to_string()] {
+        let conn = l.core.conn();
+        let t = Instant::now();
+        let hits = msearch::search(&conn, &q, &Params { project_id: &project, now_ms: policy::wall_ms(), limit: 5 }).unwrap();
+        eprintln!("P5 capacity: search {q} {:?}, {} hits", t.elapsed(), hits.len());
+    }
     assert!(problems.is_empty(), "{problems:#?}");
     assert!(!overlap.is_empty(), "a prompt hook ran inside the tick window");
     assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
-    assert!(slowest(&overlap) < Duration::from_secs(30));
+    assert!(slowest(&overlap) < Duration::from_millis(1500), "a hook that overlapped the tick waited {:?}", slowest(&overlap));
     assert!(slowest_page < Duration::from_secs(30), "a list page took {slowest_page:?}");
     assert!(walks.load(Ordering::SeqCst) >= 1, "the reader finished a walk beside the clients");
     // exactly the due seed rows were pruned: none of the fixture's grace-period rows and none of the client rows
@@ -2511,7 +2544,7 @@ fn p5_standing_reads_notices_and_review_at_warning_size_beside_hooks_ticks_and_c
     let t0 = Instant::now();
     let home = TempDir::new("p5load");
     let (_rt, repo) = repo("p5load-repo");
-    let core = Arc::new(Core::open(home.path(), "t".repeat(64), Settings::default(), common::loaded_git("git"), home.path().join("user")).unwrap());
+    let core = Core::open(home.path(), "t".repeat(64), Settings::default(), common::loaded_git("git"), home.path().join("user")).unwrap().shared();
     let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
     let req = |sid: &str, ev: &str| HookRequest {
         host: "codex".into(),
@@ -2745,7 +2778,7 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     let (_repo_dir, r) = repo("p8big");
     let file = json!({"summarizer": {"backends": ["anthropic"]}, "limits": {"decisions_per_project": 100000}});
     std::fs::write(home.path().join("settings.json"), file.to_string()).unwrap();
-    let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
+    let core = Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap().shared();
     let fake = Fake::new([]);
     core.summarizer.set_test_backend("anthropic", Arc::new(Doc(fake.clone())));
     let req = |ev: &str, sid: &str, tp: Option<&Path>| HookRequest {

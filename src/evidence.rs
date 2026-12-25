@@ -796,7 +796,7 @@ pub enum Origin {
 }
 
 /// The longest first record read for attribution (bytes).
-const HEADER_MAX: u64 = 1 << 20;
+pub(crate) const HEADER_MAX: u64 = 1 << 20;
 
 fn valid_parent(p: &str, session: &str) -> bool {
     crate::scope::valid_session_id(p) && p != session
@@ -821,11 +821,11 @@ pub fn file_state(path: &Path) -> Option<((u32, u64), u64)> {
     Some((identity(&f)?, f.metadata().ok()?.len()))
 }
 
-/// The origin the first record of the rollout at `path` states for `session`, with the identity of the file it was read from. One bounded
-/// read of the first line only, from a plain local file opened without following a link and judged by its handle, and still the file at
+/// The origin the first record of the rollout at `path` states for `session`, with the identity of the file it was read from and the bytes
+/// read. One bounded read of the first line only (at most `max`, itself at most `HEADER_MAX`, in pieces of at most 64 KiB), from a plain local file opened without following a link and judged by its handle, and still the file at
 /// that path afterwards (the guards of a candidate path); the database is not held. Nothing else of the file is read.
-pub fn codex_origin(path: &Path, session: &str) -> (Origin, Option<(u32, u64)>) {
-    let none = (Origin::Unproven, None);
+pub fn codex_origin(path: &Path, session: &str, max: u64) -> (Origin, Option<(u32, u64)>, u64) {
+    let none = (Origin::Unproven, None, 0);
     let Some(spelled) = path.to_str() else { return none };
     if !local_drive(spelled) || plain_ancestors(path).is_err() {
         return none;
@@ -836,13 +836,16 @@ pub fn codex_origin(path: &Path, session: &str) -> (Origin, Option<(u32, u64)>) 
     }
     let before = f.metadata().map_or(0, |m| m.len());
     let mut line = Vec::new();
-    if io::BufReader::new((&mut f).take(HEADER_MAX)).read_until(b'\n', &mut line).is_err() || line.pop() != Some(b'\n') {
+    let failed = io::BufReader::with_capacity(64 * 1024, (&mut f).take(max)).read_until(b'\n', &mut line).is_err();
+    let read = f.stream_position().unwrap_or(max);
+    let none = (Origin::Unproven, None, read);
+    if failed || line.pop() != Some(b'\n') {
         return none;
     }
     if f.metadata().map_or(0, |m| m.len()) < before || !(plain_ancestors(path).is_ok() && plain_handle(&f, path).is_ok() && same_file(&f, path)) {
         return none;
     }
-    (codex_origin_of(&line, session), identity(&f))
+    (codex_origin_of(&line, session), identity(&f), read)
 }
 
 /// The bound session a quote is checked against: the session row as the MCP call bound it (host, session, project, worktree and, for
