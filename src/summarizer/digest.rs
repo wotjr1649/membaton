@@ -4,12 +4,16 @@
 // reading: no prompt or answer text reaches a log, an error or a Debug output here; every log line is fixed or names a label of a safe form.
 
 use super::*;
+use crate::anchor;
+use crate::handoff::Target;
 
 /// The session part of an input: its labels, separators, marker and turns (Unicode scalar values).
 const TURNS_MAX: usize = 24_000;
 /// The group's newest prompts that search the known items, and the characters of each.
 const WORDINGS: usize = 4;
 pub(super) const WORDING_CHARS: usize = 200;
+/// The most other works an input lists (0051 spec 5.1).
+const OTHER_WORKS: usize = 10;
 /// What a look found to do.
 pub(super) enum Work {
     /// A session whose pending state is that of before 0022: consumed without a call (D3).
@@ -123,6 +127,8 @@ struct Row {
     version: i64,
     closed_ms: i64,
     worktree: String,
+    /// The turn's work, of the worktree of its Stop only (0051 spec 5.1).
+    work: Option<i64>,
     stop: Option<(String, String, Option<String>)>,
     unit: Option<i64>,
     prompt: Option<usize>,
@@ -136,8 +142,10 @@ fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec
         "SELECT turn, version, closed_ms, worktree_id, stop_worktree, stop_branch, stop_head, retry_unit,
                 length(prompt) + 2 * (length(prompt) - length(replace(prompt, char(10), '')))
                   + 2 * (prompt_spans IS NULL AND prompt <> '') * (1 + length(prompt) - length(replace(prompt, char(10), ''))),
-                length(answer) + 2 * (length(answer) - length(replace(answer, char(10), '')))
-           FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL ORDER BY turn",
+                length(answer) + 2 * (length(answer) - length(replace(answer, char(10), ''))),
+                (SELECT h.id FROM handoff h WHERE h.id = turn.work_id AND h.worktree_id = coalesce(turn.stop_worktree, turn.worktree_id))
+           FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL
+             AND (work_id IS NULL OR EXISTS(SELECT 1 FROM handoff h WHERE h.id = turn.work_id)) ORDER BY turn",
     )?;
     let rows = st.query_map(params![host, sid], |r| {
         let stop: Option<String> = r.get(4)?;
@@ -146,6 +154,7 @@ fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec
             version: r.get(1)?,
             closed_ms: r.get(2)?,
             worktree: r.get(3)?,
+            work: r.get(10)?,
             stop: stop.map(|w| Ok::<_, rusqlite::Error>((w, r.get::<_, Option<String>>(5)?.unwrap_or_else(|| UNKNOWN_BRANCH.into()), r.get(6)?))).transpose()?,
             unit: r.get(7)?,
             prompt: r.get::<_, Option<i64>>(8)?.map(|n| n as usize),
@@ -167,7 +176,7 @@ pub(super) struct Call {
     src: std::cell::RefCell<Src>,
 }
 
-/// The first attribution group of a session, as a call: closed rows cut at a change of worktree, oldest group first; the
+/// The first attribution group of a session, as a call: closed rows cut at a change of worktree or work, oldest group first; the
 /// exact retry unit while one exists. None: nothing is due (no closed row, the session in use, no Stop attribution stored yet).
 pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64) -> rusqlite::Result<Option<Call>> {
     let (rows, open, forget_gen) = {
@@ -176,7 +185,7 @@ pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64)
         (closed_rows(&conn, p.host.as_str(), &p.session_id)?, open, forget_gen(&conn, &p.project_id)?)
     };
     let Some(head) = rows.first() else { return Ok(None) };
-    let group: Vec<Row> = rows.iter().take_while(|r| r.worktree == head.worktree).cloned().collect();
+    let group: Vec<Row> = rows.iter().take_while(|r| r.worktree == head.worktree && r.work == head.work).cloned().collect();
     let unit = group.iter().find_map(|r| r.unit);
     let snap: Vec<Row> = match unit {
         Some(u) => group.into_iter().filter(|r| r.unit == Some(u)).collect(),
@@ -194,6 +203,7 @@ pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64)
     // a group whose last row has no stored attribution is not due
     let Some((worktree, branch, head_sha)) = snap.last().and_then(|r| r.stop.clone()) else { return Ok(None) };
     (p.stop_worktree, p.stop_branch, p.stop_head) = (worktree, branch, head_sha);
+    p.stop_work = snap.last().and_then(|r| r.work);
     Ok(Some(Call { p: p.clone(), rows: snap, unit: unit.is_some(), forget_gen, src: std::cell::RefCell::new(Src::Null) }))
 }
 
@@ -1254,8 +1264,12 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
     let Some(turns) = render(core, c)? else { return Ok(()) };
     // the document the input shows (0028 spec 3), read under the author-state gate once; an author whose state cannot be read waits like an
     // unjudged source: no call, nothing charged, the next look reads it again
-    let Some((doc_text, shown)) = document_input(core, p, w)? else { return Ok(()) };
+    // the newest sequence before anything the input shows is read: a work with a later `base_rev` began since (0051 spec 5.7)
+    let since = policy::max_seq(&core.conn())?;
+    let Some((doc_text, first_shown)) = document_input(core, p, p.stop_work, w)? else { return Ok(()) };
+    let others = listed_works(core, p, p.stop_work, w)?;
     let (listed, listing) = standing_listing(core, p, w)?;
+    core.summarizer.probe("listed");
     let t0 = Instant::now();
     let wt = scope::worktree_path(&core.conn(), &p.stop_worktree)?;
     let facts = git_facts(core, p, wt.as_deref().map(Path::new));
@@ -1267,8 +1281,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         (Some(name), (theirs, all)) if theirs > 0 && theirs * 10 >= all * 3 => format!("\n\nLanguage of the user: {name}"),
         _ => String::new(),
     };
-    let input = format!("{doc_text}\n\nSession turns since then:\n{}{standing}{known_part}\n\nGit facts:\n{facts_text}{language}", turns.text);
-    let eid = event_id(p.host, &p.session_id, &input);
+    let compose = |head: &str| format!("{head}\n\nSession turns since then:\n{}{standing}{known_part}\n\nGit facts:\n{facts_text}{language}", turns.text);
+    let first_head = head_part(core, &doc_text, &first_shown, &others.lines);
+    let first_input = compose(&first_head);
     // the rule skip's verdict, once per run: a digest holds none of its observations, so it records "no" and the switch stays off
     let failed = rule_failed(core, p, wt.as_deref(), &Part::default(), &facts, w)?;
     let metrics: Vec<MetricRow> = if core.settings.metrics_enabled { vec![rule_row(failed, now(), t0)] } else { vec![] };
@@ -1276,15 +1291,10 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
     if rule_skip(core.summarizer.rule_on(), failed) {
         return finish(core, s, &first, c, consumed(vec![LogRow::none("skipped_clean")]), w);
     }
-    let paths = wt.as_deref().filter(|_| facts.whole()).map(|wt| PathCheck {
-        root: PathBuf::from(wt),
-        known: facts.known.clone(),
-        seen: format!("{}\n{doc_text}\n{facts_text}", turns.text).replace('\\', "/"),
-    });
     let keys = backend::read_env(&core.summarizer.home);
     // right before every attempt (after the backend's preparation, before a fallback and a correction): the rows and the authors of the
     // document are as they were. The connection is never held while a provider is called.
-    let revalidate = || -> rusqlite::Result<Rev> {
+    let revalidate = |shown: &Shown, list: &[Other]| -> rusqlite::Result<Rev> {
         // the scan's judgment of the source is used only while it holds (judged anew when it changed); no file is read under the connection
         if !source_holds(core, c)? {
             return Ok(Rev::Source);
@@ -1296,7 +1306,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         }
         // the document the input showed holds as for the result (an author whose state cannot be read, a created, deleted, expired or rebased
         // document, a removal or a goal change since): nothing is sent from an input that shows what the document no longer is
-        if !document_holds(core, &conn, p, &shown, w)? {
+        // and a list is sent only while each of its texts is stored as shown and its author's state is normal (0051 spec 5.7)
+        if !document_holds(core, &conn, p, shown, w)? || !list_holds(core, &conn, &others.drifted, list, w)? {
             return Ok(Rev::Source);
         }
         // the read of the document's authors can adopt this session's own marker: judged once more after it, as the binding is
@@ -1310,7 +1321,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             continue;
         }
         let Some(backend) = backend_for(core, s, b) else { continue };
-        if !matches!(revalidate()?, Rev::Ok) {
+        let (mut shown, mut list, mut input, mut head) = (first_shown.clone(), others.lines.as_slice(), first_input.clone(), first_head.clone());
+        if !matches!(revalidate(&shown, list)?, Rev::Ok) {
             return Ok(());
         }
         match recheck(core, s, b, p, now())? {
@@ -1347,26 +1359,74 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             seen.borrow_mut().extend(saw(&r));
             Ok(Some((r, latency, at)))
         };
-        let Some((reply, latency, at1)) = call(&input)? else { return Ok(()) };
+        let Some((mut reply, mut latency, mut at1)) = call(&input)? else { return Ok(()) };
         if core.summarizer.stopping() {
             return Ok(());
         }
+        // an answer about a listed work: nothing of it is applied yet; the run calls once more, with that document and without the list (0051
+        // spec 5.2, 5.3). `early` ends the run without that call's answer
+        let (mut before, mut first, mut early) = (None, None, None);
+        if let Some(a) = judge(&reply).ok().filter(|a| !a.skip && list.iter().any(|o| o.id == a.about)) {
+            before = Some(LogRow::of(core, "other_work", Some(&input), &reply, latency).at(at1));
+            let void = || Fin { void: true, ..Fin::new(vec![], Fails::Keep) };
+            // a database error from here on leaves the paid call to the ledger
+            let mut ask = || -> rusqlite::Result<()> {
+                let live = {
+                    let conn = core.conn();
+                    let now = policy::clock(&conn, now())?.now;
+                    handoff::live_works(&conn, &p.project_id, &p.stop_worktree, now, -1)?.iter().any(|h| h.id == a.about)
+                };
+                match document_input(core, p, Some(a.about), now())? {
+                    // one that cannot be shown: the run failed, with its wait
+                    None => early = Some(Fin::new(vec![LogRow::none("failed")], Fails::Bump)),
+                    Some((text, named)) => {
+                        (shown, list) = (named, &[]);
+                        head = head_part(core, &text, &shown, list);
+                        input = compose(&head);
+                        let next = if live && matches!(revalidate(&shown, list)?, Rev::Ok) && matches!(recheck(core, s, b, p, now())?, Gate::Go) { call(&input)? } else { None };
+                        match next {
+                            Some(second) => (reply, latency, at1) = second,
+                            None => early = Some(void()),
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if ask().is_err() {
+                log(core, host, RECHECK_FAILED);
+                early = Some(void());
+            }
+            if core.summarizer.stopping() {
+                return Ok(());
+            }
+            first = Some(a);
+        }
+        let named = first.as_ref().map(|a| a.about);
+        let eid = event_id(p.host, &p.session_id, &input);
+        // what the model was shown: a path in it is not made up
+        let paths = wt.as_deref().filter(|_| facts.whole()).map(|wt| PathCheck {
+            root: PathBuf::from(wt),
+            known: facts.known.clone(),
+            seen: format!("{}\n{first_head}\n{head}\n{facts_text}", turns.text).replace('\\', "/"),
+        });
         let row = |outcome| LogRow::of(core, outcome, Some(&input), &reply, latency).at(at1);
         let failed = |m: &str| log(core, host, &format!("call to {b} failed ({m}); retried later"));
         let gate_now = || recheck(core, s, b, p, now());
-        let mut fin = match judge(&reply) {
+        let mut fin = if let Some(fin) = early { fin } else { match judge(&reply) {
             Ok(x) if x.skip => consumed(vec![row("skip")]),
             Ok(x) => {
                 let checked = |x: Answer| paths.as_ref().map_or(x.clone(), |c| c.check(x));
                 // the language rule (0014 spec 7): one corrective call when the existing before-call checks allow it; it is no malformed answer
                 let (mut rows, mut fin_row, mut stop, mut limit, mut corr_hint) = (vec![row("written")], 0, None, None, None::<i64>);
                 let mut applied = x;
+                // what goes along to another work is read from the answer before a correction of its words (5.4)
+                let uncorrected = applied.clone();
                 let mut void = false;
                 if let Some(&script) = violating(core, &fit(&checked(applied.clone())).0).first()
                     && {
                         // a source that is no longer as judged ends the call here: the reached reply is no result, one stale row
                         // a recheck that fails after the provider was reached is no early exit: the reply is a stale row and nothing more
-                        let rev = revalidate().unwrap_or_else(|_| {
+                        let rev = revalidate(&shown, list).unwrap_or_else(|_| {
                             log(core, host, RECHECK_FAILED);
                             Rev::Source
                         });
@@ -1396,7 +1456,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         let row2 = |outcome| LogRow::of(core, outcome, Some(&again), &r2, l2).at(at2);
                         match judge(&r2) {
                             Ok(a2) if !a2.skip => {
-                                (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, a2);
+                                // the correction is of the words: it names no other work than the answer it corrects
+                                (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, Answer { about: applied.about, ..a2 });
                             }
                             Ok(_) | Err(Failure::Unusable | Failure::InputFault) => rows.push(row2("language")),
                             Err(Failure::Setup(c)) => {
@@ -1420,16 +1481,23 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                     applied.goal.clear();
                 }
                 let blank = applied.goal.is_empty();
+                // after a second call every number but 0 means the document it showed (5.2)
+                if let Some(id) = named.filter(|_| applied.about != 0) {
+                    applied.about = id;
+                }
+                // what goes along to another work is read from the first answer, before the path check (5.4)
+                let moves = (first.clone().unwrap_or(uncorrected), first_shown.ids.clone());
                 let (mut answer, loss) = fit(&checked(applied));
                 let bad = violating(core, &answer);
                 let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
                 // only beside a goal the model left blank, or the one the input showed: a goal the checks emptied keeps the document's (0039 spec 1.1)
-                answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal;
+                // another work begins with a goal (`about` 0): the end is still the shown work's (0051 spec 5.2)
+                answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal || answer.about == 0;
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
                 // the check call (0041 spec 4.4): corrections get a short call of their own, unless this backend may make no further call
                 let mut changes = Vec::new();
                 if !void && stop.is_none() && limit.is_none() {
-                    let ready = || matches!(revalidate(), Ok(Rev::Ok)) && matches!(gate_now(), Ok(Gate::Go));
+                    let ready = || matches!(revalidate(&shown, list), Ok(Rev::Ok)) && matches!(gate_now(), Ok(Gate::Go));
                     let check = |input: &str| {
                         core.summarizer.probe("attempt");
                         let at = now();
@@ -1458,7 +1526,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 }
                 let group: Vec<(i64, i64)> = c.rows.iter().map(|r| (r.turn, r.closed_ms)).collect();
                 let items = items::prepare(core, p, &answer.items, &changes, &known, &listed, &group, &turns.sent, paths.as_ref());
-                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), left_out, refs, items };
+                // by the goal as the model wrote it: one the checks emptied still begins another work
+                let begins = answer.about == 0 && !blank;
+                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), begins, since, left_out, refs, items, first: moves };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, void, ..consumed(rows) }
             }
             // a malformed answer: retried once on exactly the same turns, then skipped and counted. It is no failure of the provider
@@ -1477,7 +1547,13 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 failed(m);
                 Fin { hint, ..Fin::new(vec![row("failed")], Fails::Bump) }
             }
-        };
+        } };
+        // the first call of two, in the ledger (5.3)
+        if let Some(before) = before {
+            fin.fin_row += usize::from(!fin.rows.is_empty());
+            fin.rows.insert(0, before);
+        }
+        (fin.listed, fin.named) = (others.lines.iter().map(|o| o.author.clone()).collect(), named);
         fin.seen = seen.take();
         // the shown document is the snapshot of the whole input: every outcome (a skip, a malformed answer, a failure) is judged against it
         fin.shown = Some(shown.clone());
@@ -1581,11 +1657,15 @@ pub(super) struct Fin {
     pub(super) void: bool,
     /// The document the input showed (0028 spec 3): the outcome is stale when it no longer holds, whatever the outcome is.
     pub(super) shown: Option<Shown>,
+    /// The authors of the texts in the input's list and the listed work a second call showed (0051 spec 5.7): the outcome is stale when one of
+    /// them is no longer normal, or that work no longer live.
+    listed: Vec<(String, String)>,
+    named: Option<i64>,
 }
 
 impl Fin {
     pub(super) fn new(rows: Vec<LogRow>, fails: Fails) -> Fin {
-        Fin { take: Take::Keep, fails, rows, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0, seen: vec![], hint: None, defer: None, void: false, shown: None }
+        Fin { take: Take::Keep, fails, rows, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0, seen: vec![], hint: None, defer: None, void: false, shown: None, listed: vec![], named: None }
     }
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
         Fin { stop: Some(cause), ..Fin::new(rows, Fails::Keep) }
@@ -1641,6 +1721,14 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                     true
                 })
                 && f.shown.as_ref().or(f.write.as_ref().map(|wr| &wr.shown)).map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))?
+                && authors_normal(core, &tx, &f.listed)?
+                // a work that the turns did not have must be live
+                && f.named.map_or(Ok(true), |id| -> rusqlite::Result<bool> {
+                    let now = policy::clock(&tx, w)?.now;
+                    Ok(handoff::live_works(&tx, &p.project_id, &p.stop_worktree, now, -1)?.iter().any(|h| h.id == id) || turns_work(&tx, c)? == Some(id))
+                })?
+                // the input showed no document: nothing begins beside a work that began since it was built
+                && f.write.as_ref().map_or(Ok(false), |wr| begins_beside(core, &tx, p, wr, w)).map(|beside| !beside)?
                 // the read of the document's authors can adopt this session's own marker: judged once more after it
                 && !exclusion::is_off(&tx, &core.summarizer.home, h, sid)?
                 // and after it too: an adopted exclusion that deletes items moves it, as a forget does (0041 spec 6). The order is defensive: the
@@ -1662,7 +1750,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         // a refusal of the edit path (a conflicting event key or a limit the fitting should have kept: no real run reaches it): the rows are
         // kept and the call backs off like a failed one
         let edited = match &f.write {
-            Some(wr) => Some((wr, apply_edit(core, &tx, p, wr, c.rows.iter().map(|r| r.turn).max().unwrap_or(0), w)?)),
+            Some(wr) => Some((wr, apply_edit(core, &tx, c, wr, w)?)),
             None => None,
         };
         let refused = matches!(edited, Some((_, Edited::Refused)));
@@ -1769,44 +1857,129 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
 
 // ---- the document ----
 
-/// The part of an input that shows the handoff document of the group's worktree (0028 spec 3): its goal, each section's free room and every
-/// item as `- [id] text`, or "(empty)" for an absent, empty or expired document, with the state the run keeps. None: an author's state cannot
-/// be established, the document is withheld and the run waits.
-fn document_input(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<Option<(String, Shown)>> {
+/// One line of an input's list of other works: the work, the text that stands for it as stored, and that text's author.
+struct Other {
+    id: i64,
+    text: String,
+    author: (String, String),
+}
+
+/// The list of an input, with the items whose entries the files have drifted from: what its texts are judged by again.
+struct Others {
+    lines: Vec<Other>,
+    drifted: HashSet<i64>,
+}
+
+/// The other works an input lists (0051 spec 5.1): the newest live ones without the shown one.
+fn listed_works(core: &Core, p: &Pending, shown: Option<i64>, w: i64) -> rusqlite::Result<Others> {
+    let cited = {
+        let conn = core.conn();
+        policy::cited(&conn, &handoff::work_sources(&conn, &p.stop_worktree)?)?
+    };
+    let drifted = if cited.is_empty() {
+        HashSet::new()
+    } else {
+        let root = scope::worktree_path(&core.conn(), &p.stop_worktree)?;
+        anchor::drifted(root.as_deref().map(Path::new), &cited)
+    };
+    let (_, found) = handoff::headlines(&core.conn(), &core.summarizer.home, (&p.project_id, &p.stop_worktree), shown, Some(&drifted), OTHER_WORKS, w)?;
+    Ok(Others { lines: found.into_iter().map(|(h, (text, author, _))| Other { id: h.id, text, author }).collect(), drifted })
+}
+
+/// Whether each text of the list is still stored as shown and its author's state is normal (0051 spec 5.7).
+fn list_holds(core: &Core, conn: &Connection, drifted: &HashSet<i64>, list: &[Other], w: i64) -> rusqlite::Result<bool> {
+    for o in list {
+        let now = handoff::headline(conn, &core.summarizer.home, o.id, Some(drifted), w)?;
+        if now.is_none_or(|(text, author, _)| text != o.text || author != o.author) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn authors_normal(core: &Core, conn: &Connection, authors: &[(String, String)]) -> rusqlite::Result<bool> {
+    for (host, session) in authors.iter().filter(|a| !a.1.is_empty()) {
+        if exclusion::state(conn, &core.summarizer.home, host, session)? != exclusion::State::Normal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What stands before the turns in an input: the document, then the list; turns without a work get the list only (0051 spec 5.1).
+fn head_part(core: &Core, document: &str, shown: &Shown, list: &[Other]) -> String {
+    if list.is_empty() {
+        return document.to_string();
+    }
+    let lines: Vec<String> = list.iter().map(|o| format!("- {}: {}", o.id, clean(core, &sanitize::one_line(&o.text)))).collect();
+    let lines = lines.join("\n");
+    match shown.work {
+        Some(_) => format!("{document}\n\nOther works:\n{lines}"),
+        None => format!("Works (no document is shown):\n{lines}"),
+    }
+}
+
+/// The work the group's turns have now (0051 spec 5.4): one bound during the run has given them one.
+fn turns_work(conn: &Connection, c: &Call) -> rusqlite::Result<Option<i64>> {
+    let p = &c.p;
+    Ok(conn
+        .query_row(
+            "SELECT (SELECT h.id FROM handoff h WHERE h.id = t.work_id AND h.worktree_id = ?4) FROM turn t WHERE host=?1 AND session_id=?2 AND turn=?3",
+            params![p.host.as_str(), p.session_id, c.rows.first().map(|r| r.turn), p.stop_worktree],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// The part of an input that shows the handoff document of `work` (0028 spec 3, 0051 spec 5.1): its id, goal, each section's free room and
+/// every item as `- [id] (basis) text`, or "(empty)" for an empty or expired document, with the state the run keeps. Without a work: "(empty)".
+/// None: an author's state cannot be established, the document is withheld and the run waits.
+fn document_input(core: &Core, p: &Pending, work: Option<i64>, w: i64) -> rusqlite::Result<Option<(String, Shown)>> {
+    let Some(work) = work else { return Ok(Some(("Handoff document:\n(empty)".into(), Shown::default()))) };
     let conn = core.conn();
-    let doc = match handoff::read(&conn, &core.summarizer.home, &p.project_id, &p.stop_worktree, w)? {
+    let doc = match handoff::read_work(&conn, &core.summarizer.home, work, w)? {
         handoff::Read::Withheld => return Ok(None),
         handoff::Read::Doc(d) => d,
     };
     let now = policy::clock(&conn, w)?.now;
-    let state = handoff::load_at(&conn, &p.project_id, &p.stop_worktree, now)?.map(|d| (d.base_rev, d.revision, !d.live(now)));
+    let state = head_of(&conn, p, work)?.map(|h| (h.base_rev, h.revision, h.expires_ms <= now));
+    let mut out = vec![format!("Handoff document of work {work}:")];
+    let shown = |goal, ids| Shown { work: Some(work), state, goal, ids };
     let Some(doc) = doc.filter(|d| !d.is_empty()) else {
-        return Ok(Some(("Handoff document:\n(empty)".into(), Shown { state, goal: String::new(), ids: vec![] })));
+        out.push("(empty)".into());
+        return Ok(Some((out.join("\n"), shown(String::new(), vec![]))));
     };
-    let mut out = vec!["Handoff document:".to_string(), format!("Goal: {}", if doc.goal.is_empty() { "(none)".into() } else { clean(core, &doc.goal) })];
+    out.push(format!("Goal: {}", if doc.goal.is_empty() { "(none)".into() } else { clean(core, &doc.goal) }));
     for s in Section::ALL {
         let items: Vec<&handoff::Item> = doc.section(s).collect();
         let (max_items, max_chars) = s.limit();
         let used: usize = items.iter().map(|i| i.text.chars().count()).sum();
         out.push(format!("{} (room: {} items, {} characters):", s.name(), max_items.saturating_sub(items.len()), max_chars.saturating_sub(used)));
-        out.extend(items.iter().map(|i| format!("- [{}] {}", i.id, clean(core, &i.text))));
+        out.extend(items.iter().map(|i| format!("- [{}]{} {}", i.id, i.basis.as_ref().map_or_else(String::new, |b| format!(" ({b})")), clean(core, &i.text))));
     }
     let ids = doc.items.iter().map(|i| i.id).collect();
-    Ok(Some((out.join("\n"), Shown { state, goal: doc.goal, ids })))
+    Ok(Some((out.join("\n"), shown(doc.goal, ids))))
+}
+
+/// The head of a work of the session's project, expired or not.
+fn head_of(conn: &Connection, p: &Pending, work: i64) -> rusqlite::Result<Option<handoff::Work>> {
+    Ok(handoff::head(conn, work)?.filter(|h| h.project == p.project_id))
 }
 
 /// Whether the document is still the one the input showed, read inside the outcome transaction (0028 spec 3): the authors' states can be
-/// established, and the document was not created, deleted, expired or given a new `base_rev` since, and no edit since removed an item or
-/// changed the goal (`handoff_rev` flags); edits that only added items leave it valid.
+/// established, and the document was not deleted, expired or given a new `base_rev` since, and no edit since removed an item or changed the
+/// goal (`handoff_rev` flags); edits that only added items leave it valid. An input without a document has none to hold.
 fn document_holds(core: &Core, tx: &Connection, p: &Pending, shown: &Shown, w: i64) -> rusqlite::Result<bool> {
-    if matches!(handoff::read(tx, &core.summarizer.home, &p.project_id, &p.stop_worktree, w)?, handoff::Read::Withheld) {
+    let Some(work) = shown.work else { return Ok(true) };
+    if matches!(handoff::read_work(tx, &core.summarizer.home, work, w)?, handoff::Read::Withheld) {
         return Ok(false);
     }
     let now = policy::clock(tx, w)?.now;
-    let head = handoff::work_of(tx, &p.stop_worktree, now)?.filter(|h| h.project == p.project_id);
-    match (shown.state, head.map(|h| (h.id, (h.base_rev, h.revision, h.expires_ms)))) {
+    let head = head_of(tx, p, work)?;
+    match (shown.state, head.map(|h| (h.base_rev, h.revision, h.expires_ms))) {
         (None, None) => Ok(true),
-        (Some((base, rev, expired)), Some((work, (b, r, exp)))) => {
+        (Some((base, rev, expired)), Some((b, r, exp))) => {
             if b != base || (exp <= now) != expired {
                 return Ok(false);
             }
@@ -1835,67 +2008,147 @@ enum Edited {
     Refused,
 }
 
-/// Applies a summary's edit to the document of the group's worktree inside the outcome transaction. `remove` acts only on the ids the input
-/// showed (any other is ignored and counted `fit:unknown_id`) and no entry that is fresh after `last_turn`, the group's (`fit:fresh`); an
-/// added item equal to one of its section is not added (`fit:duplicate`). A section over its count or characters after the edit drops first the
-/// added items that find no room beside the entries that may not leave for them, then its oldest, `agreed` first those that a live item holds
-/// (`fit:dropped`, and `fit:dropped:<section>`). Conflicts are verified and flagged as ever.
-fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, last_turn: i64, w: i64) -> rusqlite::Result<Edited> {
+/// The work a summary's edit goes into (0051 spec 5.2): the shown one, or, when another work begins or none was shown, a live one with the
+/// same stored goal, else a new one.
+fn target_of(core: &Core, tx: &Connection, p: &Pending, wr: &Write, now: i64) -> rusqlite::Result<Target> {
+    if let Some(id) = wr.shown.work.filter(|_| !wr.begins) {
+        return Ok(Target::Work(id));
+    }
+    let goal = handoff::stored(&wr.answer.goal, Some(&core.token));
+    let namesake = handoff::live_works(tx, &p.project_id, &p.stop_worktree, now, -1)?.into_iter().find(|h| !goal.is_empty() && h.live_goal(now) == goal);
+    Ok(namesake.map_or(Target::New, |h| Target::Work(h.id)))
+}
+
+/// Whether the edit of a run that showed no document would begin a work beside one that began since its input was built (0051 spec 5.7).
+fn begins_beside(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> rusqlite::Result<bool> {
+    let writes = !wr.answer.goal.trim().is_empty() || Section::ALL.iter().any(|s| !wr.answer.add.of(*s).is_empty());
+    if wr.shown.work.is_some() || !writes {
+        return Ok(false);
+    }
+    let now = policy::clock(tx, w)?.now;
+    Ok(target_of(core, tx, p, wr, now)? == Target::New && handoff::live_works(tx, &p.project_id, &p.stop_worktree, now, -1)?.iter().any(|h| h.base_rev > wr.since))
+}
+
+/// Applies a summary's edit inside the outcome transaction (0051 spec 5). It goes into the shown work, or, with `about` 0 and a goal or
+/// without a shown work, into a new one (a live one with the same stored goal instead). `remove` and `goal_done` act on the shown work only,
+/// on the ids the input showed (any other is ignored and counted `fit:unknown_id`) and on no entry that is fresh after the group's last turn
+/// (`fit:fresh`); an added item equal to one of its section is not added (`fit:duplicate`). A section over its count or characters after the
+/// edit drops first the added items that find no room beside the entries that may not leave for them, then its oldest, `agreed` first those
+/// that a live item holds (`fit:dropped`, and `fit:dropped:<section>`); into a work whose document was not shown, entries take free room
+/// only. When the edit goes into another work than the turns have, the session, its turns and what the first answer removes and adds again go
+/// along. Conflicts are verified and flagged as ever.
+fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rusqlite::Result<Edited> {
+    let p = &c.p;
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     let now = policy::clock(tx, w)?.now;
     let tok = Some(core.token.as_str());
     let a = &wr.answer;
-    let doc = handoff::get(tx, &p.project_id, &p.stop_worktree, now)?;
-    let mut remove: Vec<i64> = Vec::new();
-    let mut unknown = 0i64;
-    for id in &a.remove {
-        if remove.contains(id) {
-            continue;
-        }
-        if wr.shown.ids.contains(id) { remove.push(*id) } else { unknown += 1 }
-    }
-    // an item removed and added again in the same words was meant to stay: it keeps its id, writer and age, and the added one is a duplicate
-    if let Some(d) = &doc {
-        remove.retain(|id| !d.items.iter().any(|i| i.id == *id && a.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text)));
-    }
+    let last_turn = c.rows.iter().map(|r| r.turn).max().unwrap_or(0);
+    let had = turns_work(tx, c)?;
+    let into = target_of(core, tx, p, wr, now)?;
+    // whether the call showed the document the edit goes into; `closed`: it goes into a work that stood before and was not shown (5.5)
+    let shown = matches!(into, Target::Work(id) if Some(id) == wr.shown.work);
+    let closed = !shown && into != Target::New;
+    let doc_of = |work: Option<i64>| -> rusqlite::Result<Option<handoff::Document>> { Ok(work.map(|id| handoff::get_work(tx, id, now)).transpose()?.flatten()) };
+    let doc = doc_of(match into {
+        Target::Work(id) => Some(id),
+        _ => None,
+    })?;
     // fresh: an agent added it after the group's last turn. Turn numbers, entry ids and revisions are of one sequence, so no time is compared: the
-    // revision that added an entry is the greatest below its id
+    // revision that added an entry is the greatest below its id, among all works of the worktree, so a moved entry stays fresh
     let fresh = |id: i64| -> rusqlite::Result<bool> {
         if id <= last_turn {
             return Ok(false);
         }
         let by: Option<String> = tx
-            .query_row("SELECT actor FROM handoff_rev WHERE work_id=?1 AND revision<?2 ORDER BY revision DESC LIMIT 1", params![doc.as_ref().map(|d| d.work), id], |r| r.get(0))
+            .query_row(
+                "SELECT r.actor FROM handoff_rev r JOIN handoff h ON h.id = r.work_id WHERE h.worktree_id=?1 AND r.revision<?2 ORDER BY r.revision DESC LIMIT 1",
+                params![p.stop_worktree, id],
+                |r| r.get(0),
+            )
             .optional()?;
         Ok(by.as_deref() == Some("agent"))
     };
+    // what the first answer removes from the work of the turns and adds again, in the same section, goes along; its copy is dropped. A fresh
+    // entry goes only when this session's agent wrote it
+    let old = p.stop_work.filter(|old| into != Target::Work(*old));
+    let mut moving: Vec<handoff::Item> = Vec::new();
+    let (first, first_ids) = &wr.first;
+    for i in doc_of(old)?.into_iter().flat_map(|d| d.items) {
+        let copied = first.remove.contains(&i.id) && first_ids.contains(&i.id) && first.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text);
+        let mine = i.by.host == h && i.by.session.as_deref() == Some(sid);
+        if copied && (mine || !fresh(i.id)?) {
+            moving.push(i);
+        }
+    }
+    let named: Vec<(i64, Section, String)> = moving.iter().map(|i| (i.id, i.section, i.text.clone())).collect();
+    // one the target already holds in the same words stays; a work that was not shown takes it into its free room only (5.5)
+    if let Some(d) = &doc {
+        moving.retain(|m| !d.items.iter().any(|i| i.section == m.section && i.text == m.text));
+    }
+    if closed {
+        let mut used = [(0usize, 0usize); Section::ALL.len()];
+        for (s, used) in Section::ALL.into_iter().zip(&mut used) {
+            *used = doc.iter().flat_map(|d| d.section(s)).fold((0, 0), |a, i| (a.0 + 1, a.1 + i.text.chars().count()));
+        }
+        moving.retain(|m| {
+            let (max_items, max_chars) = m.section.limit();
+            let at = &mut used[Section::ALL.iter().position(|s| *s == m.section).unwrap_or(0)];
+            let n = m.text.chars().count();
+            let fits = at.0 < max_items && at.1 + n <= max_chars;
+            if fits {
+                *at = (at.0 + 1, at.1 + n);
+            }
+            fits
+        });
+    }
+    // the shown work's removals
+    let mut remove: Vec<i64> = Vec::new();
+    let mut unknown = 0i64;
+    for id in &a.remove {
+        if remove.contains(id) || named.iter().any(|m| m.0 == *id) {
+            continue;
+        }
+        if wr.shown.ids.contains(id) { remove.push(*id) } else { unknown += 1 }
+    }
+    let other = if shown { None } else { doc_of(wr.shown.work)? };
+    let seen = if shown { &doc } else { &other };
+    // an item removed and added again in the same words was meant to stay: it keeps its id, writer and age, and the added one is a duplicate
+    if let Some(d) = seen.as_ref().filter(|_| shown) {
+        remove.retain(|id| !d.items.iter().any(|i| i.id == *id && a.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text)));
+    }
     // the removals not applied, their characters and their sections
     let mut spared = (0i64, 0i64);
     let mut blocked: Vec<Section> = Vec::new();
-    for i in doc.iter().flat_map(|d| &d.items) {
+    for i in seen.iter().flat_map(|d| &d.items) {
         if remove.contains(&i.id) && fresh(i.id)? {
             remove.retain(|id| *id != i.id);
             spared = (spared.0 + 1, spared.1 + i.text.chars().count() as i64);
-            blocked.push(i.section);
+            if shown {
+                blocked.push(i.section);
+            }
         }
     }
     // the items and characters that left each section for space
     let mut dropped = [(0i64, 0i64); Section::ALL.len()];
     let mut duplicates = 0i64;
     let mut add: Vec<(Section, String)> = Vec::new();
+    // the removals of the edit of the target: the shown work's when it is that one, and what leaves for space
+    let mut leave: Vec<i64> = if shown { remove.clone() } else { Vec::new() };
     for (s, lost) in Section::ALL.into_iter().zip(&mut dropped) {
         let (max_items, max_chars) = s.limit();
-        // the section as it will stand, oldest first: what is left of the document, then the new items. Each is its id, the item it
-        // records, its stored text and the text to add
+        // the section as it will stand, oldest first: what is left of the document, what moves into it, then the new items. Each is its id, the
+        // item it records, its stored text and the text to add
         let mut list: Vec<(Option<i64>, Option<i64>, String, String)> = doc
             .iter()
             .flat_map(|d| d.section(s))
-            .filter(|i| !remove.contains(&i.id))
+            .filter(|i| !leave.contains(&i.id))
+            .chain(moving.iter().filter(|m| m.section == s))
             .map(|i| (Some(i.id), i.by.source, i.text.clone(), i.text.clone()))
             .collect();
         for t in a.add.of(s) {
             let st = handoff::stored(t, tok);
-            if st.trim().is_empty() {
+            if st.trim().is_empty() || named.iter().any(|m| m.1 == s && m.2 == st) {
                 continue;
             }
             if list.iter().any(|(_, _, x, _)| *x == st) {
@@ -1908,21 +2161,21 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, last_turn: 
         let mut chars: usize = list.iter().map(|x| x.2.chars().count()).sum();
         let mut order: Vec<usize> = (0..list.len()).collect();
         if items > max_items || chars > max_chars {
-            // `stays`: no added item costs it, which is every entry of a section whose removal was not applied, else a fresh one that no live
-            // item holds
+            // `stays`: no added item costs it, which is every entry of a work that was not shown, every entry of a section whose removal was
+            // not applied, else a fresh one that no live item holds
             let (mut held, mut stays) = (vec![false; list.len()], vec![false; list.len()]);
             for (i, x) in list.iter().enumerate() {
                 let new = x.0.map(&fresh).transpose()?.unwrap_or(false);
                 if new || s == Section::Agreed {
                     held[i] = handoff::item_holds(tx, &p.project_id, x.1, &x.2, now)?;
                 }
-                stays[i] = x.0.is_some() && (blocked.contains(&s) || new && !held[i]);
+                stays[i] = x.0.is_some() && (closed || blocked.contains(&s) || new && !held[i]);
             }
             let room = list.iter().zip(&stays).filter(|x| *x.1).fold((0, 0), |a, x| (a.0 + 1, a.1 + x.0.2.chars().count()));
             let no_room = |i: usize| list[i].0.is_none() && (room.0 >= max_items || room.1 + list[i].2.chars().count() > max_chars);
             order.retain(|&i| !stays[i]);
-            if blocked.contains(&s) {
-                // a removal not applied leaves only the free room: the added items take it in their own order, each if it still fits
+            if closed || blocked.contains(&s) {
+                // only the free room is left: the added items take it in their own order, each if it still fits
                 let (mut n, mut used) = room;
                 order.retain(|&i| {
                     let chars = list[i].2.chars().count();
@@ -1946,21 +2199,62 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, last_turn: 
             let n = list[i].2.chars().count();
             (items, chars, gone[i]) = (items - 1, chars - n, true);
             *lost = (lost.0 + 1, lost.1 + n as i64);
-            remove.extend(list[i].0);
+            leave.extend(list[i].0);
         }
         add.extend(list.into_iter().zip(gone).filter(|((id, ..), gone)| id.is_none() && !gone).map(|((.., t), _)| (s, t)));
     }
+    // one that leaves for space before it came stays where it was
+    moving.retain(|m| !leave.contains(&m.id));
     // the empty goal is the summarizer's end of one ([`handoff::Edit::goal`])
-    let goal = if a.goal_done { Some("") } else { (!a.goal.trim().is_empty()).then_some(a.goal.as_str()) };
-    let e = handoff::Edit { goal, add: add.iter().map(|(s, t)| (*s, t.as_str())).collect(), remove, event_id: Some(&wr.event_id) };
+    let goal = if a.goal_done && shown { Some("") } else { (!a.goal.trim().is_empty()).then_some(a.goal.as_str()) };
+    let e = handoff::Edit { goal, add: add.iter().map(|(s, t)| (*s, t.as_str())).collect(), remove: leave, event_id: Some(&wr.event_id) };
     let who = handoff::Who { actor: handoff::Actor::Summarizer, host: h, session: Some(sid) };
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     let ctx = handoff::Ctx { token: Some(&core.token), language: None, retention_ms: keep };
-    let out = handoff::edit_in(tx, &p.project_id, &p.stop_worktree, &who, &e, &ctx, w)?;
+    let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, into, &who, &e, &wr.refs.said, &ctx, w)?;
     match out.outcome {
         handoff::Outcome::Replayed => return Ok(Edited::Replayed),
         handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged => {}
         _ => return Ok(Edited::Refused),
+    }
+    let target = out.work;
+    if let (Some(old), Some(target)) = (old, target) {
+        handoff::move_items(tx, &moving.iter().map(|m| m.id).collect::<Vec<_>>(), (old, target), &who, now, keep)?;
+    }
+    // what the call showed of a work the edit does not go into: its removals and its end, after what moves has left
+    if let Some(id) = wr.shown.work.filter(|_| !shown) {
+        let e = handoff::Edit { goal: a.goal_done.then_some(""), add: vec![], remove, event_id: None };
+        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], &ctx, w)?;
+        if !matches!(out.outcome, handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged) {
+            return Ok(Edited::Refused);
+        }
+    }
+    if let Some(target) = target {
+        if ![UNKNOWN_BRANCH, NO_GIT_BRANCH].contains(&p.stop_branch.as_str()) {
+            handoff::set_branch(tx, target, &p.stop_branch)?;
+        }
+        // another work than the turns have: the session goes with them, if it is still on their work, and its open and waiting turns (5.4).
+        // A new work counts as seen; an existing one is owed at the next prompt (5.6). Neither moves when this session's agent began the
+        // work of the turns after the group's last turn: these turns are from before that choice (5.4)
+        let chosen_since: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoff h JOIN handoff_rev r ON r.work_id = h.id AND r.revision = h.base_rev
+              WHERE h.id=?1 AND h.base_rev > ?2 AND r.actor = 'agent' AND r.host=?3 AND r.session_id=?4)",
+            params![had, last_turn, h, sid],
+            |r| r.get(0),
+        )?;
+        if had != Some(target) && !chosen_since {
+            let new = into == Target::New;
+            tx.execute(
+                "UPDATE session SET work_id=?4, doc_seen=CASE WHEN ?6 THEN (SELECT revision FROM handoff WHERE id=?4) ELSE 0 END, doc_served=0, doc_owed=NOT ?6
+                  WHERE host=?1 AND session_id=?2 AND worktree_id=?3
+                    AND (work_id IS ?5 OR ?5 IS NULL AND work_id IN (SELECT id FROM handoff WHERE ended_by = 'user'))",
+                params![h, sid, p.stop_worktree, target, had, new],
+            )?;
+            tx.execute(
+                "UPDATE turn SET work_id=?4 WHERE host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?5",
+                params![h, sid, p.stop_worktree, target, had],
+            )?;
+        }
     }
     let live = |id: i64| -> rusqlite::Result<bool> { Ok(!policy::live_standing_titles(tx, &p.project_id, now, &[id])?.is_empty()) };
     let mut flagged = 0;

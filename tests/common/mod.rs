@@ -738,3 +738,21 @@ pub fn hold_unfinished(conn: &Connection) {
         conn.execute("UPDATE memory SET task_id = ?2, expires_ms = 253402300799999 WHERE id = ?1", rusqlite::params![id, task]).unwrap();
     }
 }
+
+/// A scripted answer put into the schema of 0051 spec 5 and 7: `about` naming no listed work, so the edit is the one of before, and each
+/// `agreed` string as an entry without a quote. Any other text, and one already in that schema, is left as it is.
+pub fn current_shape(text: &str) -> String {
+    let Ok(serde_json::Value::Object(mut o)) = serde_json::from_str::<serde_json::Value>(text) else { return text.to_string() };
+    if !o.contains_key("add") {
+        return text.to_string();
+    }
+    let mut changed = !o.contains_key("about");
+    o.entry("about").or_insert(serde_json::json!(-1));
+    for e in o.get_mut("add").and_then(|a| a.get_mut("agreed")).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+        if e.is_string() {
+            *e = serde_json::json!({"quote": "", "text": e});
+            changed = true;
+        }
+    }
+    if changed { serde_json::Value::Object(o).to_string() } else { text.to_string() }
+}

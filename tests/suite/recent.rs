@@ -938,7 +938,7 @@ mod sched {
         fn call(&self, req: &Request) -> Reply {
             let mut r = self.0.call(req);
             if let Ok(a) = &mut r.result {
-                a.text = reshape(&a.text);
+                a.text = crate::common::current_shape(&reshape(&a.text));
             }
             r
         }
@@ -2614,7 +2614,7 @@ fn a_source_marker_adopted_while_the_count_is_read_keeps_the_excluded_writers_it
     assert!(!out.contains("Goal:") && !out.contains("Handoff document"), "{out}");
     assert_eq!(none_codes(&fx, "me"), ["handoff_none:absent"], "not a budget failure and no other row substituted");
     assert!(doc_ledger(&fx, "me").is_empty(), "no row for a document that was not sent");
-    assert_eq!(fx.d.conn.query_row::<(i64, i64, i64), _, _>("SELECT doc_seen, doc_served, doc_owed FROM session WHERE session_id = 'me'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap(), (0, 0, 0));
+    assert_eq!(fx.d.conn.query_row::<(i64, i64, i64), _, _>("SELECT doc_seen, doc_served, doc_owed FROM session WHERE session_id = 'me'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap(), (0, 0, 1), "owed since the binding");
     // a document sent again after the missed copy: the same adoption is looked at where it is rendered again
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);

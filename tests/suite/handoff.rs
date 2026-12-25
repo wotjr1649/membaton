@@ -299,7 +299,7 @@ fn the_summarizers_empty_goal_ends_the_goal_in_one_revision_and_an_agents_change
 }
 
 #[test]
-fn an_end_needs_a_live_goal_never_restarts_an_expired_document_and_can_leave_it_empty() {
+fn an_end_needs_a_live_goal_never_restarts_an_expired_document_and_ends_a_finished_work() {
     let end = |key: &'static str| Edit { goal: Some(""), event_id: Some(key), ..Edit::default() };
     // a goal that lapsed beside a live entry
     let mut d = db();
@@ -318,12 +318,12 @@ fn an_end_needs_a_live_goal_never_restarts_an_expired_document_and_can_leave_it_
     assert_eq!(doc(&d.conn), before);
     applied(&put(&mut d.conn, &SUM, Edit { goal: Some(""), ..add(Section::Changed, "fresh") }, late));
     assert_eq!((doc(&d.conn).goal.as_str(), texts(&d.conn, Section::Open), texts(&d.conn, Section::Changed)), ("", vec![], vec!["fresh".to_string()]));
-    // nothing left: an empty document, live for the retention from this edit
+    // nothing open or next: the whole work ends and keeps its goal (0051 spec 6.1)
     let mut d = db();
     applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship"), ..Edit::default() }, T0));
     applied(&put(&mut d.conn, &SUM, end("sum-1"), T0 + D));
-    let now = doc(&d.conn);
-    assert!(now.is_empty() && now.expires_ms == T0 + D + MONTH, "{now:?}");
+    assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff WHERE ended_by='summarizer' AND goal='Ship'"), 1);
+    assert!(handoff::load(&d.conn, "p", "w").unwrap().is_none(), "an ended work is not the worktree's document");
 }
 
 #[test]
@@ -1214,10 +1214,10 @@ fn the_commands_show_the_document_or_why_there_is_none_and_clear_only_with_yes()
     assert_eq!(ui.said, ["THE DOCUMENT"]);
     // without --yes: what it would do, nothing called, exit 1
     let mut ui = Lines::default();
-    assert_eq!(memcli::handoff_clear(&mut daemon, &mut ui, "D:/p", false), Ok(false));
+    assert_eq!(memcli::handoff_clear(&mut daemon, &mut ui, "D:/p", None, false), Ok(false));
     assert!(ui.said[0].contains("membaton handoff clear --yes") && ui.said[0].contains("closed turns"), "{:?}", ui.said);
     let mut ui = Lines::default();
-    assert_eq!(memcli::handoff_clear(&mut daemon, &mut ui, "D:/p", true), Ok(true));
+    assert_eq!(memcli::handoff_clear(&mut daemon, &mut ui, "D:/p", None, true), Ok(true));
     assert!(ui.said[0].contains("handoff document cleared") && ui.said[0].contains("consumed 2 closed turns"), "{:?}", ui.said);
     assert_eq!(called, ["handoff-show", "handoff-clear"], "the command without --yes never reached the daemon");
     answer = json!({"text": null});
@@ -1230,7 +1230,7 @@ fn the_commands_show_the_document_or_why_there_is_none_and_clear_only_with_yes()
     assert_eq!(memcli::handoff_show(&mut refuse, &mut Lines::default(), "D:/p"), Err(handoff::WITHHELD.to_string()));
     // an incomplete file cleanup is the purge message
     let mut half = |_: &str, _: Value| -> Result<Value, String> { Ok(json!({"cleared": false, "turns": 0, "complete": false})) };
-    assert_eq!(memcli::handoff_clear(&mut half, &mut Lines::default(), "D:/p", true), Err(policy::PURGE_INCOMPLETE.to_string()));
+    assert_eq!(memcli::handoff_clear(&mut half, &mut Lines::default(), "D:/p", None, true), Err(policy::PURGE_INCOMPLETE.to_string()));
 }
 
 // ---- 0050: a key for each work (schema 16, spec 7.5) ----

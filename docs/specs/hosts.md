@@ -54,6 +54,7 @@ The delivery check of [delivery.md](delivery.md) finds an injection in the sessi
 - A resumed session sends session-start with `source = resume`. Both hosts restore the earlier start block into the resumed conversation, so a new block is a second copy: the daemon sends none when the earlier one was delivered for the same transcript ([injection.md](injection.md), A resumed session). Confirmed for both hosts by comparing the input tokens of the first request after a resume with the skip off (the old block restored and a new one added), with it on (the old block restored, none added) and with the start lost (a new block sent); the host's own records were read and nothing was intercepted (private evidence).
 - Codex names the resumed session's rollout with a Windows verbatim prefix (`\\?\C:\...`) where its first start named it `C:\...`, so the paths are compared in one form without that prefix ([summarizer-runs.md](summarizer-runs.md), Session state).
 - `compact` and `clear` starts are never skipped. A host that gives a resumed conversation a new session id is not affected: it is a new session to MemBaton and gets a block.
+- Claude's SessionStart after `/clear` has `source` `clear`, a new `session_id` and the same process; [session binding](scope-session.md#which-work) reads all three.
 
 ## After compaction
 

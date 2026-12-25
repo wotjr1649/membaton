@@ -60,3 +60,4 @@ mod tempdir;
 mod turns;
 mod upgrade;
 mod visibility;
+mod works;

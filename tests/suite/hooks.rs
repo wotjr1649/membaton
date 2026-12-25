@@ -175,7 +175,7 @@ fn session_start_injects_and_writes_a_metrics_row() {
     let text = out(&v);
     assert!(text.starts_with("<membaton-data nonce="), "{text}");
     assert!(
-        text.contains("Use Redis for the cache") && text.contains("[Handoff document · ") && text.contains("· codex]\nGoal: Wire the cache\nNext:\n- [") && text.contains("] add tests\n"),
+        text.contains("Use Redis for the cache") && text.contains("[Handoff document · ") && text.contains("· codex]\nGoal: Wire the cache\nNext:\n- [") && text.contains("] (agent) add tests\n"),
         "the decision and the handoff document with its head line, goal and next item: {text}"
     );
     assert!(text.find("[Handoff document").unwrap() < text.find("Decisions written by agents:").unwrap(), "the document is block 2, before the decisions: {text}");

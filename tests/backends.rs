@@ -33,7 +33,7 @@ fn instr() -> String {
 
 const MIN: i64 = 60_000;
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
-const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","goal_done":false,"add":{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"items":[],"conflicts":[]}"#;
+const ANSWER: &str = r#"{"about":-1,"skip":false,"goal":"fake goal","goal_done":false,"add":{"changed":["c"],"agreed":[{"quote":"","text":"w"}],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"items":[],"conflicts":[]}"#;
 
 fn fake_exe() -> PathBuf {
     let p = Path::new(env!("CARGO_BIN_EXE_membaton")).with_file_name("examples").join("fake_claude.exe");
@@ -367,7 +367,7 @@ fn claude_failures_through_the_scheduler() {
     assert_eq!(rig.ses("A"), (0, false, 0), "the unit is consumed; no checkpoint");
     assert!(ta.exists());
     // the malformed path: 400, the retries subtype, a missing and a schema-invalid structured_output
-    let bad_schema = json!({"type": "result", "is_error": false, "structured_output": {"skip": false}});
+    let bad_schema = json!({"type": "result", "is_error": false, "structured_output": {"about":-1,"skip": false}});
     let missing = json!({"type": "result", "is_error": false});
     let retries = claude_err(Value::Null, "x", "error_max_structured_output_retries");
     for (n, first) in [claude_err(json!(400), "x", "success"), retries, missing, bad_schema].into_iter().enumerate() {
@@ -710,7 +710,7 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     cut["stop_reason"] = json!("max_tokens");
     let mut refusal = anthropic_ok(ANSWER);
     refusal["stop_reason"] = json!("refusal");
-    let cases = [cut, refusal, anthropic_ok(r#"{"skip": false}"#), json!({"content": [], "stop_reason": "end_turn"})];
+    let cases = [cut, refusal, anthropic_ok(r#"{"about":-1,"skip": false}"#), json!({"content": [], "stop_reason": "end_turn"})];
     for (k, bad) in cases.into_iter().enumerate() {
         let before = n();
         stub.reply(200, bad);
@@ -1461,7 +1461,7 @@ fn claude_usage_limits_follow_authentication_and_spend_checks_and_a_warning_neve
         assert!(matches!(c(err(Value::Null, other.clone(), "usage_limit_reached: you hit the usage limit")), Err(Failure::Transient(_))), "{other}");
     }
     // a success that carries the value (a warning) is an answer
-    let ok = json!({"type": "result", "is_error": false, "api_error": "usage_limit_reached", "structured_output": {"skip": true}, "usage": {"input_tokens": 1, "output_tokens": 2}});
+    let ok = json!({"type": "result", "is_error": false, "api_error": "usage_limit_reached", "structured_output": {"about":-1,"skip": true}, "usage": {"input_tokens": 1, "output_tokens": 2}});
     assert!(c(ok).is_ok());
     // the log line names the status, subtype and prefix only
     let (_, note) = claude::classify(err(Value::Null, limit, "CANARY-RESULT-TEXT").to_string().as_bytes());

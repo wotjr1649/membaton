@@ -31,8 +31,23 @@ The contract for how a project and worktree scope is derived from a path, how a 
   - Codex: find the session row by the `_meta.sessionId` of the model-initiated `tools/call`. It is the same value as the `session_id` in hook input (confirmed). If the value is missing or the session is not registered, return the error `session_not_registered`.
 - Moving a session to another project with `/cd` is not supported. The session scope stays at the first project. Memory of another project is not injected.
 - Every id lookup is filtered once more by the bound `project_id`. An id from another project gets the same response as "not found".
-- Write targets: a handoff document edit goes to the bound worktree's document, a decision to the bound project.
+- Write targets: a handoff document edit goes to a [work](#which-work) of the bound worktree, a decision to the bound project.
 - The cursor (`cursor_seq`) and the summary state change only through the hook path and the daemon's summarizer. They cannot be changed through MCP tools. Registration and every session-start injection, a late start injection included ([delivery.md](delivery.md)), move the cursor to the current maximum seq, never back. The exception is a resume start that gets no block ([injection.md](injection.md), A resumed session): it leaves the cursor and `start_served` as they are.
+
+### Which work
+
+<a id="which-work"></a>[U273](decisions.md#u273), [0051 spec](../changes/0051-several-works/spec.md). A session is on at most one [work](storage.md#handoff-documents) of its worktree (`session.work_id`). A work is **live** when it is not ended, not expired and holds a live goal or entry. A session without a work, or whose work the user ended, is **unbound**; its row keeps the id of an ended work, so a restore binds it again.
+
+- It is decided at registration, at every session start, at a move to another worktree, which first takes the work from the session, and at a prompt of an unbound session, before the turn is captured. The first that fits:
+  1. the session's own work, unless the user ended it;
+  2. at a start in Claude after `/clear`: the work of the newest other session with the same process id and creation time in the same worktree, when that is live; no older session takes its place;
+  3. the one live work of the worktree, when there is exactly one. The session's open and waiting turns of this worktree without a work get it too.
+  A prompt decides by 3 alone.
+- [`handoff_edit`](mcp-tools.md) also binds, as its `work` argument says.
+- Sessions from before works are bound once, in one transaction, before a daemon first serves (the `meta` key `work_bound`): a session gets the work of its present worktree when that work has the revision the session has seen, or one that names the session; its open and waiting turns of each worktree get that worktree's work by the same test. The document marks stay.
+- A session whose memory is off or cannot be read gets no work, no list and gives no work.
+- A change of a session's work sets `doc_seen`, `doc_served` and `doc_owed` to 0 in the same transaction; prune does so before it deletes a work. A binding by the rules above, not by the tool's argument, then sets `doc_owed`, so the document is sent whoever wrote it.
+- A turn keeps the work its session is on when the prompt is captured, or none.
 
 ## Session exclusion
 

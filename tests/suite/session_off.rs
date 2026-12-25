@@ -59,7 +59,7 @@ impl Backend for Doc {
     fn call(&self, req: &Request) -> Reply {
         let mut r = self.0.call(req);
         if let Ok(a) = &mut r.result {
-            a.text = reshape(&a.text);
+            a.text = crate::common::current_shape(&reshape(&a.text));
         }
         r
     }
@@ -183,10 +183,10 @@ fn an_explicit_request_is_confirmed_durable_and_serves_nothing_while_a_normal_se
 fn an_explicit_switch_takes_the_sessions_goal_and_items_out_of_the_document_and_its_edits_are_refused_while_the_other_sessions_text_stays() {
     let env = Env::start();
     let (_t, r) = repo("so1d");
-    for s in ["A", "B"] {
-        env.hook_ok("session-start", &hreq("codex", "session-start", s, &r));
-    }
+    env.hook_ok("session-start", &hreq("codex", "session-start", "A", &r));
     env.call_ok(Era::Init, "handoff_edit", json!({"goal": "goal of A", "add": {"open": ["open by A"], "tried": ["tried by A"]}}), None, Some("A"));
+    // B starts after the work began and is on it
+    env.hook_ok("session-start", &hreq("codex", "session-start", "B", &r));
     env.call_ok(Era::Init, "handoff_edit", json!({"add": {"next": ["next by B"]}}), None, Some("B"));
     assert_eq!(count_where(&env, "SELECT count(*) FROM handoff_item"), 3);
     let before: i64 = env.db().query_row("SELECT revision FROM handoff", [], |r| r.get(0)).unwrap();
@@ -265,7 +265,7 @@ fn a_claude_call_is_denied_by_the_latest_session_of_its_process_and_never_falls_
     let (_t, r) = repo("so4");
     let p = Proc::start();
     env.hook_ok("session-start", &claude_start("c1", &r, &p));
-    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "from c1", "add": {"open": ["c1 item"]}}), Some(&p.pair()), None);
+    let work = env.call_ok(Era::Init, "handoff_edit", json!({"goal": "from c1", "add": {"open": ["c1 item"]}}), Some(&p.pair()), None)["work"].clone();
     // /clear: a new session on the same process, switched off at its first hook
     let mut b = claude_start("c2", &r, &p);
     b["off"] = json!(true);
@@ -280,7 +280,7 @@ fn a_claude_call_is_denied_by_the_latest_session_of_its_process_and_never_falls_
     assert_eq!(doc_state(&env), doc, "the earlier normal session was not used to edit the document");
     // a later normal session on the process binds normally again (it is a new session, not a re-enabled one)
     env.hook_ok("session-start", &claude_start("c3", &r, &p));
-    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "from c3"}), Some(&p.pair()), None);
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "from c3", "work": work}), Some(&p.pair()), None);
     let goal_by: (String, String) = env.db().query_row("SELECT goal, goal_session FROM handoff", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(goal_by, ("from c3".to_string(), "c3".to_string()), "the new session wrote under its own id, never c1's or c2's");
     assert_eq!(env.hook_ok("prompt", &hreq("claude", "prompt", "c2", &r))["excluded"], json!(true), "c2 stays off");
@@ -670,7 +670,7 @@ impl Backend for Gate {
 }
 
 fn answered() -> Reply {
-    let text = json!({"skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
+    let text = json!({"about": -1, "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
     Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
 }
 
@@ -1156,6 +1156,8 @@ fn marker_lands_in_the_author_read() -> (Lab, scope::Session) {
         ses
     };
     let ses = call("S", json!({"goal": "goal of S", "add": {"open": ["open by S"]}}));
+    // Q started before the work: its read puts it on it
+    call("Q", json!({}));
     call("Q", json!({"add": {"next": ["next by Q"]}}));
     let home = lab.home();
     lab.core.summarizer.set_test_probe(Arc::new(move |what| {

@@ -103,10 +103,10 @@ fn a_start_carries_the_live_document_with_its_head_line_on_both_hosts_and_moves_
         for want in [
             "[Handoff document · 2027-01-15 08:00 UTC · codex]".to_string(),
             "Goal: Ship the exporter".into(),
-            format!("Changed:\n- [{}] edited src/export.rs", ids[0]),
-            format!("Agreed:\n- [{}] order: CSV before JSON", ids[1]),
-            format!("Open:\n- [{}] wire the flag", ids[2]),
-            format!("Next:\n- [{}] run cargo test", ids[3]),
+            format!("Changed:\n- [{}] (agent) edited src/export.rs", ids[0]),
+            format!("Agreed:\n- [{}] (agent) order: CSV before JSON", ids[1]),
+            format!("Open:\n- [{}] (agent) wire the flag", ids[2]),
+            format!("Next:\n- [{}] (agent) run cargo test", ids[3]),
         ] {
             assert!(text.contains(&want), "{host:?}: {want} in {text}");
         }
@@ -243,7 +243,8 @@ fn the_always_kept_parts_full_of_hangul_fit_both_host_limits_in_their_printed_fo
     // the largest notices a start can carry: 400 characters of Hangul beside the injection
     let notice = hangul(400);
     for host in [Host::Claude, Host::Codex] {
-        let mut a = Assembly { document: Some(DocView { doc: doc.clone(), mark: Some(mark.into()) }), ..Default::default() };
+        // with the line of the other live works (0051 spec 2.1), which nothing takes
+        let mut a = Assembly { document: Some(DocView { doc: doc.clone(), mark: Some(mark.into()) }), others: 999, ..Default::default() };
         // the always-kept parts alone: everything the reduction can take is gone
         while a.document.as_mut().unwrap().reduce() {}
         let text = a.render();
@@ -261,7 +262,7 @@ fn the_always_kept_parts_full_of_hangul_fit_both_host_limits_in_their_printed_fo
         let kept = handoff::get(&d.conn, "p", "w", T0).unwrap().unwrap();
         assert!(sent.contains(&format!("Goal: {}", kept.goal)), "{host:?}: the goal is whole");
         for i in kept.items.iter().filter(|i| i.section != Section::Changed && i.section != Section::Tried) {
-            assert!(sent.contains(&format!("- [{}] {}", i.id, i.text)), "{host:?}: an always-kept item is whole");
+            assert!(sent.contains(&format!("- [{}] (agent) {}", i.id, i.text)), "{host:?}: an always-kept item is whole");
         }
         assert!(none_codes(&d.conn).is_empty(), "{host:?}: carried");
     }
@@ -277,7 +278,7 @@ fn a_document_whose_always_kept_parts_do_not_fit_the_host_limit_is_left_out_with
     let text = inject::session_start(&mut d.conn, &StartCtx { session: &ses, git: &main_git(), settings: &Settings::default() }, Default::default(), None, Some(&notice), false, T0 + 1000).unwrap();
     assert!(!text.contains("Goal:"), "{text}");
     assert_eq!(none_codes(&d.conn), ["handoff_none:budget"]);
-    assert_eq!(doc_state(&d.conn, "me"), (0, 0, 0), "doc_seen did not move");
+    assert_eq!(doc_state(&d.conn, "me"), (0, 0, 1), "doc_seen did not move; the document of the work it was bound to is owed");
 }
 
 fn ack_seq(c: &Connection, host: Host, sid: &str, seq: i64) -> rusqlite::Result<Option<i64>> {
@@ -382,9 +383,10 @@ fn a_clear_by_another_actor_gives_the_cleared_line_once_and_a_session_that_never
     assert_eq!((source.as_deref(), doc_rev), (Some("handoff"), Some(rev)));
     inject::ack(&d.conn, Host::Claude, "me", None, Some(rev)).unwrap();
     assert_eq!(ask(&mut d.conn, &ses, T0 + 4), "", "announced once");
-    // doc_seen 0 (the session never received a document): no line, and doc_seen moves silently
+    // a session that never received the document is on no work (0051 spec 1.1): no line, and it has seen none
     assert_eq!(ask(&mut d.conn, &fresh, T0 + 5), "");
-    assert_eq!(doc_state(&d.conn, "fresh").0, rev);
+    assert_eq!(doc_state(&d.conn, "fresh").0, 0);
+    assert!(rev > 0);
 }
 
 #[test]

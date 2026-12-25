@@ -246,8 +246,14 @@ pub(crate) fn consume_closed(tx: &Connection, within: &crate::handoff::Within, k
         Within::Worktree(_, w) => (format!("{WHERE} = ?1"), *w),
         Within::Project(p) => (format!("{WHERE} IN (SELECT id FROM scope WHERE project_id = ?1)"), *p),
         Within::Everywhere => ("?1 IS NOT NULL".to_string(), ""),
+        Within::Work(id) => (format!("work_id = {id} AND ?1 IS NOT NULL"), ""),
     };
     consume(tx, &cond, arg, keep)
+}
+
+/// The same for the closed turns a condition on `turn` names (a prune of works, 0051 spec 5.9).
+pub(crate) fn consume_where(tx: &Connection, cond: &str, keep: i64) -> rusqlite::Result<usize> {
+    consume(tx, &format!("({cond}) AND ?1 IS NOT NULL"), "", keep)
 }
 
 /// The same for every session that wrote one of `items` or was given it (a forget, 0034 spec 6), wherever its turns are.
@@ -481,8 +487,11 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     let anchor = end.map(|e| before.map_or(e, |b| b.min(e)));
     let turn = policy::next_seq(&tx)?;
     tx.execute(
-        "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, quiet, captured_ms, worktree_id, anchor, anchor_path)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        // the work the session is bound to, read with the capture (0051 spec 1.6)
+        "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, quiet, captured_ms, worktree_id, anchor, anchor_path, work_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+           (SELECT s.work_id FROM session s JOIN handoff h ON h.id = s.work_id
+             WHERE s.host = ?1 AND s.session_id = ?2 AND h.worktree_id = ?9 AND h.ended_by IS NOT 'user'))",
         params![host, sid, turn, r.rid, d.text, d.spans, quiet, now, worktree, anchor, anchor.and(path)],
     )?;
     tx.commit()?;

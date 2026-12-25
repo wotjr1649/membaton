@@ -28,8 +28,10 @@ pub const PREFACE: &str = "Labels: [reverify] check code; [expiring] expires soo
 pub const CHANGED_LINE: &str = "Handoff document changed by another session:";
 /// The one line a prompt carries when another session emptied the document.
 pub const CLEARED_LINE: &str = "Handoff document cleared by another session.";
-/// The ledger source of a prompt block that carries the document or the cleared line.
+/// The ledger source of a prompt block that carries the document, the cleared line or the line of an end.
 pub const DOC_SOURCE: &str = "handoff";
+/// The ledger source of a prompt block that carries the list of the live works (0051 spec 3).
+pub const WORKS_SOURCE: &str = "works";
 
 /// Resume rule per host (0009 spec section 7): false until that host's real-host check passes (plan B10, both hosts: D_off = 2P, D_on = D_drop = P).
 pub const RESUME_SKIP_CLAUDE: bool = true;
@@ -239,6 +241,11 @@ impl DocView {
 pub struct Assembly {
     /// Block 2: the worktree's handoff document.
     pub document: Option<DocView>,
+    /// The other works that are live beside the document (0051 spec 2.1).
+    pub others: usize,
+    /// In the document's place: the line of a work the summarizer ended and the list of the live works (spec 2.2, 2.3).
+    pub ended: Option<String>,
+    pub list: Option<handoff::Listing>,
     /// Block 3, the standing group first (0017 spec 8): newest `verified_ms`, a tie by the greater `seq`.
     pub standing: Vec<String>,
     pub standing_previews: Vec<String>,
@@ -261,11 +268,11 @@ pub struct Assembly {
 
 impl Assembly {
     pub fn is_empty(&self) -> bool {
-        self.document.is_none() && self.standing.is_empty() && self.cli.is_empty() && self.agent.is_empty() && self.omitted == 0 && self.recent.is_none()
+        self.document.is_none() && self.ended.is_none() && self.list.is_none() && self.standing.is_empty() && self.cli.is_empty() && self.agent.is_empty() && self.omitted == 0 && self.recent.is_none()
     }
 
     pub fn items(&self) -> usize {
-        usize::from(self.document.is_some()) + self.standing.len() + self.cli.len() + self.agent.len() + self.recent.as_ref().map_or(0, |r| r.items())
+        usize::from(self.document.is_some()) + usize::from(self.list.is_some()) + self.standing.len() + self.cli.len() + self.agent.len() + self.recent.as_ref().map_or(0, |r| r.items())
     }
 
     pub fn render(&self) -> String {
@@ -282,6 +289,15 @@ impl Assembly {
         }
         if let Some(d) = &self.document {
             line(&d.render());
+            if self.others > 0 {
+                line(&format!("Other live works here: {}. handoff_edit without arguments lists them.", self.others));
+            }
+        }
+        if let Some(l) = &self.ended {
+            line(l);
+        }
+        if let Some(l) = &self.list {
+            line(&l.render());
         }
         for (name, lines, previews) in [
             ("Standing decisions (quoted from the user):", &self.standing, &self.standing_previews),
@@ -333,6 +349,13 @@ impl Assembly {
             self.omitted += 1;
         }
         while !ok(self) && self.document.as_mut().is_some_and(DocView::reduce) {}
+        // the list stands in the document's place: its lines go from the last, one stays
+        while !ok(self)
+            && let Some(l) = self.list.as_mut().filter(|l| l.lines.len() > 1)
+        {
+            l.lines.pop();
+            l.more += 1;
+        }
     }
 }
 
@@ -387,7 +410,7 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
 
 /// The codes of a start that carried no document ([injection](../docs/specs/injection.md)): `absent` (none or empty), `expired`, `unsure` (an
 /// author's state could not be read) and `budget` (the always-kept parts did not fit the host limit). A `metrics` row `handoff_none:<code>` records one.
-pub const NONE_CODES: [&str; 4] = ["absent", "expired", "unsure", "budget"];
+pub const NONE_CODES: [&str; 5] = ["absent", "expired", "unsure", "budget", "choose"];
 
 /// The `metrics` point of a code.
 pub const NONE_POINT: &str = "handoff_none:";
@@ -442,9 +465,7 @@ pub fn cited(conn: &Connection, ses: &Session, s: &Settings, w: i64, start: bool
             }
         }
     }
-    if let Some(d) = handoff::load_at(conn, &ses.project_id, &ses.worktree_id, policy::rule_now(conn, w)?)? {
-        ids.extend(handoff::sources(&d));
-    }
+    ids.extend(handoff::work_sources(conn, &ses.worktree_id)?);
     ids.sort_unstable();
     ids.dedup();
     policy::cited(conn, &ids)
@@ -461,7 +482,7 @@ fn started(tx: &Transaction, ses: &Session) -> rusqlite::Result<()> {
 
 // ---- reading the document for an answer ----
 
-/// The worktree's document as an answer finds it.
+/// The document of the session's work as an answer finds it.
 #[derive(Debug, Clone)]
 pub enum Doc {
     /// Live and not empty.
@@ -474,38 +495,62 @@ pub enum Doc {
     Withheld,
 }
 
-fn read_doc(conn: &Connection, home: &std::path::Path, ses: &Session, w: i64) -> rusqlite::Result<Doc> {
-    Ok(match handoff::read(conn, home, &ses.project_id, &ses.worktree_id, w)? {
+/// The document of `own`, the session's work. A session without one has no document; what stands in the worktree then only names the code of
+/// its start. A work the summarizer ended is not sent.
+fn read_doc(conn: &Connection, home: &std::path::Path, ses: &Session, own: Option<&handoff::Work>, w: i64) -> rusqlite::Result<Doc> {
+    let Some(own) = own else {
+        let now = policy::clock(conn, w)?.now;
+        let expired = handoff::load_at(conn, &ses.project_id, &ses.worktree_id, now)?.is_some_and(|d| !d.live(now));
+        return Ok(if expired { Doc::Expired } else { Doc::Absent });
+    };
+    if own.ended_by_summarizer() {
+        return Ok(Doc::Absent);
+    }
+    Ok(match handoff::read_work(conn, home, own.id, w)? {
         handoff::Read::Withheld => Doc::Withheld,
         handoff::Read::Doc(Some(d)) if d.is_empty() => Doc::Empty(d),
         handoff::Read::Doc(Some(d)) => Doc::Live(d),
-        handoff::Read::Doc(None) => {
-            if handoff::load_at(conn, &ses.project_id, &ses.worktree_id, policy::clock(conn, w)?.now)?.is_some() {
-                Doc::Expired
-            } else {
-                Doc::Absent
-            }
-        }
+        handoff::Read::Doc(None) => Doc::Expired,
     })
 }
 
-/// What an answer reads before it places the document: the recent turns, the count of other sessions' turns for the head line and the document.
+/// The session's work in this worktree, when it is bound to one (0051 spec 1.2).
+fn own_work(conn: &Connection, ses: &Session) -> rusqlite::Result<Option<handoff::Work>> {
+    Ok(handoff::bound(conn, ses.host.as_str(), &ses.session_id)?.filter(|h| h.worktree == ses.worktree_id && h.project == ses.project_id))
+}
+
+/// The line of a session whose work the summarizer ended (0051 spec 2.3), with the author of its text and the item that records; None when
+/// no text of the work may be shown.
+fn ended_line(conn: &Connection, home: &std::path::Path, s: &Settings, h: &handoff::Work, drifted: Option<&HashSet<i64>>, w: i64) -> rusqlite::Result<Option<handoff::Headline>> {
+    let Some((goal, by, source)) = handoff::headline(conn, home, h.id, drifted, w)? else { return Ok(None) };
+    let last = handoff::last_day(h, policy::ms(s.retention_grace));
+    Ok(Some((format!("Work {} \"{goal}\" was ended by its summary. Until {} the next edit of this session brings it back.", h.id, ymd(last)), by, source)))
+}
+
+/// What an answer reads before it places the document: the recent turns, the count of other sessions' turns for the head line and the document,
+/// and what stands beside it or in its place (0051 spec 2).
 pub struct Judged {
     pub recent: crate::recent::Start,
     pub mark: Option<String>,
     pub doc: Doc,
+    pub others: usize,
+    /// The line of an end and the item its text records.
+    pub ended: Option<(String, Option<i64>)>,
+    pub list: Option<handoff::Listing>,
 }
 
 /// Reads in the order recent turns, count, document, then judges the receiver and every session the reads named once more: each read can
 /// adopt a marker, and an answer is checked after the last one, whatever the fit. A session found excluded by that look sends the reads again
 /// (the marker is recorded now); the receiver excluded, or reads that never settle, serve nothing (None).
-fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, now: i64, with_recent: bool) -> rusqlite::Result<Option<Judged>> {
+#[allow(clippy::too_many_arguments)]
+fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, now: i64, with_recent: bool, branch: Option<&str>) -> rusqlite::Result<Option<Judged>> {
     let home = rec.home();
     for _ in 0..4 {
         let fresh = crate::recent::Fresh::new(rec.recent, ses, s);
         let recent = if with_recent { crate::recent::start(conn, &fresh, now)? } else { crate::recent::Start::default() };
         let mark = fresh.mark(conn, now)?;
-        let doc = read_doc(conn, home, ses, w)?;
+        let own = own_work(conn, ses)?;
+        let mut doc = read_doc(conn, home, ses, own.as_ref(), w)?;
         if exclusion::state(conn, home, ses.host.as_str(), &ses.session_id)? != State::Normal {
             return Ok(None);
         }
@@ -513,20 +558,37 @@ fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, n
         if let Doc::Live(d) | Doc::Empty(d) = &doc {
             named.extend(d.authors());
         }
+        // entries of conflicted or drifted items are in no injected document; one that then holds nothing is not carried
+        if let Doc::Live(d) | Doc::Empty(d) = &mut doc
+            && handoff::leave_out(conn, d, now, rec.drifted)?
+            && d.is_empty()
+        {
+            doc = Doc::Absent;
+        }
+        let (mut others, mut ended, mut list) = (0, None, None);
+        match &doc {
+            Doc::Live(d) => others = handoff::live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?.iter().filter(|h| h.id != d.work).count(),
+            Doc::Withheld => {}
+            _ => {
+                if let Some(h) = own.as_ref().filter(|h| h.ended_by_summarizer())
+                    && let Some((line, by, source)) = ended_line(conn, home, s, h, rec.drifted, w)?
+                {
+                    ended = Some((line, source));
+                    named.push(by);
+                }
+                let l = handoff::listing(conn, home, &ses.project_id, &ses.worktree_id, own.as_ref().map(|h| h.id), branch, rec.drifted, w)?;
+                if !l.lines.is_empty() || l.more > 0 {
+                    named.extend(l.authors.iter().cloned());
+                    list = Some(l);
+                }
+            }
+        }
         let mut settled = true;
-        for (h, sid) in named {
+        for (h, sid) in named.into_iter().filter(|(_, sid)| !sid.is_empty()) {
             settled &= exclusion::state(conn, home, &h, &sid)? == State::Normal;
         }
         if settled {
-            // entries of conflicted or drifted items are in no injected document; one that then holds nothing is not carried
-            let mut doc = doc;
-            if let Doc::Live(d) | Doc::Empty(d) = &mut doc
-                && handoff::leave_out(conn, d, now, rec.drifted)?
-                && d.is_empty()
-            {
-                doc = Doc::Absent;
-            }
-            return Ok(Some(Judged { recent, mark, doc }));
+            return Ok(Some(Judged { recent, mark, doc, others, ended, list }));
         }
     }
     Ok(None)
@@ -568,6 +630,7 @@ fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, drifted: 
     let mut none = match &j.doc {
         Doc::Live(d) if with_doc => {
             a.document = Some(DocView { doc: (**d).clone(), mark: j.mark.clone() });
+            a.others = j.others;
             None
         }
         Doc::Live(_) => None,
@@ -575,13 +638,22 @@ fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, drifted: 
         Doc::Expired => Some("expired"),
         Doc::Withheld => Some("unsure"),
     };
+    // one copy to an answer: what stands in the document's place goes where the document would
+    if with_doc {
+        a.ended = j.ended.as_ref().map(|(line, _)| line.clone());
+        a.list = j.list.clone();
+        if a.list.is_some() {
+            none = Some("choose");
+        }
+    }
     if a.is_empty() {
         return Ok(None);
     }
     a.fit_to(full);
     let mut text = a.render();
-    if !full(&text) && !(a.document.is_some() && host_only(&text)) {
-        if a.document.take().is_some() {
+    if !full(&text) && !((a.document.is_some() || a.list.is_some() || a.ended.is_some()) && host_only(&text)) {
+        let taken = [a.document.take().is_some(), a.list.take().is_some(), a.ended.take().is_some()];
+        if taken.contains(&true) {
             none = Some("budget");
             if a.is_empty() {
                 return Ok(Some(Built { none, ..Default::default() }));
@@ -594,12 +666,21 @@ fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, drifted: 
             return Ok(Some(Built { none, ..Default::default() }));
         }
     }
-    let doc_rev = a.document.as_ref().map(|d| d.doc.revision);
+    // a list takes a new number of the sequence, so that the marks of the document hold for it (0051 spec 2.2)
+    let doc_rev = match (&a.document, &a.list) {
+        (Some(d), _) => Some(d.doc.revision),
+        (None, Some(_)) => Some(policy::next_seq(conn)?),
+        (None, None) => None,
+    };
     let mut shown: Vec<i64> =
         a.standing_ids.iter().take(a.standing.len()).chain(a.cli_ids.iter().take(a.cli.len())).chain(a.agent_ids.iter().take(a.agent.len())).copied().collect();
     if let Some(d) = &a.document {
         shown.extend(handoff::sources(&d.doc));
     }
+    if a.ended.is_some() {
+        shown.extend(j.ended.as_ref().and_then(|(_, source)| *source));
+    }
+    shown.extend(a.list.iter().flat_map(|l| l.sources()));
     Ok(Some(Built { shown, items: a.items(), text, doc_rev, none }))
 }
 
@@ -637,6 +718,8 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
         return Ok(String::new());
     }
     let now = policy::clock(&tx, w)?.now;
+    // every start decides which work the session belongs to (0051 spec 1.1)
+    handoff::bind_session(&tx, rec.home(), cx.session, source == Some("clear"), now)?;
     if resume_skips(&tx, cx.session, rec, source, skip_on)? {
         record(&tx, cx.settings, cx.session, now, "session_resume_skip", (0, ""), t0)?;
         tx.commit()?;
@@ -644,14 +727,14 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
     }
     // 0026 item 4: a normal or late start (never the one after compaction) adds the recent turns of other sessions, best effort
     let compact = source == Some("compact");
-    let Some(mut j) = judged(&tx, cx.session, cx.settings, rec, w, now, !compact)? else {
+    let Some(mut j) = judged(&tx, cx.session, cx.settings, rec, w, now, !compact, Some(&cx.git.branch))? else {
         tx.commit()?;
         return Ok(String::new());
     };
     // 0044 spec 3: a take-over says that git is elsewhere than where the document's last writer stopped, after the count of turns
     let mut moved = false;
     if let Some(here) = rec.here.filter(|_| !compact)
-        && let Some(was) = handoff::writer_stop(&tx, rec.home(), &cx.session.worktree_id, (cx.session.host.as_str(), &cx.session.session_id), w)?
+        && let Some(was) = handoff::writer_stop(&tx, rec.home(), &cx.session.worktree_id, (cx.session.host.as_str(), &cx.session.session_id))?
         && was != *here
     {
         let alike = was.branch != here.branch && cut(&was.branch, POSITION_BRANCH_CHARS) == cut(&here.branch, POSITION_BRANCH_CHARS);
@@ -681,10 +764,10 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
         _ => {}
     }
     record(&tx, cx.settings, cx.session, now, "session_start", (items, &text), t0)?;
-    if moved && doc_rev.is_some() {
+    if moved && matches!(j.doc, Doc::Live(_)) && doc_rev.is_some() {
         record(&tx, cx.settings, cx.session, now, "git_moved", (0, ""), t0)?;
     }
-    if doc_rev.is_none() && let Some(code) = none {
+    if let Some(code) = none {
         record(&tx, cx.settings, cx.session, now, &format!("{NONE_POINT}{code}"), (0, ""), t0)?;
     }
     withheld_row(&tx, cx.settings, cx.session, now, if compact { None } else { j.recent.withheld }, t0)?;
@@ -942,6 +1025,19 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     let Some((_, _, seen, owed, start_served)) = current.filter(|(p, wt, ..)| *p == ses.project_id && *wt == ses.worktree_id) else { return Ok(Answer::default()) };
     let now = policy::clock(&tx, w)?.now;
     delivery::prompt_arrived(&tx, ses, w)?;
+    // 0051 spec 3: what the session's work was before this answer, and an unbound session follows the one live work, whose document it is owed
+    let here = |h: &&handoff::Work| h.worktree == ses.worktree_id && h.project == ses.project_id;
+    let was = handoff::session_work(&tx, ses.host.as_str(), &ses.session_id)?;
+    let had = was.as_ref().filter(here);
+    let ended_before = had.filter(|h| h.ended_ms.is_some());
+    let ended_by_other = match ended_before {
+        Some(h) if seen > 0 && h.revision > seen => !own_edit(&tx, ses, h.id, h.revision)?,
+        _ => false,
+    };
+    let newly = handoff::bind_session(&tx, cx.record.home(), ses, false, now)?;
+    let owed = owed || newly;
+    let seen_then = seen;
+    let seen = if newly { 0 } else { seen };
     let lost = delivery::lost_unshown(&tx, ses)?;
     let joined = [(!lost.is_empty()).then_some(delivery::LOST_NOTICE), wait].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let notice = (!joined.is_empty()).then_some(joined.as_str());
@@ -953,13 +1049,29 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     let missed = delivery::missed(&tx, ses)?;
     let late = !start_served && cx.git.is_some();
     let starts: Vec<&Missed> = missed.iter().filter(|m| m.kind == "start" && cx.git.is_some()).collect();
-    let docs = missed.iter().any(|m| m.kind == "prompt" && m.source.as_deref() == Some(DOC_SOURCE));
+    let docs = missed.iter().any(|m| m.kind == "prompt" && matches!(m.source.as_deref(), Some(DOC_SOURCE | WORKS_SOURCE)));
     let with_recent = late || starts.iter().any(|m| m.source.as_deref() != Some("compact"));
     // the document item is looked at only when it can matter: a newer live revision, or the document is owed
-    let live_rev = handoff::work_of(&tx, &ses.worktree_id, now)?.filter(|h| h.project == ses.project_id && h.expires_ms > now).map(|h| h.revision);
+    let rebound = if newly { handoff::session_work(&tx, ses.host.as_str(), &ses.session_id)? } else { None };
+    let on = if newly { rebound.as_ref() } else { was.as_ref() };
+    let own = on.filter(here).filter(|h| !h.ended_by_user());
+    let live_rev = own.filter(|h| h.expires_ms > now && !h.ended_by_summarizer()).map(|h| h.revision);
     let watching = owed || live_rev.is_some_and(|r| r > seen);
-    let j = if late || !starts.is_empty() || docs || watching {
-        match judged(&tx, ses, s, cx.record, w, now, with_recent)? {
+    // the list is due once to a session without a live work: a work is live that began after what the session has seen, or the work it had
+    // is no newer than that (0051 spec 3)
+    let live = handoff::live_works(&tx, &ses.project_id, &ses.worktree_id, now, -1)?;
+    let without = match own {
+        Some(h) => !live.iter().any(|l| l.id == h.id),
+        None => live.len() > 1,
+    };
+    let mut others = live.iter().filter(|l| own.is_none_or(|h| h.id != l.id)).peekable();
+    let list_due = !late
+        && without
+        && others.peek().is_some()
+        && (others.any(|l| seen_then < l.base_rev) || had.is_some_and(|h| seen_then <= h.revision));
+    let branch = cx.git.map(|g| g.branch.as_str()).filter(|b| *b != UNKNOWN_BRANCH);
+    let j = if late || !starts.is_empty() || docs || watching || list_due {
+        match judged(&tx, ses, s, cx.record, w, now, with_recent, branch)? {
             Some(j) => Some(j),
             None => {
                 // the receiver was found excluded (or the reads never settled): nothing is served, what the look recorded stays
@@ -972,6 +1084,10 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     };
     // the revision of the document (or the cleared line) a part of this answer carries: one copy to an answer
     let mut doc_carried: Option<i64> = None;
+    // what `doc_served` holds after this answer, which the hook's ack names: the line of an end or a list besides the document
+    let mut echoed: Option<i64> = None;
+    // the answer carries the list of the live works already
+    let mut listed = false;
     // the items the answer gives, recorded as shown before it leaves
     let mut given: Vec<i64> = Vec::new();
     // the budgets of a start part: the configured one beside the earlier parts, and the host limit alone
@@ -989,11 +1105,12 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     (Some(rev), _) => {
                         serve_at_start(&tx, ses, rev)?;
                         doc_carried = Some(rev);
+                        listed = x.none == Some("choose");
                     }
                     (None, Doc::Withheld) => owe(&tx, ses)?,
                     _ => {}
                 }
-                if x.doc_rev.is_none() && let Some(code) = x.none {
+                if let Some(code) = x.none {
                     record(&tx, s, ses, now, &format!("{NONE_POINT}{code}"), (0, ""), t0)?;
                 }
                 withheld_row(&tx, s, ses, now, j.recent.withheld, t0)?;
@@ -1026,6 +1143,30 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
             Some(_) => {}
         }
     }
+    // the line of an end comes before the document or the list (0051 spec 3): once, by the way of the cleared line
+    let end_line = match ended_before {
+        Some(h) => handoff::headline(&tx, cx.record.home(), h.id, cx.record.drifted, w)?.map(|(goal, _, source)| (h.id, h.revision, sanitize::data_block(&format!("Work {} \"{goal}\" was ended.", h.id)), source)),
+        None => None,
+    };
+    let mut end_sent = false;
+    let now_on = on.map(|h| h.id);
+    // whether a revision is of the session's work, by which a missed row is sent again
+    let of_now = |rev: Option<i64>| -> rusqlite::Result<bool> {
+        tx.query_row("SELECT EXISTS(SELECT 1 FROM handoff_rev WHERE work_id = ?1 AND revision = ?2)", params![now_on, rev], |r| r.get(0))
+    };
+    let mut missed_end = false;
+    for m in missed.iter().filter(|m| m.kind == "prompt" && m.source.as_deref() == Some(DOC_SOURCE)) {
+        missed_end |= end_line.as_ref().is_some_and(|(id, ..)| Some(*id) == now_on) && of_now(m.doc_rev)?;
+    }
+    if let Some((_, rev, t, source)) = end_line.as_ref().filter(|_| ended_by_other && !missed_end)
+        && fits(&parts, t)
+    {
+        delivery::insert(&tx, ses, t, &Entry { kind: "prompt", source: Some(DOC_SOURCE), attempt: 1, due: true, seqs: None, doc_rev: Some(*rev) }, cx.record, w)?;
+        serve_copy(&tx, ses, *rev)?;
+        echoed = Some(*rev);
+        given.extend(*source);
+        parts.push(t.clone());
+    }
     // (2) each missed row, rendered again from live memory
     let mut resent_doc: Option<i64> = None;
     let mut resent: Vec<i64> = Vec::new();
@@ -1050,6 +1191,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                                 None
                             } else {
                                 resent_doc = x.doc_rev;
+                                listed |= x.none == Some("choose");
                                 resent = x.shown;
                                 Some(x.text)
                             }
@@ -1059,6 +1201,30 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                 }
                 _ => continue,
             },
+            // only a row of the session's work is sent again; of a work that was ended, its line
+            ("prompt", Some(DOC_SOURCE)) if m.doc_rev.is_some() && !of_now(m.doc_rev)? => None,
+            ("prompt", Some(DOC_SOURCE)) if end_line.as_ref().is_some_and(|(id, ..)| Some(*id) == now_on) => match &end_line {
+                Some((_, rev, t, source)) if !end_sent => {
+                    resent_doc = Some(*rev);
+                    resent = source.iter().copied().collect();
+                    end_sent = true;
+                    Some(t.clone())
+                }
+                _ => None,
+            },
+            // the list as it is now, while the session has no live work of its own
+            ("prompt", Some(WORKS_SOURCE)) => {
+                let Some(j) = &j else { continue };
+                match j.list.as_ref().filter(|_| without && !listed) {
+                    Some(l) => {
+                        resent_doc = Some(policy::next_seq(&tx)?);
+                        listed = true;
+                        resent = l.sources().collect();
+                        Some(sanitize::data_block(&l.render()))
+                    }
+                    None => None,
+                }
+            }
             ("prompt", Some(DOC_SOURCE)) => {
                 let Some(j) = &j else { continue };
                 match &j.doc {
@@ -1116,7 +1282,11 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                 delivery::set_state(&tx, ses, &m.nonce, "resent")?;
                 if let Some(rev) = carried_doc {
                     serve_copy(&tx, ses, rev)?;
-                    doc_carried = Some(rev);
+                    echoed = Some(rev);
+                    // the line of an end and a list are no copy of the document
+                    if m.source.as_deref() != Some(WORKS_SOURCE) && !end_sent {
+                        doc_carried = Some(rev);
+                    }
                 }
                 given.extend(carried);
                 parts.push(t);
@@ -1167,6 +1337,23 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
             _ => {}
         }
     }
+    // bound at this prompt and not sent: the document stays owed
+    if newly && doc_carried.is_none() && matches!(j.as_ref().map(|j| &j.doc), Some(Doc::Live(_))) {
+        owe(&tx, ses)?;
+    }
+    // the list, after the line of an end or a clearing (0051 spec 3): it binds nothing
+    if let Some(l) = j.as_ref().and_then(|j| j.list.as_ref()).filter(|_| list_due && !listed) {
+        let t = sanitize::data_block(&l.render());
+        if fits(&parts, &t) {
+            let rev = policy::next_seq(&tx)?;
+            delivery::insert(&tx, ses, &t, &Entry { kind: "prompt", source: Some(WORKS_SOURCE), attempt: 1, due: true, seqs: None, doc_rev: Some(rev) }, cx.record, w)?;
+            serve_copy(&tx, ses, rev)?;
+            echoed = Some(rev);
+            given.extend(l.sources());
+            fresh_doc.get_or_insert_with(|| t.clone());
+            parts.push(t);
+        }
+    }
     // (4) the decision delta
     let mut seq = None;
     let mut found = delta(&tx, ses, s, now, cx.record.drifted, &|t| fits(&parts, t), parts.is_empty())?;
@@ -1192,8 +1379,11 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     }
     policy::record_shown(&tx, ses.host.as_str(), &ses.session_id, &given)?;
     let output = prompt_output(notice, &parts.join("\n"));
+    let tx_doc: i64 = tx.query_row("SELECT doc_served FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |r| r.get(0))?;
     tx.commit()?;
-    Ok(Answer { output, seq, doc: doc_carried, lost, served: true })
+    // `doc_served` is the last revision served: the document's, when it came after a line, or the list's
+    let doc = echoed.or(doc_carried).map(|_| tx_doc);
+    Ok(Answer { output, seq, doc, lost, served: true })
 }
 
 /// `/hook/ack`: `cursor_seq = max(cursor_seq, min(ack, served_seq))` for a delta, and for a document revision `doc_seen = max(doc_seen, doc_served)`

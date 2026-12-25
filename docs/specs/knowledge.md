@@ -104,7 +104,7 @@ Until T4 the handoff document stays, with the changes the owner placed at T1 and
 - **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting, retiring or correcting the item removes the entry in the same transaction; a new revision with the same text takes it over. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
 - **T2, corrections.** The summarizer records the item each entry restates, and an edit that brings a new value removes the entry holding the old one. Built of it: a goal [ends](summarizer-runs.md#goal-end), and the summarizer's [instruction](summarizer-runs.md#input) asks to remove the entry a new value replaces, and [answers of Claude's question tool](summarizer-runs.md#answers) are captured, so a choice made there reaches it.
 
-From T4 the document a session starts with is rendered from its work, which stays in the handoff's own tables and is no item ([U273](decisions.md#u273)). It never states that work is finished because a section is empty. Whether a work needs a named task boundary is decided there, on evaluation E10.
+From T4 the document a session starts with is rendered from its work, which stays in the handoff's own tables and is no item ([U273](decisions.md#u273)). It never states that work is finished because a section is empty, and a work needs no named task boundary ([0051 spec](../changes/0051-several-works/spec.md)).
 
 ## Cost
 

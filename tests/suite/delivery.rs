@@ -1111,7 +1111,8 @@ fn a_late_ack_of_a_document_served_before_a_move_matches_nothing_after_the_move_
     let rev1 = rig.document(Some("main goal"), &[(Section::Open, "main item")], t + 600);
     let a = rig.send(h, &rig.req(h, "prompt", "S"), t + 1000);
     assert_eq!(a.doc, Some(rev1));
-    assert_eq!(state(), (0, rev1, 0));
+    // bound at this prompt, so owed until the ack
+    assert_eq!(state(), (0, rev1, 1));
     // the session moves to the linked worktree: what it held was the other worktree's
     rig.send(h, &in_wt("prompt"), t + 2000);
     assert_eq!(state(), (0, 0, 0));
@@ -1126,9 +1127,9 @@ fn a_late_ack_of_a_document_served_before_a_move_matches_nothing_after_the_move_
     assert_ne!(ses.worktree_id, scope::load_session(&rig.core.conn(), h, "other").unwrap().unwrap().worktree_id);
     let p = rig.send(h, &in_wt("prompt"), t + 4000);
     assert!(p.output.contains("Goal: branch goal") && !p.output.contains("main goal"), "{}", p.output);
-    assert_eq!((p.doc, state()), (Some(revw), (0, revw, 0)));
+    assert_eq!((p.doc, state()), (Some(revw), (0, revw, 1)));
     rig.send(h, &ack(rev1), t + 4500);
-    assert_eq!(state(), (0, revw, 0), "an ack of the earlier worktree's revision is ignored beside the new serve");
+    assert_eq!(state(), (0, revw, 1), "an ack of the earlier worktree's revision is ignored beside the new serve");
     rig.send(h, &ack(revw), t + 5000);
     assert_eq!(state(), (revw, revw, 0));
 }

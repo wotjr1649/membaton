@@ -234,10 +234,12 @@ pub struct AddArgs {
 pub struct HandoffArgs {
     #[schemars(length(max = 120))]
     pub goal: Option<String>,
-    /// mem:<id> first: copy of an item
+    /// mem:<id> first: item copy
     pub add: Option<AddArgs>,
     pub remove: Option<Vec<i64>>,
     pub event_id: Option<String>,
+    /// 0: other task
+    pub work: Option<i64>,
 }
 
 // No Debug, for the same reason as UpsertArgs.
@@ -444,8 +446,21 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
     let w = policy::wall_ms();
     let mut conn = live(core, ses)?;
     core.summarizer.probe("handoff-read");
-    // an author whose memory state cannot be read withholds the document: refused before anything is stored
-    if matches!(handoff::read(&conn, &core.summarizer.home, &ses.project_id, &ses.worktree_id, w).map_err(db_err)?, handoff::Read::Withheld) {
+    let now = policy::clock(&conn, w).map_err(db_err)?.now;
+    // the work this call would answer with: an author whose memory state cannot be read withholds its document, refused before anything is stored
+    let read = match a.work.filter(|id| *id > 0) {
+        Some(id) => handoff::head(&conn, id).map_err(db_err)?.filter(|h| h.worktree == ses.worktree_id && h.project == ses.project_id).map(|h| h.id),
+        None => match handoff::bound(&conn, ses.host.as_str(), &ses.session_id).map_err(db_err)? {
+            Some(own) => Some(own.id),
+            None => match handoff::live_works(&conn, &ses.project_id, &ses.worktree_id, now, 2).map_err(db_err)?.as_slice() {
+                [only] => Some(only.id),
+                _ => None,
+            },
+        },
+    };
+    if let Some(id) = read
+        && matches!(handoff::read_work(&conn, &core.summarizer.home, id, w).map_err(db_err)?, handoff::Read::Withheld)
+    {
         return Err(handoff::WITHHELD.into());
     }
     // the read looks at each author's state and can adopt a marker (the caller's own among them, or the newest session of its Claude process): the
@@ -461,13 +476,18 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
     };
     let who = Who { actor: Actor::Agent, host: ses.host.as_str(), session: Some(&ses.session_id) };
     let c = handoff::Ctx { token: Some(&core.token), language: Some(&core.language), retention_ms: policy::ms(core.settings.retention_checkpoint) };
-    let out = handoff::edit(&mut conn, &ses.project_id, &ses.worktree_id, &who, &e, &c, w).map_err(db_err)?;
-    let applied = match &out.outcome {
-        handoff::Outcome::Applied { .. } => true,
-        handoff::Outcome::Unchanged | handoff::Outcome::Replayed => false,
-        handoff::Outcome::Conflict => return Err("event_id was used with another edit; nothing changed".into()),
-        handoff::Outcome::Rejected(m) => return Err(m.clone()),
-        handoff::Outcome::TooLong(over) => {
+    let (out, held, refusal) = match handoff::call(&mut conn, ses, &who, a.work, &e, &c, w).map_err(db_err)? {
+        handoff::Called::One(out, held) => (Some(out), held, false),
+        handoff::Called::Several => (None, Default::default(), false),
+        handoff::Called::Refused(m) if m == handoff::LIST_REFUSAL => (None, Default::default(), true),
+        handoff::Called::Refused(m) => return Err(m),
+    };
+    let applied = match out.as_ref().map(|o| &o.outcome) {
+        Some(handoff::Outcome::Applied { .. }) => true,
+        Some(handoff::Outcome::Unchanged | handoff::Outcome::Replayed) | None => false,
+        Some(handoff::Outcome::Conflict) => return Err("event_id was used with another edit; nothing changed".into()),
+        Some(handoff::Outcome::Rejected(m)) => return Err(m.clone()),
+        Some(handoff::Outcome::TooLong(over)) => {
             let said: Vec<String> = over
                 .iter()
                 .map(|x| match x.unit {
@@ -478,29 +498,67 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
             return Err(said.join("; "));
         }
     };
-    let mut doc = out.doc;
-    // the entries of conflicted or drifted items are labelled; the cited files are read without the connection
+    let work = out.as_ref().and_then(|o| o.work);
     let mut withheld = false;
+    let replayed = matches!(out.as_ref().map(|o| &o.outcome), Some(handoff::Outcome::Replayed));
+    let mut doc = out.and_then(|o| o.doc);
+    // the entries of conflicted or drifted items are labelled, or left out of a list; the cited files are read without the connection
+    let mut ids = handoff::work_sources(&conn, &ses.worktree_id).map_err(db_err)?;
+    ids.extend(doc.iter().flat_map(handoff::sources));
+    let cited = policy::cited(&conn, &ids).map_err(db_err)?;
+    let mut drifted = Default::default();
+    if !cited.is_empty() {
+        let root = crate::scope::worktree_path(&conn, &ses.worktree_id).map_err(db_err)?;
+        drop(conn);
+        drifted = anchor::drifted(root.as_deref().map(Path::new), &cited);
+        conn = live(core, ses)?;
+    }
+    // a forget or a switch may have come while the files were read
+    judge_under(core, &conn, ses)?;
+    let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+    // the branch of the session's last Stop: a list names any other
+    let branch: Option<String> = conn
+        .query_row("SELECT stop_branch FROM session WHERE host=?1 AND session_id=?2", rusqlite::params![ses.host.as_str(), ses.session_id], |r| r.get(0))
+        .map_err(db_err)?;
+    let branch = branch.as_deref().filter(|b| *b != crate::scope::UNKNOWN_BRANCH);
+    let mut others = handoff::listing(&conn, &core.summarizer.home, &ses.project_id, &ses.worktree_id, work, branch, Some(&drifted), w).map_err(db_err)?;
+    // on opening a work, the turns of it that no summary holds yet
+    let fresh = crate::recent::Fresh::new(Some(&core.summarizer.judged), ses, &core.settings);
+    let mut recent = if held.opened { crate::recent::start(&conn, &fresh, now).map_err(db_err)?.section } else { None };
+    core.summarizer.probe("handoff-lists");
+    // the answered work can be another than the one judged above, and these reads can adopt the marker of one who also wrote in it: the
+    // document is read after them
     if let Some(d) = &mut doc {
-        let cited = policy::cited(&conn, &handoff::sources(d).collect::<Vec<_>>()).map_err(db_err)?;
-        let mut drifted = Default::default();
-        if !cited.is_empty() {
-            let root = crate::scope::worktree_path(&conn, &ses.worktree_id).map_err(db_err)?;
-            drop(conn);
-            drifted = anchor::drifted(root.as_deref().map(Path::new), &cited);
-            conn = live(core, ses)?;
-            withheld = !handoff::reread(&conn, &core.summarizer.home, d, w).map_err(db_err)?;
-            judge_under(core, &conn, ses)?;
-            // a call that only reads fails as it would have at its first read
-            if withheld && a.goal.is_none() && e.add.is_empty() && e.remove.is_empty() {
-                return Err(handoff::WITHHELD.into());
-            }
-        }
-        let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+        withheld = !handoff::reread(&conn, &core.summarizer.home, d, w).map_err(db_err)?;
         handoff::label(&conn, d, now, &drifted).map_err(db_err)?;
     }
-    // the session has now seen the document it is answered with
-    if let Some(d) = doc.as_ref().filter(|_| !withheld) {
+    // the second look (2.5): these reads can adopt a marker, or one came after them
+    judge_under(core, &conn, ses)?;
+    // a read, and a repeated event, fail as they would have at a first read
+    if withheld && (replayed || (a.goal.is_none() && e.add.is_empty() && e.remove.is_empty())) {
+        return Err(handoff::WITHHELD.into());
+    }
+    let normal = |sessions: &[(String, String)]| -> Result<bool, String> {
+        for (host, sid) in sessions {
+            if crate::exclusion::state(&conn, &core.summarizer.home, host, sid).map_err(db_err)? != crate::exclusion::State::Normal {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    if !normal(&others.authors)? {
+        others = Default::default();
+    }
+    if !normal(&fresh.sources())? {
+        recent = None;
+    }
+    policy::record_shown(&conn, ses.host.as_str(), &ses.session_id, &others.sources().collect::<Vec<_>>()).map_err(db_err)?;
+    let others = (!others.lines.is_empty()).then(|| others.render());
+    if refusal {
+        return Err([Some(handoff::LIST_REFUSAL.to_string()), others].into_iter().flatten().collect::<Vec<_>>().join("\n"));
+    }
+    // the session has now seen the document it is answered with, when that is of its own work
+    if let Some(d) = doc.as_ref().filter(|_| !withheld && held.own) {
         conn.execute(
             "UPDATE session SET doc_seen = max(doc_seen, ?3), doc_owed = 0 WHERE host=?1 AND session_id=?2",
             rusqlite::params![ses.host.as_str(), ses.session_id, d.revision],
@@ -513,7 +571,22 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
         Some(d) => (d.revision, d.render()),
         None => (doc.as_ref().map_or(0, |d| d.revision), "(empty)".to_string()),
     };
-    Ok(json!({"applied": applied, "revision": revision, "document": text}).to_string())
+    let mut answer = json!({"applied": applied, "revision": revision, "document": text});
+    if let Some(id) = work {
+        answer["work"] = json!(id);
+    } else if others.is_some() {
+        // several works and none chosen: the list is the answer
+        answer.as_object_mut().map(|o| o.remove("document"));
+    }
+    if let Some(list) = others {
+        answer["others"] = json!(list);
+    }
+    // as a start limits them
+    if let Some(section) = &mut recent {
+        while !section.fits_own_limit() && section.reduce() {}
+        answer["recent"] = json!(section.render());
+    }
+    Ok(answer.to_string())
 }
 
 /// The most further wordings of one recall.
@@ -839,7 +912,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Worktree handoff beyond repo; no args reads"
+        description = "Handoff beyond repo; no args reads"
     )]
     async fn handoff_edit(&self, Parameters(Strict(a)): Parameters<Strict<HandoffArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("handoff_edit", ctx, move |core, ses| handoff_edit_call(core, ses, a)).await

@@ -116,9 +116,20 @@ fn doc(goal: Option<&str>, add: &[(&str, &str)], remove: &[i64], event: Option<&
     a
 }
 
-/// The id of the item with exactly this text in a rendered document (`- [id] text`).
+/// Begins the worktree's work by `sid`: beside a live work a session on none edits only by naming one (0051 spec 4).
+fn begun(env: &Env, sid: &str) -> i64 {
+    call_ok(env, Era::Init, "handoff_edit", json!({"goal": "seed"}), sid)["work"].as_i64().unwrap()
+}
+
+/// The `handoff_edit` arguments that name work `id`.
+fn on(id: i64, mut args: Value) -> Value {
+    args["work"] = json!(id);
+    args
+}
+
+/// The id of the item with exactly this text in a rendered document (`- [id] (basis) text`).
 fn item_id(document: &str, text: &str) -> Option<i64> {
-    document.lines().find_map(|l| l.strip_prefix("- [")?.split_once("] ").filter(|(_, t)| *t == text).and_then(|(id, _)| id.parse().ok()))
+    document.lines().find_map(|l| l.strip_prefix("- [")?.split_once("] (agent) ").filter(|(_, t)| *t == text).and_then(|(id, _)| id.parse().ok()))
 }
 
 /// The section a client writes its one item to: 20 clients over 5 sections keep every section at 4 items, inside the limits of all five.
@@ -183,6 +194,7 @@ fn twenty_clients_write_two_hundred_times_each() {
     for c in 0..CLIENTS {
         codex(&env, &format!("a{c:02}"), &r);
     }
+    let work = begun(&env, "a00");
     // (client, write, tool, id): a decision's memory id, or the revision a document edit made. Even writes are decisions; odd ones edit the
     // worktree's one document: a new goal and one item that replaces the client's own previous item (its id comes back in the answer), so the
     // 20 clients hold 20 items between them, 4 in each section, however many edits run.
@@ -201,7 +213,7 @@ fn twenty_clients_write_two_hundred_times_each() {
             } else {
                 let item = format!("item {tag}");
                 let remove: Vec<i64> = mine.into_iter().collect();
-                let args = doc(Some(&format!("goal {tag}")), &[(SECTIONS[c % 5], &item)], &remove, Some(&event));
+                let args = on(work, doc(Some(&format!("goal {tag}")), &[(SECTIONS[c % 5], &item)], &remove, Some(&event)));
                 let v = call_ok(&env, era(c), "handoff_edit", args, &sid);
                 assert_eq!(v["applied"].as_bool(), Some(true), "handoff_edit {tag}: {v}");
                 mine = Some(item_id(v["document"].as_str().unwrap(), &item).unwrap_or_else(|| panic!("{item} is not in the answered document: {v}")));
@@ -245,7 +257,7 @@ fn twenty_clients_write_two_hundred_times_each() {
         }
     }
     assert_eq!((ids.len(), revisions.len()), (2000, 2000));
-    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), 2000, "one revision row per applied edit, none lost");
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), 2001, "one revision row per applied edit and the work's first, none lost");
     assert_eq!(count(&db, "SELECT count(*) FROM handoff_event"), 2000);
     // the document ends as the last applied edit left it: its goal, and each client's last item in the client's section
     let (rev, goal): (i64, String) = db.query_row("SELECT revision, goal FROM handoff WHERE worktree_id=?1", [&wt], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -274,6 +286,7 @@ fn event_id_retransmission_under_contention() {
     for c in 0..CLIENTS {
         codex(&env, &format!("b{c:02}"), &r);
     }
+    let work = begun(&env, "b00");
     const EVENTS: usize = 12;
     // even events are decisions, odd ones edits of the worktree's document (six items of `agreed` fill that section to its limit and no more);
     // every client sends every event with the same content
@@ -282,7 +295,7 @@ fn event_id_retransmission_under_contention() {
         if e.is_multiple_of(2) {
             ("decision_upsert", dec(&format!("b-topic-{e:02}"), &format!("title {text} {e}"), &format!("body {text} {e}"), Some(&event), None))
         } else {
-            ("handoff_edit", doc(Some(&format!("goal {text} {e}")), &[("agreed", &format!("agreed {text} {e}"))], &[], Some(&event)))
+            ("handoff_edit", on(work, doc(Some(&format!("goal {text} {e}")), &[("agreed", &format!("agreed {text} {e}"))], &[], Some(&event))))
         }
     };
     // (event, key, replayed) per client: a decision's key is its memory id (revision 1 in every answer); an edit's key is the revision the answer
@@ -327,8 +340,8 @@ fn event_id_retransmission_under_contention() {
             assert_eq!((actor.as_str(), goal_changed), ("agent", true));
         }
     }
-    // six edits made six revisions and six items, once each, whatever the number of clients that sent them
-    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64);
+    // six edits made six revisions, beside the work's first, and six items, once each, whatever the number of clients that sent them
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64 + 1);
     assert_eq!(count(&db, "SELECT count(*) FROM handoff_event"), (EVENTS / 2) as i64);
     assert_eq!(count(&db, "SELECT count(*) FROM handoff_item WHERE section='agreed'"), (EVENTS / 2) as i64);
     let rev_before: i64 = db.query_row("SELECT revision FROM handoff WHERE worktree_id=?1", [&wt], |r| r.get(0)).unwrap();
@@ -346,7 +359,7 @@ fn event_id_retransmission_under_contention() {
         assert_eq!(text, expected);
     }
     assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), (EVENTS / 2) as i64);
-    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64);
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64 + 1);
     assert_eq!(db.query_row("SELECT revision FROM handoff WHERE worktree_id=?1", [&wt], |r| r.get::<_, i64>(0)).unwrap(), rev_before);
     // the same event_id in another project writes a new row (a new revision of that project's worktree) there
     let (_t2, r2) = repo("c2b");
@@ -355,7 +368,9 @@ fn event_id_retransmission_under_contention() {
     let other_wt = worktree_of(&env, "b-other");
     assert_ne!(other, project);
     for e in [0, 1] {
-        let (tool, args) = write(e, "same");
+        let (tool, mut args) = write(e, "same");
+        // the other project has no work yet: the edit begins its own
+        args.as_object_mut().unwrap().remove("work");
         let v = call_ok(&env, Era::Discover, tool, args, "b-other");
         if e == 0 {
             assert_eq!((v["replayed"].as_bool(), v["revision"].as_i64()), (Some(false), Some(1)));
@@ -366,7 +381,7 @@ fn event_id_retransmission_under_contention() {
     assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{other}'")), 1);
     assert_eq!(count(&db, &format!("SELECT count(*) FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='{other_wt}')")), 1);
     assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), (EVENTS / 2) as i64);
-    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64 + 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64 + 2);
     done("event_id", t0);
 }
 
@@ -555,6 +570,7 @@ fn ten_thousand_items_answer_four_wordings_and_record_handoff_entries_beside_wri
     eprintln!("0034 load: {ITEMS} items stored in {:?}", t0.elapsed());
     let id_of = |i: usize| -> i64 { db.query_row("SELECT id FROM memory WHERE project_id=?1 AND title=?2", params![project, title(i)], |r| r.get(0)).unwrap() };
 
+    let work = begun(&env, "reader");
     let (stop, written) = (AtomicBool::new(false), AtomicUsize::new(0));
     std::thread::scope(|sc| {
         let _stop = SetOnDrop(&stop);
@@ -569,7 +585,7 @@ fn ten_thousand_items_answer_four_wordings_and_record_handoff_entries_beside_wri
                     if i % 2 == 0 {
                         call_ok(env, era(c), "decision_upsert", dec(&format!("w-{c:02}-{i:05}"), &format!("title {tag}"), &format!("body {tag}"), None, None), &sid);
                     } else {
-                        call_ok(env, era(c), "handoff_edit", doc(Some(&format!("goal {tag}")), &[], &[], None), &sid);
+                        call_ok(env, era(c), "handoff_edit", on(work, doc(Some(&format!("goal {tag}")), &[], &[], None)), &sid);
                     }
                     written.fetch_add(1, Ordering::SeqCst);
                     i += 1;
@@ -646,6 +662,7 @@ fn taskkill_during_writes_leaves_a_sound_database() {
     for c in 0..CLIENTS {
         codex(&env, &format!("k{c:02}"), &r);
     }
+    let work = begun(&env, "k00");
     let mut all: Vec<Acked> = Vec::new();
     for round in 0..3usize {
         let (acked_n, inflight_n, killed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
@@ -663,7 +680,7 @@ fn taskkill_during_writes_leaves_a_sound_database() {
                             let (tool, args) = if n.is_multiple_of(2) {
                                 ("decision_upsert", dec(&format!("d-{round}-{c:02}-{n:05}"), &format!("title {tag}"), &format!("body {tag}"), Some(&event), None))
                             } else {
-                                ("handoff_edit", doc(Some(&format!("goal {tag}")), &[], &[], Some(&event)))
+                                ("handoff_edit", on(work, doc(Some(&format!("goal {tag}")), &[], &[], Some(&event))))
                             };
                             let t = Instant::now();
                             inflight_n.fetch_add(1, Ordering::SeqCst);
@@ -757,7 +774,7 @@ fn taskkill_during_writes_leaves_a_sound_database() {
         assert_eq!((v["applied"].as_bool(), v["revision"].as_i64()), (Some(false), Some(revision_before)), "{v}");
         assert_eq!(count(&env.db(), "SELECT revision FROM handoff"), revision_before);
         // an edit after the restart applies
-        let v = call_ok(&env, Era::Init, "handoff_edit", doc(Some(&format!("goal after restart {round}")), &[], &[], Some(&format!("d{round}-post"))), "k01");
+        let v = call_ok(&env, Era::Init, "handoff_edit", on(work, doc(Some(&format!("goal after restart {round}")), &[], &[], Some(&format!("d{round}-post")))), "k01");
         assert_eq!(v["applied"].as_bool(), Some(true), "{v}");
     }
     done("taskkill", t0);
@@ -802,7 +819,7 @@ impl membaton::summarizer::backend::Backend for Doc {
     fn call(&self, req: &membaton::summarizer::backend::Request) -> membaton::summarizer::backend::Reply {
         let mut r = membaton::summarizer::backend::Backend::call(&*self.0, req);
         if let Ok(a) = &mut r.result {
-            a.text = reshape(&a.text);
+            a.text = common::current_shape(&reshape(&a.text));
         }
         r
     }

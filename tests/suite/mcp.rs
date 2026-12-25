@@ -30,7 +30,7 @@ static PROBE: AtomicUsize = AtomicUsize::new(0);
 /// An edit through the given identity (its goal is new each time, so every call makes a revision); the writing session's id.
 fn checkpoint_by(env: &Env, era: Era, header: Option<&str>, session: Option<&str>) -> String {
     let n = PROBE.fetch_add(1, Ordering::SeqCst);
-    env.call_ok(era, "handoff_edit", json!({"goal": format!("binding probe {n}")}), header, session);
+    env.call_ok(era, "handoff_edit", json!({"goal": format!("binding probe {n}"), "work": 0}), header, session);
     env.db().query_row("SELECT session_id FROM handoff_rev ORDER BY revision DESC LIMIT 1", [], |r| r.get(0)).unwrap()
 }
 
@@ -53,7 +53,7 @@ fn handoff_edit_accepts_the_limits_and_rejects_one_more_with_the_cut_count_and_s
     codex(&env, "y", &r);
     let edit = |args: Value| env.call(Era::Init, "handoff_edit", args, None, Some("y"));
     // the goal: 120 characters pass, 121 are cut by one
-    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "g".repeat(120)}), None, Some("y"));
+    let work = env.call_ok(Era::Init, "handoff_edit", json!({"goal": "g".repeat(120)}), None, Some("y"))["work"].clone();
     let before = handoff_state(&env);
     let (err, text) = edit(json!({"goal": "g".repeat(121)}));
     assert!(err && text.contains("goal: cut 1 characters"), "{text}");
@@ -66,9 +66,9 @@ fn handoff_edit_accepts_the_limits_and_rejects_one_more_with_the_cut_count_and_s
     let items: Vec<String> = (0..5).map(|i| format!("changed {i}")).collect();
     env.call_ok(Era::Init, "handoff_edit", json!({"add": {"changed": items}}), None, Some("y"));
     let state = handoff_state(&env);
-    let (err, text) = edit(json!({"goal": "kept goal", "add": {"changed": ["one more"], "open": ["o".repeat(241)]}}));
+    let (err, text) = edit(json!({"work": work, "goal": "kept goal", "add": {"changed": ["one more"], "open": ["o".repeat(241)]}}));
     assert!(err && text.contains("open: cut 1 characters"), "{text}");
-    let (err, text) = edit(json!({"goal": "kept goal", "add": {"changed": ["one more"]}}));
+    let (err, text) = edit(json!({"work": work, "goal": "kept goal", "add": {"changed": ["one more"]}}));
     assert!(err && text.contains("changed: remove 1 items (limit 5, got 6); name ids in remove"), "{text}");
     assert_eq!(handoff_state(&env), state, "a refused edit stores nothing, goal included");
     // naming an id in remove makes room in the same edit
@@ -321,7 +321,7 @@ fn the_summarizers_event_id_prefix_is_refused_by_handoff_edit_over_mcp() {
     assert_eq!(env.db().query_row("SELECT count(*) FROM memory", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "no item stored");
     // another prefix, and sum- inside an id, are fine
     env.call_ok(Era::Init, "handoff_edit", json!({"goal": "x", "event_id": "mine-1"}), None, Some("ms"));
-    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "y", "event_id": "a-sum-1"}), None, Some("ms"));
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "x", "add": {"open": ["y"]}, "event_id": "a-sum-1"}), None, Some("ms"));
     assert_eq!(handoff_state(&env).2, 2, "two event rows");
 }
 
@@ -373,8 +373,9 @@ fn handoff_edit_is_refused_while_an_authors_state_is_unknown_stores_nothing_and_
     let env = Env::start();
     let (_t, r) = repo("withheld");
     codex(&env, "a", &r);
-    codex(&env, "b", &r);
     env.call_ok(Era::Init, "handoff_edit", json!({"goal": "g", "add": {"open": ["by a"]}}), None, Some("a"));
+    // b starts after the work began and is on it
+    codex(&env, "b", &r);
     let before = handoff_state(&env);
     // a folder at the marker path of a's session: its state cannot be told, so the document is withheld
     let marker = membaton::exclusion::marker_path(env.dir.path(), membaton::scope::Host::Codex, "a");
@@ -552,7 +553,7 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
         ("memory_recall", &["live memory", "list newest", "Exact ids/paths/numbers", "short tech terms"][..]),
         ("memory_get", &["Body, evidence, sources"]),
         ("decision_upsert", &["Any item kind", "one current per topic_key", "id replaces one", "Never copy repo content; cite path."]),
-        ("handoff_edit", &["Worktree handoff beyond repo", "no args reads"]),
+        ("handoff_edit", &["Handoff beyond repo", "no args reads"]),
         ("memory_forget", &["id or topic_key, not both", "chain+dependents", "No CLI decisions"]),
     ] {
         words.iter().for_each(|w| assert!(desc(n).contains(w), "{n}: {w}"));

@@ -355,7 +355,7 @@ fn an_entry_of_a_conflicted_or_drifted_item_is_labelled_and_left_out_of_injected
     std::fs::write(b.repo.join("a.txt"), "alpha\nBETA\n").unwrap();
     let text = doc(&b, &cx);
     let (coot, rail) = (entry(&b, "coot copy"), entry(&b, "rail copy"));
-    assert!(text.contains(&format!("[{coot}] (conflicted) coot copy")) && text.contains(&format!("[{rail}] (drifted) rail copy")), "{text}");
+    assert!(text.contains(&format!("[{coot}] (agent) (conflicted) coot copy")) && text.contains(&format!("[{rail}] (agent) (drifted) rail copy")), "{text}");
     assert!(!text.contains("No open or next items."), "a left-out open entry is still open: {text}");
     let show = b.cli("handoff-show", json!({})).to_string();
     assert!(show.contains("(conflicted)") && show.contains("(drifted)"), "{show}");

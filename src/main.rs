@@ -184,13 +184,26 @@ enum DecisionCmd {
 
 #[derive(Subcommand)]
 enum HandoffCmd {
-    /// Print this worktree's document
-    Show,
-    /// Delete this worktree's goal and items and consume its closed turns that no summary has taken
+    /// List this worktree's works: live ones, then ended ones with their last day
+    List,
+    /// Print the document of this worktree's one live work, or the list of several
+    Show {
+        /// Print this work
+        #[arg(long, value_name = "ID")]
+        work: Option<i64>,
+    },
+    /// End a work
+    End { id: i64 },
+    /// Bring an ended work back
+    Restore { id: i64 },
+    /// Delete goal and items and consume the closed turns that no summary has taken: of this worktree, or of one work
     Clear {
         /// Do it (without it the command only says what it would do)
         #[arg(long)]
         yes: bool,
+        /// Only this work
+        #[arg(long, value_name = "ID")]
+        work: Option<i64>,
     },
 }
 
@@ -359,8 +372,16 @@ fn main() -> ExitCode {
         }
         Cmd::Restore { id } => return memory(|call, ui, cwd, _| memcli::restore(call, ui, cwd, id)),
         Cmd::Prune => return memory(|call, ui, _, _| memcli::prune(call, ui)),
-        Cmd::Handoff { action: HandoffCmd::Show } => return memory(|call, ui, cwd, _| memcli::handoff_show(call, ui, cwd)),
-        Cmd::Handoff { action: HandoffCmd::Clear { yes } } => return memory(|call, ui, cwd, _| memcli::handoff_clear(call, ui, cwd, yes)),
+        Cmd::Handoff { action } => {
+            return memory(|call, ui, cwd, _| match action {
+                HandoffCmd::List => memcli::handoff_work(call, ui, cwd, "list", None),
+                HandoffCmd::Show { work: None } => memcli::handoff_show(call, ui, cwd),
+                HandoffCmd::Show { work } => memcli::handoff_work(call, ui, cwd, "show", work),
+                HandoffCmd::End { id } => memcli::handoff_work(call, ui, cwd, "end", Some(id)),
+                HandoffCmd::Restore { id } => memcli::handoff_work(call, ui, cwd, "restore", Some(id)),
+                HandoffCmd::Clear { yes, work } => memcli::handoff_clear(call, ui, cwd, work, yes),
+            });
+        }
         Cmd::Memory { host, action } => {
             let (host, action) = (if let SessionHost::Claude = host { "claude" } else { "codex" }, match action {
                 SessionAction::Exclude => "exclude",

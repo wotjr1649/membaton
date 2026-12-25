@@ -55,7 +55,7 @@ impl Backend for Doc {
     fn call(&self, req: &Request) -> Reply {
         let mut r = self.0.call(req);
         if let Ok(a) = &mut r.result {
-            a.text = reshape(&a.text);
+            a.text = crate::common::current_shape(&reshape(&a.text));
         }
         r
     }

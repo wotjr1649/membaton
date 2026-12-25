@@ -55,7 +55,7 @@ const SQL_A: &str = "SELECT s.host, s.session_id FROM
   WHERE EXISTS (SELECT 1 FROM turn INDEXED BY turn_newest WHERE turn.host = s.host AND turn.session_id = s.session_id AND turn.closed_ms IS NOT NULL)
   LIMIT ?2";
 /// (b) One source: its newest closed turns by the index, scalar columns and the byte length of the text only, at most 20 rows.
-const SQL_B: &str = "SELECT turn, closed_ms, worktree_id, quiet, malformed, close_end, version,
+const SQL_B: &str = "SELECT turn, closed_ms, worktree_id, quiet, malformed, close_end, version, work_id,
     COALESCE(octet_length(prompt), 0) + COALESCE(octet_length(answer), 0)
   FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20";
 /// (b2) Whether the source has a closed turn below the oldest row read: one index probe, no row data.
@@ -279,6 +279,9 @@ impl Read {
 pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: i64) -> rusqlite::Result<Read> {
     let keep = i64::try_from(s.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     let mut out = Read::default();
+    // which turns are the reader's (0051 spec 2.4): those of its work and, while no other work is live, those without one; unbound, the latter alone
+    let work = crate::handoff::bound(conn, ses.host.as_str(), &ses.session_id)?.map(|h| h.id);
+    let loose = work.is_none() || crate::handoff::live_works(conn, &ses.project_id, &ses.worktree_id, now, 2)?.iter().all(|h| Some(h.id) == work);
     let (sources, more) = candidates(conn, &ses.project_id)?;
     (out.bound, out.bound_other) = (more, more);
     for (host, sid) in sources {
@@ -314,10 +317,10 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
         if lacking.is_some() {
             out.withhold(own);
         }
-        type Row = (i64, i64, String, bool, bool, Option<i64>, i64, i64);
+        type Row = (i64, i64, String, bool, bool, Option<i64>, i64, Option<i64>, i64);
         let rows: Vec<Row> = conn
             .prepare_cached(SQL_B)?
-            .query_map(params![host, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+            .query_map(params![host, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?
             .collect::<Result<_, _>>()?;
         // exactly the bound is no loss: one more index probe below the oldest row read says whether a 21st turn exists
         if rows.len() >= TURNS_PER_SOURCE {
@@ -326,8 +329,9 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
             out.bound |= more;
             out.bound_other |= more && !own;
         }
-        for (turn, closed_ms, worktree, quiet, malformed, close_end, version, text) in rows {
-            if worktree != ses.worktree_id || quiet || malformed || text == 0 || closed_ms < now - keep {
+        for (turn, closed_ms, worktree, quiet, malformed, close_end, version, of, text) in rows {
+            let theirs = of.map_or(loose, |of| Some(of) == work);
+            if !theirs || worktree != ses.worktree_id || quiet || malformed || text == 0 || closed_ms < now - keep {
                 continue;
             }
             if let Some(code) = lacking {

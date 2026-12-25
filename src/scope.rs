@@ -632,6 +632,8 @@ impl From<rusqlite::Error> for RegisterError {
 pub struct Registered {
     pub session: Session,
     pub new: bool,
+    /// The session moved to another worktree with this hook.
+    pub moved: bool,
     /// A later hook's `cwd` that is in another project or has no scope: ignored, to be logged.
     pub ignored_cwd: Option<String>,
     /// A new session in a Git scope: the branch read at registration, for its session-start injection.
@@ -746,14 +748,15 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
                     call.clear_host
                 ],
             )?;
-            // a session that really moves to another worktree has seen, been served and is owed nothing of the new worktree's handoff document
-            // (0028 spec 4): the revisions it holds were another worktree's
-            if moved.is_some_and(|c| c.worktree_id != s.worktree_id) {
-                tx.execute("UPDATE session SET doc_seen=0, doc_served=0, doc_owed=0 WHERE host=?1 AND session_id=?2", params![call.host.as_str(), call.session_id])?;
+            // a session that really moves to another worktree leaves its work behind (0051 spec 1.1) and has seen, been served and is owed nothing
+            // of a handoff document there (0028 spec 4): the revisions it holds were another worktree's
+            let left = moved.is_some_and(|c| c.worktree_id != s.worktree_id);
+            if left {
+                tx.execute("UPDATE session SET work_id=NULL, doc_seen=0, doc_served=0, doc_owed=0 WHERE host=?1 AND session_id=?2", params![call.host.as_str(), call.session_id])?;
             }
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");
             tx.commit()?;
-            Ok(Registered { session, new: false, ignored_cwd, start_git: None, defaulted: false })
+            Ok(Registered { session, new: false, moved: left, ignored_cwd, start_git: None, defaulted: false })
         }
         None => {
             let anchor = anchor(call)?;
@@ -789,7 +792,7 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
             let defaulted = crate::exclusion::default_on(&tx, call.host.as_str(), &scope.worktree_id)? && crate::exclusion::mark(&tx, call.host.as_str(), call.session_id)?;
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");
             tx.commit()?;
-            Ok(Registered { session, new: true, ignored_cwd, start_git: scope.git.then_some(git), defaulted })
+            Ok(Registered { session, new: true, moved: false, ignored_cwd, start_git: scope.git.then_some(git), defaulted })
         }
     }
 }

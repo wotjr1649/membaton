@@ -775,6 +775,9 @@ fn counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut
     r.warn(item, format!("{}{more} (warning at {limit}, `{key}`); nothing is deleted or stopped at this size", named.join("; ")));
 }
 
+/// A project of the documents line: its path, then its live, bare, expired and ended works.
+type Documents = (String, i64, i64, i64, i64);
+
 /// The handoff documents that hold anything, per project: live, live with nothing open or next, and expired, at most 5 projects named
 /// (0028 spec 8); and the worktrees whose live document is withheld because the memory state of one of its authors cannot be read (spec 1),
 /// judged without adopting a marker or writing anything. Counts only: no goal, item or session is shown.
@@ -782,23 +785,31 @@ fn documents(c: &Ctx, conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     const SHOWN: usize = 5;
     const HOLDS: &str = "(h.goal <> '' OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.work_id = h.id))";
     // a live document can hold only rows that are expired and not yet pruned: it counts as neither live nor expired
-    const LIVE: &str = "(h.expires_ms > ?1 AND ((h.goal <> '' AND coalesce(h.goal_expires_ms, h.expires_ms) > ?1)
+    // an ended work is counted apart (0051 spec 14)
+    const LIVE: &str = "(h.ended_ms IS NULL AND h.expires_ms > ?1 AND ((h.goal <> '' AND coalesce(h.goal_expires_ms, h.expires_ms) > ?1)
         OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.work_id = h.id AND coalesce(i.expires_ms, h.expires_ms) > ?1)))";
-    let rows: rusqlite::Result<Vec<(String, i64, i64, i64)>> = conn
+    let rows: rusqlite::Result<Vec<Documents>> = conn
         .prepare(&format!(
             "SELECT coalesce(s.display_path, h.project_id) AS p, coalesce(sum({LIVE}), 0),
                     coalesce(sum({LIVE} AND NOT EXISTS (SELECT 1 FROM handoff_item i WHERE i.work_id = h.id AND i.section IN ('open', 'next')
                       AND coalesce(i.expires_ms, h.expires_ms) > ?1)), 0),
-                    coalesce(sum(h.expires_ms <= ?1), 0)
+                    coalesce(sum(h.ended_ms IS NULL AND h.expires_ms <= ?1), 0), coalesce(sum(h.ended_ms IS NOT NULL), 0)
              FROM handoff h LEFT JOIN scope s ON s.id = h.project_id AND s.kind = 'project'
              WHERE {HOLDS} GROUP BY h.project_id ORDER BY p, h.project_id LIMIT ?2"
         ))
-        .and_then(|mut st| st.query_map(rusqlite::params![now, (SHOWN + 1) as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect());
+        .and_then(|mut st| st.query_map(rusqlite::params![now, (SHOWN + 1) as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?.collect());
     match rows {
         Err(_) => r.warn("handoff documents", "unknown: the documents cannot be read"),
         Ok(v) if v.is_empty() => r.ok("handoff documents", "none"),
         Ok(v) => {
-            let named: Vec<String> = v.iter().take(SHOWN).map(|(p, live, bare, old)| format!("{p}: {live} live ({bare} with no open or next items), {old} expired")).collect();
+            let named: Vec<String> = v
+                .iter()
+                .take(SHOWN)
+                .map(|(p, live, bare, old, ended)| {
+                    let ended = if *ended > 0 { format!(", {ended} ended") } else { String::new() };
+                    format!("{p}: {live} live ({bare} with no open or next items), {old} expired{ended}")
+                })
+                .collect();
             let more = if v.len() > SHOWN { "; and more projects" } else { "" };
             r.ok("handoff documents", format!("{}{more}", named.join("; ")));
         }
@@ -806,10 +817,10 @@ fn documents(c: &Ctx, conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     // the authors of the live documents, once each: a marker that cannot be looked at withholds every document it wrote into
     let authors: rusqlite::Result<Vec<(String, String, String)>> = conn
         .prepare(
-            "SELECT h.worktree_id, h.goal_host, h.goal_session FROM handoff h WHERE h.expires_ms > ?1 AND h.goal <> '' AND h.goal_session IS NOT NULL
+            "SELECT h.worktree_id, h.goal_host, h.goal_session FROM handoff h WHERE h.ended_ms IS NULL AND h.expires_ms > ?1 AND h.goal <> '' AND h.goal_session IS NOT NULL
                 AND coalesce(h.goal_expires_ms, h.expires_ms) > ?1
              UNION SELECT h.worktree_id, i.host, i.session_id FROM handoff h JOIN handoff_item i ON i.work_id = h.id
-              WHERE h.expires_ms > ?1 AND i.session_id IS NOT NULL AND coalesce(i.expires_ms, h.expires_ms) > ?1",
+              WHERE h.ended_ms IS NULL AND h.expires_ms > ?1 AND i.session_id IS NOT NULL AND coalesce(i.expires_ms, h.expires_ms) > ?1",
         )
         .and_then(|mut st| st.query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
     let Ok(authors) = authors else {

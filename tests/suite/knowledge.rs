@@ -78,6 +78,15 @@ impl Bed {
     }
 
     pub(crate) fn call(&self, w: &Who, tool: &str, args: Value) -> Value {
+        // a session that started before the work began is on none yet (0051 spec 4): it reads first, which binds it
+        if tool == "handoff_edit" {
+            let (err, text) = self.raw(w, tool, args.clone());
+            if !err {
+                return serde_json::from_str(&text).unwrap();
+            }
+            assert!(text.starts_with("this session is on no work"), "{tool}: {text}");
+            self.env.call_ok(Era::Init, tool, json!({}), w.header.as_deref(), w.session.as_deref());
+        }
         self.env.call_ok(Era::Init, tool, args, w.header.as_deref(), w.session.as_deref())
     }
 

@@ -10,7 +10,7 @@ The tables are those of [0050](../0050-work-key/spec.md). A work is **live** whe
    2. A session without a work, or whose work the user ended, is **unbound**. Its row keeps the id of an ended work, so the user's restore binds it again.
    3. Sessions from before are bound once, in one transaction, before a daemon of this build first serves; a key in `meta` says it is done. A session gets the work of its worktree when that has the revision the session has seen, or one that names the session. Its open and waiting turns get the work of their worktree by the same test. The marks of 1.5 stay.
    4. A session with memory off or unreadable gets no work and no list, and gives no work; for 1.1.2 no older session takes its place.
-   5. A change of a session's work sets `doc_seen`, `doc_served` and `doc_owed` to 0 in the same transaction. Prune does so itself before it deletes a work.
+   5. A change of a session's work sets `doc_seen`, `doc_served` and `doc_owed` to 0 in the same transaction. Prune does so itself before it deletes a work. A binding by 1.1 then sets `doc_owed` to 1, so that the document comes whoever wrote it; a start that carries it sets it to 0.
    6. A turn keeps the work its session is bound to when the prompt is captured, or none, read in the transaction of the capture.
    7. By the state of a session's work:
 
@@ -42,7 +42,7 @@ The tables are those of [0050](../0050-work-key/spec.md). A work is **live** whe
    | any other number | any | Refused; for a work that the user ended it names `membaton handoff restore` |
 
    1. A refusal stores nothing and binds nothing. Binding and edit are one transaction.
-   2. Every binding by this tool also moves the session's open turn. Of its waiting turns that have the work it leaves, those captured before another session began that work (number below its `base_rev`) have none from then on. A read that binds does as 1.1.3.
+   2. Every binding by this tool also moves the session's open turn. Of its waiting turns that have the work it leaves, those captured before another session began that work (number below its `base_rev`) have none from then on. A read that binds does as 1.1.3, and so does an edit by which an unbound session begins a work while none is live.
    3. The answer gains `work`; `others`, the list of 2.2, when other works are live; and on opening `recent`, the turns of 2.4 as a start limits them.
    4. A repeated `event_id` is looked up by its worktree before anything else. It answers with the document of the work it was made in and moves nothing, the session's document state included unless that work is its own. Without such a work it answers as a read that binds nothing. `work` joins the compared payload only when given.
    5. The tool says to use `work: 0` for another task.
@@ -63,14 +63,15 @@ The tables are those of [0050](../0050-work-key/spec.md). A work is **live** whe
       - its open and waiting turns that have the work of the turns;
       - each entry of the old work that the first answer names in `remove` and whose stored text it also adds, in the same section, compared before the path check. It keeps all but its work, and the copy is dropped. A [fresh entry](../../specs/summarizer-runs.md#fresh-entries) moves only when this session's agent wrote it. The old work's revision says that it removed something.
 
-      Any other entry stays; one named without a copy is removed by today's rules if the final call showed its document, else by a later summary. The revision that tells whether an entry is fresh is looked up among all works of the worktree, so a moved entry stays fresh. Known limits: an entry for B that is not named, or was written after the input was read, stays in A; a fresh one copied in other words stands in both; a done one that is copied goes to B.
+      Neither the session nor a turn moves when this session's agent began the work of the turns after the group's last turn. Any other entry stays; one named without a copy is removed by today's rules if the final call showed its document, else by a later summary. The revision that tells whether an entry is fresh is looked up among all works of the worktree, so a moved entry stays fresh. Known limits: an entry for B that is not named, or was written after the input was read, stays in A; a fresh one copied in other words stands in both; a done one that is copied goes to B.
    5. Into a work whose document the final call did not show, entries take free room only; one that finds none stays where it was, or is left out.
    6. A session moved to an existing work is owed its document at the next prompt. For a new work it counts as seen. An applied summary stores the branch of its last turn in the work it writes.
    7. What makes a run stale is read from the revisions of the shown work. Besides:
       - before an attempt that sends the list, each of its texts must still be stored as shown and its author's state be normal, else nothing is sent and the input is built again;
-      - at the outcome those authors must still be normal, and a work that the turns did not have must be live.
+      - at the outcome those authors must still be normal, and a work that the turns did not have must be live;
+      - when the final call showed no document and the edit would begin a work, no live work of the worktree may have begun since the input was built.
    8. Known limits. A group that ends A and begins B puts A's last additions into B. An answer that names another listed work loses the end of A. A work beyond the ten cannot be named.
-   9. **When prune deletes a work, it settles its turns** in the same transaction. Closed ones captured before the work was ended are consumed without a summary; all others, also of a work that only expired, have no work from then on. A number without a row, which only a build of 0050 leaves, is not sent, and the next prune consumes it. Known limit: the knowledge items of consumed turns are lost.
+   9. **When prune deletes a work, it settles its turns** in the same transaction. Closed ones captured before the work was ended are consumed without a summary; all others, also of a work that only expired, have no work from then on. A number without a row, which only a build of 0050 leaves, is not sent, and the next prune consumes it. Known limits: the knowledge items of consumed turns are lost; a turn captured while the clock ran ahead counts as captured after the end.
 6. **End and restore** ([handoff documents](../../specs/storage.md#handoff-documents)).
    1. `goal_done` ends the shown work when, after the edit, no row of `open` or `next` is left and `lapsed` is 0. Goal and entries stay in the row. Otherwise only the goal ends.
    2. Prune deletes an ended work `retention.grace` after its expiry or its end, whichever comes first.
@@ -78,7 +79,7 @@ The tables are those of [0050](../0050-work-key/spec.md). A work is **live** whe
    4. `handoff end` ends a live work or makes the summarizer's end final; either way the end is now. Only `handoff restore` undoes it.
    5. A restore changes no text and no expiry. A work in which nothing has stayed unexpired cannot be restored.
    6. End and restore write one revision each, with their actor and no flag.
-7. **Who said it.** In a summary's `add`, `agreed` is a list of `{quote, text}`. When the quote passes the check of a conflict's quote, the entry's `basis` is `user`, otherwise `agent`. An entry of `handoff_edit` is always `agent`. Every document shows it after the id, outside the text that a model copies: `- [12] (user) text`; an older entry has none. It does not count in the section's limit. Known limits: an answer under 8 characters, and a user's decision that the agent recorded first, show `agent`.
+7. **Who said it.** In a summary's `add`, `agreed` is a list of `{quote, text}`. When the quote passes the check of a conflict's quote, the entry's `basis` is `user`, otherwise `agent`. An entry of `handoff_edit` is always `agent`. Every document shows it after the id, outside the text that a model copies: `- [12] (user) text`; an older entry has none. It does not count in the section's limit; the instruction says that it is no part of the text, and a leading label in an added text is dropped. Known limits: an answer under 8 characters, and a user's decision that the agent recorded first, show `agent`.
 8. **Instruction** ([input](../../specs/summarizer-runs.md#input)): the document is that of one work; `about`, with an aside and doubt meaning the shown id; an entry that belongs to the other work is named in `remove` and copied word for word into `add`; `goal_done` means that this work is finished, also when another begins; the quote of an `agreed` entry; and: a limit that the user set for one step ("for now", "in this fix") is an `agreed` entry at most, never an item.
 9. **Privacy.**
    1. No deletion of text brings an ended work back or lengthens its time.

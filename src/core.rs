@@ -15,7 +15,7 @@ use crate::policy::{ForgetOutcome, Intent, ItemInput, Origin, Outcome, PruneOutc
 use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError, Scoper, Session};
 use crate::settings::{self, Loaded, Settings};
 use crate::{db, hooklog, policy, proc, summarizer, upgrade};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -59,6 +59,7 @@ impl Core {
         let mut conn = db::open_with(&dir.join("membaton.db"), Some(&token)).map_err(|e| format!("cannot open the database: {e}"))?;
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
         summarizer::path_forms(&mut conn).map_err(|e| format!("cannot update the stored transcript paths: {e}"))?;
+        crate::handoff::bind_older(&mut conn, dir).map_err(|e| format!("cannot bind the sessions from before to their works: {e}"))?;
         // the deletions that run without settings in hand (an exclusion adopted in a hook) use the retention this daemon loaded
         conn.execute("INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", rusqlite::params![crate::handoff::RETENTION_KEY, policy::ms(settings.retention_checkpoint).to_string()])
             .map_err(|e| format!("cannot record the handoff retention: {e}"))?;
@@ -108,13 +109,13 @@ impl Core {
 
     /// Where the session's worktree stands at this start (0044 spec 3): the branch the start read and HEAD, read without the connection held
     /// and only when the document's last writer has a position to compare it with. None when there is none, or git gave no HEAD.
-    fn head_here(&self, ses: &Session, start: &GitState, began: Instant, w: i64) -> rusqlite::Result<Option<GitState>> {
+    fn head_here(&self, ses: &Session, start: &GitState, began: Instant) -> rusqlite::Result<Option<GitState>> {
         if [scope::UNKNOWN_BRANCH, scope::NO_GIT_BRANCH].contains(&start.branch.as_str()) {
             return Ok(None);
         }
         let path = {
             let conn = self.conn();
-            if handoff::writer_stop(&conn, &self.summarizer.home, &ses.worktree_id, (ses.host.as_str(), &ses.session_id), w)?.is_none() {
+            if handoff::writer_stop(&conn, &self.summarizer.home, &ses.worktree_id, (ses.host.as_str(), &ses.session_id))?.is_none() {
                 return Ok(None);
             }
             scope::worktree_path(&conn, &ses.worktree_id)?
@@ -246,6 +247,15 @@ impl Core {
         if let Some(held) = self.held_back(host, &r.session_id, &log)? {
             return Ok(held);
         }
+        // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer
+        if r.event == "session-start" || (r.event != "prompt" && (reg.new || reg.moved)) {
+            let after_clear = r.event == "session-start" && r.source.as_deref() == Some("clear");
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = policy::rule_now(&tx, w)?;
+            handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, now)?;
+            tx.commit()?;
+        }
         let mut notice = None;
         // section 3: scope and branch only; a new session reuses the branch read at registration
         let branch = || -> rusqlite::Result<GitState> {
@@ -295,7 +305,7 @@ impl Core {
                 }
                 // the cited files are read before the last exclusion look, as on the prompt path
                 let drifted = self.drifted(ses, true, w)?;
-                let here = if r.source.as_deref() == Some("compact") { None } else { self.head_here(ses, &git, began, w)? };
+                let here = if r.source.as_deref() == Some("compact") { None } else { self.head_here(ses, &git, began)? };
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
                 }
@@ -617,6 +627,125 @@ impl Core {
         Ok((Some(o), cond))
     }
 
+    /// The document of the worktree, or of one work, as `membaton handoff show` prints it (none: nothing to show). The author-state gate:
+    /// a document whose author's state cannot be read is withheld whole.
+    fn handoff_text(&self, sc: &scope::Scope, work: Option<i64>, w: i64) -> Result<Option<String>, String> {
+        let db = |e: rusqlite::Error| format!("database error: {e}");
+        let (read, cited) = {
+            let conn = self.conn();
+            let read = match work {
+                Some(id) => handoff::read_work(&conn, &self.summarizer.home, id, w),
+                None => handoff::read(&conn, &self.summarizer.home, &sc.project_id, &sc.worktree_id, w),
+            }
+            .map_err(db)?;
+            let cited = match &read {
+                handoff::Read::Doc(Some(d)) => policy::cited(&conn, &handoff::sources(d).collect::<Vec<_>>()).map_err(db)?,
+                _ => Vec::new(),
+            };
+            (read, cited)
+        };
+        let handoff::Read::Doc(mut d) = read else { return Err(handoff::WITHHELD.into()) };
+        if let Some(d) = &mut d {
+            let drifted = anchor::drifted(Some(Path::new(&sc.worktree_path)), &cited);
+            let conn = self.conn();
+            if !handoff::reread(&conn, &self.summarizer.home, d, w).map_err(db)? {
+                return Err(handoff::WITHHELD.into());
+            }
+            handoff::label(&conn, d, policy::clock(&conn, w).map_err(db)?.now, &drifted).map_err(db)?;
+        }
+        Ok(d.filter(|d| !d.is_empty()).map(|d| d.render()))
+    }
+
+    /// `membaton handoff list` (0051 spec 10.1).
+    fn handoff_list(&self, sc: &scope::Scope, w: i64) -> Result<String, String> {
+        let db = |e: rusqlite::Error| format!("database error: {e}");
+        let cited = {
+            let conn = self.conn();
+            policy::cited(&conn, &handoff::work_sources(&conn, &sc.worktree_id).map_err(db)?).map_err(db)?
+        };
+        let drifted = anchor::drifted(Some(Path::new(&sc.worktree_path)), &cited);
+        let zone = crate::localtime::Zone::detect();
+        let grace = policy::ms(self.settings.retention_grace);
+        let now_on = self.scoper.branch(&sc.worktree_path).branch;
+        let branch = Some(now_on.as_str()).filter(|b| ![scope::UNKNOWN_BRANCH, scope::NO_GIT_BRANCH].contains(b));
+        let after = || self.summarizer.probe("handoff-command");
+        handoff::command_list(&self.conn(), &self.summarizer.home, (&sc.project_id, &sc.worktree_id), branch, &drifted, grace, &|ms| zone.date(ms), &after, w).map_err(db)
+    }
+
+    /// The command line's forms on one work and its list (0051 spec 10), over a route an older daemon refuses. A work is one of this
+    /// project, of whatever worktree.
+    fn handoff_work(&self, sc: &scope::Scope, action: &str, work: Option<i64>, w: i64) -> Result<Value, String> {
+        let db = |e: rusqlite::Error| format!("database error: {e}");
+        if action == "list" {
+            return Ok(json!({"text": self.handoff_list(sc, w)?}));
+        }
+        if !matches!(action, "show" | "end" | "restore" | "clear") {
+            return Err("action must be list, show, end, restore or clear".into());
+        }
+        let id = work.ok_or("give the id of a work")?;
+        let none = || format!("no work {id} in this project; `membaton handoff list` names them");
+        let of_project = |conn: &Connection| Ok::<_, String>(handoff::head(conn, id).map_err(db)?.filter(|h| h.project == sc.project_id));
+        match action {
+            "show" => {
+                let h = of_project(&self.conn())?.ok_or_else(none)?;
+                let text = self.handoff_text(sc, Some(id), w)?;
+                let ended = if h.ended_ms.is_some() { format!(", {}", handoff::ended_by(&h)) } else { String::new() };
+                Ok(json!({"text": text.map_or_else(|| format!("Work {id}{ended} holds nothing unexpired."), |t| format!("Work {id}{ended}\n{t}"))}))
+            }
+            "clear" => {
+                of_project(&self.conn())?.ok_or_else(none)?;
+                let r = handoff::clear_work(&mut self.conn(), id, policy::ms(self.settings.retention_checkpoint), w).map_err(db)?;
+                Ok(json!({"cleared": r.cleared, "turns": r.turns, "complete": r.complete}))
+            }
+            _ => {
+                let (mut text, worktree) = {
+                    let mut conn = self.conn();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+                    let now = policy::clock(&tx, w).map_err(db)?.now;
+                    let h = of_project(&tx)?.ok_or_else(none)?;
+                    let text = if action == "end" {
+                        // the summarizer's end of a work may be made final whatever it still holds
+                        if h.ended_by_user() {
+                            return Err(format!("work {id} was already ended by the user"));
+                        }
+                        if h.ended_ms.is_none() && !handoff::unexpired(&tx, &h, now).map_err(db)? {
+                            return Err(format!("work {id} is not live: it holds nothing unexpired"));
+                        }
+                        handoff::end(&tx, id, now).map_err(db)?;
+                        let h = of_project(&tx)?.ok_or_else(none)?;
+                        // a restore needs something unexpired (6.5): none is promised beyond that, and none where there is nothing
+                        let back = if handoff::unexpired(&tx, &h, now).map_err(db)? {
+                            let last = handoff::last_day(&h, policy::ms(self.settings.retention_grace)).min(h.expires_ms);
+                            format!(" Until {} `membaton handoff restore {id}` brings it back.", crate::localtime::Zone::detect().date(last))
+                        } else {
+                            String::new()
+                        };
+                        format!("Work {id} is ended.{back}")
+                    } else {
+                        if h.ended_ms.is_none() {
+                            return Err(format!("work {id} is not ended"));
+                        }
+                        if !handoff::unexpired(&tx, &h, now).map_err(db)? {
+                            return Err(format!("work {id} cannot be restored: nothing in it has stayed unexpired"));
+                        }
+                        handoff::revive(&tx, id, &handoff::Who::USER, now).map_err(db)?;
+                        let live = handoff::live_works(&tx, &h.project, &h.worktree, now, -1).map_err(db)?;
+                        let twin = live.iter().find(|o| o.id != id && !h.live_goal(now).is_empty() && o.live_goal(now) == h.live_goal(now));
+                        twin.map_or_else(|| format!("Work {id} is live again."), |o| format!("Work {id} is live again; work {} is live here with the same goal.", o.id))
+                    };
+                    let worktree = if h.worktree == sc.worktree_id { None } else { Some(scope::worktree_path(&tx, &h.worktree).map_err(db)?.unwrap_or(h.worktree)) };
+                    tx.commit().map_err(db)?;
+                    (text, worktree)
+                };
+                if let Some(path) = worktree {
+                    let gone = if Path::new(&path).exists() { "" } else { ", which is not there" };
+                    text.push_str(&format!(" It belongs to the worktree at {path}{gone}."));
+                }
+                Ok(json!({"text": text}))
+            }
+        }
+    }
+
     /// `/admin/memory/<op>` (0005 spec section 2): the memory CLI's operations, with `trust='user'`, host `cli` and
     /// no session. `cwd` in the body is the CLI's folder, whose scope is identified and recorded as registration does.
     pub fn admin_memory(&self, op: &str, b: &Value, w: i64) -> Result<Value, String> {
@@ -652,7 +781,7 @@ impl Core {
                     RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
                 };
             }
-            "decision-add" | "item-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "handoff-show" | "handoff-clear" => {}
+            "decision-add" | "item-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "handoff-show" | "handoff-clear" | "handoff-work" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
         // a fresh lookup (spec 2.2)
@@ -669,31 +798,19 @@ impl Core {
         let item = |r: &Row| json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title(r)});
         match op {
             "handoff-show" => {
-                // the author-state gate: a document whose author's state cannot be read is withheld whole
-                let (read, cited) = {
+                // several live works: the list (0051 spec 10.2)
+                let several = {
                     let conn = self.conn();
-                    let read = crate::handoff::read(&conn, &self.summarizer.home, p, &sc.worktree_id, w).map_err(db)?;
-                    let cited = match &read {
-                        crate::handoff::Read::Doc(Some(d)) => policy::cited(&conn, &crate::handoff::sources(d).collect::<Vec<_>>()).map_err(db)?,
-                        _ => Vec::new(),
-                    };
-                    (read, cited)
+                    let now = policy::clock(&conn, w).map_err(db)?.now;
+                    crate::handoff::live_works(&conn, p, &sc.worktree_id, now, 2).map_err(db)?.len() > 1
                 };
-                match read {
-                    crate::handoff::Read::Withheld => Err(crate::handoff::WITHHELD.into()),
-                    crate::handoff::Read::Doc(mut d) => {
-                        if let Some(d) = &mut d {
-                            let drifted = anchor::drifted(Some(Path::new(&sc.worktree_path)), &cited);
-                            let conn = self.conn();
-                            if !crate::handoff::reread(&conn, &self.summarizer.home, d, w).map_err(db)? {
-                                return Err(crate::handoff::WITHHELD.into());
-                            }
-                            crate::handoff::label(&conn, d, policy::clock(&conn, w).map_err(db)?.now, &drifted).map_err(db)?;
-                        }
-                        Ok(json!({"text": d.filter(|d| !d.is_empty()).map(|d| d.render())}))
-                    }
+                if several {
+                    let list = self.handoff_list(&sc, w)?;
+                    return Ok(json!({"text": format!("{list}\nRun `membaton handoff show --work ID` for one.")}));
                 }
+                Ok(json!({"text": self.handoff_text(&sc, None, w)?}))
             }
+            "handoff-work" => self.handoff_work(&sc, b["action"].as_str().unwrap_or(""), b["work"].as_i64(), w),
             "handoff-clear" => {
                 // no author state is read: clearing never waits for one
                 let r = crate::handoff::clear(&mut self.conn(), p, &sc.worktree_id, policy::ms(s.retention_checkpoint), w).map_err(db)?;

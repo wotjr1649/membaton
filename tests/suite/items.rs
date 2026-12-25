@@ -36,7 +36,7 @@ fn quoted(id: i64, title: &str, body: &str, quote: &str) -> Value {
 
 /// An answer that adds `agreed` to the document and proposes `items`.
 fn answer_with(agreed: &[&str], items: &[Value]) -> String {
-    json!({"skip": false, "goal": "g", "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": [], "conflicts": [], "items": items})
+    json!({"about":-1,"skip": false, "goal": "g", "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": [], "conflicts": [], "items": items})
         .to_string()
 }
 
@@ -348,7 +348,7 @@ fn an_item_of_a_wrong_type_or_shape_makes_the_answer_malformed() {
     for bad in [missing, wrong, kind, extra, json!("text")] {
         assert!(parse_answer(&answer(std::slice::from_ref(&bad))).is_none(), "{bad}");
     }
-    assert!(parse_answer(r#"{"skip":true,"goal":"","goal_done":false,"add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[]}"#).is_none(), "items is required");
+    assert!(parse_answer(r#"{"about":-1,"skip":true,"goal":"","goal_done":false,"add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[]}"#).is_none(), "items is required");
     let s = S::new();
     s.run("carry on", answer(&[json!({"kind": "fact"})]));
     assert_eq!(s.lab.core.conn().query_row("SELECT outcome FROM summary_log", [], |r| r.get::<_, String>(0)).unwrap(), "malformed");
@@ -1013,7 +1013,7 @@ fn there_is_no_check_call_without_a_statement_or_a_candidate_or_for_a_replay() {
     s.turn("the shop", "ok");
     s.check();
     // nothing in \`items\`, \`agreed\` or \`tried\` states anything
-    let changed = json!({"skip": false, "goal": "the shop", "goal_done": false, "add": {"changed": ["the shop"], "agreed": [], "tried": [], "open": ["the shop"], "next": []}, "remove": [], "conflicts": [], "items": []});
+    let changed = json!({"about":-1,"skip": false, "goal": "the shop", "goal_done": false, "add": {"changed": ["the shop"], "agreed": [], "tried": [], "open": ["the shop"], "next": []}, "remove": [], "conflicts": [], "items": []});
     s.run("the shop again", changed.to_string());
     // no listed item is found for what it states
     s.run("birds", said("pelicans fly north"));
@@ -1039,7 +1039,7 @@ fn the_statements_are_at_most_twelve_and_the_candidates_eight_with_the_named_one
     let named = s.given("Van", "Van parks behind depot");
     let agreed: Vec<String> = (0..8).map(|i| format!("marmot agreed {i}")).collect();
     let tried: Vec<String> = (0..8).map(|i| format!("marmot tried {i}")).collect();
-    let reply = json!({"skip": false, "goal": "marmot", "goal_done": false, "add": {"changed": ["not stated"], "agreed": agreed, "tried": tried, "open": [], "next": []}, "remove": [], "conflicts": [], "items": [correct(named, "Van", "Van parks in the yard")]});
+    let reply = json!({"about":-1,"skip": false, "goal": "marmot", "goal_done": false, "add": {"changed": ["not stated"], "agreed": agreed, "tried": tried, "open": [], "next": []}, "remove": [], "conflicts": [], "items": [correct(named, "Van", "Van parks in the yard")]});
     s.checked("marmot", reply.to_string(), changes(&[]));
     let input = s.lab.fake.check_inputs().pop().expect("a check call");
     let (known, rest) = input.split_once("\n\nStatements:\n").unwrap();

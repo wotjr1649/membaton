@@ -1122,6 +1122,12 @@ fn the_documents_line_counts_live_and_expired_documents_per_project_and_shows_no
     assert!(!r.text().contains("PRIVATE") && !r.text().contains("proj-empty"), "{}", r.text());
     assert!(!r.text().contains("withheld"), "{}", r.text());
     assert_eq!(r.errors, 0, "{}", r.text());
+    // ended works are counted apart (0051 spec 14)
+    let conn = membaton::db::open(&db_path).unwrap();
+    conn.execute("UPDATE handoff SET ended_ms=?1, ended_by='user' WHERE worktree_id='w2'", [now]).unwrap();
+    drop(conn);
+    let r = lab.run();
+    assert!(has(&r, "[ok] handoff documents:", "p1: 1 live (0 with no open or next items), 1 expired, 1 ended; p2: 0 live (0 with no open or next items), 1 expired"), "{}", r.text());
     // more than 5 projects: the first 5 by name, then a note
     let conn = membaton::db::open(&db_path).unwrap();
     for (i, p) in ["p4", "p5", "p6", "p7"].into_iter().enumerate() {

@@ -74,9 +74,9 @@ fn the_shared_fixture_is_judged_on_the_stored_form() {
             // answer is fitted, then judged on the stored form of its goal and added items together (storage: memory language, Check)
             let f = &c["checkpoint"];
             let list = |k: &str| f.get(k).cloned().unwrap_or(json!([]));
-            let why = f.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).map_or(json!([]), |w| json!([w]));
+            let why = f.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).map_or(json!([]), |w| json!([{"quote": "", "text": w}]));
             let a = json!({
-                "skip": false, "goal": f.get("goal").cloned().unwrap_or(json!("")), "goal_done": false,
+                "about": -1, "skip": false, "goal": f.get("goal").cloned().unwrap_or(json!("")), "goal_done": false,
                 "add": {"changed": list("changed"), "agreed": why, "tried": list("verified"), "open": list("open"), "next": list("next")},
                 "remove": [], "items": [], "conflicts": []
             });

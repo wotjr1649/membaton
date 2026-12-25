@@ -337,14 +337,27 @@ pub fn handoff_show(call: Call, ui: &mut dyn Ui, cwd: &str) -> Result<bool, Stri
     Ok(true)
 }
 
-/// `membaton handoff clear --yes`: deletes the worktree's goal and items and consumes its closed turns that no summary has taken. Without
-/// `--yes` it says what it would do and changes nothing (exit 1).
-pub fn handoff_clear(call: Call, ui: &mut dyn Ui, cwd: &str, yes: bool) -> Result<bool, String> {
+/// `membaton handoff list`, `show --work`, `end` and `restore` (0051 spec 10): what the daemon says.
+pub fn handoff_work(call: Call, ui: &mut dyn Ui, cwd: &str, action: &str, work: Option<i64>) -> Result<bool, String> {
+    let v = call("handoff-work", json!({"cwd": cwd, "action": action, "work": work}))?;
+    ui.say(s(&v, "text"));
+    Ok(true)
+}
+
+/// `membaton handoff clear --yes [--work ID]`: deletes the goal and items of one work, or of every work of the worktree, and consumes the
+/// closed turns of it that no summary has taken. Without `--yes` it says what it would do and changes nothing (exit 1).
+pub fn handoff_clear(call: Call, ui: &mut dyn Ui, cwd: &str, work: Option<i64>, yes: bool) -> Result<bool, String> {
     if !yes {
-        ui.say("This deletes the goal and items of this worktree's handoff document and consumes this worktree's closed turns that no summary has taken yet, so no run writes the work back; open and later turns go on as usual. Run `membaton handoff clear --yes` to do it.");
+        ui.say(&match work {
+            Some(id) => format!("This deletes the goal and items of work {id} and consumes its closed turns that no summary has taken yet, so no run writes it back; open and later turns go on as usual. Run `membaton handoff clear --yes --work {id}` to do it."),
+            None => "This deletes the goal and items of every work of this worktree, ended ones included, and consumes this worktree's closed turns that no summary has taken yet, so no run writes them back; open and later turns go on as usual. Run `membaton handoff clear --yes` to do it.".into(),
+        });
         return Ok(false);
     }
-    let v = call("handoff-clear", json!({"cwd": cwd}))?;
+    let v = match work {
+        Some(id) => call("handoff-work", json!({"cwd": cwd, "action": "clear", "work": id}))?,
+        None => call("handoff-clear", json!({"cwd": cwd}))?,
+    };
     let first = if v["cleared"] == true { "handoff document cleared" } else { "no handoff document with content to clear" };
     ui.say(&format!("{first}; consumed {} closed turns without a summary; open and later turns go on as usual", v["turns"]));
     if v["complete"] != true {

@@ -52,7 +52,7 @@ impl Backend for Doc {
     fn call(&self, req: &Request) -> Reply {
         let mut r = self.0.call(req);
         if let Ok(a) = &mut r.result {
-            a.text = reshape(&a.text);
+            a.text = crate::common::current_shape(&reshape(&a.text));
         }
         r
     }
@@ -126,7 +126,7 @@ impl Lab {
         p
     }
 
-    fn req(&self, host: Host, ev: &str, sid: &str, tp: &Path) -> HookRequest {
+    pub(crate) fn req(&self, host: Host, ev: &str, sid: &str, tp: &Path) -> HookRequest {
         HookRequest {
             host: host.as_str().into(),
             event: ev.into(),
@@ -160,7 +160,7 @@ impl Lab {
     }
 
     /// The daemon anew, its user writing `language`.
-    fn speaking(&mut self, language: Language) {
+    pub(crate) fn speaking(&mut self, language: Language) {
         self.reopen();
         Arc::get_mut(&mut self.core).unwrap().language = language;
     }

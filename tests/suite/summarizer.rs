@@ -57,7 +57,7 @@ impl Backend for Doc {
     fn call(&self, req: &Request) -> Reply {
         let mut r = self.0.call(req);
         if let Ok(a) = &mut r.result {
-            a.text = reshape(&a.text);
+            a.text = crate::common::current_shape(&reshape(&a.text));
         }
         r
     }
@@ -340,6 +340,12 @@ fn agent_edit_in(core: &Core, project: &str, worktree: &str, host: Host, session
     let ctx = handoff::Ctx { token: None, language: None, retention_ms: i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap() };
     let out = handoff::edit(&mut core.conn(), project, worktree, &who, &edit, &ctx, w).unwrap();
     assert!(matches!(out.outcome, handoff::Outcome::Applied { .. }), "{:?}", out.outcome);
+    // as `handoff_edit` does (0051 spec 1.1): a session with no work, and its turns with none, get the work it wrote
+    if let Some(d) = &out.doc {
+        let c = core.conn();
+        c.execute("UPDATE session SET work_id=?1 WHERE host=?2 AND session_id=?3 AND worktree_id=?4 AND work_id IS NULL", rusqlite::params![d.work, host.as_str(), session, worktree]).unwrap();
+        c.execute("UPDATE turn SET work_id=?1 WHERE host=?2 AND session_id=?3 AND worktree_id=?4 AND work_id IS NULL", rusqlite::params![d.work, host.as_str(), session, worktree]).unwrap();
+    }
     out
 }
 
@@ -1335,7 +1341,7 @@ fn every_row_of_the_outcome_table() {
     // an answer that does not fit the schema is a malformed answer: the turns stay as a retry unit, no failure is counted; so is an extra field
     for (n, (sid, step)) in [
         ("B", Step::BadSchema),
-        ("C", Step::Answer(json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string())),
+        ("C", Step::Answer(json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string())),
     ]
     .into_iter()
     .enumerate()
@@ -1785,7 +1791,8 @@ fn the_input_opens_with_the_worktrees_document_not_another_worktrees_and_redacts
     let id = |s: Section| d.section(s).next().unwrap().id;
     // the layout of the spec: the goal, then each section with its free room (items, characters) and its items as "- [id] text"
     let want = format!(
-        "Handoff document:\nGoal: shared goal\nchanged (room: 5 items, 400 characters):\nagreed (room: 5 items, 586 characters):\n- [{}] never use tabs\ntried (room: 4 items, 300 characters):\nopen (room: 4 items, 240 characters):\nnext (room: 3 items, 284 characters):\n- [{}] write the parser\n\nSession turns since then:\n",
+        "Handoff document of work {}:\nGoal: shared goal\nchanged (room: 5 items, 400 characters):\nagreed (room: 5 items, 586 characters):\n- [{}] (agent) never use tabs\ntried (room: 4 items, 300 characters):\nopen (room: 4 items, 240 characters):\nnext (room: 3 items, 284 characters):\n- [{}] (agent) write the parser\n\nSession turns since then:\n",
+        d.work,
         id(Section::Agreed),
         id(Section::Next)
     );
@@ -1819,6 +1826,7 @@ fn the_instruction_is_sent_the_input_shows_the_document_and_the_sample_is_unchan
         "To change a value, copy the whole text of the old item, change only the value in the copy, add the copy and remove the old id",
         "An agreed item outlives the goal and its commits",
         "goal names the work the turns are on",
+        "A limit that the user set for one step (\"for now\", \"in this fix\") is an agreed entry at most, never an item.",
         "goal_done is true only when",
         "Only the words of a User: entry are the user's.",
         "goal 120 characters; changed up to 5 items, 400 characters in all; agreed up to 6 items, 600 characters in all;",
@@ -1828,7 +1836,7 @@ fn the_instruction_is_sent_the_input_shows_the_document_and_the_sample_is_unchan
     }
     let input = &lab.fake.inputs()[0];
     let tried = lab.document().unwrap().section(Section::Tried).next().unwrap().id;
-    assert!(input.contains(&format!("tried (room: 3 items, 276 characters):\n- [{tried}] a failed attempt and why\n")), "{input}");
+    assert!(input.contains(&format!("tried (room: 3 items, 276 characters):\n- [{tried}] (agent) a failed attempt and why\n")), "{input}");
     assert!(!input.contains("Previous checkpoint") && !input.contains("Verified:"), "{input}");
     assert_eq!(
         summarizer::SAMPLE,
@@ -1847,7 +1855,7 @@ fn over_limit_output_is_fitted_to_the_document_limits_and_another_session_starts
     lab.pending(Host::Codex, "A", &tp, t);
     let items = |n: usize, len: usize| (0..n).map(|i| format!("{i}{}", "x".repeat(len - 1))).collect::<Vec<_>>();
     lab.fake.push(Step::Answer(
-        json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g".repeat(200), "changed": items(7, 100), "why": "w".repeat(700), "verified": items(2, 50), "open": items(4, 10), "next": items(3, 90)}).to_string(),
+        json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g".repeat(200), "changed": items(7, 100), "why": "w".repeat(700), "verified": items(2, 50), "open": items(4, 10), "next": items(3, 90)}).to_string(),
     ));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.outcomes(), ["written"]);
@@ -1874,7 +1882,7 @@ fn an_agreed_item_of_600_characters_is_stored_whole_601_is_cut_and_the_next_inpu
     let t = lab.t;
     let why = "w".repeat(600);
     let ta = pend(&lab, "A", "one", t);
-    lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": why, "verified": [], "open": [], "next": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": why, "verified": [], "open": [], "next": []}).to_string()));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.outcomes(), ["written"]);
     assert!(lab.texts(Section::Agreed) == [why.clone()] && fit_rows(&lab).is_empty(), "600: stored whole");
@@ -1883,9 +1891,9 @@ fn an_agreed_item_of_600_characters_is_stored_whole_601_is_cut_and_the_next_inpu
     append(&ta, &[xu("two")]);
     lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
     lab.check(t + 13 * MIN);
-    assert!(lab.fake.inputs()[1].contains(&format!("agreed (room: 5 items, 0 characters):\n- [{id}] {why}\n")), "the item of 600 characters reaches the next input: {}", lab.fake.inputs()[1].chars().take(400).collect::<String>());
+    assert!(lab.fake.inputs()[1].contains(&format!("agreed (room: 5 items, 0 characters):\n- [{id}] (agent) {why}\n")), "the item of 600 characters reaches the next input: {}", lab.fake.inputs()[1].chars().take(400).collect::<String>());
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    fit_run(&lab, json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": "w".repeat(601), "verified": [], "open": [], "next": []}));
+    fit_run(&lab, json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": "w".repeat(601), "verified": [], "open": [], "next": []}));
     assert!(lab.texts(Section::Agreed) == [format!("{}…", "w".repeat(599))], "601: cut to 600 ending in …");
     assert_eq!(fit_rows(&lab), [("fit:cut".to_string(), 1, 2)], "601: one cut of 2 characters");
 }
@@ -1903,11 +1911,11 @@ fn fit_run(lab: &Lab, answer: Value) {
 fn a_section_over_its_characters_drops_its_oldest_item_whole_and_nothing_lost_writes_no_fit_row() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     // 299 characters used, so 1 is left: the next item of 3 does not fit and the section loses its oldest item, never a part of one
-    fit_run(&lab, json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": "w", "verified": ["a".repeat(299), "bcd"], "open": [], "next": []}));
+    fit_run(&lab, json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": [], "why": "w", "verified": ["a".repeat(299), "bcd"], "open": [], "next": []}));
     assert_eq!(lab.texts(Section::Tried), ["bcd"]);
     assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 299), ("fit:dropped:tried".to_string(), 1, 299)]);
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    fit_run(&lab, json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": []}));
+    fit_run(&lab, json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": []}));
     assert_eq!(fit_rows(&lab), []);
 }
 
@@ -1936,7 +1944,7 @@ fn a_full_agreed_loses_the_entries_that_a_live_item_holds_first_and_each_section
     assert!(lab.n_linked(titled) == 1, "the entry records the item of its words");
     lab.sql(&format!("UPDATE memory SET expires_ms=1 WHERE id={expired}"));
     let adds = |agreed: &[&str], tried: &[&str]| {
-        Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": tried, "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
+        Step::Answer(json!({"about":-1,"skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": tried, "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
     };
     let ta = pend(&lab, "A", "one", t + MIN);
     lab.fake.push(adds(&["new entry held by a body", "n-two", "n-three"], &[]));
@@ -1961,7 +1969,7 @@ fn with_metrics_off_no_fit_row_is_written() {
     let mut s = scn();
     std::fs::write(s.lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "metrics": {"enabled": false}}).to_string()).unwrap();
     s.lab.reopen();
-    fit_run(&s.lab, json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}));
+    fit_run(&s.lab, json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}));
     assert_eq!(fit_rows(&s.lab), []);
     assert_eq!(s.lab.goal(), format!("{}…", "g".repeat(119)), "the answer is fitted all the same");
 }
@@ -1970,13 +1978,14 @@ fn with_metrics_off_no_fit_row_is_written() {
 fn a_replay_writes_no_fit_row() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
-    let long = json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}).to_string();
+    let long = json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}).to_string();
     let tp = pend(&lab, "A", "work", t);
     lab.fake.push(Step::Answer(long.clone()));
     lab.check(t + 6 * MIN);
     assert_eq!(fit_rows(&lab), [("fit:cut".to_string(), 1, 81)]);
     // the document expires, so the next input shows it empty as the first did, and the same turn text gives the same event id: a replay
     lab.sql("UPDATE handoff SET expires_ms=1");
+    lab.sql("UPDATE session SET work_id=NULL; UPDATE turn SET work_id=NULL");
     lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
     lab.fake.push(Step::Answer(long));
     lab.check(t + 13 * MIN);
@@ -1990,13 +1999,13 @@ fn a_later_run_keeps_the_agreed_items_of_the_earlier_one_and_another_session_edi
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let ta = pend(&lab, "A", "one", t);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "the work", "goal_done": false, "add": {"changed": [], "agreed": ["use tabs, never spaces"], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"about":-1,"skip": false, "goal": "the work", "goal_done": false, "add": {"changed": [], "agreed": ["use tabs, never spaces"], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string()));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.texts(Section::Agreed), ["use tabs, never spaces"]);
     // A's next run adds an item of another section and says nothing of the agreed one: it stays, with the author it had
     append(&ta, &[xu("two")]);
     lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": ["run the tests"], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"about":-1,"skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": ["run the tests"], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string()));
     lab.check(t + 13 * MIN);
     assert_eq!((lab.texts(Section::Agreed), lab.texts(Section::Open), lab.goal().as_str()), (vec!["use tabs, never spaces".to_string()], vec!["run the tests".to_string()], "the work"));
     // B, another session of the worktree, is shown the document with the agreed item and its id, and its own run edits the same document
@@ -2005,14 +2014,15 @@ fn a_later_run_keeps_the_agreed_items_of_the_earlier_one_and_another_session_edi
     lab.check(t + 20 * MIN);
     let input = &lab.fake.inputs()[n];
     let id = lab.document().unwrap().section(Section::Agreed).next().unwrap().id;
-    assert!(input.starts_with("Handoff document:\nGoal: the work\n") && input.contains(&format!("- [{id}] use tabs, never spaces\n")), "{input}");
+    let work = lab.document().unwrap().work;
+    assert!(input.starts_with(&format!("Handoff document of work {work}:\nGoal: the work\n")) && input.contains(&format!("- [{id}] (agent) use tabs, never spaces\n")), "{input}");
     assert_eq!(lab.document().unwrap().section(Section::Agreed).next().unwrap().by.session.as_deref(), Some("A"));
     assert_eq!(lab.outcomes(), ["written"; 3]);
 }
 
 /// A document edit with a goal, `goal_done`, agreed items to add and ids to remove.
 fn edit_answer(goal: &str, done: bool, agreed: &[&str], remove: &[i64]) -> Step {
-    Step::Answer(json!({"skip": false, "goal": goal, "goal_done": done, "add": {"changed": [], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": remove, "items": [], "conflicts": []}).to_string())
+    Step::Answer(json!({"about":-1,"skip": false, "goal": goal, "goal_done": done, "add": {"changed": [], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": remove, "items": [], "conflicts": []}).to_string())
 }
 
 fn prompt_output(lab: &Lab, host: Host, sid: &str, w: i64) -> String {
@@ -2089,7 +2099,7 @@ fn a_skip_or_a_document_without_a_live_goal_ends_nothing() {
     let t = lab.t;
     lab.agent_edit(Host::Claude, "agent", Some("seed goal"), &[], &[], t);
     let ta = pend(&lab, "A", "one", t + 1000);
-    lab.fake.push(Step::Answer(json!({"skip": true, "goal": "", "goal_done": true, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"about":-1,"skip": true, "goal": "", "goal_done": true, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string()));
     lab.check(t + 6 * MIN);
     assert_eq!((lab.outcomes(), lab.goal().as_str(), lab.edits()), (vec!["skip".to_string()], "seed goal", 0));
     // an expired document: an end alone does not restart it
@@ -2119,7 +2129,10 @@ fn an_ended_goal_is_in_no_start_or_delta_and_an_emptied_document_is_cleared_for_
         let other = prompt_output(&lab, Host::Claude, "B", t + 7 * MIN);
         let own = prompt_output(&lab, Host::Codex, "A", t + 7 * MIN);
         assert!(!other.contains("Goal:") && !own.contains("Goal:") && !own.contains(membaton::inject::CLEARED_LINE), "{with_item}: {other} / {own}");
-        assert_eq!(other.contains(membaton::inject::CLEARED_LINE), !with_item, "{with_item}: {other}");
+        // with nothing open or next the whole work ends (0051 spec 6.1): it keeps its goal, and each session gets the line of its end
+        assert!(!other.contains(membaton::inject::CLEARED_LINE), "{with_item}: {other}");
+        assert_eq!(other.contains("\"seed goal\" was ended."), !with_item, "{with_item}: {other}");
+        assert_eq!(own.contains("was ended by its summary."), !with_item, "{with_item}: {own}");
         assert_eq!(other.contains("seeded step"), with_item, "{with_item}: {other}");
         let next = start("C", t + 8 * MIN);
         assert!(!next.contains("Goal:") && !next.contains("seed goal"), "{with_item}: {next}");
@@ -2176,7 +2189,7 @@ fn a_run_after_an_agents_add_keeps_both_and_a_remove_naming_the_new_id_is_ignore
     let guesses: Vec<i64> = (seeded + 1..seeded + 21).collect();
     let mut remove = vec![seeded];
     remove.extend(&guesses);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": {"changed": ["c"], "agreed": [], "tried": [], "open": [], "next": []}, "remove": remove, "items": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"about":-1,"skip": false, "goal": "", "goal_done": false, "add": {"changed": ["c"], "agreed": [], "tried": [], "open": [], "next": []}, "remove": remove, "items": [], "conflicts": []}).to_string()));
     lab.check(t + 6 * MIN);
     assert!(guesses.contains(&*new_id.lock().unwrap()), "the new id is among the ids the summary names: {} in {guesses:?}", new_id.lock().unwrap());
     assert_eq!(lab.outcomes(), ["written"]);
@@ -2214,7 +2227,8 @@ fn a_removal_a_goal_change_an_expiry_or_a_deletion_during_a_run_makes_its_result
             }
             _ => {
                 let c = core.conn();
-                for sql in ["DELETE FROM handoff_item", "DELETE FROM handoff_rev", "DELETE FROM handoff"] {
+                // as a prune leaves it: the turns of a deleted work have none (0051 spec 5.9)
+                for sql in ["UPDATE turn SET work_id=NULL", "DELETE FROM handoff_item", "DELETE FROM handoff_rev", "DELETE FROM handoff"] {
                     c.execute(sql, []).unwrap();
                 }
             }
@@ -2233,7 +2247,8 @@ fn a_removal_a_goal_change_an_expiry_or_a_deletion_during_a_run_makes_its_result
             "removal" => assert!(input.contains("Goal: seed goal") && !input.contains("seeded step"), "{case}: {input}"),
             "goal change" => assert!(input.contains("Goal: agent goal") && input.contains("seeded step"), "{case}: {input}"),
             "goal ended" => assert!(input.contains("Goal: (none)") && input.contains("seeded step"), "{case}: {input}"),
-            _ => assert!(input.starts_with("Handoff document:\n(empty)\n"), "{case}: {input}"),
+            "deletion" => assert!(input.starts_with("Handoff document:\n(empty)\n"), "{case}: {input}"),
+            _ => assert!(input.starts_with("Handoff document of work ") && input.contains(":\n(empty)\n"), "{case}: {input}"),
         }
         assert_eq!((lab.goal().as_str(), lab.texts(Section::Changed)), ("summary goal", vec!["c".to_string()]), "{case}");
     }
@@ -2330,7 +2345,8 @@ fn a_restart_after_the_document_expired_starts_a_new_one_from_the_empty_input() 
     lab.fake.push(answer("second goal", &["second change"], "", &[], &[], &[]));
     lab.check(t + 13 * MIN);
     assert_eq!(lab.outcomes(), ["written", "written"]);
-    assert!(lab.fake.inputs()[1].starts_with("Handoff document:\n(empty)\n"), "the expired document is not shown: {}", lab.fake.inputs()[1]);
+    let second = &lab.fake.inputs()[1];
+    assert!(second.starts_with("Handoff document of work ") && second.contains(":\n(empty)\n"), "the expired document is not shown: {second}");
     assert_eq!((lab.goal().as_str(), lab.texts(Section::Changed)), ("second goal", vec!["second change".to_string()]), "nothing of the expired one comes back");
 }
 
@@ -2367,7 +2383,7 @@ fn add_remote(lab: &Lab) {
 }
 
 fn answer(goal: &str, changed: &[&str], why: &str, verified: &[&str], open: &[&str], next: &[&str]) -> Step {
-    Step::Answer(json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": goal, "changed": changed, "why": why, "verified": verified, "open": open, "next": next}).to_string())
+    Step::Answer(json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": goal, "changed": changed, "why": why, "verified": verified, "open": open, "next": next}).to_string())
 }
 
 /// The pending session A (Codex) of `lab`, run at the idle time; the first call's input.
@@ -3612,6 +3628,7 @@ fn a_final_rejected_write_is_the_runs_outcome_and_ends_the_vendor_episode_only_a
     assert_eq!(outs(&lab), ["written"]);
     // the document expires, so the next input is the first one again and so is its event id: another answer for it is refused by the edit path
     lab.sql("UPDATE handoff SET expires_ms=1");
+    lab.sql("UPDATE session SET work_id=NULL; UPDATE turn SET work_id=NULL");
     lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
     lab.sql("INSERT INTO meta(k, v) VALUES ('summary_vendor_open', '1')");
     lab.fake.push(answer("another goal", &["another change"], "w", &[], &[], &[]));
@@ -3671,6 +3688,7 @@ fn with_metrics_off_or_a_replayed_write_no_fit_language_row_is_added() {
     lab.fake.push(Step::Skip);
     lab.check(t + 6 * MIN);
     lab.sql("UPDATE handoff SET expires_ms=1");
+    lab.sql("UPDATE session SET work_id=NULL; UPDATE turn SET work_id=NULL");
     lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
     lab.fake.push(jp_answer());
     lab.fake.push(Step::Skip);
@@ -3757,7 +3775,7 @@ fn gate(lab: &Lab, b: &str) -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::s
 }
 
 fn answered() -> Reply {
-    let text = json!({"skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
+    let text = json!({"about": -1, "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
     Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
 }
 
@@ -4047,7 +4065,7 @@ fn a_language_correction_is_guarded_like_any_other_attempt() {
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
+    lab.fake.push(Step::Answer(json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
     let core = Arc::downgrade(&lab.core);
     let until = t + 6 * MIN + 15 * MIN;
     during_the_call(&lab, move || {
@@ -4182,7 +4200,7 @@ fn a_store_failure_after_a_transient_language_correction_keeps_the_streak_and_th
     lab.pending(Host::Codex, "A", &tp, t);
     // the answer is in the wrong language; the corrective call fails transiently with a provider retry time 3 hours out; then
     // the write fails with a database error
-    lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
+    lab.fake.push(Step::Answer(json!({"about":-1,"skip": false, "decisions": [], "items": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
     lab.fake.push(Step::Delayed(t + 6 * MIN + 180 * MIN));
     lab.sql("CREATE TEMP TRIGGER fail_cp BEFORE INSERT ON handoff_rev BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;");
     lab.check(t + 6 * MIN);
@@ -6001,7 +6019,7 @@ fn standing_events(lab: &Lab) -> Vec<(i64, String)> {
 }
 
 fn refs_answer(decisions: Value, conflicts: Value) -> Step {
-    Step::Answer(json!({"skip": false, "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": ["n"], "decisions": decisions, "items": [], "conflicts": conflicts}).to_string())
+    Step::Answer(json!({"about":-1,"skip": false, "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": ["n"], "decisions": decisions, "items": [], "conflicts": conflicts}).to_string())
 }
 
 #[test]
@@ -6195,7 +6213,7 @@ fn p6_references_are_judged_entry_by_entry_valid_ones_after_many_bad_ones_count_
 #[test]
 fn p6_a_skip_answer_ignores_its_references() {
     let (lab, ids) = tabs_lab();
-    let skip = Step::Answer(json!({"skip": true, "goal": "", "changed": [], "why": "", "verified": [], "open": [], "next": [], "decisions": [ids[0]], "items": [], "conflicts": [{"id": ids[0], "quote": "stop using tabs now"}]}).to_string());
+    let skip = Step::Answer(json!({"about":-1,"skip": true, "goal": "", "changed": [], "why": "", "verified": [], "open": [], "next": [], "decisions": [ids[0]], "items": [], "conflicts": [{"id": ids[0], "quote": "stop using tabs now"}]}).to_string());
     assert_eq!(run_typed(&lab, TYPED, skip), ["skip"]);
     assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty() && lab.edits() == 0);
 }
@@ -6231,7 +6249,7 @@ fn p6_no_conflict_quote_reaches_a_debug_text_the_admin_answer_a_log_or_any_store
     // the derived Debug text of the parsed answer and of the backend's reply shows counts, never the words
     let Step::Answer(text) = answer else { unreachable!() };
     // (the fake scripts the retired shape; the backend adapter puts it into the document edit before the summarizer reads it)
-    let text = reshape(&text);
+    let text = crate::common::current_shape(&reshape(&text));
     let parsed = summarizer::parse_answer(&text).unwrap();
     let reply = Reply { result: Ok(backend::Answer { text: text.clone(), in_tokens: Some(1), out_tokens: Some(1) }), reached: true };
     for shown in [format!("{parsed:?}"), format!("{reply:?}"), format!("{:?}", reply.result), format!("{:#?}", parsed)] {
@@ -6281,7 +6299,7 @@ fn p6_every_backend_gets_one_schema_that_is_the_common_subset() {
     let s = summarizer::schema();
     walk(&s, "$");
     // the document edit: the retired "decisions" list is gone, the removal ids and the conflicts are required arrays
-    assert_eq!(s["required"], json!(["skip", "goal", "goal_done", "add", "remove", "conflicts", "items"]));
+    assert_eq!(s["required"], json!(["about", "skip", "goal", "goal_done", "add", "remove", "conflicts", "items"]));
     assert!(s["properties"].get("decisions").is_none(), "no decisions property any more");
     for k in ["remove", "conflicts", "items"] {
         assert_eq!(s["properties"][k]["type"], json!("array"), "{k} is a required array");
@@ -6586,7 +6604,7 @@ fn p6_every_maintained_stub_answers_with_the_current_key_set() {
     let mut required: Vec<String> = schema["required"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
     required.sort();
     // the document edit's key set; the retired "decisions" (and the checkpoint's own fields) must not come back in any stub
-    assert_eq!(required, ["add", "conflicts", "goal", "goal_done", "items", "remove", "skip"]);
+    assert_eq!(required, ["about", "add", "conflicts", "goal", "goal_done", "items", "remove", "skip"]);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rs in ["examples/fake_codex.rs", "tests/backends.rs", "tests/codex.rs"] {
         let text = std::fs::read_to_string(root.join(rs)).unwrap();
@@ -6613,7 +6631,7 @@ fn p6_every_maintained_stub_answers_with_the_current_key_set() {
 
 /// An answer of the document edit: `remove` is the list of item ids the model gives, `conflicts` its references, `extra` more JSON after them.
 fn p6r_answer(conflicts: &str, extra: &str, remove: &str) -> String {
-    format!(r#"{{"skip":false,"goal":"g","goal_done":false,"add":{{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"items":[],"conflicts":{conflicts}{extra}}}"#)
+    format!(r#"{{"about":-1,"skip":false,"goal":"g","goal_done":false,"add":{{"changed":["c"],"agreed":[{{"quote":"","text":"w"}}],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"items":[],"conflicts":{conflicts}{extra}}}"#)
 }
 
 /// SYNTHETIC rejected answers, each one carrying the inert marker where a conflict's words would be.
@@ -6623,7 +6641,7 @@ fn p6r_rejected() -> Vec<(&'static str, String)> {
     vec![
         ("conflicts as an object", p6r_answer(&format!(r#"{{"id":1,"quote":"{m}"}}"#), "", "[]")),
         ("conflicts as a string", p6r_answer(&format!(r#""{m}""#), "", "[]")),
-        ("clipped text", format!(r#"{{"skip":false,"goal":"g","changed":["c"],"items":[],"conflicts":[{{"id":1,"quote":"{m} and the rest is cl"#)),
+        ("clipped text", format!(r#"{{"about":-1,"skip":false,"goal":"g","changed":["c"],"items":[],"conflicts":[{{"id":1,"quote":"{m} and the rest is cl"#)),
         ("an unknown field", p6r_answer("[]", &format!(r#","extra":"{m}""#), "[]")),
         ("a duplicate key with an empty last value", format!(r#"{},"conflicts":[]}}"#, dup_first.trim_end_matches('}'))),
         ("an invalid item", p6r_answer(&format!(r#"[{{"id":1,"quote":"{m}"}}]"#), "", "[]").replace(r#""changed":["c"]"#, &format!(r#""changed":[7,"{m}"]"#))),
@@ -6674,7 +6692,7 @@ fn p6r_a_usable_answer_shows_only_integer_references_and_withheld_conflicts() {
     assert!(shown.get("decisions").is_none(), "no retired key is added");
     assert_eq!(shown["conflicts"], json!([{"id": 1, "quote": "[withheld]"}, {"id": 2, "quote": "[withheld]"}]), "only entries with an integer id, their words withheld");
     assert_eq!(shown["goal"], json!("g"), "the rest of the answer is shown as before");
-    assert_eq!(shown["add"]["agreed"], json!(["w"]));
+    assert_eq!(shown["add"]["agreed"], json!([{"quote": "", "text": "w"}]));
     assert!(!hook_log(&lab).contains(m) && every_cell(&lab).iter().all(|c| !c.contains(m)));
     // an answer with clean references is returned exactly as it came (the strict raw comparison stays)
     let plain = p6r_answer("[]", "", "[4,5]");
@@ -6697,7 +6715,7 @@ fn p6r_an_answer_must_be_a_json_object_and_keeps_rejecting_duplicate_and_unknown
     assert!(summarizer::parse_answer(&format!("\n {tuple}")).is_none());
     assert!(summarizer::parse_answer(&format!(r#"[{{"id":1,"quote":"{m}"}}]"#)).is_none() && summarizer::parse_answer("[]").is_none());
     // the retired checkpoint form is no answer (the test fake's adapter reshapes it, so only the schema check itself shows this)
-    let old = format!(r#"{{"skip":false,"goal":"g","changed":["c"],"why":"{m}","verified":[],"open":[],"next":[],"decisions":[],"items":[],"conflicts":[]}}"#);
+    let old = format!(r#"{{"about":-1,"skip":false,"goal":"g","changed":["c"],"why":"{m}","verified":[],"open":[],"next":[],"decisions":[],"items":[],"conflicts":[]}}"#);
     assert!(summarizer::parse_answer(&old).is_none(), "the checkpoint form");
     // the strict object checks stay
     assert!(summarizer::parse_answer(&p6r_answer("[]", &format!(r#","extra":"{m}""#), "[]")).is_none(), "unknown field");
@@ -8778,6 +8796,7 @@ fn p2f1_p6_a_replayed_write_flags_and_records_nothing_again() {
     lab.sql("DELETE FROM decision_flag");
     lab.sql("DELETE FROM standing_event");
     lab.sql("UPDATE handoff SET expires_ms=1");
+    lab.sql("UPDATE session SET work_id=NULL; UPDATE turn SET work_id=NULL");
     let tp = lab.transcript("a");
     append(&tp, &[cus("A", TYPED), ca("Understood.")]);
     lab.pending(Host::Claude, "A", &tp, lab.t + 7 * MIN);
@@ -8804,6 +8823,7 @@ fn p2f1_p6_a_refused_write_with_a_would_be_valid_conflict_flags_and_records_noth
     // the document expires and the same turn is pending again (a stop without a turn would let the Bridge default the prompt), so the
     // next input is the first one again
     lab.sql("UPDATE handoff SET expires_ms=1");
+    lab.sql("UPDATE session SET work_id=NULL; UPDATE turn SET work_id=NULL");
     append(&tp, &[cus("A", &format!("Please {PHRASE}, thanks.")), ca("Understood.")]);
     lab.pending(Host::Claude, "A", &tp, t + 7 * MIN);
     lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}])));
@@ -9367,7 +9387,7 @@ fn a_legacy_checkpoint_is_never_in_the_summarizer_input_the_document_it_edits_or
 /// The summarizer's edit after A's turn: the order in `agreed`, five changed items to reduce, no decision anywhere.
 fn order_edit() -> Step {
     let changed: Vec<String> = (0..5).map(|i| format!("changed file number {i} of the exporter work, with a few words more")).collect();
-    Step::Answer(json!({"skip": false, "goal": "the export", "goal_done": false, "add": {"changed": changed, "agreed": [ORDER], "tried": ["CRLF line endings failed the LF-only test"], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
+    Step::Answer(json!({"about":-1,"skip": false, "goal": "the export", "goal_done": false, "add": {"changed": changed, "agreed": [ORDER], "tried": ["CRLF line endings failed the LF-only test"], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
 }
 
 const ORDER: &str = "export in descending order of total_cents";
@@ -9397,7 +9417,7 @@ fn an_order_stated_in_a_turns_and_stored_in_agreed_reaches_the_next_host_at_the_
         // a new session's start carries it, in the agreed section
         let out = lab.hook(b_host, "session-start", "B", None, t + 8 * MIN).output;
         let id = lab.document().unwrap().section(Section::Agreed).next().unwrap().id;
-        assert!(out.contains(&format!("Agreed:\n- [{id}] {ORDER}")) && out.contains("Goal: the export"), "{a_host:?}: {out}");
+        assert!(out.contains(&format!("Agreed:\n- [{id}] (agent) {ORDER}")) && out.contains("Goal: the export"), "{a_host:?}: {out}");
         assert_eq!(decision_rows(&lab), 0, "{a_host:?}: the order is no decision");
         assert!(!out.contains("Decisions written"), "{a_host:?}: {out}");
         // reduction: a budget that cannot hold the whole document drops changed items from the last and keeps the order
@@ -9409,7 +9429,7 @@ fn an_order_stated_in_a_turns_and_stored_in_agreed_reaches_the_next_host_at_the_
         let reduced = lab.hook(b_host, "session-start", "C", None, t + 9 * MIN).output;
         let kept = reduced.matches("changed file number").count();
         assert!(kept < full, "{a_host:?}: the document was reduced ({kept} of {full} changed items): {reduced}");
-        assert!(reduced.contains(&format!("Agreed:\n- [{id}] {ORDER}")) && reduced.contains("Goal: the export"), "{a_host:?}: {reduced}");
+        assert!(reduced.contains(&format!("Agreed:\n- [{id}] (agent) {ORDER}")) && reduced.contains("Goal: the export"), "{a_host:?}: {reduced}");
         assert_eq!(decision_rows(&lab), 0, "{a_host:?}");
         let none: Vec<String> = lab.core.conn().prepare("SELECT point FROM metrics WHERE point LIKE 'handoff_none:%' ORDER BY rowid").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(none, ["handoff_none:absent", "handoff_none:absent"], "{a_host:?}: only the starts of A and of the early session, both before any summary, carried nothing; no start was left out for its budget");
@@ -9464,7 +9484,7 @@ fn doc_change(case: &'static str, project: String, wt: String, seeded: i64, t: i
 #[test]
 fn a_skip_a_malformed_answer_or_a_failure_after_a_changed_document_is_stale_keeps_the_turns_and_the_next_look_rebuilds_the_input() {
     for step in [Step::Skip, Step::BadSchema, Step::Other] {
-        for case in ["goal change", "removal", "created"] {
+        for case in ["goal change", "removal"] {
             let tag = format!("{step:?} after a {case}");
             let lab = Lab::new(json!({"backends": ["anthropic"]}));
             let t = lab.t;
@@ -9483,8 +9503,7 @@ fn a_skip_a_malformed_answer_or_a_failure_after_a_changed_document_is_stale_keep
             let input = &lab.fake.inputs()[1];
             match case {
                 "removal" => assert!(input.contains("Goal: seed goal") && !input.contains("seeded step"), "{tag}: {input}"),
-                "goal change" => assert!(input.contains("Goal: agent goal") && input.contains("seeded step"), "{tag}: {input}"),
-                _ => assert!(input.contains("Goal: agent goal") && input.contains("an agent item") && !input.contains("(empty)"), "{tag}: {input}"),
+                _ => assert!(input.contains("Goal: agent goal") && input.contains("seeded step"), "{tag}: {input}"),
             }
             assert_eq!((turn_rows(&lab), lab.texts(Section::Changed)), (0, vec!["c".to_string()]), "{tag}");
         }
@@ -9506,7 +9525,7 @@ fn an_edit_that_only_adds_items_during_a_run_leaves_a_skip_consuming_its_turns()
 
 #[test]
 fn a_document_changed_while_the_backend_is_prepared_sends_no_call_and_keeps_the_turns() {
-    for case in ["goal change", "removal", "created"] {
+    for case in ["goal change", "removal"] {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
         let seeded = seed_doc(&lab, case, t);
@@ -9527,10 +9546,32 @@ fn a_document_changed_while_the_backend_is_prepared_sends_no_call_and_keeps_the_
         let input = &lab.fake.inputs()[0];
         match case {
             "removal" => assert!(input.contains("Goal: seed goal") && !input.contains("seeded step"), "{case}: {input}"),
-            "goal change" => assert!(input.contains("Goal: agent goal") && input.contains("seeded step"), "{case}: {input}"),
-            _ => assert!(input.contains("Goal: agent goal") && !input.contains("(empty)"), "{case}: {input}"),
+            _ => assert!(input.contains("Goal: agent goal") && input.contains("seeded step"), "{case}: {input}"),
         }
     }
+}
+
+/// 0051 spec 5.7: a run that showed no document begins no work beside one that began while it ran; the next input lists it.
+#[test]
+fn a_work_begun_beside_a_run_that_showed_none_makes_it_stale() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let change = doc_change("created", lab.project(), lab.worktree_id(), 0, t);
+    lab.fake.push(answer("summary goal", &["c"], "", &[], &[], &[]));
+    in_flight(&lab, move |core| change(&core));
+    assert_eq!(outs(&lab), ["stale"]);
+    assert_eq!(turn_rows(&lab), 1, "the turns stay due");
+    lab.fake.push(answer("summary goal", &["c"], "", &[], &[], &[]));
+    lab.check(t + 12 * MIN);
+    assert_eq!(outs(&lab), ["stale", "written"]);
+    let input = lab.fake.inputs()[1].clone();
+    assert!(input.contains("Works (no document is shown):") && input.contains(": agent goal"), "{input}");
+    let rows: Vec<(String, i64)> = {
+        let c = lab.core.conn();
+        let mut q = c.prepare("SELECT goal, (SELECT count(*) FROM handoff_item i WHERE i.work_id=h.id) FROM handoff h ORDER BY id").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    assert_eq!(rows, [("agent goal".to_string(), 1), ("summary goal".to_string(), 1)]);
 }
 
 #[test]
@@ -9619,7 +9660,7 @@ fn lf_answer() -> Step {
     for (s, t) in LF_ITEMS {
         add[s.name()] = json!([t]);
     }
-    Step::Answer(json!({"skip": false, "goal": LF_GOAL, "goal_done": false, "add": add, "remove": [], "items": [], "conflicts": []}).to_string())
+    Step::Answer(json!({"about":-1,"skip": false, "goal": LF_GOAL, "goal_done": false, "add": add, "remove": [], "items": [], "conflicts": []}).to_string())
 }
 
 /// What both paths store: each line feed is a space.
@@ -10149,7 +10190,7 @@ fn summarize(lab: &Lab, sid: &str, tp: &Path, step: Step, at: i64) {
 fn section_edit(s: Section, add: &[&str], remove: &[i64]) -> Step {
     let mut all = json!({"changed": [], "agreed": [], "tried": [], "open": [], "next": []});
     all[s.name()] = json!(add);
-    Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": all, "remove": remove, "items": [], "conflicts": []}).to_string())
+    Step::Answer(json!({"about":-1,"skip": false, "goal": "", "goal_done": false, "add": all, "remove": remove, "items": [], "conflicts": []}).to_string())
 }
 
 fn ids(lab: &Lab, s: Section) -> Vec<i64> {
@@ -10200,6 +10241,8 @@ fn with_now_standing_still_an_entry_written_before_the_last_message_is_removed()
 fn an_entry_that_another_sessions_summary_added_after_the_last_turn_is_still_removed() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
+    // A is on the work from its start, so its summary is shown it
+    lab.agent_edit(Host::Claude, "seed", Some("g"), &[(Section::Tried, "seeded")], &[], t);
     let tp = mid_turn(&lab, "A", t);
     pend(&lab, "B", "b work", t + MIN);
     lab.fake.push(section_edit(Section::Next, &["from the other summary"], &[]));
