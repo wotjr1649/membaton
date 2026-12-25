@@ -45,7 +45,7 @@ Healthy output: every `test result: ok.` line shows `0 failed` (the `#[ignore]`d
 
 Tests and spikes use `MEMBATON_TEST_HOME` (debug builds only, [settings](settings.md)) and give their daemon its own free `daemon.port`, because the real daemon holds its configured port. Test and spike `codex exec` runs pass `-c features.hooks=false`; checks that need hooks set `CODEX_HOME` to a test-only home outside the repository ([U13](decisions.md#u13)).
 
-The release workflow runs the tests on an English system, so before a version commit is pushed `cargo test` also passes once with `MEMBATON_TEST_LOCALE=en-US` (debug builds only); a test that needs another language sets it in its own setup.
+The release workflow runs the tests on an English system, so before a version commit is pushed `cargo test` also passes once with `MEMBATON_TEST_LOCALE=en-US` (debug builds only) and with the stable toolchain that the workflow installs; a test that needs another language sets it in its own setup.
 
 Widen the checks when the change touches:
 
