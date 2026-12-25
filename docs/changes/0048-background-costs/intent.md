@@ -1,0 +1,5 @@
+# 0048 Two costs in the daemon: Intent
+
+- **Why.** A performance review of the product in daily use found every start, prompt and search quick, and two costs in the background ([U266](../../specs/decisions.md#u266)). While sessions work, the daemon reads their whole transcripts again at every look, tens of MiB each half minute, only to judge a few appended lines; a start that comes before such a look has ended withholds the recent turns of the other sessions. And an hourly tick that deletes a single row rewrites the whole full-text index, which grows with the store and stops the prompt hook of the moment.
+- **What.** A judgment goes on from where the last one ended when the file only grew, a start may finish a short rest of it, the reasons for withheld turns are told apart, and the tick leaves the index's segments alone.
+- **Not in it.** No new index and no schema step: the index changes that the same review proposed come with T4's schema. A session with its memory off, and those that continue it, stay hidden, except for the known limit of spec 1.7, which the owner accepted ([U270](../../specs/decisions.md#u270)).
