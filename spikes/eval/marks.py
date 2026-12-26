@@ -103,6 +103,7 @@ MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 
 RULINGS = {("cases", m["mark"]): ("U282",) for m in CASES if m["mark"] not in ("program", "forged")}  # the missed marks after which the owner lets the rest go on
 RULINGS["cases", "not_listed"] += ("U279", "U281")
 RULINGS["cases", "lost"] += ("U281",)
+RULINGS["cases", "ended_early"] += ("U288",)
 
 
 def at_cap(calls, room):
