@@ -46,7 +46,7 @@ fn the_allowed_scripts_follow_the_language_subtag() {
     assert_eq!(lang("fr-FR", "French").either(), "English or French");
     assert_eq!(Language::english().rejection("Hangul"), "write in English; found Hangul letters");
     assert_eq!(lang("ko-KR", "Korean").rejection("Katakana"), "write in English or Korean; found Katakana letters");
-    assert_eq!(lang("ko-KR", "Korean").note("Katakana"), "Your answer used Katakana letters; answer again in English or Korean.");
+    assert_eq!(lang("ko-KR", "Korean").note("Katakana"), "Your answer used Katakana letters; answer again in English or Korean, keeping work and goal as they are, translated where needed.");
 }
 
 #[test]
@@ -74,9 +74,9 @@ fn the_shared_fixture_is_judged_on_the_stored_form() {
             // answer is fitted, then judged on the stored form of its goal and added items together (storage: memory language, Check)
             let f = &c["checkpoint"];
             let list = |k: &str| f.get(k).cloned().unwrap_or(json!([]));
-            let why = f.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).map_or(json!([]), |w| json!([{"quote": "", "text": w}]));
+            let why = f.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).map_or(json!([]), |w| json!([{"quote": "", "step": "", "text": w}]));
             let a = json!({
-                "about": -1, "skip": false, "goal": f.get("goal").cloned().unwrap_or(json!("")), "goal_done": false,
+                "work": -1, "skip": false, "goal": f.get("goal").cloned().unwrap_or(json!("")), "goal_done": false,
                 "add": {"changed": list("changed"), "agreed": why, "tried": list("verified"), "open": list("open"), "next": list("next")},
                 "remove": [], "items": [], "conflicts": []
             });

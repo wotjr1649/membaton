@@ -1281,9 +1281,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         (Some(name), (theirs, all)) if theirs > 0 && theirs * 10 >= all * 3 => format!("\n\nLanguage of the user: {name}"),
         _ => String::new(),
     };
-    let compose = |head: &str| format!("{head}\n\nSession turns since then:\n{}{standing}{known_part}\n\nGit facts:\n{facts_text}{language}", turns.text);
-    let first_head = head_part(core, &doc_text, &first_shown, &others.lines);
-    let first_input = compose(&first_head);
+    let compose = |head: &str, asked: &str| format!("{head}\n\nSession turns since then:\n{}{standing}{known_part}\n\nGit facts:\n{facts_text}{asked}{language}", turns.text);
+    let first_asked = choice(core, &first_shown, &others.lines);
+    let first_input = compose(&doc_text, &first_asked);
     // the rule skip's verdict, once per run: a digest holds none of its observations, so it records "no" and the switch stays off
     let failed = rule_failed(core, p, wt.as_deref(), &Part::default(), &facts, w)?;
     let metrics: Vec<MetricRow> = if core.settings.metrics_enabled { vec![rule_row(failed, now(), t0)] } else { vec![] };
@@ -1321,7 +1321,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             continue;
         }
         let Some(backend) = backend_for(core, s, b) else { continue };
-        let (mut shown, mut list, mut input, mut head) = (first_shown.clone(), others.lines.as_slice(), first_input.clone(), first_head.clone());
+        let (mut shown, mut list, mut input) = (first_shown.clone(), others.lines.as_slice(), first_input.clone());
+        let (mut head, mut asked) = (doc_text.clone(), first_asked.clone());
         if !matches!(revalidate(&shown, list)?, Rev::Ok) {
             return Ok(());
         }
@@ -1366,7 +1367,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         // an answer about a listed work: nothing of it is applied yet; the run calls once more, with that document and without the list (0051
         // spec 5.2, 5.3). `early` ends the run without that call's answer
         let (mut before, mut first, mut early) = (None, None, None);
-        if let Some(a) = judge(&reply).ok().filter(|a| !a.skip && list.iter().any(|o| o.id == a.about)) {
+        if let Some(a) = judge(&reply).ok().filter(|a| !a.skip && list.iter().any(|o| o.id == a.work)) {
             before = Some(LogRow::of(core, "other_work", Some(&input), &reply, latency).at(at1));
             let void = || Fin { void: true, ..Fin::new(vec![], Fails::Keep) };
             // a database error from here on leaves the paid call to the ledger
@@ -1374,15 +1375,15 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 let live = {
                     let conn = core.conn();
                     let now = policy::clock(&conn, now())?.now;
-                    handoff::live_works(&conn, &p.project_id, &p.stop_worktree, now, -1)?.iter().any(|h| h.id == a.about)
+                    handoff::live_works(&conn, &p.project_id, &p.stop_worktree, now, -1)?.iter().any(|h| h.id == a.work)
                 };
-                match document_input(core, p, Some(a.about), now())? {
+                match document_input(core, p, Some(a.work), now())? {
                     // one that cannot be shown: the run failed, with its wait
                     None => early = Some(Fin::new(vec![LogRow::none("failed")], Fails::Bump)),
                     Some((text, named)) => {
                         (shown, list) = (named, &[]);
-                        head = head_part(core, &text, &shown, list);
-                        input = compose(&head);
+                        (head, asked) = (text, choice(core, &shown, list));
+                        input = compose(&head, &asked);
                         let next = if live && matches!(revalidate(&shown, list)?, Rev::Ok) && matches!(recheck(core, s, b, p, now())?, Gate::Go) { call(&input)? } else { None };
                         match next {
                             Some(second) => (reply, latency, at1) = second,
@@ -1401,13 +1402,13 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
             first = Some(a);
         }
-        let named = first.as_ref().map(|a| a.about);
+        let named = first.as_ref().map(|a| a.work);
         let eid = event_id(p.host, &p.session_id, &input);
         // what the model was shown: a path in it is not made up
         let paths = wt.as_deref().filter(|_| facts.whole()).map(|wt| PathCheck {
             root: PathBuf::from(wt),
             known: facts.known.clone(),
-            seen: format!("{}\n{first_head}\n{head}\n{facts_text}", turns.text).replace('\\', "/"),
+            seen: format!("{}\n{doc_text}{first_asked}\n{head}{asked}\n{facts_text}", turns.text).replace('\\', "/"),
         });
         let row = |outcome| LogRow::of(core, outcome, Some(&input), &reply, latency).at(at1);
         let failed = |m: &str| log(core, host, &format!("call to {b} failed ({m}); retried later"));
@@ -1419,7 +1420,17 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 // the language rule (0014 spec 7): one corrective call when the existing before-call checks allow it; it is no malformed answer
                 let (mut rows, mut fin_row, mut stop, mut limit, mut corr_hint) = (vec![row("written")], 0, None, None, None::<i64>);
                 let mut applied = x;
-                // what goes along to another work is read from the answer before a correction of its words (5.4)
+                // a goal without a letter or a digit, such as two quotation marks, names no work: as the model wrote it, it is blank (0044 spec 11)
+                let wordless = |g: &str| !g.chars().any(char::is_alphanumeric);
+                if wordless(&applied.goal) {
+                    applied.goal.clear();
+                }
+                // a number on no line of the question is no choice: 0 beside a goal other than the shown one, else the shown work (5.2)
+                if named.is_none() && applied.work != 0 && Some(applied.work) != shown.work {
+                    let another = !applied.goal.is_empty() && handoff::stored(&applied.goal, Some(&core.token)) != shown.goal;
+                    applied.work = shown.work.filter(|_| !another).unwrap_or(0);
+                }
+                // whether a work begins, and what goes along, is read from the answer before a correction of its words (5.2, 5.4)
                 let uncorrected = applied.clone();
                 let mut void = false;
                 if let Some(&script) = violating(core, &fit(&checked(applied.clone())).0).first()
@@ -1456,8 +1467,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         let row2 = |outcome| LogRow::of(core, outcome, Some(&again), &r2, l2).at(at2);
                         match judge(&r2) {
                             Ok(a2) if !a2.skip => {
-                                // the correction is of the words: it names no other work than the answer it corrects
-                                (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, Answer { about: applied.about, ..a2 });
+                                // the correction is of the words: it names no other work than the answer it corrects, and gives no goal to one without
+                                let goal = if applied.goal.is_empty() { String::new() } else { a2.goal.clone() };
+                                (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, Answer { work: applied.work, goal, ..a2 });
                             }
                             Ok(_) | Err(Failure::Unusable | Failure::InputFault) => rows.push(row2("language")),
                             Err(Failure::Setup(c)) => {
@@ -1476,23 +1488,23 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         }
                     }
                 }
-                // a goal without a letter or a digit, such as two quotation marks, names no work: as the model wrote it, it is blank (0044 spec 11)
-                if !applied.goal.chars().any(char::is_alphanumeric) {
+                if wordless(&applied.goal) {
                     applied.goal.clear();
                 }
                 let blank = applied.goal.is_empty();
                 // after a second call every number but 0 means the document it showed (5.2)
-                if let Some(id) = named.filter(|_| applied.about != 0) {
-                    applied.about = id;
+                if let Some(id) = named.filter(|_| applied.work != 0) {
+                    applied.work = id;
                 }
-                // what goes along to another work is read from the first answer, before the path check (5.4)
-                let moves = (first.clone().unwrap_or(uncorrected), first_shown.ids.clone());
+                // what the first answer takes out of the turns' own entries is read before the path check (5.4)
+                let first = (first.clone().unwrap_or_else(|| uncorrected.clone()), first_shown.ids.clone());
                 let (mut answer, loss) = fit(&checked(applied));
                 let bad = violating(core, &answer);
-                let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
+                let (n, lost) = if bad.is_empty() { (0, Vec::new()) } else { leave_out(core, &mut answer, &bad) };
+                let left_out = bad.first().map(|&script| (script, n));
                 // only beside a goal the model left blank, or the one the input showed: a goal the checks emptied keeps the document's (0039 spec 1.1)
-                // another work begins with a goal (`about` 0): the end is still the shown work's (0051 spec 5.2)
-                answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal || answer.about == 0;
+                // another work begins with a goal (`work` 0): the end is still the shown work's (0051 spec 5.2)
+                answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal || answer.work == 0;
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
                 // the check call (0041 spec 4.4): corrections get a short call of their own, unless this backend may make no further call
                 let mut changes = Vec::new();
@@ -1526,9 +1538,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 }
                 let group: Vec<(i64, i64)> = c.rows.iter().map(|r| (r.turn, r.closed_ms)).collect();
                 let items = items::prepare(core, p, &answer.items, &changes, &known, &listed, &group, &turns.sent, paths.as_ref());
-                // by the goal as the model wrote it: one the checks emptied still begins another work
-                let begins = answer.about == 0 && !blank;
-                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), begins, since, left_out, refs, items, first: moves };
+                // by the goal as the model wrote it: one that a correction or the checks emptied still begins another work
+                let begins = answer.work == 0 && !uncorrected.goal.is_empty();
+                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), begins, since, left_out, lost, refs, items, first };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, void, ..consumed(rows) }
             }
             // a malformed answer: retried once on exactly the same turns, then skipped and counted. It is no failure of the provider
@@ -1906,17 +1918,16 @@ fn authors_normal(core: &Core, conn: &Connection, authors: &[(String, String)]) 
     Ok(true)
 }
 
-/// What stands before the turns in an input: the document, then the list; turns without a work get the list only (0051 spec 5.1).
-fn head_part(core: &Core, document: &str, shown: &Shown, list: &[Other]) -> String {
-    if list.is_empty() {
-        return document.to_string();
+/// The choice `work` answers, at an input's end: a question, then one line for the shown work, one for each listed work (0051 spec 5.1)
+/// and 0. Empty when there is no work to choose.
+fn choice(core: &Core, shown: &Shown, list: &[Other]) -> String {
+    let own = shown.work.map(|id| (id, shown.line.as_str()));
+    let works = own.into_iter().chain(list.iter().map(|o| (o.id, o.text.as_str())));
+    let lines: String = works.map(|(id, text)| format!("- {id}: {}\n", clean(core, &sanitize::one_line(text)))).collect();
+    if lines.is_empty() {
+        return lines;
     }
-    let lines: Vec<String> = list.iter().map(|o| format!("- {}: {}", o.id, clean(core, &sanitize::one_line(&o.text)))).collect();
-    let lines = lines.join("\n");
-    match shown.work {
-        Some(_) => format!("{document}\n\nOther works:\n{lines}"),
-        None => format!("Works (no document is shown):\n{lines}"),
-    }
+    format!("\n\nwork: which work are the turns on?\n{lines}- 0: another task, not listed, that the turns moved on to")
 }
 
 /// The work the group's turns have now (0051 spec 5.4): one bound during the run has given them one.
@@ -1945,10 +1956,10 @@ fn document_input(core: &Core, p: &Pending, work: Option<i64>, w: i64) -> rusqli
     let now = policy::clock(&conn, w)?.now;
     let state = head_of(&conn, p, work)?.map(|h| (h.base_rev, h.revision, h.expires_ms <= now));
     let mut out = vec![format!("Handoff document of work {work}:")];
-    let shown = |goal, ids| Shown { work: Some(work), state, goal, ids };
+    let shown = |goal, ids, line| Shown { work: Some(work), state, goal, ids, line };
     let Some(doc) = doc.filter(|d| !d.is_empty()) else {
         out.push("(empty)".into());
-        return Ok(Some((out.join("\n"), shown(String::new(), vec![]))));
+        return Ok(Some((out.join("\n"), shown(String::new(), vec![], "(empty)".into()))));
     };
     out.push(format!("Goal: {}", if doc.goal.is_empty() { "(none)".into() } else { clean(core, &doc.goal) }));
     for s in Section::ALL {
@@ -1959,7 +1970,8 @@ fn document_input(core: &Core, p: &Pending, work: Option<i64>, w: i64) -> rusqli
         out.extend(items.iter().map(|i| format!("- [{}]{} {}", i.id, i.basis.as_ref().map_or_else(String::new, |b| format!(" ({b})")), clean(core, &i.text))));
     }
     let ids = doc.items.iter().map(|i| i.id).collect();
-    Ok(Some((out.join("\n"), shown(doc.goal, ids))))
+    let line = doc.line().map(|(text, _)| text).unwrap_or_default();
+    Ok(Some((out.join("\n"), shown(doc.goal, ids, line))))
 }
 
 /// The head of a work of the session's project, expired or not.
@@ -2029,14 +2041,16 @@ fn begins_beside(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) 
     Ok(target_of(core, tx, p, wr, now)? == Target::New && handoff::live_works(tx, &p.project_id, &p.stop_worktree, now, -1)?.iter().any(|h| h.base_rev > wr.since))
 }
 
-/// Applies a summary's edit inside the outcome transaction (0051 spec 5). It goes into the shown work, or, with `about` 0 and a goal or
-/// without a shown work, into a new one (a live one with the same stored goal instead). `remove` and `goal_done` act on the shown work only,
-/// on the ids the input showed (any other is ignored and counted `fit:unknown_id`) and on no entry that is fresh after the group's last turn
+/// Applies a summary's edit inside the outcome transaction (0051 spec 5). It goes into the shown work, or, with `work` 0 and a goal or
+/// without a shown work, into a new one (a live one with the same stored goal instead). `remove` and `goal_done` act on the shown work only
+/// (on one the edit does not go into only when they leave it no open or next entry), on the ids the input showed (any other is ignored and counted
+/// `fit:unknown_id`) and on no entry that is fresh after the group's last turn
 /// (`fit:fresh`); an added item equal to one of its section is not added (`fit:duplicate`). A section over its count or characters after the
 /// edit drops first the added items that find no room beside the entries that may not leave for them, then its oldest, `agreed` first those
 /// that a live item holds (`fit:dropped`, and `fit:dropped:<section>`); into a work whose document was not shown, entries take free room
-/// only. When the edit goes into another work than the turns have, the session, its turns and what the first answer removes and adds again go
-/// along. Conflicts are verified and flagged as ever.
+/// only. When the edit goes into another work than the turns have, the session, its turns and what this session's agent wrote into that work
+/// during them go along, but for what the first answer removes of it.
+/// Conflicts are verified and flagged as ever.
 fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rusqlite::Result<Edited> {
     let p = &c.p;
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
@@ -2054,12 +2068,9 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
         Target::Work(id) => Some(id),
         _ => None,
     })?;
-    // fresh: an agent added it after the group's last turn. Turn numbers, entry ids and revisions are of one sequence, so no time is compared: the
-    // revision that added an entry is the greatest below its id, among all works of the worktree, so a moved entry stays fresh
-    let fresh = |id: i64| -> rusqlite::Result<bool> {
-        if id <= last_turn {
-            return Ok(false);
-        }
+    // Turn numbers, entry ids and revisions are of one sequence, so no time is compared: the revision that added an entry is the greatest
+    // below its id, among all works of the worktree, so a moved entry keeps who added it
+    let added_by_agent = |id: i64| -> rusqlite::Result<bool> {
         let by: Option<String> = tx
             .query_row(
                 "SELECT r.actor FROM handoff_rev r JOIN handoff h ON h.id = r.work_id WHERE h.worktree_id=?1 AND r.revision<?2 ORDER BY r.revision DESC LIMIT 1",
@@ -2069,39 +2080,35 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             .optional()?;
         Ok(by.as_deref() == Some("agent"))
     };
-    // what the first answer removes from the work of the turns and adds again, in the same section, goes along; its copy is dropped. A fresh
-    // entry goes only when this session's agent wrote it
+    // fresh: an agent added it after the group's last turn
+    let fresh = |id: i64| -> rusqlite::Result<bool> { Ok(id > last_turn && added_by_agent(id)?) };
+    // what this session's agent wrote into the work of the turns during them, which no summary has covered, goes along to another work, and
+    // a copy of one that the answer adds is dropped. Counted from the group's first turn after the work's content began: what a work held
+    // when it began, also one begun inside the group, is its own. One that the first answer removes and does not add again in the same
+    // words is done with or replaced: it leaves instead, unless it is fresh
     let old = p.stop_work.filter(|old| into != Target::Work(*old));
-    let mut moving: Vec<handoff::Item> = Vec::new();
+    let old_doc = doc_of(old)?;
+    let from = old_doc.as_ref().and_then(|d| c.rows.iter().map(|r| r.turn).filter(|&t| t > d.base_rev).min());
     let (first, first_ids) = &wr.first;
-    for i in doc_of(old)?.into_iter().flat_map(|d| d.items) {
-        let copied = first.remove.contains(&i.id) && first_ids.contains(&i.id) && first.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text);
+    let mut moving: Vec<handoff::Item> = Vec::new();
+    let mut taken: Vec<i64> = Vec::new();
+    for i in old_doc.into_iter().flat_map(|d| d.items) {
         let mine = i.by.host == h && i.by.session.as_deref() == Some(sid);
-        if copied && (mine || !fresh(i.id)?) {
-            moving.push(i);
+        if !(mine && from.is_some_and(|from| i.id > from) && added_by_agent(i.id)?) {
+            continue;
         }
+        let removed = first_ids.contains(&i.id) && first.remove.contains(&i.id) && !first.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text);
+        // not for a new text that is then not stored
+        let unstored = wr.lost.contains(&i.section) || !first.add.of(i.section).is_empty() && a.add.of(i.section).is_empty();
+        if removed && !unstored && !fresh(i.id)? { taken.push(i.id) } else { moving.push(i) }
     }
     let named: Vec<(i64, Section, String)> = moving.iter().map(|i| (i.id, i.section, i.text.clone())).collect();
-    // one the target already holds in the same words stays; a work that was not shown takes it into its free room only (5.5)
+    // one the target already holds in the same words stays
     if let Some(d) = &doc {
         moving.retain(|m| !d.items.iter().any(|i| i.section == m.section && i.text == m.text));
     }
-    if closed {
-        let mut used = [(0usize, 0usize); Section::ALL.len()];
-        for (s, used) in Section::ALL.into_iter().zip(&mut used) {
-            *used = doc.iter().flat_map(|d| d.section(s)).fold((0, 0), |a, i| (a.0 + 1, a.1 + i.text.chars().count()));
-        }
-        moving.retain(|m| {
-            let (max_items, max_chars) = m.section.limit();
-            let at = &mut used[Section::ALL.iter().position(|s| *s == m.section).unwrap_or(0)];
-            let n = m.text.chars().count();
-            let fits = at.0 < max_items && at.1 + n <= max_chars;
-            if fits {
-                *at = (at.0 + 1, at.1 + n);
-            }
-            fits
-        });
-    }
+    // into a work that stood before, what moves takes only the room that the additions leave (5.5)
+    let stood = into != Target::New;
     // the shown work's removals
     let mut remove: Vec<i64> = Vec::new();
     let mut unknown = 0i64;
@@ -2110,6 +2117,10 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             continue;
         }
         if wr.shown.ids.contains(id) { remove.push(*id) } else { unknown += 1 }
+    }
+    // a work that the turns leave keeps its entries, unless it is finished
+    if !shown && !a.goal_done {
+        remove.clear();
     }
     let other = if shown { None } else { doc_of(wr.shown.work)? };
     let seen = if shown { &doc } else { &other };
@@ -2120,6 +2131,15 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     // the removals not applied, their characters and their sections
     let mut spared = (0i64, 0i64);
     let mut blocked: Vec<Section> = Vec::new();
+    // none from a section whose new text the language rule left out
+    for i in seen.iter().flat_map(|d| &d.items).filter(|i| wr.lost.contains(&i.section)) {
+        if remove.contains(&i.id) {
+            remove.retain(|id| *id != i.id);
+            if shown {
+                blocked.push(i.section);
+            }
+        }
+    }
     for i in seen.iter().flat_map(|d| &d.items) {
         if remove.contains(&i.id) && fresh(i.id)? {
             remove.retain(|id| *id != i.id);
@@ -2137,13 +2157,13 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     let mut leave: Vec<i64> = if shown { remove.clone() } else { Vec::new() };
     for (s, lost) in Section::ALL.into_iter().zip(&mut dropped) {
         let (max_items, max_chars) = s.limit();
-        // the section as it will stand, oldest first: what is left of the document, what moves into it, then the new items. Each is its id, the
-        // item it records, its stored text and the text to add
+        // the section as it will stand, oldest first: what is left of the document, what moves into a new work, then the new items. Each is its
+        // id, the item it records, its stored text and the text to add
         let mut list: Vec<(Option<i64>, Option<i64>, String, String)> = doc
             .iter()
             .flat_map(|d| d.section(s))
             .filter(|i| !leave.contains(&i.id))
-            .chain(moving.iter().filter(|m| m.section == s))
+            .chain(moving.iter().filter(|m| m.section == s && !stood))
             .map(|i| (Some(i.id), i.by.source, i.text.clone(), i.text.clone()))
             .collect();
         for t in a.add.of(s) {
@@ -2202,6 +2222,16 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             leave.extend(list[i].0);
         }
         add.extend(list.into_iter().zip(gone).filter(|((id, ..), gone)| id.is_none() && !gone).map(|((.., t), _)| (s, t)));
+        if stood {
+            moving.retain(|m| {
+                let n = m.text.chars().count();
+                let fits = m.section != s || items < max_items && chars + n <= max_chars;
+                if m.section == s && fits {
+                    (items, chars) = (items + 1, chars + n);
+                }
+                fits
+            });
+        }
     }
     // one that leaves for space before it came stays where it was
     moving.retain(|m| !leave.contains(&m.id));
@@ -2221,12 +2251,24 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     if let (Some(old), Some(target)) = (old, target) {
         handoff::move_items(tx, &moving.iter().map(|m| m.id).collect::<Vec<_>>(), (old, target), &who, now, keep)?;
     }
-    // what the call showed of a work the edit does not go into: its removals and its end, after what moves has left
-    if let Some(id) = wr.shown.work.filter(|_| !shown) {
-        let e = handoff::Edit { goal: a.goal_done.then_some(""), add: vec![], remove, event_id: None };
+    // what the answer takes out of the turns' own entries of the work left
+    if let Some(id) = old.filter(|_| !taken.is_empty()) {
+        let e = handoff::Edit { goal: None, add: vec![], remove: taken, event_id: None };
         let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], &ctx, w)?;
         if !matches!(out.outcome, handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged) {
             return Ok(Edited::Refused);
+        }
+    }
+    // what the call showed of a work the edit does not go into: its removals and its end, when they leave it, after what moves has left, no
+    // open or next entry. Else it is not finished, and neither applies
+    if let Some(id) = wr.shown.work.filter(|_| !shown && a.goal_done) {
+        let left = doc_of(Some(id))?;
+        if left.iter().flat_map(|d| &d.items).all(|i| !matches!(i.section, Section::Open | Section::Next) || remove.contains(&i.id)) {
+            let e = handoff::Edit { goal: Some(""), add: vec![], remove, event_id: None };
+            let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], &ctx, w)?;
+            if !matches!(out.outcome, handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged) {
+                return Ok(Edited::Refused);
+            }
         }
     }
     if let Some(target) = target {

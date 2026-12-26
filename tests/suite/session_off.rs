@@ -59,7 +59,7 @@ impl Backend for Doc {
     fn call(&self, req: &Request) -> Reply {
         let mut r = self.0.call(req);
         if let Ok(a) = &mut r.result {
-            a.text = crate::common::current_shape(&reshape(&a.text));
+            a.text = crate::common::current_shape(&reshape(&a.text), req.input);
         }
         r
     }
@@ -670,7 +670,7 @@ impl Backend for Gate {
 }
 
 fn answered() -> Reply {
-    let text = json!({"about": -1, "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
+    let text = json!({"work": -1, "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
     Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
 }
 

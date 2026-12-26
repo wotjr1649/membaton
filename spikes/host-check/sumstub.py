@@ -1,7 +1,7 @@
 """0011 H11: a local stand-in for the Anthropic Messages API (MEMBATON_TEST_SUMMARIZER_URL, debug builds only).
 Every POST gets an end_turn answer whose text is a fixed synthetic summary; the goal carries a call counter so each
 answer differs. Logs only the call count and the request path (no request body)."""
-import json, sys
+import json, re, sys
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 PORT, LOG = int(sys.argv[1]), sys.argv[2]
@@ -11,7 +11,9 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         calls[0] += 1
-        answer = {"about": -1, "skip": False, "goal": f"H11 synthetic handoff {calls[0]}", "goal_done": False,
+        # the turns stay on the work that the input shows; a number on no line beside another goal would begin one
+        shown = re.search(r"Handoff document of work (\d+):", json.dumps(request.get("messages")))
+        answer = {"work": int(shown[1]) if shown else -1, "skip": False, "goal": f"H11 synthetic handoff {calls[0]}", "goal_done": False,
                   "add": {"changed": ["synthetic change"], "agreed": [], "tried": [], "open": [], "next": ["synthetic next step"]},
                   "remove": [], "items": [], "conflicts": []}
         # the check call asks for `changes` by its schema

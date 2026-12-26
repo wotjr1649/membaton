@@ -740,17 +740,23 @@ pub fn hold_unfinished(conn: &Connection) {
 }
 
 /// A scripted answer put into the schema of 0051 spec 5 and 7: `about` naming no listed work, so the edit is the one of before, and each
-/// `agreed` string as an entry without a quote. Any other text, and one already in that schema, is left as it is.
-pub fn current_shape(text: &str) -> String {
+/// `agreed` string as an entry without a quote. `work` -1 stands for the shown work and becomes the id of the input's heading, as a model
+/// answers when the turns stay on it (a number on no line counts as 0 beside another goal). Any other text is left as it is.
+pub fn current_shape(text: &str, input: &str) -> String {
     let Ok(serde_json::Value::Object(mut o)) = serde_json::from_str::<serde_json::Value>(text) else { return text.to_string() };
     if !o.contains_key("add") {
         return text.to_string();
     }
-    let mut changed = !o.contains_key("about");
-    o.entry("about").or_insert(serde_json::json!(-1));
+    let mut changed = !o.contains_key("work");
+    o.entry("work").or_insert(serde_json::json!(-1));
+    let shown = input.strip_prefix("Handoff document of work ").and_then(|r| r.split(':').next()?.parse::<i64>().ok());
+    if let Some(id) = shown.filter(|_| o["work"] == -1) {
+        o.insert("work".into(), serde_json::json!(id));
+        changed = true;
+    }
     for e in o.get_mut("add").and_then(|a| a.get_mut("agreed")).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
         if e.is_string() {
-            *e = serde_json::json!({"quote": "", "text": e});
+            *e = serde_json::json!({"quote": "", "step": "", "text": e});
             changed = true;
         }
     }

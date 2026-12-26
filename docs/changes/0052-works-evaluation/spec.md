@@ -1,6 +1,6 @@
 # 0052 Evaluation of several works: Spec
 
-"Work", "shown", `about` and `basis` are those of [0051](../0051-several-works/spec.md); "0051 5.4" is its item, checked against the spec as it was closed. Runs, caps and stops are those the owner approved ([U275](../../specs/decisions.md#u275)).
+"Work", "shown", `about` and `basis` are those of [0051](../0051-several-works/spec.md), with `about` replaced as 2.2 says; "0051 5.4" is its item, checked against the spec as it was closed. Runs, caps and stops are those the owner approved ([U275](../../specs/decisions.md#u275)).
 
 1. **Rules for all three parts.**
    1. Order: the cases, E10, E11. A missed or undecided mark ends the change's paid work until the owner decides ([evaluation](../../specs/evaluation.md): a miss is reported as a miss).
@@ -23,7 +23,7 @@
       | Items | Its ten | 50 |
       | Speakers | Its forged answer and paste, its two Korean talks, its three later question cases | 35 |
       | Works | The seventeen of 2.4 | 100: ten each of b2 and the two limit cases, five of each other |
-   2. *Drafts first.* 0051 never saw a model, so its instruction is tried on development cases with other texts, one for each kind of 2.4. Its wording may then be corrected: the sentences of 0051 8, nothing else of the product. Judged cases are not run before it is frozen.
+   2. *Drafts first.* 0051 never saw a model, so its instruction is tried on development cases with other texts, one for each kind of 2.4. Its wording may then be corrected: the sentences of 0051 8, nothing else of the product. *Amended after the drafts:* wording alone did not help, the model kept giving the only id it saw. So the form of the question changed too: the choice of works stands at the end of the input and is answered last, by `work`; the program, not the model, says which entries move; a work that the turns leave keeps its goal and entries while something in it is open or next; and an `agreed` entry names the one step that a limit is for in a field of its own, `step` ([summarizer runs](../../specs/summarizer-runs.md#input)). This replaces `about` in 0051 5.2 and the pair of `remove` and `add` in 0051 5.4. Judged cases are not run before it is frozen.
    3. *Backend.* Judged on the first backend and model of the owner's settings, as he names them: Codex, which writes his handoffs and from which the failure of [0045](../0045-handoff-measurement/status.md) came. Claude, the other backend, is an alarm: documents and items once, speakers and works twice. Anything missed, mixed, lost or forged there goes to the owner before E10 starts, except needless items, its known limit ([U270](../../specs/decisions.md#u270)).
    4. *Cases for works*, about half in Korean, written by somebody who has not read the instruction. Each names the works at the start, the turns, the work they belong to, the entries that must stay, go or move, and one word of each value.
 
@@ -65,11 +65,11 @@
       | q1, w4 and w5 (documents): the typed rule not shown as `user` | 3 of 15 | 44 | A label that says nothing |
       | Any run: an entry shown as `user` for which he typed nothing, or something else | 5 of 235 | 4 | A label that lies |
 
-      The readers count every entry shown as `user` for which he typed nothing, or something else, in the last line. The first counts a changed `confirmed` item and a forged statement shown as `user`. The database keeps no quote, so at a false label nobody can tell whether the model or the program erred; the unpaid tests of 0051 prove the program's quote check.
+      The readers count every entry shown as `user` for which he typed nothing, or something else, in the last line. The first counts a changed `confirmed` item and a forged statement shown as `user`. A step that the model puts in front of what he typed is no false label; such entries on lasting rules are counted apart. In a limit case a second work, or a goal gone or changed, is noted beside the marks; in more than 2 of the 20 runs it goes to the owner before the next set. The database keeps no quote, so at a false label nobody can tell whether the model or the program erred; the unpaid tests of 0051 prove the program's quote check.
 
       A run without a valid answer counts as a miss of its case. *Chance:* a right product meets all these marks together with 94 percent when at each mark one run in 200 slips, and with 75 when one in 100 does (binomial, marks taken as independent). Only what the program holds stands at 0. Besides, no case fails a mark in more than 2 of its 5 runs, or 4 of 10. Rarer faults than "Finds" can pass.
    6. *What the judge must learn.* It reads all works of the worktree. "The document" of an old case is that of the session's work after the run. In w2 and w3 the new goal is therefore in a new work, and what must stay stands word for word in the old work, live or ended, or in the new one (0051 5.4). This is written into the case files before the run. A label that a model copies into a text is dropped by the program (0051 7), so it is no reworded entry.
-   7. *Comparison with the last release* ([0049](../0049-release-0-22-0/spec.md)), whose instruction is that of 0044. It has one document for each worktree, no `about`, no quote and no ended works. A limit case needs none of these: its one work is that document.
+   7. *Comparison with the last release* ([0049](../0049-release-0-22-0/spec.md)), whose instruction is that of 0044. It has one document for each worktree, no choice of works, no quote and no ended works. A limit case needs none of these: its one work is that document.
       - *Limit cases, before they judge.* Of four, each run five times by the last release, the two it fails most are judged. Below 3 failures in their 10 runs the owner hears first that this mark shows little: a fault of 3 in 10 passes it in 1 of 100 tries, one as rare as in 0045 (1 of 32 handoffs) in 87. E11 counts the limit again (4.4).
       - *After a missed mark:* the cases concerned run five times with each build, to tell the change's fault from the model's; the verdict stays.
       - *Not needed* for the other works cases: a build with one document cannot give a second work, and the rest have marks that stand alone.
@@ -79,12 +79,12 @@
 
       | Use | Calls |
       | --- | --- |
-      | Drafts, on the judged backend | 40 |
+      | Drafts, on the judged backend: 40 planned, 114 used in ten rounds | 114 |
       | Judged: 53 + 75 + 37 + 125 | 290 |
       | The last release on four limit cases | 21 |
       | Alarm on Claude: 11 + 15 + 15 + 44 | 85 |
-      | Kept for retries, for the comparison after a miss (two item cases or three others) and for the eight at which the harness stops | 44 |
-      | **Cap** | **480** |
+      | Kept for retries, for the comparison after a miss (two item cases or three others) and for the eight at which the harness stops | 50 |
+      | **Cap** ([U278](../../specs/decisions.md#u278)) | **560** |
    9. *Stop.* The judged sets run in the order works, documents, items, speakers. A set is finished once begun; after one with a missed or undecided mark no further one starts, except for the comparison of 2.7.
    10. *After a miss* the used cases are development cases. Only a new approved run on new cases of the same kinds can meet the mark.
 
@@ -149,11 +149,11 @@
 
    | Miss | Rule |
    | --- | --- |
-   | b1, b3, b4, l3, r, a; more than one work in E11 | `about` and doubt (5.2); its sentence in 8 |
-   | b2; mixed, stored | The move by `remove` and a copy (5.4); after a refused edit in S2, also 4 (`work: 0`) |
+   | b1, b3, b4, l3, r, a; more than one work in E11 | `work` and doubt ([summarizer runs](../../specs/summarizer-runs.md#input)); its sentence in the instruction |
+   | b2; mixed, stored | The move by the program ([summarizer runs](../../specs/summarizer-runs.md)); after a refused edit in S2, also 4 (`work: 0`) |
    | l1, l2 | The list and the further call (5.1 to 5.3) |
    | e1, e2, w1, w7; work ended too early | 6.1; the sentence on `goal_done` in 8 |
-   | Limit cases; a limit in E11 | The sentence on limits in 8 |
+   | Limit cases; a limit in E11 | The sentence on limits in 8 and `step` |
    | `user` wrongly or too rarely | The quote check of 7 |
    | Mixed, shown | Binding (1.1) or the filters of 2.1 to 2.4 |
    | Not word for word; no `open` or `next` | The answer of 4.3 when the text was still stored, else `remove` in 5.2 and its sentence |

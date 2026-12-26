@@ -141,7 +141,7 @@ impl Language {
 
     /// The note of the summarizer's corrective call.
     pub fn note(&self, script: &str) -> String {
-        format!("Your answer used {script} letters; answer again in {}.", self.either())
+        format!("Your answer used {script} letters; answer again in {}, keeping work and goal as they are, translated where needed.", self.either())
     }
 
     /// Item 5 of the summarizer instruction.

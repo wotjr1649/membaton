@@ -1,10 +1,6 @@
 {
   "additionalProperties": false,
   "properties": {
-    "about": {
-      "description": "The id of the work the turns are on; 0 for one that is not listed.",
-      "type": "integer"
-    },
     "add": {
       "additionalProperties": false,
       "description": "Items to add to each section; only what these turns add and the document lacks.",
@@ -17,12 +13,17 @@
                 "description": "The user's exact typed words for it, 8 to 300 characters of one User: prompt; else empty.",
                 "type": "string"
               },
+              "step": {
+                "description": "The one step that the user's limit is for, in a few words; empty when it holds for the whole work or the user set no such bound.",
+                "type": "string"
+              },
               "text": {
                 "type": "string"
               }
             },
             "required": [
               "quote",
+              "step",
               "text"
             ],
             "type": "object"
@@ -89,7 +90,7 @@
       "type": "string"
     },
     "goal_done": {
-      "description": "The shown work is finished.",
+      "description": "The shown work is finished or abandoned.",
       "type": "boolean"
     },
     "items": {
@@ -140,17 +141,21 @@
     },
     "skip": {
       "type": "boolean"
+    },
+    "work": {
+      "description": "The id before the colon on the line that answers the question at the end of the input: the work the turns are on; 0 without a question.",
+      "type": "integer"
     }
   },
   "required": [
-    "about",
     "skip",
     "goal",
     "goal_done",
     "add",
     "remove",
     "conflicts",
-    "items"
+    "items",
+    "work"
   ],
   "type": "object"
 }

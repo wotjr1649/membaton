@@ -819,7 +819,7 @@ impl membaton::summarizer::backend::Backend for Doc {
     fn call(&self, req: &membaton::summarizer::backend::Request) -> membaton::summarizer::backend::Reply {
         let mut r = membaton::summarizer::backend::Backend::call(&*self.0, req);
         if let Ok(a) = &mut r.result {
-            a.text = common::current_shape(&reshape(&a.text));
+            a.text = common::current_shape(&reshape(&a.text), req.input);
         }
         r
     }

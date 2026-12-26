@@ -168,6 +168,18 @@ impl Document {
         self.items.iter().filter(move |i| i.section == s)
     }
 
+    /// What stands for the work in one line, with its author (0051 spec 2.2): the goal, without one the first `next`, else `open`, else
+    /// other entry, cut to 80 characters. None: it holds nothing.
+    pub(crate) fn line(&self) -> Option<(String, Option<&Author>)> {
+        let entry = [Section::Next, Section::Open].into_iter().find_map(|s| self.section(s).next()).or_else(|| self.items.first());
+        let (text, by) = match entry {
+            _ if !self.goal.is_empty() => (self.goal.as_str(), self.goal_by.as_ref()),
+            Some(i) => (i.text.as_str(), Some(&i.by)),
+            None => return None,
+        };
+        Some((text.chars().take(80).collect(), by))
+    }
+
     /// Empty `open` and `next`: what the document records, not that the work is done.
     pub fn nothing_open(&self) -> bool {
         self.none_open
@@ -687,13 +699,7 @@ pub(crate) fn headline(conn: &Connection, home: &Path, work: i64, drifted: Optio
         let Some(mut d) = load_work(conn, work)? else { return Ok(None) };
         d.retain_live(now);
         leave_out(conn, &mut d, now, drifted)?;
-        let entry = [Section::Next, Section::Open].into_iter().find_map(|s| d.section(s).next()).or_else(|| d.items.first());
-        let (text, by) = match entry {
-            _ if !d.goal.is_empty() => (d.goal.as_str(), d.goal_by.as_ref()),
-            Some(i) => (i.text.as_str(), Some(&i.by)),
-            None => return Ok(None),
-        };
-        let text: String = text.chars().take(80).collect();
+        let Some((text, by)) = d.line() else { return Ok(None) };
         let source = by.and_then(|a| a.source);
         let Some((host, Some(session))) = by.map(|a| (a.host.clone(), a.session.clone())) else { return Ok(Some((text, Default::default(), source))) };
         match exclusion::state(conn, home, &host, &session)? {

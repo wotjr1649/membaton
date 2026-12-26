@@ -1368,7 +1368,7 @@ fn a_correction_a_forget_and_an_expiry_reach_an_ended_work() {
 
 /// A summary's answer; the fields not given are those of an answer that says nothing.
 fn reply(fields: Value) -> Step {
-    let mut a = json!({"about": -1, "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []});
+    let mut a = json!({"work": -1, "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []});
     for (k, v) in fields.as_object().unwrap() {
         match k.as_str() {
             "add" => v.as_object().unwrap().iter().for_each(|(s, e)| a["add"][s] = e.clone()),
@@ -1380,7 +1380,7 @@ fn reply(fields: Value) -> Step {
 
 /// Entries of \`agreed\` without a quote.
 fn said(texts: &[&str]) -> Value {
-    texts.iter().map(|t| json!({"quote": "", "text": t})).collect()
+    texts.iter().map(|t| json!({"quote": "", "step": "", "text": t})).collect()
 }
 
 fn entry(lab: &Lab, text: &str) -> i64 {
@@ -1401,6 +1401,50 @@ fn outcomes(lab: &Lab) -> Vec<String> {
     st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
+/// The choice at an input's end: one line for each answer `about` can take.
+fn choice(lines: &[(i64, &str)]) -> String {
+    let lines: String = lines.iter().map(|(id, text)| format!("- {id}: {text}\n")).collect();
+    format!("\n\nwork: which work are the turns on?\n{lines}- 0: another task, not listed, that the turns moved on to")
+}
+
+#[test]
+fn an_input_ends_with_the_choice_of_the_shown_work_each_listed_one_and_none_of_them() {
+    let (lab, t, a, b) = works_ab();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    lab.check(t + 20 * MIN);
+    let input = lab.fake.inputs()[0].clone();
+    assert!(input.ends_with(&choice(&[(a, "goal A"), (b, "goal B")])) && !input.contains("Other works:") && input.contains("Git facts:\n"), "{input}");
+}
+
+#[test]
+fn a_path_that_only_the_choice_shows_is_not_taken_as_made_up() {
+    let (lab, t, a, _) = works_ab();
+    start(&lab, Host::Codex, "S3", t + 100);
+    begin(&lab, Host::Codex, "S3", "remove docs/gone.md");
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    lab.fake.push(reply(json!({"add": {"open": ["look at docs/gone.md"]}})));
+    lab.check(t + 20 * MIN);
+    assert!(texts(&lab, a).contains(&"look at docs/gone.md".into()), "{:?}", texts(&lab, a));
+}
+
+#[test]
+fn the_shown_work_stands_in_the_choice_by_its_goal_cut_else_by_an_entry() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "S", t);
+    let long = "g".repeat(100);
+    let w = begin(&lab, Host::Claude, "S", &long);
+    call(&lab, Host::Claude, "S", json!({"add": {"open": ["an open step"], "next": ["a next step"]}})).unwrap();
+    for (n, sql, shown) in [(1, None, &long[..80]), (2, Some("UPDATE handoff SET goal=''"), "a next step"), (3, Some("DELETE FROM handoff_item"), "(empty)")] {
+        sql.into_iter().for_each(|q| lab.sql(q));
+        turn(&lab, Host::Claude, "S", &format!("p{n}"), t + n * 30 * MIN);
+        lab.fake.push(reply(json!({})));
+        lab.check(t + n * 30 * MIN + 20 * MIN);
+        let input = lab.fake.inputs().pop().unwrap();
+        assert!(input.ends_with(&choice(&[(w, shown)])), "{n}: {input}");
+    }
+}
+
 #[test]
 fn a_single_sessions_first_summary_is_not_sent_back_at_its_next_prompt() {
     let lab = Lab::new(json!({}));
@@ -1411,6 +1455,7 @@ fn a_single_sessions_first_summary_is_not_sent_back_at_its_next_prompt() {
     lab.check(t + 20 * MIN);
     let w = lab.n("SELECT max(id) FROM handoff");
     assert_eq!(work_of(&lab, "S"), Some(w), "the session that made the work is on it");
+    assert!(!lab.fake.inputs()[0].contains("work: which work"), "without a work there is nothing to choose");
     let out = prompt(&lab, Host::Claude, "S", "p2", t + 21 * MIN);
     assert!(!out.contains("step S"), "{out}");
 }
@@ -1421,10 +1466,12 @@ fn turns_without_a_work_get_the_list_and_begin_no_work_for_each_group() {
     start(&lab, Host::Claude, "C", t + 100);
     let before = works(&lab);
     turn(&lab, Host::Claude, "C", "c1", t + 1000);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal C", "add": {"open": ["one of C"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal C", "add": {"open": ["one of C"]}})));
     lab.check(t + 20 * MIN);
     let input = lab.fake.inputs()[0].clone();
     assert!(input.contains(&format!("- {a}: goal A")) && input.contains(&format!("- {b}: goal B")) && !input.contains("Goal:") && !input.contains("open of goal"), "{input}");
+    let asked = input.split("work: which work are the turns on?\n").nth(1).unwrap_or_default();
+    assert!(input.starts_with("Handoff document:\n(empty)\n\n") && asked.lines().count() == 3 && asked.lines().last().unwrap().starts_with("- 0: "), "{input}");
     let c = work_of(&lab, "C").expect("the session goes with its turns");
     assert_eq!((works(&lab), texts(&lab, c)), (before + 1, vec!["one of C".to_string()]));
     turn(&lab, Host::Claude, "C", "c2", t + 30 * MIN);
@@ -1432,7 +1479,7 @@ fn turns_without_a_work_get_the_list_and_begin_no_work_for_each_group() {
     lab.check(t + 50 * MIN);
     assert_eq!((works(&lab), texts(&lab, c)), (before + 1, vec!["one of C".to_string(), "two of C".into()]));
     let input = lab.fake.inputs()[1].clone();
-    assert!(input.contains("Goal: goal C") && input.contains(&format!("- {a}: goal A")) && !input.contains(&format!("- {c}:")), "{input}");
+    assert!(input.contains("Goal: goal C") && input.contains(&format!("- {a}: goal A")) && input.matches(&format!("- {c}: ")).count() == 1, "the shown work is not listed again: {input}");
 }
 
 #[test]
@@ -1440,7 +1487,7 @@ fn turns_without_a_work_and_no_goal_get_a_work_without_one() {
     let (lab, t, a, b) = works_ab();
     start(&lab, Host::Claude, "C", t + 100);
     turn(&lab, Host::Claude, "C", "c1", t + 1000);
-    lab.fake.push(reply(json!({"about": 0, "add": {"next": ["of C"]}})));
+    lab.fake.push(reply(json!({"work": 0, "add": {"next": ["of C"]}})));
     lab.check(t + 20 * MIN);
     let c = work_of(&lab, "C").expect("moved");
     assert!(c != a && c != b && goal(&lab, c).is_empty() && texts(&lab, c) == ["of C"], "{:?}", texts(&lab, c));
@@ -1455,19 +1502,21 @@ fn the_list_of_an_input_holds_the_ten_newest_other_works() {
     lab.check(t + 20 * MIN);
     let input = lab.fake.inputs()[0].clone();
     let listed = input.lines().filter(|l| l.starts_with("- ") && l.contains(": goal ")).count();
-    assert!(listed == 10 && input.contains(&format!("- {}: goal 10", ids[10])) && !input.contains(&format!("- {a}: goal A")) && !input.contains(": goal B"), "{input}");
+    // the shown work's line and the ten others
+    assert!(listed == 11 && input.contains(&format!("- {}: goal 10", ids[10])) && input.matches(&format!("- {a}: goal A")).count() == 1 && !input.contains(": goal B"), "{input}");
 }
 
 #[test]
 fn an_answer_about_a_listed_work_is_asked_again_with_its_document_and_goes_into_it() {
     let (lab, t, a, b) = works_ab();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": b, "add": {"next": ["of the first answer"]}})));
-    lab.fake.push(reply(json!({"about": 7777, "add": {"next": ["for B"]}})));
+    lab.fake.push(reply(json!({"work": b, "add": {"next": ["of the first answer"]}})));
+    lab.fake.push(reply(json!({"work": 7777, "add": {"next": ["for B"]}})));
     lab.check(t + 20 * MIN);
     let inputs = lab.fake.inputs();
     assert_eq!(inputs.len(), 2);
-    assert!(inputs[1].contains("Goal: goal B") && !inputs[1].contains("goal A") && !inputs[1].contains("Other works:"), "{}", inputs[1]);
+    assert!(inputs[1].contains("Goal: goal B") && !inputs[1].contains("goal A"), "{}", inputs[1]);
+    assert!(inputs[1].ends_with(&choice(&[(b, "goal B")])), "{}", inputs[1]);
     assert_eq!((texts(&lab, a), texts(&lab, b)), (vec!["open of goal A".to_string()], vec!["open of goal B".to_string(), "for B".into()]));
     assert_eq!(work_of(&lab, "A"), Some(b));
     assert_eq!(outcomes(&lab), ["other_work", "written"]);
@@ -1481,32 +1530,65 @@ fn a_run_calls_again_once() {
     start(&lab, Host::Codex, "S3", t + 100);
     let c = begin(&lab, Host::Codex, "S3", "goal C");
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": b})));
-    lab.fake.push(reply(json!({"about": c, "add": {"next": ["for the named one"]}})));
+    lab.fake.push(reply(json!({"work": b})));
+    lab.fake.push(reply(json!({"work": c, "add": {"next": ["for the named one"]}})));
     lab.check(t + 20 * MIN);
     assert_eq!(lab.fake.inputs().len(), 2);
     assert!(texts(&lab, b).contains(&"for the named one".into()) && !texts(&lab, c).contains(&"for the named one".into()) && texts(&lab, a).len() == 1);
 }
 
 #[test]
-fn a_new_work_takes_what_the_answer_removes_and_adds_again_and_nothing_else() {
+fn a_new_work_takes_what_this_sessions_agent_wrote_during_the_groups_turns_and_nothing_else() {
     let (lab, t, a, _) = works_ab();
-    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["of the new work", "stays in A", "named only", "copied only"]}})).unwrap();
-    let (moved, named, copied) = (entry(&lab, "of the new work"), entry(&lab, "named only"), entry(&lab, "copied only"));
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["written before"]}})).unwrap();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "remove": [moved, named], "add": {"tried": ["of the new work", "copied only"], "open": ["new step"]}})));
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["in the first turn"]}})).unwrap();
+    call(&lab, Host::Codex, "B", json!({"work": a, "add": {"tried": ["of another agent"]}})).unwrap();
+    turn(&lab, Host::Claude, "A", "p2", t + 2000);
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["in the last turn"]}})).unwrap();
+    let (before, first, last) = (entry(&lab, "written before"), entry(&lab, "in the first turn"), entry(&lab, "in the last turn"));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "remove": [before], "add": {"tried": ["in the first turn"], "open": ["new step"]}})));
     lab.check(t + 20 * MIN);
     let n = work_of(&lab, "A").unwrap();
     assert_ne!(n, a);
     assert_eq!((goal(&lab, a), goal(&lab, n)), ("goal A".to_string(), "goal N".to_string()));
-    assert_eq!((texts(&lab, a), texts(&lab, n)), (vec!["open of goal A".to_string(), "stays in A".into(), "copied only".into()], vec!["of the new work".to_string(), "copied only".into(), "new step".into()]));
-    // one only named is removed where it stood, one only copied stays there and its copy is new
-    assert_eq!((work_holding(&lab, moved), work_holding(&lab, copied)), (n, a), "it keeps its id");
-    assert_eq!(lab.n(&format!("SELECT count(*) FROM handoff_item WHERE id={named}")), 0);
+    // the work the turns leave keeps what `remove` names, and the copy of a moved entry is dropped
+    assert_eq!((texts(&lab, a), texts(&lab, n)), (vec!["open of goal A".to_string(), "written before".into(), "of another agent".into()], vec!["in the first turn".to_string(), "in the last turn".into(), "new step".into()]));
+    assert_eq!((work_holding(&lab, first), work_holding(&lab, last)), (n, n), "each keeps its id");
     assert_eq!(lab.n(&format!("SELECT removed FROM handoff_rev WHERE work_id={a} ORDER BY revision DESC LIMIT 1")), 1);
     // a new work counts as seen
     assert_eq!((col(&lab, "A", "doc_owed"), col(&lab, "A", "doc_seen")), (0, lab.n(&format!("SELECT revision FROM handoff WHERE id={n}"))));
     assert!(!prompt(&lab, Host::Claude, "A", "a2", t + 21 * MIN).contains("new step"));
+}
+
+/// 5.4: what a summary added is covered, though it came after the next turn opened.
+#[test]
+fn an_entry_that_a_summary_added_stays_in_the_work_left() {
+    let (lab, t, a, _) = works_ab();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    prompt(&lab, Host::Claude, "A", "p2", t + 2000);
+    lab.sql("UPDATE session SET handoff=1 WHERE session_id='A'");
+    lab.fake.push(reply(json!({"add": {"tried": ["by a summary"]}})));
+    lab.check(t + 20 * MIN);
+    stop(&lab, Host::Claude, "A", "p2", t + 21 * MIN);
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"next": ["of N"]}})));
+    lab.check(t + 45 * MIN);
+    let n = work_of(&lab, "A").unwrap();
+    assert!(n != a && texts(&lab, n) == ["of N"] && work_holding(&lab, entry(&lab, "by a summary")) == a, "{:?} {:?}", texts(&lab, a), texts(&lab, n));
+}
+
+#[test]
+fn a_second_call_moves_the_turns_entries_and_takes_nothing_else_from_the_work_left() {
+    let (lab, t, a, b) = works_ab();
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["written before"]}})).unwrap();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["of the turn"]}})).unwrap();
+    let (before, open, moved) = (entry(&lab, "written before"), entry(&lab, "open of goal A"), entry(&lab, "of the turn"));
+    lab.fake.push(reply(json!({"work": b, "goal_done": true, "remove": [before, open]})));
+    lab.fake.push(reply(json!({"work": b, "add": {"next": ["for B"]}})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((work_holding(&lab, moved), work_holding(&lab, before), work_holding(&lab, open)), (b, a, a));
+    assert_eq!(state_of(&lab, a), (None, "goal A".to_string()));
 }
 
 #[test]
@@ -1515,10 +1597,152 @@ fn a_finished_work_ends_when_another_begins() {
     let open = entry(&lab, "open of goal A");
     call(&lab, Host::Claude, "A", json!({"add": {"tried": ["kept"]}})).unwrap();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "goal_done": true, "remove": [open], "add": {"open": ["new step"]}})));
+    // `goal_done` says that the work left is finished: its removals apply
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "goal_done": true, "remove": [open], "add": {"open": ["new step"]}})));
     lab.check(t + 20 * MIN);
     assert_eq!(state_of(&lab, a), (Some("summarizer".into()), "goal A".into()));
     assert_eq!(texts(&lab, work_of(&lab, "A").unwrap()), ["new step"]);
+}
+
+/// A work the turns leave is finished only when the answer leaves it no open or next entry: else neither `goal_done` nor `remove` touches it.
+#[test]
+fn a_work_left_with_an_open_or_next_entry_is_neither_ended_nor_cut() {
+    let mut bad = Vec::new();
+    for case in ["a next step kept", "another agent's fresh step", "the step written in the turns"] {
+        let (lab, t, a, _) = works_ab();
+        call(&lab, Host::Claude, "A", json!({"add": {"tried": ["done with"]}})).unwrap();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        let (done, open) = (entry(&lab, "done with"), entry(&lab, "open of goal A"));
+        let remove = match case {
+            "a next step kept" => vec![done],
+            "another agent's fresh step" => {
+                call(&lab, Host::Codex, "B", json!({"work": a, "add": {"next": ["theirs"]}})).unwrap();
+                vec![done, open, entry(&lab, "theirs")]
+            }
+            _ => {
+                call(&lab, Host::Claude, "A", json!({"add": {"next": ["of the new work"]}})).unwrap();
+                vec![done, open]
+            }
+        };
+        // the input is built after the entries are written, so it shows each id named
+        lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "goal_done": true, "remove": remove})));
+        lab.check(t + 20 * MIN);
+        let want = match case {
+            "a next step kept" => ((None, "goal A"), vec!["open of goal A", "done with"]),
+            "another agent's fresh step" => ((None, "goal A"), vec!["open of goal A", "done with", "theirs"]),
+            // what moves has left, so nothing open or next stays
+            _ => ((Some("summarizer".to_string()), "goal A"), vec![]),
+        };
+        let got = (state_of(&lab, a), texts(&lab, a));
+        if (got.0.0.clone(), got.0.1.as_str()) != want.0 || got.1 != want.1 {
+            bad.push(format!("{case}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 5.4: what a work held when it began is its own, though the group's first turn began it.
+#[test]
+fn a_work_begun_inside_the_group_keeps_what_it_began_with() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "A", t);
+    prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+    let a = begin(&lab, Host::Claude, "A", "goal A");
+    stop(&lab, Host::Claude, "A", "p1", t + 2000);
+    prompt(&lab, Host::Claude, "A", "p2", t + 3000);
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["noted in p2"]}})).unwrap();
+    stop(&lab, Host::Claude, "A", "p2", t + 4000);
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N"})));
+    lab.check(t + 20 * MIN);
+    let n = work_of(&lab, "A").unwrap();
+    assert!(n != a && texts(&lab, a) == ["open of goal A"] && texts(&lab, n) == ["noted in p2"], "{:?} {:?}", texts(&lab, a), texts(&lab, n));
+}
+
+/// 5.4: what the answer takes out of what the turns noted themselves is done with or replaced: it does not go along.
+#[test]
+fn an_own_entry_of_the_turns_that_the_answer_removes_leaves_and_does_not_go_along() {
+    let (lab, t, a, _) = works_ab();
+    prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+    call(&lab, Host::Claude, "A", json!({"add": {"agreed": ["kept 30 days"], "tried": ["said again"], "next": ["a step done since"]}})).unwrap();
+    stop(&lab, Host::Claude, "A", "p1", t + 2000);
+    turn(&lab, Host::Claude, "A", "p2", t + 3000);
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["fresh one"]}})).unwrap();
+    let remove: Vec<i64> = ["kept 30 days", "said again", "a step done since", "fresh one"].into_iter().map(|x| entry(&lab, x)).collect();
+    let again = remove[1];
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "remove": remove, "add": {"agreed": said(&["kept 60 days"]), "tried": ["said again"]}})));
+    lab.check(t + 20 * MIN);
+    let n = work_of(&lab, "A").unwrap();
+    let mut got = texts(&lab, n);
+    got.sort();
+    assert_eq!((texts(&lab, a), got), (vec!["open of goal A".to_string()], vec!["fresh one".to_string(), "kept 60 days".into(), "said again".into()]));
+    assert_eq!(work_holding(&lab, again), n, "added again in the same words: it goes along, the same entry");
+}
+
+#[test]
+fn a_second_call_takes_out_what_the_first_answer_removes() {
+    let (lab, t, a, b) = works_ab();
+    prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["done since", "goes along"]}})).unwrap();
+    stop(&lab, Host::Claude, "A", "p1", t + 2000);
+    turn(&lab, Host::Claude, "A", "p2", t + 3000);
+    let (done, along) = (entry(&lab, "done since"), entry(&lab, "goes along"));
+    lab.fake.push(reply(json!({"work": b, "remove": [done]})));
+    lab.fake.push(reply(json!({"work": b, "remove": [along]})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.n(&format!("SELECT count(*) FROM handoff_item WHERE id={done}")), work_holding(&lab, along), texts(&lab, a)), (0, b, vec!["open of goal A".to_string()]));
+}
+
+/// 5.5: what moves into a work that stood before takes only the room the additions leave.
+#[test]
+fn what_moves_costs_the_named_work_none_of_its_entries() {
+    let (lab, t, a, b) = works_ab();
+    let five: Vec<String> = (1..=5).map(|i| format!("B decision {i}")).collect();
+    call(&lab, Host::Codex, "B", json!({"add": {"agreed": five}})).unwrap();
+    prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+    call(&lab, Host::Claude, "A", json!({"add": {"agreed": ["noted for B"]}})).unwrap();
+    stop(&lab, Host::Claude, "A", "p1", t + 2000);
+    let noted = entry(&lab, "noted for B");
+    lab.fake.push(reply(json!({"work": b})));
+    lab.fake.push(reply(json!({"work": b, "add": {"agreed": said(&["by the summary"])}})));
+    lab.check(t + 20 * MIN);
+    let want: Vec<String> = ["open of goal B".to_string()].into_iter().chain(five).chain(["by the summary".into()]).collect();
+    assert_eq!((texts(&lab, b), work_holding(&lab, noted)), (want, a));
+}
+
+/// 5.2: a number on no line of the question is no choice.
+#[test]
+fn a_number_on_no_line_is_zero_beside_another_goal_and_else_the_shown_work() {
+    let (lab, t, a, _) = works_ab();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    lab.fake.push(reply(json!({"work": 999999, "add": {"next": ["on A"]}})));
+    lab.check(t + 20 * MIN);
+    turn(&lab, Host::Claude, "A", "p2", t + 30 * MIN);
+    lab.fake.push(reply(json!({"work": 999999, "goal": "goal A", "add": {"next": ["still A"]}})));
+    lab.check(t + 50 * MIN);
+    assert_eq!((works(&lab), texts(&lab, a)), (2, vec!["open of goal A".to_string(), "on A".into(), "still A".into()]));
+    turn(&lab, Host::Claude, "A", "p3", t + 60 * MIN);
+    lab.fake.push(reply(json!({"work": 3, "goal": "goal N", "add": {"next": ["of N"]}})));
+    lab.check(t + 80 * MIN);
+    let n = work_of(&lab, "A").unwrap();
+    assert!(n != a && goal(&lab, a) == "goal A" && texts(&lab, n) == ["of N"], "{} {:?}", goal(&lab, a), texts(&lab, n));
+}
+
+/// 5.2: whether a work begins is the answer's before a correction of its words.
+#[test]
+fn a_correction_neither_begins_a_work_nor_takes_one_back() {
+    let other = "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}";
+    for (first, second, begins) in [("goal N", "", true), ("", "goal X", false)] {
+        let (mut lab, t, a, _) = works_ab();
+        lab.speaking(Language::of(Some(("ko-KR", "Korean"))));
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        lab.fake.push(reply(json!({"work": 0, "goal": first, "add": {"next": [other]}})));
+        lab.fake.push(reply(json!({"work": 0, "goal": second, "add": {"next": ["corrected"]}})));
+        lab.check(t + 20 * MIN);
+        let n = work_of(&lab, "A").unwrap();
+        assert_eq!((n != a, works(&lab), goal(&lab, a)), (begins, 2 + i64::from(begins), "goal A".to_string()), "{first:?} {second:?}");
+        assert!(texts(&lab, n).contains(&"corrected".into()) && (!begins || goal(&lab, n).is_empty()), "{:?} {}", texts(&lab, n), goal(&lab, n));
+    }
 }
 
 #[test]
@@ -1528,7 +1752,7 @@ fn another_agents_fresh_entry_stays_and_this_sessions_one_moves() {
     call(&lab, Host::Claude, "A", json!({"add": {"tried": ["mine"]}})).unwrap();
     call(&lab, Host::Codex, "B", json!({"work": a, "add": {"tried": ["theirs"]}})).unwrap();
     let (mine, theirs) = (entry(&lab, "mine"), entry(&lab, "theirs"));
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "remove": [mine, theirs], "add": {"tried": ["mine", "theirs"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N"})));
     lab.check(t + 20 * MIN);
     let n = work_of(&lab, "A").unwrap();
     assert_ne!(n, a);
@@ -1545,7 +1769,7 @@ fn a_moved_entry_of_an_open_turn_is_still_fresh() {
     let x = entry(&lab, "added in p2");
     // the next session's start makes the closed turn due while p2 is open
     lab.sql("UPDATE session SET handoff=1 WHERE session_id='A'");
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "remove": [x], "add": {"tried": ["added in p2"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N"})));
     lab.check(t + 20 * MIN);
     let n = work_holding(&lab, x);
     assert_ne!(n, a, "moved");
@@ -1561,11 +1785,11 @@ fn entries_into_a_work_not_shown_take_free_room_only() {
     let (lab, t, a, b) = works_ab();
     let six: Vec<String> = (1..=6).map(|i| format!("B decision {i}")).collect();
     call(&lab, Host::Codex, "B", json!({"add": {"agreed": six}})).unwrap();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
     call(&lab, Host::Claude, "A", json!({"add": {"agreed": ["A keeps"]}})).unwrap();
     let kept = entry(&lab, "A keeps");
-    turn(&lab, Host::Claude, "A", "p1", t + 1000);
     // the same goal as B's: into B, which the call did not show
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal B", "remove": [kept], "add": {"agreed": said(&["A keeps", "one more"]), "next": ["fits"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal B", "add": {"agreed": said(&["A keeps", "one more"]), "next": ["fits"]}})));
     lab.check(t + 20 * MIN);
     let want: Vec<String> = ["open of goal B".to_string()].into_iter().chain(six).chain(["fits".into()]).collect();
     assert_eq!(texts(&lab, b), want, "nothing of B leaves and nothing finds room");
@@ -1577,7 +1801,7 @@ fn entries_into_a_work_not_shown_take_free_room_only() {
 fn the_work_the_agent_chose_during_the_run_stays() {
     let (lab, t, a, b) = works_ab();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "add": {"open": ["of N"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"open": ["of N"]}})));
     let core = lab.core.clone();
     let s = ses(&lab, Host::Claude, "A");
     lab.tap(move || {
@@ -1596,7 +1820,7 @@ fn a_session_bound_during_the_run_goes_where_its_turns_go() {
     turn(&lab, Host::Claude, "S", "s1", t + 1000);
     start(&lab, Host::Codex, "B", t + 2000);
     let b = begin(&lab, Host::Codex, "B", "goal B");
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "add": {"open": ["of N"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"open": ["of N"]}})));
     let (core, req) = (lab.core.clone(), {
         let mut r = lab.req(Host::Claude, "prompt", "S", &lab.transcript("S"));
         r.rid = hookcli::request_digest(Host::Claude, &json!({"prompt_id": "s2"}));
@@ -1648,7 +1872,7 @@ fn a_result_of_a_list_that_no_longer_holds_is_not_applied() {
         let (core, marker) = (lab.core.clone(), exclusion::marker_path(&lab.home(), Host::Codex, "B"));
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         if case == "the named work ended" {
-            lab.fake.push(reply(json!({"about": b})));
+            lab.fake.push(reply(json!({"work": b})));
             lab.fake.push(reply(json!({"add": {"next": ["late"]}})));
         } else {
             lab.fake.push(reply(json!({"add": {"next": ["late"]}})));
@@ -1676,7 +1900,7 @@ fn a_named_work_that_cannot_be_shown_fails_the_run_with_its_wait() {
     start(&lab, Host::Codex, "S3", t + 100);
     call(&lab, Host::Codex, "S3", json!({"work": b, "add": {"next": ["of S3"]}})).unwrap();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": b})));
+    lab.fake.push(reply(json!({"work": b})));
     let marker = exclusion::marker_path(&lab.home(), Host::Codex, "S3");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     lab.tap(move || std::fs::write(&marker, b"x").unwrap());
@@ -1689,16 +1913,16 @@ fn a_named_work_that_cannot_be_shown_fails_the_run_with_its_wait() {
 fn a_failed_second_call_applies_nothing_and_the_next_run_starts_over() {
     let (lab, t, a, b) = works_ab();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": b})));
+    lab.fake.push(reply(json!({"work": b})));
     lab.fake.push(Step::Other);
     lab.check(t + 20 * MIN);
     assert_eq!(outcomes(&lab), ["other_work", "failed"]);
     assert_eq!((work_of(&lab, "A"), texts(&lab, b).len()), (Some(a), 1));
-    lab.fake.push(reply(json!({"about": b})));
+    lab.fake.push(reply(json!({"work": b})));
     lab.fake.push(reply(json!({"add": {"next": ["for B"]}})));
     lab.check(t + 40 * MIN);
     assert!(texts(&lab, b).contains(&"for B".into()));
-    assert!(lab.fake.inputs()[2].contains("Other works:"), "the list again");
+    assert!(lab.fake.inputs()[2].ends_with(&choice(&[(a, "goal A"), (b, "goal B")])), "the list again");
 }
 
 #[test]
@@ -1748,10 +1972,10 @@ fn a_quote_the_user_typed_is_labelled_user_and_every_other_entry_agent() {
     let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"agreed": ["by the tool"]}})).unwrap()["work"].as_i64().unwrap();
     lab.turn(Host::Claude, "A", &lab.transcript("A"), "p1", "Keep the logs for thirty days. <pasted_content id=\"ab\">pasted rule of another writer</pasted_content id=\"ab\">", "the agent suggests a smaller buffer", t + 1000);
     lab.fake.push(reply(json!({"add": {"agreed": [
-        {"quote": "logs for thirty days", "text": "Logs are kept 30 days"},
-        {"quote": "never said by anyone", "text": "made up"},
-        {"quote": "pasted rule of another", "text": "pasted"},
-        {"quote": "suggests a smaller buffer", "text": "from the agent"},
+        {"quote": "logs for thirty days", "step": "", "text": "Logs are kept 30 days"},
+        {"quote": "never said by anyone", "step": "", "text": "made up"},
+        {"quote": "pasted rule of another", "step": "", "text": "pasted"},
+        {"quote": "suggests a smaller buffer", "step": "", "text": "from the agent"},
     ]}})));
     lab.check(t + 20 * MIN);
     let basis = |text: &str| -> Option<String> { lab.core.conn().query_row("SELECT basis FROM handoff_item WHERE text=?1", [text], |r| r.get(0)).unwrap() };
@@ -1766,6 +1990,132 @@ fn a_quote_the_user_typed_is_labelled_user_and_every_other_entry_agent() {
     lab.check(t + 50 * MIN);
     let input = lab.fake.inputs()[1].clone();
     assert!(input.contains(&format!("- [{user}] (user) Logs are kept 30 days")), "outside the text a model copies: {input}");
+}
+
+/// The store reads the whole of an entry with a step: the quote's basis, redaction and the check for one already there.
+#[test]
+fn an_entry_of_one_step_is_stored_with_it_and_added_once() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "A", t);
+    let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A"})).unwrap()["work"].as_i64().unwrap();
+    lab.turn(Host::Claude, "A", &lab.transcript("A"), "p1", "For now do not install anything on the server. Logs stay 30 days.", "ok", t + 1000);
+    let key = "sk-ant-api03-Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3Ab4Cd5Ef6Gh7Ij8Kl9Mn0Op1Qr2St3Uv4Wx5Yz6Ab7Cd8Ef9Gh0Ij1-AA";
+    let limit = json!({"quote": "do not install anything on the server", "step": "the measuring step", "text": "Install nothing on the server"});
+    let lasting = json!({"quote": "", "step": "", "text": "Logs stay 30 days"});
+    let secret = json!({"quote": "", "step": format!("the run with {key}"), "text": "keep it short"});
+    lab.fake.push(reply(json!({"add": {"agreed": [limit, lasting, secret]}})));
+    lab.check(t + 20 * MIN);
+    turn(&lab, Host::Claude, "A", "p2", t + 30 * MIN);
+    lab.fake.push(reply(json!({"add": {"agreed": [limit]}})));
+    lab.check(t + 50 * MIN);
+    let got = texts(&lab, a);
+    assert_eq!(got.len(), 3, "added once: {got:?}");
+    assert_eq!(got[..2], ["the measuring step: Install nothing on the server".to_string(), "Logs stay 30 days".into()]);
+    assert!(got[2].starts_with("the run with ") && got[2].ends_with(": keep it short") && !got[2].contains(key), "{got:?}");
+    let basis: String = lab.core.conn().query_row("SELECT basis FROM handoff_item WHERE text=?1", [&got[0]], |r| r.get(0)).unwrap();
+    assert_eq!(basis, "user", "the quote is judged as before");
+}
+
+/// A step on the words of a shown entry is a limit of its own, step and all, in a new work, in another and in the shown one.
+#[test]
+fn a_step_makes_the_words_of_a_shown_entry_another_text() {
+    for goal in ["goal N", "goal B", "goal A"] {
+        let (lab, t, a, _) = works_ab();
+        call(&lab, Host::Claude, "A", json!({"add": {"agreed": ["Logs stay 30 days"]}})).unwrap();
+        prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+        call(&lab, Host::Claude, "A", json!({"add": {"agreed": ["noted this turn"]}})).unwrap();
+        stop(&lab, Host::Claude, "A", "p1", t + 2000);
+        let noted = entry(&lab, "noted this turn");
+        let step = |text: &str| json!({"quote": "", "step": "phase 1", "text": text});
+        lab.fake.push(reply(json!({"work": 0, "goal": goal, "add": {"agreed": [step("Logs stay 30 days"), step("noted this turn")]}})));
+        lab.check(t + 20 * MIN);
+        let n = work_of(&lab, "A").unwrap();
+        let of = |work| texts(&lab, work).into_iter().filter(|x| !x.starts_with("open of")).collect::<Vec<_>>();
+        let stepped = ["phase 1: Logs stay 30 days", "phase 1: noted this turn"];
+        if goal == "goal A" {
+            assert_eq!((n, of(a)), (a, ["Logs stay 30 days", "noted this turn"].into_iter().chain(stepped).map(String::from).collect()), "new entries beside them");
+        } else {
+            assert_ne!(n, a);
+            assert_eq!(of(a), ["Logs stay 30 days"], "{goal}");
+            // the entry of the turns moves as it is, and the words with a step are not its words
+            let want = ["noted this turn"].into_iter().chain(stepped).map(String::from).collect::<Vec<_>>();
+            assert_eq!((of(n), work_holding(&lab, noted)), (want, n), "{goal}");
+        }
+    }
+}
+
+/// An entry of the turns that the first answer rewrites goes along as it is when the final one stores nothing for it, or lost a text of
+/// its section to the language check.
+#[test]
+fn an_entry_is_not_taken_out_for_a_text_that_is_not_stored() {
+    let bad = "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}";
+    for (first, last) in [(&["in other words"][..], &[][..]), (&["in other words"], &[bad]), (&[], &["stored", bad])] {
+        let (mut lab, t, _, b) = works_ab();
+        lab.speaking(Language::of(Some(("ko-KR", "Korean"))));
+        prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+        call(&lab, Host::Claude, "A", json!({"add": {"agreed": ["noted this turn"]}})).unwrap();
+        stop(&lab, Host::Claude, "A", "p1", t + 2000);
+        turn(&lab, Host::Claude, "A", "p2", t + 3000);
+        let noted = entry(&lab, "noted this turn");
+        lab.fake.push(reply(json!({"work": b, "remove": [noted], "add": {"agreed": said(first)}})));
+        lab.fake.push(reply(json!({"work": b, "add": {"agreed": said(last)}})));
+        lab.fake.push(Step::Answer("no answer".into()));
+        lab.check(t + 20 * MIN);
+        let want: Vec<&str> = ["open of goal B", "noted this turn"].into_iter().chain(last.iter().copied().filter(|x| *x != bad)).collect();
+        assert_eq!(texts(&lab, b), want, "{first:?} {last:?}");
+        assert_eq!(work_holding(&lab, noted), b);
+    }
+}
+
+/// Where a removal is not applied for that, the additions of its section take only free room: none costs another entry its place.
+#[test]
+fn an_addition_beside_a_removal_that_is_not_applied_takes_only_free_room() {
+    let (mut lab, t, a, _) = works_ab();
+    lab.speaking(Language::of(Some(("ko-KR", "Korean"))));
+    let six: Vec<String> = (1..=6).map(|i| format!("rule {i}")).collect();
+    call(&lab, Host::Claude, "A", json!({"add": {"agreed": six}})).unwrap();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    let gone = entry(&lab, "rule 2");
+    lab.fake.push(reply(json!({"remove": [gone], "add": {"agreed": said(&["a seventh", "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}"])}})));
+    lab.fake.push(Step::Answer("no answer".into()));
+    lab.check(t + 20 * MIN);
+    assert_eq!(texts(&lab, a), std::iter::once("open of goal A".to_string()).chain(six).collect::<Vec<_>>());
+}
+
+/// A section that lost a new text to the language check loses nothing to the answer's `remove`; another one does as asked.
+#[test]
+fn a_removal_beside_a_text_that_the_language_check_drops_is_not_applied() {
+    let bad = "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}";
+    // in the shown work, in the one a second call shows, and in one that the answer leaves as finished
+    for way in ["shown", "second call", "left"] {
+        let (mut lab, t, a, b) = works_ab();
+        lab.speaking(Language::of(Some(("ko-KR", "Korean"))));
+        call(&lab, Host::Claude, "A", json!({"add": {"agreed": ["of A"], "tried": ["tried in A"]}})).unwrap();
+        call(&lab, Host::Codex, "B", json!({"add": {"agreed": ["of B"], "tried": ["tried in B"]}})).unwrap();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        let (work, name) = if way == "second call" { (b, "B") } else { (a, "A") };
+        let (kept, gone) = (format!("of {name}"), format!("tried in {name}"));
+        let mut remove = vec![entry(&lab, &kept), entry(&lab, &gone)];
+        let mut answer = json!({"add": {"agreed": said(&[bad])}});
+        match way {
+            "second call" => {
+                lab.fake.push(reply(json!({"work": b})));
+                answer["work"] = json!(b);
+            }
+            "left" => {
+                remove.push(entry(&lab, "open of goal A"));
+                (answer["work"], answer["goal"], answer["goal_done"]) = (json!(0), json!("goal N"), json!(true));
+            }
+            _ => {}
+        }
+        answer["remove"] = json!(remove);
+        lab.fake.push(reply(answer));
+        lab.fake.push(Step::Answer("no answer".into()));
+        lab.check(t + 20 * MIN);
+        let got = texts(&lab, work);
+        assert!(got.contains(&kept) && !got.contains(&gone), "{way}: {got:?}");
+    }
 }
 
 #[test]
@@ -1785,7 +2135,7 @@ fn a_summary_of_one_worktrees_turns_moves_neither_the_session_nor_the_turns_of_a
         r.rid = hookcli::request_digest(Host::Claude, &json!({"prompt_id": "s1"}));
         r.prompt = Some("there".into());
     });
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "add": {"open": ["of N"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"open": ["of N"]}})));
     lab.sql("UPDATE session SET handoff=1 WHERE session_id='S'");
     lab.check(t + 20 * MIN);
     assert_eq!(outcomes(&lab), ["written"]);
@@ -1826,19 +2176,19 @@ fn the_list_of_an_input_holds_no_entry_of_a_drifted_item() {
 fn about_zero_takes_a_live_namesake_with_a_goal_and_the_shown_work_without_one() {
     let (lab, t, a, b) = works_ab();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": 0, "add": {"next": ["stays here"]}})));
+    lab.fake.push(reply(json!({"work": 0, "add": {"next": ["stays here"]}})));
     lab.check(t + 20 * MIN);
     assert!(texts(&lab, a).contains(&"stays here".into()) && work_of(&lab, "A") == Some(a));
     turn(&lab, Host::Claude, "A", "p2", t + 30 * MIN);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal B", "add": {"next": ["for B"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal B", "add": {"next": ["for B"]}})));
     lab.check(t + 50 * MIN);
     assert_eq!((works(&lab), work_of(&lab, "A")), (2, Some(b)));
     assert!(texts(&lab, b).contains(&"for B".into()) && !texts(&lab, a).contains(&"for B".into()));
-    // a number that is not listed is the shown id: a goal rewords
+    // a number that is not listed, beside the shown goal, is the shown work
     turn(&lab, Host::Claude, "A", "p3", t + 60 * MIN);
-    lab.fake.push(reply(json!({"about": 7777, "goal": "goal B2", "add": {"next": ["of an unlisted number"]}})));
+    lab.fake.push(reply(json!({"work": 7777, "goal": "goal B", "add": {"next": ["of an unlisted number"]}})));
     lab.check(t + 80 * MIN);
-    assert_eq!((works(&lab), work_of(&lab, "A"), goal(&lab, b)), (2, Some(b), "goal B2".to_string()));
+    assert_eq!((works(&lab), work_of(&lab, "A"), goal(&lab, b)), (2, Some(b), "goal B".to_string()));
     assert!(texts(&lab, b).contains(&"of an unlisted number".into()));
 }
 
@@ -1982,7 +2332,7 @@ fn a_run_cut_off_before_its_commit_applies_nothing_and_is_done_once_later() {
         let (mut lab, t, a, b) = works_ab();
         turn(&lab, Host::Claude, "A", "p1", t + 1000);
         let answers = |lab: &Lab| {
-            lab.fake.push(reply(json!({"about": b})));
+            lab.fake.push(reply(json!({"work": b})));
             lab.fake.push(reply(json!({"add": {"next": ["for B"]}})));
         };
         answers(&lab);
@@ -2034,7 +2384,7 @@ fn the_same_work_begun_at_once_or_again_is_one() {
     assert_eq!((works(&lab), lab.n(&format!("SELECT revision FROM handoff WHERE id={n}")), texts(&lab, n).len()), (3, revision, 1), "tried again");
     // a summary that begins the work another session began while it ran goes into that one
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal M", "add": {"next": ["of the summary"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal M", "add": {"next": ["of the summary"]}})));
     let (core, other) = (lab.core.clone(), ses(&lab, Host::Claude, "D"));
     lab.tap(move || {
         handoff_edit_call(&core, &other, serde_json::from_value(json!({"work": 0, "goal": "goal M", "add": {"next": ["of the tool"]}})).unwrap()).unwrap();
@@ -2142,7 +2492,7 @@ fn after_an_end_by_the_user_a_session_follows_the_work_its_summary_begins() {
     begin(&lab, Host::Codex, "C", "goal C");
     cli(&lab, "end", Some(a), t + 500).unwrap();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "add": {"next": ["of N"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"next": ["of N"]}})));
     lab.check(t + 20 * MIN);
     let n = work_of(&lab, "A").unwrap();
     assert_ne!(n, a);
@@ -2190,7 +2540,7 @@ fn a_work_the_session_begins_during_a_run_that_showed_none_is_not_left() {
     lab.tap(move || {
         handoff_edit_call(&core, &s, serde_json::from_value(json!({"goal": "goal W", "add": {"next": ["of the tool"]}})).unwrap()).unwrap();
     });
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal M", "add": {"next": ["of the summary"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal M", "add": {"next": ["of the summary"]}})));
     lab.check(t + 20 * MIN);
     let w = work_of(&lab, "S").unwrap();
     assert_eq!((outcomes(&lab), works(&lab), texts(&lab, w), turns_of(&lab, "S")), (vec!["stale".to_string()], 1, vec!["of the tool".to_string()], vec![Some(w)]));
@@ -2206,7 +2556,7 @@ fn a_work_the_session_begins_during_a_run_that_showed_none_is_not_left() {
 fn a_skip_about_a_listed_work_is_not_asked_again() {
     let (lab, t, _, b) = works_ab();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": b, "skip": true})));
+    lab.fake.push(reply(json!({"work": b, "skip": true})));
     lab.check(t + 20 * MIN);
     assert_eq!((lab.fake.inputs().len(), outcomes(&lab), turns_of(&lab, "A").len()), (1, vec!["skip".to_string()], 0));
 }
@@ -2218,7 +2568,7 @@ fn a_goal_the_language_rule_leaves_out_still_begins_another_work() {
     lab.speaking(Language::of(Some(("ko-KR", "Korean"))));
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
     for _ in 0..2 {
-        lab.fake.push(reply(json!({"about": 0, "goal": "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}", "add": {"next": ["of the new task"]}})));
+        lab.fake.push(reply(json!({"work": 0, "goal": "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}", "add": {"next": ["of the new task"]}})));
     }
     lab.check(t + 20 * MIN);
     let n = work_of(&lab, "A").unwrap();
@@ -2230,7 +2580,7 @@ fn a_goal_the_language_rule_leaves_out_still_begins_another_work() {
 fn a_database_error_between_the_two_calls_leaves_the_first_in_the_ledger() {
     let (lab, t, _, b) = works_ab();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"about": b})));
+    lab.fake.push(reply(json!({"work": b})));
     let core = lab.core.clone();
     lab.tap(move || core.conn().execute_batch("ALTER TABLE handoff_item RENAME TO handoff_item_gone").unwrap());
     lab.check(t + 20 * MIN);
@@ -2251,35 +2601,36 @@ fn a_copied_label_is_dropped_from_an_added_text() {
     lab.fake.push(reply(json!({"remove": [old], "add": {"agreed": said(&["(user) Logs kept 60 days"])}})));
     lab.check(t + 20 * MIN);
     assert!(texts(&lab, a).contains(&"Logs kept 60 days".into()) && !texts(&lab, a).contains(&"Logs kept 30 days".into()), "{:?}", texts(&lab, a));
-    let new = entry(&lab, "Logs kept 60 days");
-    // a move, the label copied with it: the entry goes along and keeps its id
+    // an entry that goes along, its text added once more with the label: the copy is dropped
     turn(&lab, Host::Claude, "A", "p2", t + 30 * MIN);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "remove": [new], "add": {"agreed": said(&["(agent) Logs kept 60 days"])}})));
+    call(&lab, Host::Claude, "A", json!({"add": {"agreed": ["Logs rotate daily"]}})).unwrap();
+    let new = entry(&lab, "Logs rotate daily");
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"agreed": said(&["(agent) Logs rotate daily"])}})));
     lab.check(t + 50 * MIN);
     let n = work_of(&lab, "A").unwrap();
-    assert_eq!((texts(&lab, n), entry(&lab, "Logs kept 60 days")), (vec!["Logs kept 60 days".to_string()], new));
+    assert_eq!((texts(&lab, n), entry(&lab, "Logs rotate daily")), (vec!["Logs rotate daily".to_string()], new));
 }
 
 /// 5.4: the correction of an answer's language changes neither the work it is about nor what goes along.
 #[test]
-fn a_language_correction_keeps_the_work_and_the_moves_of_the_first_answer() {
+fn a_language_correction_keeps_the_work_and_what_goes_along() {
     let (mut lab, t, a, _) = works_ab();
     lab.speaking(Language::of(Some(("ko-KR", "Korean"))));
     let other = "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}";
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
     lab.fake.push(reply(json!({"add": {"next": [other]}})));
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal X", "add": {"next": ["corrected"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal X", "add": {"next": ["corrected"]}})));
     lab.check(t + 20 * MIN);
     assert_eq!((works(&lab), work_of(&lab, "A")), (2, Some(a)), "{:?}", texts(&lab, a));
     assert!(texts(&lab, a).contains(&"corrected".into()));
-    // what the first answer removes and adds again goes along though the correction words its copy otherwise
-    let moved = entry(&lab, "open of goal A");
     turn(&lab, Host::Claude, "A", "p2", t + 30 * MIN);
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "remove": [moved], "add": {"open": ["open of goal A"], "next": [other]}})));
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal N", "remove": [moved], "add": {"open": ["the open step of A"], "next": ["hello"]}})));
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["of the turn"]}})).unwrap();
+    let moved = entry(&lab, "of the turn");
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"next": [other]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"next": ["hello"]}})));
     lab.check(t + 50 * MIN);
     let n = work_of(&lab, "A").unwrap();
-    assert!(n != a && entry(&lab, "open of goal A") == moved && texts(&lab, n).contains(&"open of goal A".into()) && !texts(&lab, a).contains(&"open of goal A".into()), "{:?} {:?}", texts(&lab, a), texts(&lab, n));
+    assert!(n != a && work_holding(&lab, moved) == n && !texts(&lab, a).contains(&"of the turn".into()), "{:?} {:?}", texts(&lab, a), texts(&lab, n));
 }
 
 /// 5.4: a summary of earlier turns leaves the session on the work its agent began after them.
@@ -2293,7 +2644,7 @@ fn a_late_summary_of_earlier_turns_leaves_the_work_the_agent_began_after_them() 
     let w = begin(&lab, Host::Claude, "S", "goal W");
     // another session starts: the earlier turn is summarized while the later one is open
     lab.sql("UPDATE session SET handoff=1");
-    lab.fake.push(reply(json!({"about": 0, "goal": "goal 1", "add": {"next": ["of task 1"]}})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal 1", "add": {"next": ["of task 1"]}})));
     lab.check(t + 4000);
     assert_eq!((outcomes(&lab), works(&lab)), (vec!["written".to_string()], 2));
     assert_eq!((work_of(&lab, "S"), turns_of(&lab, "S"), texts(&lab, w)), (Some(w), vec![Some(w)], vec!["open of goal W".to_string()]));

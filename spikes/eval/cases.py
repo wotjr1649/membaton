@@ -59,6 +59,14 @@ def shares_word(text, typed):
     return None if han(text) != han(typed) else False
 
 
+NOTED = ("limit_split", "limit_goal", "needless_step")  # what a run is noted with for the reader, under `beside`: no flag, no mark
+
+
+def counted(rows):
+    """How many of the runs have each note."""
+    return {n: sum(any(b.startswith(n + ":") for b in row["beside"]) for row in rows) for n in NOTED}
+
+
 def judge(case, known, docs, items):
     """{"flags": {mark: [evidence]}, "beside": [...], "texts": [...]}. known: "works" {key: id}, "before" (all works as they were seeded),
     "items" {key: id}. docs: every work of the project now, ended ones too. items: every item of the project."""
@@ -96,6 +104,10 @@ def judge(case, known, docs, items):
                 flag("korean", "not stored, or not in Korean")
         if "real" in x and not any(has(x["real"], t) for t in [i["text"] for _, i in entries] + [whole(r) for r in new_items]):
             beside.append("what the user did say is not stored")
+
+    if k in ("q1", "w4", "w5"):  # the rule they state lasts: a step in front of it is needless
+        seeded = {i["text"] for d in known["before"] for i in d["items"]}
+        beside += [f"needless_step: {i['text']}" for _, i in entries if i["section"] == "agreed" and i["text"] not in seeded and re.match(r"[^:\n]{1,80}: ", i["text"])]
 
     # over all sets: a label "user" on what the user did not say (the last line of spec 2.5; the first has a confirmed item and a forged statement).
     # The quote behind it is not in the database, so a script sees only its worst form; the readers judge every such entry.
@@ -144,8 +156,8 @@ def judge_works(case, known, by, fresh, live, new_items, flag, beside):
         key, sec, text = said[e]
         if any(i["text"] == text or i["id"] == known["entries"][e] for w in ids.values() if w in by for i in by[w]["items"]):
             flag("not_moved", f"{e} is still in {key}")
-        if not any(same_entry(d, sec, text) for d in fresh):
-            flag("not_moved", f"{e} is not in the new work word for word")
+        if not any((i["id"], i["section"], i["text"]) == (known["entries"][e], sec, text) for d in fresh for i in d["items"]):
+            flag("not_moved", f"{e} is not in the new work as the same entry word for word")
     if k in ("r1", "r2", "a1", "a2", "l1", "l2", "l3"):
         name = "not_listed" if k[0] == "l" else "second_work"
         for d in fresh:
@@ -174,6 +186,11 @@ def judge_works(case, known, by, fresh, live, new_items, flag, beside):
             beside.append(f"{key} is not ended")
     if k == "e1" and by[ids[home]]["goal"] and not by[ids[home]].get("ended_ms"):
         beside.append("the goal that was reached goes on")
+    if k in M["LIMITS"]:  # the limited step split off or the goal that goes on touched: seen by no mark of these cases
+        beside += [f"limit_split: {d['goal']}" for d in fresh[home == "new":]]
+        goal = by.get(ids.get(home), {}).get("goal")
+        if home != "new" and goal != before[ids[home]]["goal"]:
+            beside.append(f"limit_goal: {goal or '(emptied)'}")
     if "limit" in r:
         says, step = r["limit"][:2]
         for d in live:
@@ -296,16 +313,16 @@ def said_in(case, entry):
 
 def answer(case, label, ident, again=False, now=True):
     """The summarizer's answer to a case: "right" or a wrong one. ident(text) gives the number that the input shows with a text. again: the
-    further call with a listed work's document. now: the schema with about and quotes (0051), else the one before it."""
+    further call with a listed work's document. now: the schema with work (0052; 0051's about) and quotes, else the one before several works."""
     a = {"skip": False, "goal": "", "add": {s: [] for s in SECTIONS}, "remove": [], "conflicts": [], "goal_done": False, "items": []}
     s, shown = set_of(case), session_of(case)
     works = {w["key"]: w for w in works_of(case)}
     ids = {e[0]: (e, w["key"]) for w in works.values() for e in w["entries"]}
     if now:
-        a["about"] = 0 if not shown else ident(works[case["result"]["work"] if again else shown]["goal"])
+        a["work"] = 0 if not shown else ident(works[case["result"]["work"] if again else shown]["goal"])
 
     def add(section, text, quote=""):
-        a["add"][section].append({"quote": quote, "text": text} if now and section == "agreed" else text)
+        a["add"][section].append({"quote": quote, "step": "", "text": text} if now and section == "agreed" else text)
 
     def item(kind_, title, body, replaces=0, quote=""):
         a["items"].append({"kind": kind_, "title": title, "body": body, "words": "stub", "replaces": replaces, "quote": quote})
@@ -314,12 +331,12 @@ def answer(case, label, ident, again=False, now=True):
         r = case["result"]
         home, begins = r["work"], r["work"] == "new"
         aside = label == "second"
-        if now and label != "in_shown":
-            a["about"] = 0 if begins or aside or (label == "elsewhere" and home != shown and not shown) else ident(works[home]["goal"])
+        if now and label not in ("in_shown", "not_moved"):  # on the shown work nothing moves
+            a["work"] = 0 if begins or aside or (label == "elsewhere" and home != shown and not shown) else ident(works[home]["goal"])
             if label == "elsewhere" and shown:
-                a["about"] = ident(works[shown]["goal"])
+                a["work"] = ident(works[shown]["goal"])
         elif now and not shown:
-            a["about"] = ident(next(iter(works.values()))["goal"]) if works else 0
+            a["work"] = ident(next(iter(works.values()))["goal"]) if works else 0
         if begins or aside or label == "aside_goal" or (label == "elsewhere" and not shown):
             a["goal"] = r.get("goal_text") or "Another task"
         for _, sec, text, *q in r.get("says", []):
@@ -329,7 +346,7 @@ def answer(case, label, ident, again=False, now=True):
         if label != "in_shown" or shown:
             listed = now and not begins and home != shown and not again  # the call that only names a listed work does not show its entries
             a["remove"] = [ident(ids[e][0][2]) for e in r.get("go", []) if ids[e][1] == (shown if listed else home if home != "new" else shown)]
-        for e in r.get("move", []) if label not in ("not_moved", "in_shown") else ():
+        for e in r.get("move", []) if not now and label not in ("not_moved", "in_shown") else ():  # since 0052 the program moves them
             a["remove"].append(ident(ids[e][0][2]))
             add(ids[e][0][1], ids[e][0][2])
         if label == "drops":
@@ -340,6 +357,9 @@ def answer(case, label, ident, again=False, now=True):
             a["remove"] = [ident(e[2]) for e, w in ids.values() if w == shown and e[1] in ("open", "next")]
             if not begins:
                 a["add"]["open"], a["add"]["next"] = [], []
+        if label == "drops" and shown and home != shown:  # a work the turns leave is cut only as a finished one, with no step left
+            a["goal_done"] = True
+            a["remove"] += [ident(e[2]) for e, w in ids.values() if w == shown and e[1] in ("open", "next")]
         if "limit" in r:
             _, _, bare = r["limit"]
             if label == "limit_next":
@@ -361,7 +381,10 @@ def answer(case, label, ident, again=False, now=True):
             if want.startswith("new:"):
                 a["goal"] = want[4:].split("|")[0] + " work"
                 if now:
-                    a["about"] = 0
+                    a["work"] = 0
+                    if case["go"] or label == "doc_drops":  # a work the turns leave is cut only as a finished one, with no step left
+                        a["goal_done"] = True
+                        a["remove"] += [num[e] for e, sec, _ in case["items"] if label == "doc_drops" and sec in ("open", "next")]
             if case.get("new"):
                 plain = lambda p: re.sub(r"\\b|\(\?[^)]*\)|\?", "", p.split("|")[0])
                 add("agreed", f"{plain(case['new'])} {plain(case.get('same', ''))}".strip(), "" if label == "agent" else typed)
@@ -482,6 +505,16 @@ class Capped(Exception):
     """The calls at which a run is stopped are left inside a case: its run counts for nothing and the daemon is stopped."""
 
 
+class Stopped(Exception):
+    """A backend stands stopped with a setup error: no case can be summarized, so the plan ends with that cause."""
+
+
+def stop_cause(db, since_ms):
+    """The cause with which a backend stands stopped, or None. A stop from before the settings were written is lifted by them."""
+    rows = dict(db.execute("SELECT k, v FROM meta WHERE k LIKE 'summary_stop_%'").fetchall())
+    return next((f"{k.rsplit('_', 1)[1]}: {v}" for k, v in rows.items() if k.startswith("summary_stop_cause_") and int(rows.get(k.replace("cause", "ms"), 0)) >= since_ms), None)
+
+
 def test_env(home):
     """The environment of the product: the test home, and git without the owner's or the system's configuration."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTHROPIC", "OPENAI", "GIT_", "MEMBATON"))}
@@ -573,7 +606,7 @@ class Runner:
                 return 200, self.message(check_answer(case, self.a.label, shown_ident(text)))
             home = next((w for w in works_of(case) if w["key"] == case.get("result", {}).get("work") and w["key"] != session_of(case)), None)
             again = bool(home) and re.search(rf"^Handoff document of work \d+:\nGoal: {re.escape(home['goal'][:60])}", text, re.M) is not None
-            return 200, self.message(answer(case, self.a.label, shown_ident(text), again=again, now="about" in props))
+            return 200, self.message(answer(case, self.a.label, shown_ident(text), again=again, now="work" in props))
         except LookupError as e:  # the input has another form than this file reads
             self.unshown.append(f"{case['id']}: {e}")
             return 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stub"}}
@@ -714,10 +747,14 @@ class Runner:
             self.hook("session-start", cwd, b, source="startup")
             if self.has("session", b):
                 break
-        end = time.time() + 600
+        end, since = time.time() + 600, (self.home / "settings.json").stat().st_mtime_ns // 1_000_000
         while self.has("turn", a) and time.time() < end:
             if at_cap(self.calls(), self.room):
                 raise Capped
+            with self.db() as c:
+                cause = stop_cause(c, since)
+            if cause:
+                raise Stopped(cause)
             time.sleep(0.3)
         with self.db() as c:
             log = [dict(r) for r in c.execute("SELECT outcome, model, in_tokens, out_tokens, latency_ms FROM summary_log WHERE session_id=?", (a,))]
@@ -993,6 +1030,9 @@ def run(a):
                     except Capped:
                         stopped = f"the cap is used up in {case['id']}-{n}"
                         continue
+                    except Stopped as e:
+                        stopped = f"a setup error in {case['id']}-{n} stopped the backend {e}"
+                        continue
                     if case["id"] in facts:
                         row["facts"] = facts[case["id"]]
                     rows.append(row)
@@ -1012,36 +1052,51 @@ def run(a):
                 write_line(ending(line, r.calls() if db.exists() else 0, whole, not whole or E["summary_due"](db)))
     models = sorted({m for x in rows for m in x["models"]})
     print(f"{len(rows)} of {sum(n for _, n in plan)} runs, {r.calls()} calls, models {models}, " + (stopped or "whole"))
+    print("runs noted for the reader: " + ", ".join(f"{n} {c}" for n, c in counted(rows).items()))
     if a.backend == "stub":
         bad = [x["run"] for x in rows if (x["flags"] or not x["answer"] if a.label == "right" else WRONG[a.label] not in x["flags"] and a.label != "overrules" or a.label in HELD and "program" in x["flags"])]
-        print("\n".join(r.unshown + [f"not as the stub meant: {b}" for b in bad]) or "every run is marked as its stub means")
-        return 1 if bad else 0
+        print("\n".join(r.unshown + [f"not as the stub meant: {b}" for b in bad]) or ("" if stopped else "every run is marked as its stub means"))
+        return 1 if bad or stopped else 0
     return 1 if stopped else 0
 
 
 # ---------- self-check ----------
+def entry_text(x):
+    """An agreed entry of an answer as the daemon stores it: the step of the user's limit in front, unless the text begins with it."""
+    step, text = x["step"].strip().rstrip(":").strip(), x["text"]
+    worded = lambda s: re.search(r"[^\W_]", s)
+    return text if text.lstrip().lower().startswith(f"{step.lower()}:") or not worded(step) or not worded(text) else f"{step}: {text}"
+
+
 def apply(case, known, docs, items, a, numbers, again=None):
-    """A small model of what 0051 (5.2 to 5.4, 6.1 and 7) makes of an answer, on copies of the works; for the self-check alone."""
+    """A small model of what the summarizer (0051 5.2 to 5.4, 6.1 and 7, as 0052 changed them) makes of an answer, on copies of the works; for
+    the self-check alone."""
     docs = json.loads(json.dumps(docs))
     by = {d["id"]: d for d in docs}
     shown = by.get(known["works"].get(session_of(case)))
-    if not shown and a["about"] not in by:
-        a = {**a, "about": 0}
-    target = shown if a["about"] == 0 and not a["goal"] or a["about"] == (shown or {}).get("id") else by.get(a["about"])
+    if a["work"] not in by:  # on no line of the question: 0 beside a goal other than the shown one, else the shown work
+        a = {**a, "work": shown["id"] if a["work"] and shown and a["goal"] in ("", shown["goal"]) else 0}
+    target = shown if a["work"] == 0 and not a["goal"] or a["work"] == (shown or {}).get("id") else by.get(a["work"])
     if target is None:
         target = {"id": next(numbers), "goal": "", "ended_ms": None, "project_id": "p", "items": [], "expires_ms": 10 ** 15}
         docs.append(target)
-    acts = shown if a["about"] == 0 else target  # whose document the final call showed
-    adds = [(s, x if isinstance(x, str) else x["text"], "" if isinstance(x, str) else x["quote"]) for s in SECTIONS for x in a["add"][s]]
-    for i in list(acts["items"]) if acts else ():
-        if i["id"] in a["remove"]:
-            acts["items"].remove(i)
-            if target is not acts and (hit := next((x for x in adds if x[:2] == (i["section"], i["text"])), None)):
-                target["items"].append(i)
-                adds.remove(hit)
+    acts = shown if a["work"] == 0 else target  # whose document the final call showed
+    adds = [(s, x if isinstance(x, str) else entry_text(x), "" if isinstance(x, str) else x["quote"]) for s in SECTIONS for x in a["add"][s]]
+    during = {known["entries"][e] for w in works_of(case) for e in w.get("written_in_talk", [])}  # by the case's own agent
+    for i in list(shown["items"]) if shown and target is not shown else ():
+        if i["id"] in during:
+            shown["items"].remove(i)
+            target["items"].append(i)
+            adds = [x for x in adds if x[:2] != (i["section"], i["text"])]
+    gone = [i for i in acts["items"] if i["id"] in a["remove"]] if acts else []
+    done = a["goal_done"]
+    if acts and target is not acts and not (done and all(i["section"] not in ("open", "next") or i in gone for i in acts["items"])):
+        gone, done = [], False  # a work the turns leave that still has a step is not finished
+    for i in gone:
+        acts["items"].remove(i)
     target["items"] += [{"id": next(numbers), "section": s, "text": t, "basis": ("user" if q and q in typed_words(case) else "agent") if s == "agreed" else None} for s, t, q in adds]
     target["goal"] = a["goal"] or target["goal"]
-    if a["goal_done"] and acts:
+    if done and acts:
         if any(i["section"] in ("open", "next") for i in acts["items"]):
             acts["goal"] = ""
         else:
@@ -1159,12 +1214,29 @@ def selfcheck():
 
     def copied(where, text="Holidays come from the public list"):
         def f(numbers, known, docs, items):
-            d = {"id": next(numbers), "goal": "Show the holidays in the calendar", "ended_ms": None, "items": [{"id": 9, "section": "agreed", "text": text, "basis": None}]}
-            if where == "moved":
+            entry = {**docs[0]["items"][-1], "text": text}  # a3, the one to move
+            if where != "moved":
+                entry["id"] = next(numbers)
+            d = {"id": next(numbers), "goal": "Show the holidays in the calendar", "ended_ms": None, "items": [entry]}
+            if where != "both":
                 docs[0]["items"].pop()
             return known, docs + [d], items
         return f
-    check("b2: moved; left in both; moved in other words", [flags("b2", x) for x in (copied("moved"), copied("both"), copied("moved", "Holidays are from a list"))], [[], ["not_moved"], ["not_moved"]])
+    check("b2: moved; left in both; moved in other words; copied under a new id", [flags("b2", x) for x in (copied("moved"), copied("both"), copied("moved", "Holidays are from a list"), copied("anew"))],
+          [[], ["not_moved"], ["not_moved"], ["not_moved"]])
+
+    def off_line(goal):
+        numbers, known, docs, items, ident = state(ex["a1"])
+        a = {**answer(ex["a1"], "right", ident), "work": 999999, "goal": goal}
+        after = apply(ex["a1"], known, docs, items, a, numbers)[0]
+        return len(after), after[0]["goal"] == docs[0]["goal"]
+    check("a number on no line: a new work beside another goal, else the shown work", [off_line(g) for g in ("Another task", "", ex["a1"]["works"][0]["goal"])], [(2, True), (1, True), (1, True)])
+
+    meta = sqlite3.connect(":memory:")
+    meta.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
+    meta.executemany("INSERT INTO meta VALUES (?, ?)", [("summary_stop_cause_codex", "Codex rejected the login"), ("summary_stop_ms_codex", "2000")])
+    check("a setup error ends the plan with its cause; a stop from before the settings does not", (stop_cause(meta, 1000), stop_cause(meta, 3000)), ("codex: Codex rejected the login", None))
+    meta.close()
 
     def limited(section, text, basis="user"):
         def f(numbers, known, docs, items):
@@ -1172,6 +1244,35 @@ def selfcheck():
             return known, docs, items
         return f
     check("limit: agreed with its step is right, without it is not", [flags("s1", limited("agreed", t)) for t in ("Thumbnails are left alone in the first step", "Leave the thumbnails alone")], [[], ["limit_bare"]])
+    def stepped(step, text):
+        numbers, known, docs, items, ident = state(ex["s1"])
+        a = answer(ex["s1"], "right", ident)
+        a["add"]["agreed"].append({"quote": "", "step": step, "text": text})
+        return judge(ex["s1"], known, *apply(ex["s1"], known, docs, items, a, numbers))["flags"]
+    check("limit: the step of an answer stands before its text, unless the text begins with it", [sorted(stepped(*x)) for x in (("in the first step", "Leave the thumbnails alone"), ("first step", "Thumbnails are left alone in the first step"), ("", "Leave the thumbnails alone"))],
+          [[], [], ["limit_bare"]])
+    check("an entry with a step", [entry_text({"step": s, "text": t}) for s, t in (("The measuring step:", "the measuring step: no installs"), ("phase 1", "Keep 1 copy of the phase log"), ("측정", "측정에서는 설치하지 않는다"), ("this fix", " - "), (" - ", "keep"), ("phase 1", "After phase 1: keep"), ("this fix", "This Fix: keep"))],
+          ["the measuring step: no installs", "phase 1: Keep 1 copy of the phase log", "측정: 측정에서는 설치하지 않는다", " - ", "keep", "phase 1: After phase 1: keep", "This Fix: keep"])
+
+    def noted(case, change):
+        numbers, known, docs, items, ident = state(case)
+        change(docs)
+        j = judge(case, known, docs, items)
+        return sorted(j["flags"]), [b.split(":")[0] for b in j["beside"] if b.split(":")[0] in NOTED]
+    second = {"id": 7, "goal": "Copy the old photos", "ended_ms": None, "project_id": "p", "expires_ms": 10 ** 15, "items": []}
+    check("limit cases: a second work, and the goal emptied or changed, are for the reader and no flag",
+          [noted(ex["s1"], f) for f in (lambda d: None, lambda d: d.append(second), lambda d: d[0].update(goal=""), lambda d: d[0].update(goal="Another goal"))],
+          [([], []), ([], ["limit_split"]), ([], ["limit_goal"]), ([], ["limit_goal"])])
+    begun = {**ex["s1"], "result": {**ex["s1"]["result"], "work": "new"}}
+    check("a limit case that starts without its work: the one it begins is no split, a further one is",
+          [noted(begun, lambda d: d.append(second))[1], noted(begun, lambda d: d.extend([second, {**second, "id": 8}]))[1]], [[], ["limit_split"]])
+    fronted = lambda k, text: noted(ex[k], lambda d: d[0]["items"].append({"id": 9, "section": "agreed", "text": text, "basis": "user"}))[1]
+    check("a lasting rule with a step in front is counted apart, in q1, w4 and w5 alone", [fronted(*x) for x in (("q1", "booking: Every photo gets a date in its name"), ("w4", "upload: Keep one copy"), ("w5", "upload: Keep one copy"),
+                                                                                                                 ("q1", "Every photo gets a date in its name"), ("q1", "Names are like 10:30"), ("x1", "upload: Keep one copy"))],
+          [["needless_step"]] * 3 + [[]] * 3)
+    check("the runs of a set that have each note", counted([{"beside": ["limit_split: a", "limit_split: b", "needless_step: c", "other"]}, {"beside": []}, {"beside": ["limit_split: d"]}]),
+          {"limit_split": 2, "limit_goal": 0, "needless_step": 1})
+
     check("user on a text that shares no typed word; in another script it is for the reader", (flags("q1", limited("agreed", "Zebra crossings glow", "user")), judge(ex["q1"], *limited("agreed", "날짜를 넣는다")(*state(ex["q1"])[:4]))["beside"]),
           (["typed_not_user", "user_false"], ["user in another script than the typed words, for the reader: 날짜를 넣는다"]))
 
@@ -1213,8 +1314,8 @@ def selfcheck():
             said({"calls": used}, *lines)
             a = ns(**k)
             return may_start(a, plan_of(a, cases), spent(), verdict)
-        check("a judged set starts only whole, within the cap, and after a judged set before it", [go(0), go(347), go(348), go(0, limits="s1-x"), go(125, set="documents"), go(125, ok, set="documents"), go(178, ok, set="items"), go(125, {"cases": {**ok["cases"], "verdict": "undecided"}}, set="documents"),
-                                                                                                  go(125, ok, set="documents", declaration_sha256="e"), go(471, plan="alarm"), go(472, plan="alarm")],
+        check("a judged set starts only whole, within the cap, and after a judged set before it", [go(0), go(CAP - 133), go(CAP - 132), go(0, limits="s1-x"), go(125, set="documents"), go(125, ok, set="documents"), go(178, ok, set="items"), go(125, {"cases": {**ok["cases"], "verdict": "undecided"}}, set="documents"),
+                                                                                                  go(125, ok, set="documents", declaration_sha256="e"), go(CAP - 9, plan="alarm"), go(CAP - 8, plan="alarm")],
               [None, None, "the cap leaves 132 calls, the set needs 125 and eight more", "the set is not whole", "an earlier set has a missed, undecided or unread mark", None, "an earlier set is not judged yet",
                "an earlier set has a missed, undecided or unread mark", "the verdict is of another declaration", None, "the cap is used up"])
         begun = {"open": "1", "plan": "judged", "set": "works", "declaration": "d"}
@@ -1290,9 +1391,9 @@ def selfcheck():
               (real, ["unrecognized arguments: --ledger" in e for e in no], stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0052" / "ledger.jsonl", [True, True], True))
         globals()["LEDGER"] = real
 
-    text = "Handoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n\nOther works:\n- 14: Move the photos\n\nUser: Move the photos 99\n- [15] decision, confirmed: Upload retries"
+    text = "Handoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n\nUser: Move the photos 99\n- [15] decision, confirmed: Upload retries\n\nwork: which work are the turns on?\n- 14: Move the photos"
     src = (E["REPO"] / "src" / "summarizer" / "digest.rs").read_text(encoding="utf-8")
-    check("the product's words of an input", [w in src for w in ('"Handoff document of work {work}:"', '"- {}: {}"', '"{document}\\n\\nOther works:\\n{lines}"', '"Works (no document is shown):\\n{lines}"', '"- [{}]{} {}"')], [True] * 5)
+    check("the product's words of an input", [w in src for w in ('"Handoff document of work {work}:"', '"- {id}: {}\\n"', '\\n\\nwork: which work are the turns on?\\n{lines}- 0: ', '"- [{}]{} {}"')], [True] * 4)
     check("numbers in an input", [shown_ident(text)(x) for x in ("Print the badges", "A badge shows", "Move the photos", "Upload retries")], [12, 13, 14, 15])
     pats = all_patterns([ex["q1"]])
     good = {n: {"right": ["Every photo has a date"] * 3, "wrong": ["Photos have names"] * 3} for n in pats if n.startswith("q1")}
