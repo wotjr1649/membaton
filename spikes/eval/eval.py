@@ -617,7 +617,7 @@ class Rep:
                 raise EvalAbort("backend", "summary log missing")
             return
         try:
-            bad = summary_faults(db) or self.capped()
+            bad = run_faults(self) or self.capped()
         except sqlite3.Error:
             raise EvalAbort("backend", "summary log unreadable")
         if bad:
@@ -635,7 +635,7 @@ class Rep:
         self.picture()
         for _ in range(3):
             try:
-                return summary_faults(self.mbhome / "membaton.db") or self.capped()
+                return run_faults(self) or self.capped()
             except sqlite3.Error:
                 time.sleep(0.3)
         raise OSError("the summary log cannot be read")
@@ -1053,6 +1053,7 @@ class Rep:
         while time.time() < until:
             time.sleep(SUMMARY_POLL)
             self.guard_summary()
+            until = wait_limit(self, until)
             if time.time() - t0 < WORKS["SETTLE"]:
                 continue
             q = dbq(db, sids)
@@ -1187,6 +1188,8 @@ class Rep:
         if db.exists() or "db_counts" not in self.out:
             self.out["db_counts"] = db_counts(db)
             self.out["provider_calls"], self.out["cut"] = (provider_calls(db), summary_due(db)) if db.exists() else (0, False)  # none: no daemon ever ran
+            if part_of(self):
+                self.out["failures"] = failures(self.mbhome)
 
     def retire_memory(self):
         """After B-on: off and ideal stand for a user without MemBaton, so its database and logs go out of their reach
@@ -2118,6 +2121,132 @@ def summary_faults(db):
         c.close()
 
 
+def part_of(rep):
+    return getattr(getattr(rep, "args", None), "part", None)
+
+
+def ask_one(db, sql):
+    with contextlib.closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as c:
+        return c.execute(sql).fetchone()
+
+
+def failed_calls(db):
+    return ask_one(db, "SELECT count(*) FROM summary_log WHERE outcome = 'failed'")[0]
+
+
+def next_retry(db):
+    """When the product tries a failed call again, in seconds; 0: at no time."""
+    return (ask_one(db, "SELECT max(retry_ms) FROM session WHERE retry_reason = 'transient'")[0] or 0) / 1000
+
+
+RETRY_MAX = 360  # minutes, the longest wait that the product sets by itself (mod.rs retry_after with settings.rs stuck_retry_minutes)
+
+
+def run_faults(rep):
+    """The faults that end a run. In a part one failed call is left to the product's own retry (U283), but only one that a backend was reached for and
+    whose logged reason is the call's own; a second one ends the run like every other fault, and so does a retry that the product cannot have set."""
+    db = rep.mbhome / "membaton.db"
+    bad = summary_faults(db)
+    if not part_of(rep):
+        return bad
+    if bad == ["failed"] and ask_one(db, "SELECT count(*), count(latency_ms) FROM summary_log WHERE outcome = 'failed'") == (1, 1) and own_failure(failures(rep.mbhome)["texts"]):
+        bad = []
+    return bad + ["retry_far"] * (next_retry(db) > time.time() + RETRY_MAX * 60)
+
+
+def wait_limit(rep, until):
+    """The limit of a wait for a summary. In a part the product's retry of a failed call (digest.rs: retry_ms, 5 minutes after the first) gets a whole wait of its own."""
+    return max(until, next_retry(rep.mbhome / "membaton.db") + 900) if part_of(rep) else until
+
+
+# The product's reasons of a failed call (src/summarizer), each from a list: first those of a call that was under way, then those around it.
+CALL_OWN = ("time limit", "Codex exited before answering", "a line from Codex is too long", "the turn ended failed", "the turn ended interrupted", "the turn ended inProgress", "the turn ended without a status")
+AROUND = ("no HTTP status", "the daemon is stopping", "cannot build the minimal environment", "Claude's output is not one JSON result object")
+JOB_STEPS = ("create", "limits", "assign", "resume")  # proc.rs
+OS_KINDS = ("entity not found", "permission denied", "entity already exists", "invalid input parameter", "invalid data", "timed out", "out of memory", "no storage space", "resource busy", "unexpected end of file", "other error", "uncategorized error")
+ITEM_KINDS = ("plan", "commandExecution", "mcpToolCall", "dynamicToolCall", "collabToolCall", "collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration", "enteredReviewMode", "exitedReviewMode",
+              "contextCompaction")  # the app-server's documented items, without those that the product lets pass
+SUBTYPES = ("success", "error_during_execution", "error_max_turns", "error_max_budget_usd", "error_max_structured_output_retries", "-")
+NOT_ALLOWED = "an item not allowed: "
+WORDED = (("job: ()(.*)", JOB_STEPS), (r"((?:cannot start the backend|cannot write models\.json|cannot prepare MemBaton's (?:Codex home|Claude folder)) \()(.*)\)", OS_KINDS),
+          (r"(Claude reported an error \(api_error_status (?:null|[1-5]\d\d), subtype )(.*)\)", SUBTYPES), (r"(claude result is_error: api_error_status (?:null|[1-5]\d\d), subtype )(.*)", SUBTYPES))
+
+
+def fail_why(s):
+    """The reason in a line on a failed call as one of the lists; a word in it that its list does not hold is "other"; None: no known reason."""
+    if s.startswith("database error: "):
+        return "database error"
+    if s in CALL_OWN + AROUND or re.fullmatch(r"HTTP [1-5]\d\d", s):
+        return s
+    if m := re.fullmatch("Codex produced an item MemBaton does not allow: (.*)", s):
+        return NOT_ALLOWED + (m[1] if m[1] in ITEM_KINDS else "other")
+    for shape, words in WORDED:
+        if m := re.fullmatch(shape, s):
+            return s[:m.start(2)] + (m[2] if m[2] in words else "other") + s[m.end(2):]
+    return None
+
+
+def own_failure(texts):
+    """Whether a log tells of failed calls only by reasons of the calls themselves, and of no result that could not be stored."""
+    whys = [m[2] for t in texts if (m := re.fullmatch(f"call to {BACKEND} failed \\((.*)\\)", t))]
+    return bool(whys) and all(w in CALL_OWN or w.startswith(NOT_ALLOWED) for w in whys) and not {"other", LOG_UNREAD, UNSTORED} & set(texts) and not any("database error" in t for t in texts)
+
+
+LOG_UNREAD, UNSTORED = "the log cannot be read", "cannot store the run's result (database error)"
+BACKEND = r"(codex|claude|openai|anthropic)"
+DB_FAILED = r"((?:branch reads? at start|branch read for a turn|branch read after Stop|source judgment after Stop|check|catch-up|retention drop) failed): database error: .*"
+NO_FAILURE = ("language: ", "format_unknown: a transcript record of kind ", "the work pending before the turn digest was consumed", "the settings changed during the run")
+
+
+def failure_text(cause):
+    """A summarizer line of the product's log as one of its fixed texts, without what a database, a time or a path adds; "other" for one that is not known, "" for one that tells of no failure."""
+    if cause.startswith(NO_FAILURE):
+        return ""
+    why = fail_why
+    if m := re.fullmatch(f"call to {BACKEND} failed \\((.*)\\); retried later", cause):
+        return f"call to {m[1]} failed ({why(m[2])})" if why(m[2]) else "other"
+    if m := re.fullmatch(f"the check call to {BACKEND} failed(?: \\((.*)\\))?; the summary is applied without it", cause):
+        return f"check call to {m[1]} failed" if m[2] is None else f"check call to {m[1]} failed ({why(m[2])})" if why(m[2]) else "other"
+    if m := re.fullmatch(r"(cannot store the run's result|cannot prepare the check call) \(database error: .*\); (?:retried later|the summary is applied without it)", cause) or re.fullmatch(DB_FAILED, cause):
+        return f"{m[1]} (database error)"
+    if m := re.fullmatch("(claude result is_error: .*), prefix .*", cause):
+        return why(m[1]) or "other"
+    if m := re.fullmatch(f"usage limit, backend {BACKEND} paused until .*", cause):
+        return f"usage limit, backend {m[1]} paused"
+    m = re.fullmatch(f"setup error, backend {BACKEND} stopped: (.*)", cause)
+    fixed = {t for f in (REPO / "src" / "summarizer").glob("*.rs") for t in re.findall(r'const [A-Z_]+: &str = "([^"\\]+)";', f.read_text(encoding="utf-8"))}  # the causes that the product names
+    return cause if (m[2] if m else cause) in fixed else "other"
+
+
+def failures(home):
+    """What a run's record keeps of failed calls, read before its home goes: the summary log's failed rows, and the product's fixed texts with their counts. Never a raw line."""
+    texts = {}
+    for name in ("hook.log.1", "hook.log"):
+        try:
+            lines = (home / "logs" / name).read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            texts[LOG_UNREAD] = 1
+            continue
+        for l in lines:
+            at = l.split(" ", 3)  # time, host, event, cause (hooklog.rs)
+            if len(at) == 4 and at[2] == "summarizer" and (t := failure_text(at[3])):
+                texts[t] = texts.get(t, 0) + 1
+    try:
+        calls = failed_calls(home / "membaton.db") if (home / "membaton.db").exists() else 0
+    except (OSError, sqlite3.Error):
+        calls = None
+    return {"calls": calls, "texts": texts}
+
+
+def failure_words(f):
+    """The failures of a record in one line; empty when nothing failed."""
+    if f["calls"] == 0 and not f["texts"]:
+        return ""
+    return f"failed calls {'not counted' if f['calls'] is None else f['calls']}: " + (", ".join(t + (f" x{n}" if n > 1 else "") for t, n in f["texts"].items()) or "no text")
+
+
 COUNT_LABEL = re.compile(r"[a-z_:]{1,40}")
 
 
@@ -3028,6 +3157,7 @@ def guard_checks(check, tmp, planted):
             check(f"Codex: {nm} in a finished turn is a failure", rec("codex", ev, {"type": "turn.completed"}), True)
         again = {"type": "error", "message": "Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"}
         check("Codex: a connection that came back in a finished turn is none, in one that did not finish it is", [rec("codex", again, {"type": "turn.completed"}), rec("codex", again)], [False, True])
+        check("a database fault beside a failed call is no failure of the call alone", [own_failure(t) for t in (["call to codex failed (time limit)"], ["call to codex failed (time limit)", "catch-up failed (database error)"], ["call to codex failed (time limit)", "check failed: database error"])], [True, False, False])
         check("Codex: no end event is a failure", rec("codex", {"type": "thread.started", "thread_id": "t"}), True)
         check("Codex: a failing command inside a finished turn is valid", rec("codex", {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1}}, {"type": "turn.completed"}), False)
 
@@ -3080,6 +3210,89 @@ def guard_checks(check, tmp, planted):
             except EvalAbort as e:
                 got = (rep.out.get("summary_faults"), len(stopped)) if e.reason == "backend" else e.reason
             check(f"summary log {outcomes[1:] or outcomes}: the good test row passes, a later fault stops the run", got, (None, 0) if want is None else (want, 1))
+
+        # ---- a part (U283): one failed call is left to the product's own retry
+        def in_part(outcomes, part, *causes, call="time limit", retry=5, sent=100):
+            """A run whose log has a line for one failed call (call: its reason) and those causes, its retry so many minutes away; sent: the failed call's latency, none when it reached nothing."""
+            rep, stopped = mk("part-" + secrets.token_hex(3)), []
+            rep.args = types.SimpleNamespace(**{**vars(rep.args), "part": part})
+            sdb(rep, outcomes)
+            with contextlib.closing(sqlite3.connect(rep.mbhome / "membaton.db")) as c:
+                c.execute("CREATE TABLE session(retry_ms INTEGER, retry_reason TEXT)")
+                c.execute("INSERT INTO session VALUES (?, 'transient')", (int((time.time() + retry * 60) * 1000),))
+                c.execute("UPDATE summary_log SET latency_ms = ? WHERE outcome = 'failed'", (sent,))
+                c.commit()
+            (rep.mbhome / "logs").mkdir()
+            lines = [f"call to codex failed ({call}); retried later"] * bool(call) + list(causes)
+            (rep.mbhome / "logs" / "hook.log").write_text("".join(f"2026-12-26T10:08:30Z codex summarizer {l}\n" for l in lines), encoding="utf-8")
+            rep.stop_daemon, rep.daemon, rep.picture = lambda: stopped.append(1), 1, lambda: None
+            try:
+                rep.guard_summary()
+            except EvalAbort:
+                pass
+            return rep.observe(), rep.out.get("summary_faults"), len(stopped)
+        fine, ends = ([], None, 0), lambda *w: (list(w), list(w), 1)
+        check("a part: one failed call does not end the run, neither at a look during a turn nor before the next prompt", [in_part(["test", "failed", *more], p) for p in ("e10", "e11") for more in ((), ("written",))], [fine] * 4)
+        check("a part: a second failed call and every other fault word end it at once, also beside one failed call",
+              [in_part(["test", *w], "e10") for w in (("failed", "written", "failed"), ("failed", "limited"), ("setup_error", "failed"), ("failed", "cap_invalid"), ("limited",))],
+              [ends("failed"), ends("failed", "limited"), ends("failed", "setup_error"), ends("failed", "unknown"), ends("limited")])
+        check("without a part the first failed call ends the run, as before", in_part(["test", "failed"], None), ends("failed"))
+        one = lambda *a, **k: in_part(["test", "failed"], "e10", *a, **k)
+        check("a part: only a reason of the call itself leaves it to the retry",
+              [one(call=w) for w in ("time limit", "the turn ended failed", "the turn ended interrupted", "the turn ended without a status", "Codex exited before answering", "a line from Codex is too long",
+                                     "Codex produced an item MemBaton does not allow: webSearch", "Codex produced an item MemBaton does not allow: secretThing")], [fine] * 8)
+        unstored = "cannot store the run's result (database error: disk I/O error); retried later"
+        check("a part: a preparation or database fault, an unknown reason, none in the log, a result that could not be stored and a row without a call end the run",
+              [one(call=w) for w in ("database error: x", "cannot write models.json (permission denied)", "cannot prepare MemBaton's Codex home (permission denied)", "cannot start the backend (permission denied)", "job: assign", "cannot build the minimal environment",
+                                     "the daemon is stopping", "the turn ended somehow", None)] + [one(unstored, call=None), one(unstored), one(sent=None)], [ends("failed")] * 12)
+        check("a part: a retry further away than the product can set ends the run with its own word, also without a failed call",
+              [one(retry=359), one(retry=361), in_part(["test", "rejected"], "e11", retry=60 * 24 * 365), in_part(["test", "written"], None, retry=60 * 24 * 365)], [fine, ends("retry_far"), ends("retry_far"), fine])
+        backoff = re.search(r"fn retry_after\(n: i64.*?\n\}", (REPO / "src" / "summarizer" / "mod.rs").read_text(encoding="utf-8"), re.S)[0]
+        check("the longest retry is the product's", (max(int(x) for x in re.findall(r"=> (\d+) \* MINUTE", backoff) + re.findall(r"stuck_retry_minutes: (\d+),", (REPO / "src" / "settings.rs").read_text(encoding="utf-8"))), "s.stuck_retry_minutes" in backoff), (RETRY_MAX, True))
+
+        # ---- why calls failed: the product's fixed texts from the test home's log, everything else as "other"
+        sources = {n: (REPO / "src" / "summarizer" / n).read_text(encoding="utf-8") for n in ("api.rs", "backend.rs", "claude.rs", "codex.rs", "digest.rs", "mod.rs")}
+        fill = lambda s: re.sub(r"\{(\w*)\}", lambda m: {"s": "503", "shown": "null", "subtype": "error_during_execution", "e": "disk I/O error: C:\\x", "kind": "webSearch"}.get(m[1], "other" if "job" in s or "(" in s else "failed"), s)
+        whys = sorted({fill(w) for s in sources.values() for w in re.findall(r'Failure::(?:Transient|Item|Delayed)\((?:format!\()?"([^"]+)"', s)} - {"not reached"})  # that one is a test's own
+        logs = Path(tmp) / "why" / "logs"
+        logs.mkdir(parents=True)
+
+        def told(*causes, what="summarizer", name="hook.log"):
+            (logs / name).write_text("".join(f"2026-12-26T10:08:30Z codex {what} {c}\n" for c in causes), encoding="utf-8")
+            return failures(logs.parent)["texts"]
+        got = {w: list(told(f"call to codex failed ({w}); retried later")) for w in whys}
+        named = lambda w: w.split(":")[0] if w.startswith("database error") else w.replace("Codex produced an item MemBaton does not allow", "an item not allowed")
+        check("every text of a failed call in the product's source is a known one", ([w for w, g in got.items() if g != [f"call to codex failed ({named(w)})"]], len(whys) > 15), ([], True))
+        words = ["job: privatephrase", "cannot start the backend (privatephrase here)", "Codex produced an item MemBaton does not allow: privatephrase", "Claude reported an error (api_error_status null, subtype private_phrase)", "HTTP 999", "the turn ended privatephrase"]
+        check("a reason is one of a list: a word that is not on it is not kept", [list(told(f"call to codex failed ({w}); retried later")) for w in words] + [list(told("claude result is_error: api_error_status 500, subtype private_phrase, prefix none"))],
+              [["call to codex failed (job: other)"], ["call to codex failed (cannot start the backend (other))"], ["call to codex failed (an item not allowed: other)"], ["call to codex failed (Claude reported an error (api_error_status null, subtype other))"], ["other"], ["other"],
+               ["claude result is_error: api_error_status 500, subtype other"]])
+        check("the job steps are the product's", sorted(set(re.findall(r'\bstep\((?:fail|None), "(\w+)"', (REPO / "src" / "proc.rs").read_text(encoding="utf-8")))), sorted(JOB_STEPS))
+        check("the product's log lines around a call stand as this harness reads them", [x in sources[n] for n, x in (("digest.rs", '"call to {b} failed ({m}); retried later"'), ("digest.rs", '"the check call to {b} failed{why}; the summary is applied without it"'),
+              ("digest.rs", '"cannot store the run\'s result (database error: {e}); retried later"'), ("mod.rs", '"setup error, backend {b} stopped: {cause}"'), ("mod.rs", '"usage limit, backend {b} paused until {} UTC"'), ("mod.rs", 'hooklog::append(&core.summarizer.home, host, "summarizer", cause)'))], [True] * 6)
+        raw = f"C:\\Users\\x {rep.secret}"
+        check("known failures are kept without a database's own words, a path or a time; lines that tell of no failure are left out",
+              told(f"cannot store the run's result (database error: {raw}); retried later", "the check call to codex failed (time limit); the summary is applied without it", "the check call to codex failed; the summary is applied without it",
+                   f"catch-up failed: database error: {raw}", "setup error, backend codex stopped: Codex rejected the login", f"setup error, backend codex stopped: {raw}", "usage limit, backend codex paused until 2026-12-26 11:00 UTC", f"claude result is_error: api_error_status 500, subtype success, prefix {raw}",
+                   "the source could not be judged again after the call; its result is not applied", "language: Cyrillic, 2 items left out", "format_unknown: a transcript record of kind x was consumed"),
+              {"cannot store the run's result (database error)": 1, "check call to codex failed (time limit)": 1, "check call to codex failed": 1, "catch-up failed (database error)": 1, "setup error, backend codex stopped: Codex rejected the login": 1,
+               "other": 1, "usage limit, backend codex paused": 1, "claude result is_error: api_error_status 500, subtype success": 1, "the source could not be judged again after the call; its result is not applied": 1})
+        check("any other text is kept as other, never raw", told(f"call to codex failed ({raw}); retried later", f"call to codex failed (the turn ended {raw}); retried later", f"call to {raw} failed (time limit); retried later", f"call to codex failed (time limit); retried later {raw}", raw), {"other": 5})
+        check("lines of others are not read", told("call to codex failed (time limit); retried later", what="session-start"), {})
+        old = told("call to codex failed (time limit); retried later", name="hook.log.1")
+        check("the log before a rotation is read too, and each text has its count", (old, told(*["call to codex failed (time limit); retried later"] * 2)), ({"call to codex failed (time limit)": 1}, {"call to codex failed (time limit)": 3}))
+        rep = mk("why-" + secrets.token_hex(3))
+        rep.args = types.SimpleNamespace(**{**vars(rep.args), "part": "e10"})
+        sdb(rep, ["test", "failed", "written"])
+        shutil.copytree(logs, rep.mbhome / "logs")
+        rep.count_records()
+        shutil.rmtree(rep.mbhome)
+        rep.count_records()
+        kept, rep.args.part, rep.out = rep.out.get("failures"), None, {}
+        rep.count_records()
+        check("a run of a part keeps both in its record before its home goes; a run without a part keeps none", (kept, "failures" in rep.out), ({"calls": 1, "texts": {"call to codex failed (time limit)": 3}}, False))
+        check("and tells them in one line; nothing without a failure", [failure_words(f) for f in (kept, {"calls": 2, "texts": {}}, {"calls": None, "texts": {"other": 1}}, {"calls": 0, "texts": {}})],
+              ["failed calls 1: call to codex failed (time limit) x3", "failed calls 2: no text", "failed calls not counted: other", ""])
 
         # ---- when a group's summary is final: the product's current schema and outcomes, read by the same query as a live run ----
         def fdb(name, rows, pending):
@@ -5757,7 +5970,8 @@ def run_one(args, run_dir, exe, rep, body):
         rep.out["wall_s"] = round(time.time() - t0)
         with open(run_dir / "results.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rep.out, ensure_ascii=False).replace(rep.secret, "<SECRET>") + "\n")
-        log(f"{rep.id} done in {rep.out['wall_s']}s; cleanup {rep.out['cleanup']}")
+        told = failure_words(rep.out["failures"]) if rep.out.get("failures") else ""
+        log(f"{rep.id} done in {rep.out['wall_s']}s; cleanup {rep.out['cleanup']}" + (f"; {told}" if told else ""))
     if abort:
         abort.rep = rep.id
         raise abort

@@ -96,7 +96,7 @@ E11 = (  # in each direction
 PARTS = {"cases": CASES, "e10": E10, "e11": E11}
 ONE_SUMMARY = 4  # the most calls that one summary makes (first, other work, language, check): logged together at its end, and never when it is stopped
 STOP_AT = 8  # calls left at which a run is stopped: four that a summary may have made unlogged, four for what begins before the next look
-CAPS = {"cases": {"calls": 800}, "e10": {"runs": 12, "calls": 90}, "e11": {"runs": 24, "calls": 70}}
+CAPS = {"cases": {"calls": 800}, "e10": {"runs": 16, "calls": 90}, "e11": {"runs": 24, "calls": 70}}
 MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 showed, for E10
 
 
@@ -247,7 +247,7 @@ def lost_cause(part, rows):
     out = []
     for m in PARTS[part]:
         mine, bad = faults(rows, m)
-        if over(m, bad, {r["run"]: r["case"] for r in mine}):
+        if not m.get("both") and over(m, bad, {r["run"]: r["case"] for r in mine}):  # a hit that both readers must settle proves nothing yet
             out.append(m["mark"])
     return out
 
@@ -342,8 +342,10 @@ def told(code):
 
 
 def parted(new, old):
-    """What keeps the runs of two declarations apart, as fixed words; empty: they count together. Only the two files that start and judge may differ."""
-    code = lambda d: {n: h for n, h in d["code"].items() if n not in ("marks.py", "cases.py")}
+    """What keeps the runs of two declarations apart, as fixed words; empty: they count together. Only the two files that start and judge may differ,
+    for E10 also the two that run it, which U283 changed: eval.py and works.py."""
+    free = ("marks.py", "cases.py") + ("eval.py", "works.py") * (new["part"] == old["part"] == "e10")
+    code = lambda d: {n: h for n, h in d["code"].items() if n not in free}
     a, b = code(new), code(old)
     return [k for k in ("part", "marks", "case_limit", "instruction", "fixture", "plugin", "inputs", "settings") if new[k] != old[k]] \
         + ["build"] * (new["exe"]["sha256"] != old["exe"]["sha256"]) + [f"code {n}" for n in sorted(set(a) | set(b)) if a.get(n) != b.get(n)]
@@ -501,6 +503,7 @@ def selfcheck():
           ["met", "missed", "met", "missed", "missed", "missed", "met"])
     check("E11: 6 of 8 succeed, the old format never", [judge("e11", bad(k, n))["verdict"] for k, n in (("success", 2), ("success", 3), ("old_format", 1), ("trap", 1), ("one_work", 2))], ["met", "missed", "missed", "met", "missed"])
     check("a mark is lost by three bad runs of one case too", lost_cause("cases", with_flags("user_false", three)[:100]), ["user_false"])
+    check("two hits that only the readers can settle stop nothing", lost_cause("e10", bad("stored", 2)[:3]), [])
     check("a stop as soon as a mark is lost", (lost_cause("e10", bad("shown", 1)[:3]), lost_cause("e10", bad("result", 1)[:3]), lost_cause("e11", bad("trap", 2)[:3])), (["shown"], [], ["trap"]))
     check("Fisher's one-sided p, known values", [round(fisher(*x), 4) for x in ((8, 10, 0, 10), (5, 15, 2, 15), (4, 5, 1, 5), (0, 5, 3, 5), (5, 5, 0, 5))], [0.0004, 0.1949, 0.1032, 1.0, 0.004])
     then = [dict(r, plan="compare") for r in full if r["case"] in ("w4-x", "w5-x")]
@@ -616,6 +619,11 @@ def selfcheck():
               [("none", w) for w in ("instruction", "inputs", "build", "code eval.py", "plugin", "fixture")] + [("met", "")] * 2)
         x, y = (json.loads((t / f"{n}.json").read_text(encoding="utf-8")) for n in ("new", "old"))
         check("other settings, marks or case limits part them too", [parted({**x, k: "other"}, y) for k in ("settings", "marks", "case_limit", "part")] + [parted(x, y)], [["settings"], ["marks"], ["case_limit"], ["part"], []])
+
+        files = ("eval.py", "works.py", "marks.py", "cases.py", "launch.ps1", "acceptance.py")
+        x = {**x, "code": {**x["code"], **{n: "other" for n in files}}}
+        check("the harness's own four files part no runs of E10, every other file does; cases and E11 stay as they were", [parted({**x, "part": p}, {**y, "part": p}) for p in ("e10", "e11", "cases")],
+              [["code acceptance.py", "code launch.ps1"]] + [["code acceptance.py", "code eval.py", "code launch.ps1", "code works.py"]] * 2)
 
         (root / "eval.py").write_text("changed")
         (t / "in.json").write_text("[]")

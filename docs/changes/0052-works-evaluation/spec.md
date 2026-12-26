@@ -117,7 +117,7 @@
 
       "Opened unasked" has no mark, since a run that opens the wrong work or none fails the first line. Fewer than 7 of 8 goes to the owner all the same: the result then came by luck or from the repository.
    5. *Comparison:* none. The checks of 0051 15.1, which fail on the build before it, show without a model that one document mixes two works; and without a handoff no session of 0045 met A's rules.
-   6. *Runs and calls.* Each run has 6 work turns in 3 sessions, one probe of the home and about 6 summarizer calls; all eight have on each host 12 sessions, 24 work turns and 4 probes. Cap: 12 runs, 90 summarizer calls.
+   6. *Runs and calls.* Each run has 6 work turns in 3 sessions, one probe of the home and about 6 summarizer calls; all eight have on each host 12 sessions, 24 work turns and 4 probes. Cap: 16 runs ([U283](../../specs/decisions.md#u283)), 90 summarizer calls.
    7. *Stop.* At once when "Mixed, shown" is counted or an entry still stored is left out, since only code can cause that; and when a mark can no longer be met.
 
 4. **E11: the handoff with one work.**
@@ -142,7 +142,7 @@
    1. What 0051 13 names: works read from the database, by their number; the code `handoff_none:choose`; the outcome `other_work`, a known word that does not end the wait for a summary. Besides: the code `elsewhere` (0051 2.4), the marks `(user)` and `(agent)` (0051 7), and the list as a form of start, which is neither "no document" nor unknown.
    2. E10: a chain of three sessions with a host for each, a second scenario with its own rule words and acceptance check, a snapshot of all works after each summary, and the call and answer that opened a work.
    3. Discarding: a session whose files or tests miss the scripted state is run again, at most three attempts. What MemBaton stored is never a reason to discard.
-   4. Continuing after a stop of a host or the harness: runs that had ended whole stay valid when build, versions of the hosts, settings and declaration are the same, and the run that was hit starts again. Otherwise the part starts anew, and what was spent counts for its cap. The runs before are named at the start; one that is not named, under the same declaration, stops it. What the product causes is no reason to repeat ([0045 spec](../0045-handoff-measurement/spec.md) 5.1).
+   4. Continuing after a stop of a host or the harness: runs that had ended whole stay valid when build, versions of the hosts, settings and declaration are the same, and the run that was hit starts again. Otherwise the part starts anew, and what was spent counts for its cap. The runs before are named at the start; one that is not named, under the same declaration, stops it. What the product causes is no reason to repeat ([0045 spec](../0045-handoff-measurement/spec.md) 5.1). One failed summarizer call in a run is left to the product's retry, and E10 goes on after its first such stop with the runs that had ended whole ([U283](../../specs/decisions.md#u283)).
    5. The case runner seeds several works and turns with or without one, judges by 2.6, and has a right stub and a wrong one for each new kind, both run on the real build; every run of a wrong stub must be marked. A quote that the user did not type must come out as `agent` there.
    6. The readers run on a database that 0051's build wrote.
 

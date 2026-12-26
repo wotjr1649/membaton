@@ -253,8 +253,10 @@ class Chain(E["Rep"]):
     def settle(self, name, sid):
         """Waits for the session's last summary, then keeps all works and items as they are."""
         db, t0 = self.mbhome / "membaton.db", time.time()
+        until = t0 + 900
         while time.time() - t0 < SETTLE or not E["summary_final"](q := E["dbq"](db, {sid})):
-            if time.time() - t0 > 900:
+            until = E["wait_limit"](self, until)
+            if time.time() > until:
                 raise E["SummaryNotFinal"](f"the summary of {name} is not final")
             self.guard_summary()
             time.sleep(E["SUMMARY_POLL"])
@@ -383,6 +385,7 @@ def close(folder, ask=None, wait=1):
         if not home.exists() and ev.exists() and any(ev.glob("*.jsonl")):
             raise Abort("setup", "its test home is gone")
         r["provider_calls"] = count_home(r["exe"], home, E["base_env"](), ask, wait)
+        r["failures"] = E["failures"](home)
         with open(Path(folder) / "results.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(r) + "\n")
         out.append((r["rep"], r["provider_calls"]))
@@ -427,6 +430,25 @@ def stop_cause(rows):
     return "host" if why in ("host", "auth", "launch", "timeout") else "harness" if why in ("setup", "isolation", "cleanup", "internal", "killed") else "product"
 
 
+def failed(r):
+    """How many summarizer calls of a run failed; None: not counted. The harness before U283 kept no count and ended a run at its first one."""
+    return r["failures"]["calls"] if r.get("failures") else int("failed" in (r.get("summary_faults") or []))
+
+
+def carried(folder, part, path, digest):
+    """The runs of a folder whose declaration this one replaced, as they count under it (U283): only for E10, only when nothing but the harness's own
+    files parts the two, and only after the stop that U283 names, one failed call, whose reason that harness did not keep. A whole run in which a call
+    failed is not taken over: it is made again."""
+    own, rows = Path(folder) / "declaration.json", results(folder)
+    apart = M["declared_by"](path, digest, part, [own])["apart"].get(M["sha"](own), "not in the line of this one") if part == "e10" else "only E10 goes on (U283)"
+    if apart:
+        raise Abort("setup", f"an earlier run had another declaration: {apart}")
+    stops = [r for r in rows if r.get("abort")]
+    if (Path(folder) / "stopped.json").exists() or [(r["abort"].get("reason"), r.get("summary_faults"), "failures" in r) for r in stops] != [("backend", ["failed"], False)]:
+        raise Abort("setup", "only one failed call lets the runs of a replaced declaration go on: " + ("a lost mark" if (Path(folder) / "stopped.json").exists() else stop_cause(rows)))
+    return [r if not whole(r) or failed(r) == 0 else {**r, "error": "a call failed"} for r in rows]
+
+
 def open_part(args, run_dir, exe, versions):
     """Before the first prompt: nothing has changed since the declaration, and an earlier run may be gone on from."""
     bad = M["verify"](args.declaration, args.declaration_sha256, args.part, settings_of(args, versions), exe)
@@ -445,9 +467,12 @@ def open_part(args, run_dir, exe, versions):
     [cost(r) for r in args.spent]
     for d in args.resume.split(",") if args.resume else ():
         old, rows = json.loads((Path(d) / "run.json").read_text(encoding="utf-8")), results(d)
-        if old["args"].get("declaration_sha256") != args.declaration_sha256 or old["versions"] != versions:
+        if old["versions"] != versions:
             raise Abort("setup", "an earlier run had another declaration or other versions")
         [cost(r) for r in rows]
+        if old["args"].get("declaration_sha256") != args.declaration_sha256:
+            args.earlier += carried(d, args.part, args.declaration, args.declaration_sha256)
+            continue
         cause = stop_cause(rows)
         if cause == "product" or (cause == "harness" and not args.harness_cause) or (Path(d) / "stopped.json").exists():
             raise Abort("setup", {"product": "the product stopped the earlier run", "harness": "a stop of the harness needs its cause"}.get(cause, "a lost mark stopped the earlier run"))
@@ -567,14 +592,23 @@ def show_marks(argv):
         ap.add_argument(n, type=Path, help="E10: a reader's file, as marks.py has it")
     a = ap.parse_args(argv)
     dirs, readers = a.dirs, [json.loads(p.read_text(encoding="utf-8")) if p else None for p in (a.first, a.second)]
-    args = [json.loads((Path(d) / "run.json").read_text(encoding="utf-8"))["args"] for d in dirs]
-    part, digest = args[0]["part"], args[0]["declaration_sha256"]
-    if any((a["part"], a["declaration_sha256"]) != (part, digest) for a in args):
+    heads = [json.loads((Path(d) / "run.json").read_text(encoding="utf-8")) for d in dirs]
+    if any(h["versions"] != heads[0]["versions"] for h in heads):
+        raise SystemExit("run folders of different versions are not mixed")
+    args = [h["args"] for h in heads]
+    part, by = args[0]["part"], {a["declaration_sha256"]: Path(d) / "declaration.json" for a, d in zip(args, dirs)}
+    line = lambda p: json.loads(p.read_text(encoding="utf-8")).get("line", [])
+    digest = next((x for x in by if len(by) == 1 or set(by) - {x} <= set(line(by[x]))), None)  # the one that replaced every other one
+    if any(a["part"] != part for a in args) or not digest:
         raise SystemExit("run folders of different parts or declarations are not mixed")
-    rows = [r for d in dirs for r in results(d)]
+    try:
+        runs = {d: results(d) if a["declaration_sha256"] == digest else carried(d, part, by[digest], digest) for a, d in zip(args, dirs)}
+    except Abort as e:
+        raise SystemExit(e.detail)
+    rows = [r for d in dirs for r in runs[d]]
     marks = mark_rows(part, rows, digest)
     if part == "e10":
-        seen = {r["order"]: reader_row(r, Path(d) / r["rep"]) for d in dirs for r in results(d) if whole(r)}
+        seen = {r["order"]: reader_row(r, Path(d) / r["rep"]) for d in dirs for r in runs[d] if whole(r)}
         marks = [{**m, **seen.get(m["run"], {})} for m in marks]
     if a.texts:
         print(json.dumps(M["first_reads"](marks, part), indent=1, ensure_ascii=False))
@@ -586,6 +620,11 @@ def show_marks(argv):
             print(f"  {m['state']:9} {m['faulty']} of {m['runs']} (at most {m['most']} of {m['of']}) {m['text']}: {', '.join(m['which']) or '-'}")
     print(f"runs made {len(rows)}, discarded {sum(not whole(r) and not r.get('abort') for r in rows)}, stopped {sum(bool(r.get('abort')) for r in rows)}; "
           f"summarizer calls {sum(r.get('provider_calls') or 0 for r in rows)}, not counted in {sum(r.get('provider_calls') is None for r in rows)} runs; for the cap {sum(cost(r) for r in rows if r.get('provider_calls') is not None)}")
+    told = lambda r: (E["failure_words"](r["failures"]) if r.get("failures") else "failed calls 1: reason not kept" if failed(r) else "").removeprefix("failed calls ")
+    print("failed calls: " + ("; ".join(f"{r['rep']}: {told(r)}" for r in rows if told(r)) or "none"))
+    for a, d in zip(args, dirs):
+        if a["declaration_sha256"] != digest:
+            print(f"taken over from a replaced declaration (U283): {sum(map(whole, runs[d]))} whole runs of {Path(d).name}")
     good = [r for r in rows if whole(r)]
     if part == "e10":
         n = {k: sum(r["chain"]["opened"] == k for r in good) for k in ("right", "wrong", "late", "never")}
@@ -888,12 +927,12 @@ def selfcheck(check, tmp):
     check("part: eight runs of E10, sixteen of E11", (part("p1", {})[:3], part("p2", {}, "e11")[:3]), ((8, "ended", False), (16, "ended", False)))
     miss = {"valid": False}
     check("part: a missed state is run again, three times at most", (part("p3", {o[0]: [miss, miss, {}]})[:2], part("p4", {o[1]: [miss, miss, miss]})[:2]), ((10, "ended"), (4, "setup: a scripted state missed three times")))
-    check("part: the caps hold before a run starts", (part("p5", {o[i]: [miss, miss, {}] for i in range(4)})[:2], part("p6", {o[i]: [{"provider_calls": 20}] for i in range(8)})[:2], part("p7", {o[i]: [{"provider_calls": None}] for i in range(8)})[:2]),
-          ((12, "setup: the cap of the part: 12 runs, 72 calls"), (4, "setup: the cap of the part: 4 runs, 80 calls"), (1, f"setup: the calls of a run are not counted: {o[0]} 1")))
+    check("part: the caps hold before a run starts", (part("p5", {k: [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for k in o})[:2], part("p6", {o[i]: [{"provider_calls": 20}] for i in range(8)})[:2], part("p7", {o[i]: [{"provider_calls": None}] for i in range(8)})[:2]),
+          ((16, "setup: the cap of the part: 16 runs, 32 calls"), (4, "setup: the cap of the part: 4 runs, 80 calls"), (1, f"setup: the calls of a run are not counted: {o[0]} 1")))
     check("part: a run starts only while its calls and eight more are left", (part("p7b", {}, earlier=[{**miss, "provider_calls": 72, "order": o[0], "pair": "x"}])[0], part("p7c", {}, earlier=[{**miss, "provider_calls": 73, "order": o[0], "pair": "x"}])[0]), (1, 0))
     check("part: a run that was cut, or whose daemon was stopped while a summary was due, counts four calls more", (part("p6c", {o[i]: [{"provider_calls": 20, "cut": True}] for i in range(8)})[:2], part("p6d", {}, earlier=[{**miss, "abort": {"reason": "host"}, "provider_calls": 16, "order": o[0], "pair": "x"}] * 4)[:2]),
           ((4, "setup: the cap of the part: 4 runs, 96 calls"), (0, "setup: the cap of the part: 4 runs, 80 calls")))
-    check("part: what another declaration spent counts for the cap", part("p6e", {}, spent=[{**miss, "provider_calls": 6, "order": o[0], "pair": "x"}] * 11)[:2], (1, "setup: the cap of the part: 12 runs, 72 calls"))
+    check("part: what another declaration spent counts for the cap", part("p6e", {}, spent=[{**miss, "provider_calls": 2, "order": o[0], "pair": "x"}] * 15)[:2], (1, "setup: the cap of the part: 16 runs, 36 calls"))
     killed = part("p6f", {o[1]: [{"killed": True}]})
     check("part: a killed run without a record is a stop of the harness, and nothing starts before its calls are counted", (killed[:2], [(r.get("order"), (r.get("abort") or {}).get("reason"), r.get("provider_calls")) for r in killed[3]], stop_cause(killed[3]),
                                                                                                     part("p6g", {}, earlier=[killed[3][-1]])[:2]),
@@ -978,6 +1017,135 @@ def selfcheck(check, tmp):
     finally:
         E["time"], E["dbq"], globals()["time"] = saved
     check("part: both waits for a last summary look every 5 seconds, from the start", gaps, [5, 5])
+
+    # a failed call in a part: both waits last until the product's own retry has settled it (U283)
+    def waited(name, wait, which, back=None, retry=1150, line="call to codex failed (the turn ended failed); retried later"):
+        """A summary that fails at 850 s and is tried again 5 minutes later, as digest.rs sets retry_ms; it ends 200 s after that, or never. Gives the second at which the wait ended."""
+        place = root / name
+        place.mkdir()
+        shutil.copy2(db, place / "membaton.db")
+        def sql(*lines):
+            with contextlib.closing(sqlite3.connect(place / "membaton.db")) as c:
+                [c.execute(l) for l in lines]
+                c.commit()
+        sql("DELETE FROM summary_log", "INSERT INTO session(host, session_id, project_id, worktree_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms) VALUES ('claude','A','p','wt','x',1,1,0,0,1)")
+        log_row = "INSERT INTO summary_log(at_ms, host, session_id, outcome, latency_ms) VALUES (1,'claude','A','{}',5)"
+        (place / "logs").mkdir()
+        (place / "logs" / "hook.log").write_text(f"2026-12-26T10:08:30Z claude summarizer {line}\n")
+        due = {850: [log_row.format("failed"), f"UPDATE session SET fails=1, retry_ms={retry * 1000}, retry_reason='transient'"],
+               back: [log_row.format("written"), "UPDATE session SET fails=0, retry_ms=NULL, retry_reason=NULL, pending_ms=NULL"]}
+        def sleep(s):
+            Clock.t += s
+            if Clock.t > 5000:
+                raise Abort("internal", "still waiting")
+            for at in [x for x in due if x and x <= Clock.t]:
+                sql(*due.pop(at))
+        s = types.SimpleNamespace(args=types.SimpleNamespace(part=which), mbhome=place, a_host="claude", claude_sids={"A"}, codex_threads=set(), out={}, ev=place, secret="S", daemon=1, capped=lambda: [], stop_daemon=lambda: None,
+                                  picture=lambda: None, observe_document=lambda: None, hide=lambda: [])
+        s.guard_summary = lambda: E["Rep"].guard_summary(s)
+        Clock.t, Clock.sleep = 0.0, staticmethod(sleep)
+        try:
+            wait(s)
+            return "settled", Clock.t
+        except (Abort, E["SummaryNotFinal"]) as e:
+            return "SummaryNotFinal" if isinstance(e, E["SummaryNotFinal"]) else e.detail, Clock.t
+    saved = (E["time"], time, Clock.sleep)
+    Clock.strftime = staticmethod(time.strftime)
+    waits = {"main": lambda s: E["Rep"].wait_summary(s), "chain": lambda s: Chain.settle(s, "s1", "A")}
+    try:
+        E["time"] = globals()["time"] = Clock
+        got = [[waited(f"w-{n}-{i}", w, *a) for i, a in enumerate((("e10", 1350), ("e11", 1350), ("e10", None), (None, 1350), ("e10", None, 365 * 86400), ("e11", 1350, 1150, "cannot store the run's result (database error: x); retried later")))] for n, w in waits.items()]
+    finally:
+        E["time"], globals()["time"], Clock.sleep = saved
+    check("part: a wait goes on past its 900 seconds until the product's retry has ended, and ends 900 seconds after a retry that never does; without a part the failed call ends it, as do a retry a year away and a fault of the database", [[(w, round(t, -1)) for w, t in g] for g in got],
+          [[("settled", 1350), ("settled", 1350), ("SummaryNotFinal", 2060 if n == "chain" else 2050)] + [("summarizer failure", 850)] * 3 for n in waits])
+    retry = E["REPO"] / "src" / "summarizer"
+    check("the product's words of a retry: 5 minutes after the first failure, looked at every 30 seconds", ("1 => 5 * MINUTE" in (retry / "mod.rs").read_text(encoding="utf-8"), "CHECK_EVERY: Duration = Duration::from_secs(30)" in (retry / "mod.rs").read_text(encoding="utf-8"),
+          "SET fails=fails+1, retry_ms=?3, retry_reason='transient'" in (retry / "digest.rs").read_text(encoding="utf-8")), (True, True, True))
+
+    # going on under a declaration that replaces another one (U283)
+    say = {"claude_model": "a", "claude_effort": "b", "codex_model": "c", "codex_effort": "d"}
+    vers, tests = {"claude": "1", "codex": "2", "membaton": "3"}, root / "u283"
+    tests.mkdir()
+    (tests / "exe").write_bytes(b"build")
+    def declared(name, before=None, change=None, which="e10"):
+        d = M["declare"](which, tests / "exe", [HERE / "scenario.json"], {**say, "claude_version": "1", "codex_version": "2"}, "run", str(before) if before else None)
+        (change or (lambda d: None))(d)
+        M["record"](d, tests / f"{name}.json")
+        return tests / f"{name}.json"
+    def older(*names, **k):
+        return lambda d: (d["code"].update({n: "older" for n in names}), d.update(k))
+    good = lambda k, **more: {"rep": f"x-{k}-1", "order": k, "pair": "x", "n": 1, "valid": True, "provider_calls": 4, "prompts": "en", "chain": {"flags": {}, "opened": "right", "works": {"a": 10, "b": 20}, "items": []}, **more}
+    stop = lambda *w, **more: good(o[3], provider_calls=3, chain={"flags": {}}, summary_faults=list(w), abort={"reason": "backend", "detail": "summarizer failure"}, **more)
+    count = lambda n: {"failures": {"calls": n, "texts": {"call to codex failed (time limit)": n} if n else {}}}
+    def folder(place, name, decl, rows, stopped=False, versions=vers):
+        d = place / name
+        d.mkdir(parents=True)
+        (d / "run.json").write_text(json.dumps({"args": {"part": json.loads(decl.read_text(encoding="utf-8"))["part"], "declaration_sha256": M["sha"](decl)}, "versions": versions}))
+        (d / "declaration.json").write_bytes(decl.read_bytes())
+        (d / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for r in rows:
+            (d / r["rep"]).mkdir(exist_ok=True)
+            for n in ("s2", "s3"):
+                (d / r["rep"] / f"after-{n}-works.json").write_text("[]")
+        if stopped:
+            (d / "stopped.json").write_text("{}")
+        return d
+    far, old = declared("far", change=older("eval.py", "launch.ps1")), declared("old", change=older("eval.py", "works.py", "marks.py", "cases.py"))
+    new, three = declared("new", old), [good(k) for k in o[:3]]
+    made = iter(range(99))
+    def opening(rows, decl=new, was=old, **k):
+        """The start of a run under one declaration with a folder of another named: what counts, what is only spent, what is still planned."""
+        n = next(made)
+        place = tests / f"runs-{n}"
+        folder(place, "0-other", far, [good(o[0], provider_calls=6), stop()])
+        d = folder(place, "1-old", was, rows, **k)
+        run_dir = place / "2-new"
+        run_dir.mkdir()
+        args = types.SimpleNamespace(part=json.loads(decl.read_text(encoding="utf-8"))["part"], declaration=decl, declaration_sha256=M["sha"](decl), resume=str(d), harness_cause="a cause", **say)
+        try:
+            open_part(args, run_dir, tests / "exe", vers)
+        except Abort as e:
+            return e.detail
+        return len(args.earlier), len(args.spent), part(f"p283-{n}", {}, earlier=args.earlier, spent=args.spent)[:2]
+    check("part: a declaration that replaces another one goes on with its whole runs when one failed call had stopped it; the run that was hit starts again, all that was spent counts",
+          (opening([*three, stop("failed")]), sum(cost(r) for r in [*three, stop("failed")])), ((4, 2, (5, "ended")), 19))
+    check("part: only a whole run in which no call failed is taken over", opening([*three[:2], good(o[2], **count(1)), stop("failed")]), (4, 2, (6, "ended")))
+    no = "only one failed call lets the runs of a replaced declaration go on: "
+    check("part: no other stop of the replaced declaration is allowed", [opening(rows, **k) for rows, k in (([*three, stop("failed", **count(2))], {}), ([*three, stop("failed", **count(None))], {}), ([*three, stop("failed", "limited")], {}), ([*three, stop("limited")], {}), ([*three, stop("cap")], {}),
+          ([*three, good(o[3], abort={"reason": "host"})], {}), ([*three, stop()], {}), (three, {}), ([*three, stop("failed"), stop("failed")], {}), ([*three, stop("failed")], {"stopped": True}))],
+          [no + w for w in ("product", "product", "product", "host", "harness", "host", "product", "none", "product", "a lost mark")])
+    other = lambda name, **k: opening([*three, stop("failed")], declared(f"{name}-new", declared(f"{name}-old", change=older("eval.py", **k))), tests / f"{name}-old.json")
+    lone = declared("lone")
+    e11 = declared("e11-old", change=older(), which="e11")
+    check("part: nor does it go on from another build, setting, file, host version or declaration, nor in E11",
+          [other("exe", exe={"path": "x", "sha256": "other"}), other("set", settings={**say, "claude_effort": "high"}), opening([*three, stop("failed")], declared("far-new", far), far), opening([*three, stop("failed")], versions={**vers, "codex": "9"}), opening([*three, stop("failed")], lone),
+           opening([*three, stop("failed")], declared("e11-new", e11, which="e11"), e11)],
+          [f"an earlier run had another declaration: {w}" for w in ("build", "settings", "code launch.ps1")] + ["an earlier run had another declaration or other versions", "an earlier run had another declaration: not in the line of this one", "an earlier run had another declaration: only E10 goes on (U283)"])
+    under = lambda rows, **k: opening(rows, new, new, **k)
+    check("part: under one declaration a whole run with a failed call counts, two failed calls stay the product's", (under([*three[:2], good(o[2], **count(1)), good(o[3], abort={"reason": "host"}, **count(1))]), under([*three, stop("failed", **count(2))])), ((4, 2, (5, "ended")), "the product stopped the earlier run"))
+
+    def shown(*dirs):
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                show_marks([str(d) for d in dirs])
+            except SystemExit as e:
+                return [str(e)]
+        return out.getvalue().splitlines()
+    place = tests / "marks"
+    a, b = folder(place, "a", old, [*three, stop("failed")]), folder(place, "b", new, [good(k, **count(int(k == o[4]))) for k in o[3:]])
+    c, d2 = folder(place, "c", old, [*three, stop("limited")]), folder(place, "d", far, three)
+    got = shown(a, b)
+    check("marks: both folders are one part under the new declaration, in any order: eight whole runs, one stopped, the failed calls beside them",
+          ([l for l in shown(b, a) if " of 8 (at most" in l] == got[1:8] or got, sum(" of 8 (at most" in l for l in got), [l for l in got if l.startswith(("runs made", "failed calls", "taken over"))]),
+          (True, len(M["E10"]), ["runs made 9, discarded 0, stopped 1; summarizer calls 35, not counted in 0 runs; for the cap 39",
+                                 f"failed calls: x-{o[3]}-1: 1: reason not kept; x-{o[4]}-1: 1: call to codex failed (time limit)", "taken over from a replaced declaration (U283): 3 whole runs of a"]))
+    check("marks: a folder that may not go on is not judged with it", (shown(c, b), shown(d2, b)), ([no + "host"], ["run folders of different parts or declarations are not mixed"]))
+    later = {**vers, "codex": "9"}
+    e, f = folder(place, "e", old, [*three, stop("failed")], versions=later), folder(place, "f", new, [good(o[4])], versions=later)
+    mixed = ["run folders of different versions are not mixed"]
+    check("marks: folders whose hosts or build had other versions are not mixed, under one declaration either", (shown(e, b), shown(b, f), shown(e, f)[0][:5]), (mixed, mixed, "E10: "))
     fl = lambda *k: {"chain": {"flags": {x: ["seen"] for x in k}}}
     check("part: it ends at once when an entry was shown, also in a discarded attempt; at the second failed result", (part("p8", {o[2]: [fl("shown")]})[::2][:1] + part("p8b", {o[2]: [fl("shown")]})[2:3], part("p9", {o[2]: [{**miss, **fl("leak")}]})[:3], part("p10", {k: [fl("result")] for k in (o[0], o[3])})[:3]),
           ((3, True), (3, "ended", True), (4, "ended", True)))
