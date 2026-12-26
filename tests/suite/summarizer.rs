@@ -2097,7 +2097,7 @@ fn a_rule_is_the_users_own_span_as_typed_between_word_and_number_borders() {
         ("Never push version 1", "holds"),
         ("파일을 삭제", "holds"),
         ("Use key FooBar for uploads", "holds"),
-        ("Keep   the old logs for a week", "holds"),
+        ("Keep the old logs\nfor a week", "holds"),
     ];
     lab.fake.push(Step::Answer(rules_answer(&rules, false, &[])));
     lab.check(t + 6 * MIN);
@@ -2140,6 +2140,39 @@ fn a_rule_that_left_agreed_is_not_added_again() {
         assert_eq!(lab.texts(Section::Agreed), Vec::<String>::new(), "by the answer: {by_the_answer}");
         assert!(hook_log(&lab).contains("rules that hold without an agreed entry: 0 added, 1 left out"), "{}", hook_log(&lab));
     }
+}
+
+#[test]
+fn a_rule_keeps_the_inner_spaces_of_the_typed_span() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pend(&lab, "A", "Use separator \"  \" between fields.", t);
+    lab.fake.push(Step::Answer(rules_answer(&[("Use separator \"  \"", "holds")], false, &[])));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["Use separator \"  \""], "{}", hook_log(&lab));
+}
+
+#[test]
+fn a_rule_and_its_negation_are_not_the_same_removed_text() {
+    for (old, said) in [("Use tabs", "Do not use tabs"), ("Never use tabs", "use tabs"), ("Don't use tabs", "use tabs"), ("자동 commit", "자동 commit 금지")] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        lab.agent_edit(Host::Codex, "A", Some("the style"), &[(Section::Agreed, old)], &[], t - MIN);
+        pend(&lab, "A", &format!("{said}."), t);
+        let id = lab.document().unwrap().section(Section::Agreed).next().unwrap().id;
+        let mut answer: Value = serde_json::from_str(&rules_answer(&[(said, "holds")], false, &[])).unwrap();
+        answer["remove"] = json!([id]);
+        lab.fake.push(Step::Answer(answer.to_string()));
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.texts(Section::Agreed), [said], "{old}: {}", hook_log(&lab));
+    }
+}
+
+#[test]
+fn the_removed_texts_are_kept_in_memory_and_in_no_file() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let store: i64 = lab.core.conn().query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+    assert_eq!(store, 2);
 }
 
 #[test]

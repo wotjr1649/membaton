@@ -903,7 +903,8 @@ pub struct Edited {
 /// trigger are temporary: the database file gets none of it, and a new daemon starts without.
 pub(crate) fn watch_removed(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
-        "CREATE TEMP TABLE agreed_gone(work_id INTEGER NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL);
+        "PRAGMA temp_store=MEMORY;
+         CREATE TEMP TABLE agreed_gone(work_id INTEGER NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL);
          CREATE TEMP TRIGGER agreed_leaves AFTER DELETE ON main.handoff_item WHEN OLD.section = 'agreed' BEGIN
            INSERT INTO agreed_gone VALUES (OLD.work_id, (SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'next_seq'), OLD.text);
            DELETE FROM agreed_gone WHERE rowid <= last_insert_rowid() - 200;

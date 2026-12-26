@@ -2267,7 +2267,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             unruled += wr.rules.failed.iter().filter(|r| !stands(r)).count();
         }
         for r in wr.rules.add.iter().filter(|r| s == Section::Agreed && !stands(r)) {
-            let taken_back = left_agreed.iter().any(|t| holds_words(t, r) || holds_words(r, t));
+            let taken_back = left_agreed.iter().any(|t| (holds_words(t, r) || holds_words(r, t)) && negated(t) == negated(r));
             let n = handoff::stored(r, tok).chars().count();
             if rules_go && !taken_back && ruled.len() < MAX_RULE_ENTRIES && items < max_items && chars + n <= max_chars {
                 (items, chars) = (items + 1, chars + n);

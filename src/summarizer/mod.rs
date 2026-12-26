@@ -402,6 +402,14 @@ fn rules_of(core: &Core, a: &Answer, sent: &[SentLine], paths: Option<&PathCheck
     out
 }
 
+/// Whether a text has a negation word: a rule and its negation hold each other's words and are not one text (U285).
+fn negated(text: &str) -> bool {
+    evidence::normalize(text).split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’').any(|w| {
+        matches!(w, "no" | "not" | "never" | "without" | "cannot" | "dont" | "안" | "못" | "마" | "마라" | "마세요" | "말고" | "말아" | "말라")
+            || w.ends_with("n't") || w.ends_with("n’t") || w.contains('않') || w.contains("금지")
+    })
+}
+
 /// The run's log line for them: counts, never a word of them.
 fn note_rules(core: &Core, host: &str, added: usize, left: usize) {
     if added + left > 0 {
@@ -2053,15 +2061,15 @@ struct Piece {
     span: std::ops::Range<usize>,
 }
 
-/// Sanitized, each run of white space as one space.
+/// Sanitized, on one line: a line break and the white space around it as one space, every other space as typed.
 fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in sanitize::sanitize(s, true).chars() {
-        if !c.is_whitespace() {
-            out.push(c);
-        } else if !out.ends_with(' ') {
+    for (i, line) in sanitize::sanitize(s, true).split('\n').enumerate() {
+        if i > 0 {
+            out.truncate(out.trim_end().len());
             out.push(' ');
         }
+        out.push_str(if i > 0 { line.trim_start() } else { line });
     }
     out
 }
@@ -2074,7 +2082,10 @@ fn splits(text: &str, at: usize) -> bool {
     let number = |c: Option<char>| c.is_some_and(char::is_numeric);
     // a mark that joins: `don't`, `node.js`, `a/b`; a comma or a colon joins two numbers alone
     let joins = |mark: char, a: Option<char>, b: Option<char>| word(a) && word(b) && ("_-.'’/\\".contains(mark) || ",:".contains(mark) && number(a) && number(b));
-    word(Some(l)) && word(Some(r)) || joins(l, before.next(), Some(r)) || joins(r, Some(l), after.next())
+    let (ll, rr) = (before.next(), after.next());
+    // a sign that joins no words is its number's own
+    let signs = "+-−±".contains(l) && number(Some(r)) && !word(ll);
+    signs || word(Some(l)) && word(Some(r)) || joins(l, ll, Some(r)) || joins(r, Some(l), rr)
 }
 
 impl Piece {
@@ -2700,6 +2711,11 @@ mod tests {
             ("Keep the logs.", "Keep the logs", true),
             ("use tabs-only files", "use tabs", false),
             ("이름은 FooBar를 쓴다", "이름은 FooBar", false),
+            ("Allow -10 degrees minimum", "10 degrees minimum", false),
+            ("Allow -10 degrees minimum", "-10 degrees minimum", true),
+            ("set x=+5 here", "5 here", false),
+            ("allow ±2 here", "2 here", false),
+            ("a - 10 here", "10 here", true),
         ] {
             assert_eq!(holds(text, 0..text.len(), (false, false), quote), whole, "{text:?} {quote:?}");
         }
