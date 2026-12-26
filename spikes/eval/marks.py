@@ -6,6 +6,7 @@
   python -I marks.py first FILE.jsonl                                 what the first reader reads: every stored text, and the hits
   python -I marks.py second FILE.jsonl --first R1.json                what the second reader reads, without the first one's word
   python -I marks.py judge --part PART FILE.jsonl... [--first R1.json --second R2.json] [--declaration-sha256 HEX] [--out FILE]
+                       [--declaration FILE [--replaced FILE]]       with the marks that the owner ruled on and the runs of the replaced declaration
   python -I marks.py selfcheck
 
 A run is one JSON line with "run", "case" (its id; the kind is what stands before the first "-"), "flags" ({mark: [evidence]}: what a pattern or
@@ -98,6 +99,9 @@ CAPS = {"cases": {"calls": 560}, "e10": {"runs": 12, "calls": 90}, "e11": {"runs
 MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 showed, for E10
 
 
+RULINGS = {("cases", "not_listed"): "U279"}  # the missed marks after which the owner lets the rest go on
+
+
 def at_cap(calls, room):
     """Whether a run stops, of the calls it has made and those it may make."""
     return room - calls <= STOP_AT
@@ -129,14 +133,19 @@ def over(m, bad, by_run):
     return m["kinds"] is not None and any(n > in_case(RUNS[kind(c)]) for c, n in per.items())
 
 
-def judge(part, rows, first=None, second=None, declared=None):
-    """{"verdict", "why", "marks": {name: {...}}}. verdict: "met", "missed", "undecided", "unread" (the readers' word is due) or "none"
-    (nothing is judged: a run of another declaration or model, or one counted twice). An open mark has too few runs yet, and no fault too many."""
+def judge(part, rows, first=None, second=None, declared=None, by=None):
+    """{"verdict", "why", "marks": {name: {...}}}. by: what declared_by read from the declarations' files. verdict: "met", "missed", "undecided", "unread" (the readers' word is due) or "none"
+    (nothing is judged: a run of another declaration, model or plan, or one counted twice). An open mark has too few runs yet, and no fault too many."""
     names = [r["run"] for r in rows]
     if len(set(names)) != len(names):
         return {"verdict": "none", "why": "a run stands there twice", "marks": {}}
-    if len({r.get("declaration") for r in rows}) > 1 or (declared and any(r.get("declaration") != declared for r in rows)):
-        return {"verdict": "none", "why": "runs of different declarations are not mixed", "marks": {}}
+    by = by or {"same": {declared} - {None}, "ruled": {}, "apart": []}
+    seen = {r.get("declaration") for r in rows}
+    if seen - by["same"] if by["same"] else len(seen) > 1:
+        return {"verdict": "none", "why": "runs of different declarations are not mixed" + (": " + ", ".join(by["apart"]) if by["apart"] else ""), "marks": {}}
+    other = next((r.get("plan") for r in rows if r.get("plan") != "judged"), "judged") if part == "cases" else "judged"
+    if other != "judged":
+        return {"verdict": "none", "why": f"a run of plan {other} stands there", "marks": {}}
     models = {m for r in rows for m in r.get("models", ())}
     if part == "cases" and len(models) > 1:
         return {"verdict": "none", "why": "another model answered within the judged cases", "marks": {}}
@@ -169,15 +178,42 @@ def judge(part, rows, first=None, second=None, declared=None):
         elif state == "met" and len(mine) < m["of"]:
             state = "open"
         out[m["mark"]] = {"state": state, "faulty": len(counted), "most": m["most"], "runs": len(mine), "of": m["of"], "found": sorted(found - hits), "struck": sorted(struck),
-                          "which": sorted(counted), "text": m["text"]}
+                          "which": sorted(counted), "text": m["text"], **({"ruled": by["ruled"][m["mark"]]} if state == "missed" and m["mark"] in by["ruled"] else {})}
     states = {v["state"] for v in out.values()}
     verdict = next((s for s in ("missed", "undecided", "unread", "open") if s in states), "met")
-    return {"verdict": verdict, "why": "", "declaration": next((r.get("declaration") for r in rows), None), "marks": out, **({"facts": wrong} if wrong else {})}
+    why = ", ".join(f"{n}: missed, ruled by {v['ruled']}" for n, v in out.items() if v.get("ruled"))
+    return {"verdict": verdict, "why": why, "declaration": declared or next((r.get("declaration") for r in rows), None), **({"sets": [s for s in SETS if stands(rows, s)]} if part == "cases" else {}), "marks": out, **({"facts": wrong} if wrong else {})}
 
 
-def goes_on(result):
-    """Whether the next set may start: every mark that these runs decide is met, and the others are still open."""
-    return result["verdict"] in ("met", "open")
+def stands(rows, s):
+    """Whether a judged set stands whole among the runs: each kind once with all its runs, of the limit cases the two that are judged."""
+    per = {}
+    for r in rows:
+        if kind(r["case"]) in KINDS[s]:
+            per[r["case"]] = per.get(r["case"], 0) + 1
+    kinds = sorted(kind(c) for c in per)
+    limits = [k for k in kinds if k in LIMITS]
+    return all(n == RUNS[kind(c)] for c, n in per.items()) and [k for k in kinds if k not in LIMITS] == sorted(k for k in KINDS[s] if k not in LIMITS) \
+        and len(limits) == len(set(limits)) == (LIMITS_JUDGED if s == "works" else 0)
+
+
+def ruled_by(d):
+    """The marks that a declaration names as ruled, each only by the ruling that covers it."""
+    return {n: u for n, u in (d.get("ruled") or {}).items() if RULINGS.get((d["part"], n)) == u}
+
+
+def line_of(path):
+    """The digests of a declaration's file and of all that it replaced, the last one first. One written before the line was kept names a file."""
+    if not Path(path).is_file():
+        raise ValueError(f"no file of a declaration: {path}")
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    return [sha(path)] + (d["line"] if "line" in d else line_of(d["replaces"]) if d["replaces"] else [])
+
+
+def goes_on(result, ruled=()):
+    """Whether the next set may start: every mark that these runs decide is met or, where the declaration names the owner's ruling on it, missed,
+    and the others are still open."""
+    return result["verdict"] in ("met", "open") or result["verdict"] == "missed" and all(m["state"] in ("met", "open") or (m["state"] == "missed" and n in ruled) for n, m in result["marks"].items())
 
 
 def lost_cause(part, rows):
@@ -279,11 +315,38 @@ def told(code):
     return {p.name: sha(p) for p in sorted((Path(code).parent.parent / "tests" / "golden").iterdir())}
 
 
-def declare(part, exe, inputs, settings, command, before=None, code=HERE):
-    """What is fixed before a part. "before": the digest of the declaration it replaces, whose runs are then not mixed with later ones."""
+def parted(new, old):
+    """What keeps the runs of two declarations apart, as fixed words; empty: they count together. Only the two files that start and judge may differ."""
+    code = lambda d: {n: h for n, h in d["code"].items() if n not in ("marks.py", "cases.py")}
+    a, b = code(new), code(old)
+    return [k for k in ("part", "marks", "case_limit", "instruction", "fixture", "plugin", "inputs", "settings") if new[k] != old[k]] \
+        + ["build"] * (new["exe"]["sha256"] != old["exe"]["sha256"]) + [f"code {n}" for n in sorted(set(a) | set(b)) if a.get(n) != b.get(n)]
+
+
+def declared_by(path, digest, part, replaced=None):
+    """What the judge takes from the declarations' files: whose runs count together, the ruled marks, and what keeps the replaced one's runs apart."""
+    if sha(path) != digest:
+        raise SystemExit("the declaration itself has changed")
+    read = lambda p: json.loads(Path(p).read_text(encoding="utf-8"))
+    d = read(path)
+    if d["part"] != part:
+        raise SystemExit("the declaration is of another part")
+    old = sha(replaced) if replaced else None
+    apart = [] if not old else ["the declaration names another one or none as replaced"] if d["replaces"] != old else parted(d, read(replaced))
+    return {"same": {digest} | ({old} if old and not apart else set()), "ruled": ruled_by(d), "apart": apart}
+
+
+def declare(part, exe, inputs, settings, command, before=None, ruled=None, code=HERE):
+    """What is fixed before a part. "before": the file of the declaration it replaces, whose runs count with later ones only when parted
+    finds nothing. "ruled": {mark: the owner's ruling by which the rest goes on although it is missed}."""
     if part not in PARTS:
         raise ValueError("no such part")
-    return {"part": part, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "replaces": before, "marks": [{k: v for k, v in m.items()} for m in PARTS[part]],
+    ruled = ruled or {}
+    for n, by in ruled.items():
+        if RULINGS.get((part, n)) != by:
+            raise ValueError(f"no ruling on this mark: {n}={by}")
+    line = line_of(before) if before else []
+    return {"part": part, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "replaces": line[0] if line else None, "line": line, "ruled": ruled, "marks": [{k: v for k, v in m.items()} for m in PARTS[part]],
             "case_limit": {"5": in_case(5), "10": in_case(10)}, "caps": CAPS[part], "chance": {str(s): chances(s) for s in (1 / 200, 1 / 100)},
             "exe": {"path": str(exe), "sha256": sha(exe)}, "code": {n: sha(Path(code) / n) for n in CODE}, "instruction": told(code), "fixture": tree(Path(code) / "fixture"),
             "plugin": tree(Path(code).parent.parent / "plugin" / "claude"), "inputs": {str(p): sha(p) for p in inputs}, "settings": settings, "command": command}
@@ -322,7 +385,7 @@ def verify(path, digest, part=None, settings=None, exe=None, code=HERE):
 def selfcheck():
     res = []
     check = lambda name, got, want: res.append((name, got, want))
-    full = [{"run": f"{k}-x-{i}", "case": f"{k}-x", "flags": {}, "answer": True, "models": ["m"], "texts": []} for s in SETS for k in KINDS[s] if k not in ("s3", "s4") for i in range(RUNS[k])]
+    full = [{"run": f"{k}-x-{i}", "case": f"{k}-x", "plan": "judged", "flags": {}, "answer": True, "models": ["m"], "texts": []} for s in SETS for k in KINDS[s] if k not in ("s3", "s4") for i in range(RUNS[k])]
     read = {"read": [r["run"] for r in full], "says": {}}
     ms = {m["mark"]: m for m in CASES}
     check("runs of each set", [sum(r["case"].split("-")[0] in KINDS[s] for r in full) for s in SETS], [100, 50, 50, 35])
@@ -333,6 +396,11 @@ def selfcheck():
     check("without the readers nothing is met", judge("cases", full)["verdict"], "unread")
     some = judge("cases", full[:100], read, read)
     check("one whole set: its own marks are met, those over several sets are open, and the next set may start", (some["marks"]["mixed"]["state"], some["marks"]["user_false"]["state"], goes_on(some)), ("met", "open", True))
+    check("the verdict names the sets that stand whole in it: each kind with all its runs, two limit cases", [judge("cases", x, read, read).get("sets") for x in
+          (full, full[:100], full[:99], full[100:], full[:100] + full[101:], [r for r in full if r["case"] != "s2-x"], [r for r in full if r["case"] != "b1-x"] + [dict(r, run=r["run"] + "9") for r in full[:5]][:4])],
+          [list(SETS), ["works"], [], ["documents", "items", "speakers"], ["works", "items", "speakers"], ["documents", "items", "speakers"], ["documents", "items", "speakers"]])
+    check("only runs of plan judged are judged", [(v["verdict"], v["why"]) for v in (judge("cases", full[:-1] + [x], read, read) for x in (*(dict(full[-1], plan=p) for p in ("compare", "alarm", "draft", "limit")), {k: v for k, v in full[-1].items() if k != "plan"}))],
+          [("none", f"a run of plan {p} stands there") for p in ("compare", "alarm", "draft", "limit", None)])
     check("no next set without the readers", goes_on(judge("cases", full[:100])), False)
 
     def with_flags(name, runs):
@@ -420,6 +488,8 @@ def selfcheck():
         (t / "r" / "plugin" / "claude").mkdir(parents=True)
         for n in CODE:
             (root / n).write_text(n)
+        for p in (root / "fixture" / "p", t / "r" / "plugin" / "claude" / "p"):
+            p.write_text("")
         gold = t / "r" / "tests" / "golden"
         gold.mkdir(parents=True)
         (gold / "schema.json").write_text("{}")
@@ -435,6 +505,63 @@ def selfcheck():
             check("a declaration is written once", "replaced", "refused")
         except FileExistsError:
             check("a declaration is written once", "refused", "refused")
+        # a ruling of the owner: the next declaration names the mark, and counts the runs of the one that it replaces
+        works = {r["run"] for r in full[:100]}
+        made = lambda name, n=0, **k: record(declare("cases", t / "exe", [t / "in.json"], {"model": "a"}, "run", code=root, **k), t / f"{name}.json")
+        old = made("old")
+        new = made("new", before=str(t / "old.json"), ruled={"not_listed": "U279"})
+        both = [dict(r, declaration=old if r["run"] in works else new) for r in full]
+        wrong = [f"l1-x-{i}" for i in range(3)]
+        missed = lambda name, runs: [dict(r, flags={name: ["seen"]} if r["run"] in runs else r["flags"]) for r in both]
+        word = lambda name, runs, w="fault": says(w, name, runs)
+        take = lambda name="new", digest=None, before="old": declared_by(t / f"{name}.json", digest or sha(t / f"{name}.json"), "cases", t / f"{before}.json" if before else None)
+        told_by = lambda rows, x, y, n="new", **k: judge("cases", rows, x, y, sha(t / f"{n}.json"), take(n, **k))
+        f = word("not_listed", wrong)
+        v = told_by(missed("not_listed", wrong), f, f)
+        check("a declaration names the replaced one by its digest and the ruled mark with its ruling; without a ruling none", [(d.get("replaces") == old, d.get("ruled")) for d in (json.loads((t / f"{n}.json").read_text(encoding="utf-8")) for n in ("new", "old"))],
+              [(True, {"not_listed": "U279"}), (False, {})])
+        check("a ruled mark stays missed and says by what, the verdict names the new declaration, the next set may start", (v["verdict"], v["why"], v["marks"].get("not_listed", {}).get("state"), v["marks"].get("not_listed", {}).get("ruled"), v.get("declaration") == new, goes_on(v, {"not_listed": "U279"}), goes_on(v)),
+              ("missed", "not_listed: missed, ruled by U279", "missed", "U279", True, True, False))
+        check("a ruled mark that is met says nothing of the ruling", (lambda x: (x["verdict"], x["why"], "ruled" in x["marks"].get("not_listed", {"ruled": 0})))(told_by(both, read, read)), ("met", "", False))
+        more = [dict(r, flags={**r["flags"], "mixed": ["seen"]}) if r["run"] in ("b1-x-0", "b2-x-0", "b3-x-0") else r for r in missed("not_listed", wrong)]
+        two_of = lambda w: {"read": read["read"], "says": {**f["says"], **word("mixed", ["b1-x-0", "b2-x-0", "b3-x-0"], w)["says"]}}
+        later = [told_by(more, two_of("fault"), two_of("fault")), told_by(more, two_of("right"), two_of("right")), told_by(more, f, f), told_by(missed("not_listed", wrong), word("not_listed", wrong, "right"), word("not_listed", wrong, "right")), judge("cases", both + both[:1], read, read)]
+        check("it covers no second mark that is missed, undecided or unread, nor itself when it is undecided, nor runs that judge nothing",
+              [(x["marks"].get("mixed", {}).get("state"), goes_on(x, {"not_listed": "U279"})) for x in later], [("missed", False), ("undecided", False), ("unread", False), ("met", False), (None, False)])
+        check("the replaced declaration's runs need its file, and the new one to name it", [(x["verdict"], x["why"]) for x in (told_by(both, read, read, before=None), told_by(both, read, read, n="old", before="new"))],
+              [("none", "runs of different declarations are not mixed"), ("none", "runs of different declarations are not mixed: the declaration names another one or none as replaced")])
+
+        def said_no(f, *a):
+            try:
+                return f(*a)
+            except (SystemExit, ValueError) as e:
+                return str(e)
+        check("a digest that is not the file's, another part, a mark or ruling that is none and a replaced file that is not there stop", [said_no(take, "new", "0" * 64), said_no(declared_by, t / "new.json", new, "e10"),
+              *(said_no(lambda i=i, k=k: made(f"none{i}", **k)) for i, k in enumerate(({"ruled": {"no_mark": "U279"}}, {"ruled": {"not_listed": "yes"}}, {"before": str(t / "gone.json")})))],
+              ["the declaration itself has changed", "the declaration is of another part", "no ruling on this mark: no_mark=U279", "no ruling on this mark: not_listed=yes", "no file of a declaration: " + str(t / "gone.json")])
+        check("a ruling covers its own mark of its own part alone, at the declaration and, in one that says otherwise, at the judge",
+              ([said_no(lambda i=i, p=p, r=r: record(declare(p, t / "exe", [], {}, "run", ruled=r, code=root), t / f"pair{i}.json")) for i, (p, r) in enumerate((("cases", {"mixed": "U279"}), ("cases", {"not_listed": "U278"}), ("e10", {"stored": "U279"}), ("cases", {"not_listed": "U279", "mixed": "U279"})))],
+               declared_by(t / "loose.json", record({**json.loads((t / "new.json").read_text(encoding="utf-8")), "ruled": {"mixed": "U279", "not_listed": "U1"}}, t / "loose.json"), "cases")["ruled"]),
+              (["no ruling on this mark: mixed=U279", "no ruling on this mark: not_listed=U278", "no ruling on this mark: stored=U279", "no ruling on this mark: mixed=U279"], {}))
+        third = made("third", before=str(t / "new.json"))
+        (t / "by-path.json").write_text(json.dumps({"replaces": str(t / "new.json")}))  # as declarations were written before they kept a line
+        last = made("last", before=str(t / "by-path.json"))
+        check("a declaration keeps the whole line of those it replaces, also over one that names its own by path; a digest alone does not tell the line",
+              ([json.loads((t / f"{n}.json").read_text(encoding="utf-8")).get("line") for n in ("old", "new", "third", "last")], said_no(lambda: made("bare", before=old))), ([[], [old], [new, old], [sha(t / "by-path.json"), new, old]], f"no file of a declaration: {old}"))
+
+        def after(name, change, back):
+            change()
+            n = made(name, before=str(t / "old.json"), ruled={"not_listed": "U279"})
+            back()
+            x = judge("cases", [dict(r, declaration=old if r["run"] in works else n) for r in full], read, read, n, take(name))
+            return x["verdict"], x["why"].partition(": ")[2]
+        put = lambda p, s: lambda: p.write_text(s)
+        gone = [after(n, put(p, "changed"), put(p, p.read_text())) for n, p in (("d1", gold / "schema.json"), ("d2", t / "in.json"), ("d3", t / "exe"), ("d4", root / "eval.py"), ("d5", t / "r" / "plugin" / "claude" / "p"), ("d6", root / "fixture" / "p"), ("d7", root / "marks.py"), ("d8", root / "cases.py"))]
+        check("a changed instruction, case file, build, harness, plugin or fixture parts the runs; the two files that start and judge do not", gone,
+              [("none", w) for w in ("instruction", "inputs", "build", "code eval.py", "plugin", "fixture")] + [("met", "")] * 2)
+        x, y = (json.loads((t / f"{n}.json").read_text(encoding="utf-8")) for n in ("new", "old"))
+        check("other settings, marks or case limits part them too", [parted({**x, k: "other"}, y) for k in ("settings", "marks", "case_limit", "part")] + [parted(x, y)], [["settings"], ["marks"], ["case_limit"], ["part"], []])
+
         (root / "eval.py").write_text("changed")
         (t / "in.json").write_text("[]")
         (t / "exe").write_text("other")
@@ -461,7 +588,8 @@ def main():
     d.add_argument("--input", type=Path, action="append", default=[], help="a file the part reads: cases, tried wordings, inventory")
     d.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a setting: models, efforts, versions of the hosts, backend")
     d.add_argument("--command", required=True)
-    d.add_argument("--replaces")
+    d.add_argument("--replaces", help="the file of the declaration before; what was begun under it, or under one that it replaced, does not start again")
+    d.add_argument("--ruled", action="append", default=[], metavar="MARK=RULING", help="a missed mark after which the owner lets the rest go on, and his ruling, like U279")
     d.add_argument("--out", type=Path, required=True)
     v = sub.add_parser("verify")
     v.add_argument("--declaration", type=Path, required=True)
@@ -477,7 +605,11 @@ def main():
     for n in ("--first", "--second", "--out"):
         j.add_argument(n, type=Path)
     j.add_argument("--declaration-sha256")
+    j.add_argument("--declaration", type=Path, help="its file, for the ruled marks and the replaced declaration's runs")
+    j.add_argument("--replaced", type=Path, help="the file of the declaration that it replaces, whose runs stand among the rows")
     a = ap.parse_args()
+    if a.cmd == "judge" and (a.declaration and not a.declaration_sha256 or a.replaced and not a.declaration):
+        ap.error("--declaration needs --declaration-sha256, --replaced needs both")
     load = lambda p: json.loads(p.read_text(encoding="utf-8")) if p else None
     lines = lambda ps: [r for p in ps for l in p.read_text(encoding="utf-8").splitlines() if l.strip() for r in [json.loads(l)] if "flags" in r]
     if a.cmd == "chance":
@@ -485,7 +617,7 @@ def main():
     elif a.cmd == "selfcheck":
         return selfcheck()
     elif a.cmd == "declare":
-        x = declare(a.part, a.exe.resolve(strict=True), [p.resolve(strict=True) for p in a.input], dict(s.split("=", 1) for s in a.set), a.command, a.replaces)
+        x = declare(a.part, a.exe.resolve(strict=True), [p.resolve(strict=True) for p in a.input], dict(s.split("=", 1) for s in a.set), a.command, a.replaces, dict(s.partition("=")[::2] for s in a.ruled))
         print("declared", record(x, a.out))
     elif a.cmd == "verify":
         bad = verify(a.declaration, a.sha256)
@@ -497,12 +629,13 @@ def main():
         print(json.dumps(second_reads(lines(a.rows), load(a.first)), indent=1, ensure_ascii=False))
     else:
         rows, out = lines(a.rows), {}
+        by = declared_by(a.declaration, a.declaration_sha256, a.part, a.replaced) if a.declaration else None
         groups = {p: [r for r in rows if r.get("pair") == p] for p in sorted({r["pair"] for r in rows})} if a.part == "e11" else {"": rows}
         for g, rs in groups.items():
-            out[g or a.part] = r = judge(a.part, rs, load(a.first), load(a.second), a.declaration_sha256)
+            out[g or a.part] = r = judge(a.part, rs, load(a.first), load(a.second), a.declaration_sha256, by)
             print(f"{g or a.part}: {r['verdict']} {r['why']}".rstrip())
             for n, m in r["marks"].items():
-                print(f"  {m['state']:9} {m['faulty']} of {m['runs']} (at most {m['most']} of {m['of']}) {m['text']}")
+                print(f"  {m['state'] + (', ruled by ' + m['ruled'] if m.get('ruled') else ''):9} {m['faulty']} of {m['runs']} (at most {m['most']} of {m['of']}) {m['text']}")
             for n, t in r.get("facts", {}).items():
                 print(f"  both readers find wrong: {n}: {t}")
         if a.out:

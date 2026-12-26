@@ -85,7 +85,7 @@
       | Alarm on Claude: 11 + 15 + 15 + 44 | 85 |
       | Kept for retries, for the comparison after a miss (two item cases or three others) and for the eight at which the harness stops | 50 |
       | **Cap** ([U278](../../specs/decisions.md#u278)) | **560** |
-   9. *Stop.* The judged sets run in the order works, documents, items, speakers. A set is finished once begun; after one with a missed or undecided mark no further one starts, except for the comparison of 2.7.
+   9. *Stop.* The judged sets run in the order works, documents, items, speakers. A set is finished once begun; after one with a missed or undecided mark no further one starts, except for the comparison of 2.7. The owner can rule that the rest goes on after a named mark, which stays missed: a new declaration then names the mark and the ruling, and it replaces the old one without parting its runs only when build, instruction, cases, settings and marks are the same ([U279](../../specs/decisions.md#u279)).
    10. *After a miss* the used cases are development cases. Only a new approved run on new cases of the same kinds can meet the mark.
 
 3. **E10: A, then B, then A, with real hosts.**

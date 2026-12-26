@@ -820,8 +820,8 @@ def write_line(line):
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
-def may_start(a, plan, used, verdict):
-    """Why a run may not start; None when it may."""
+def may_start(a, plan, used, verdict, declared):
+    """Why a run may not start; None when it may. declared: what the declaration's file says."""
     if not plan:
         return "no case to run"
     if open_lines():
@@ -831,16 +831,18 @@ def may_start(a, plan, used, verdict):
             return "the set is not whole"
         if any((x.get("plan"), x.get("set"), x.get("declaration")) == ("judged", a.set, a.declaration_sha256) for x in ledger_lines()):
             return "the set was begun under this declaration"  # a cut one too: what its rows showed is not judged away
+        if any((x.get("plan"), x.get("set")) == ("judged", a.set) and x.get("declaration") in declared["line"] for x in ledger_lines()):
+            return "the set was begun under a replaced declaration"
         if used + need(plan) + M["STOP_AT"] > CAP:
             return f"the cap leaves {CAP - used} calls, the set needs {need(plan)} and eight more"
         earlier = [s for s in KINDS if list(KINDS).index(s) < list(KINDS).index(a.set)]
         if earlier:
             v = (verdict or {}).get("cases")
-            if not v or not M["goes_on"](v):
+            if not v or not M["goes_on"](v, M["ruled_by"](declared)):
                 return "an earlier set has a missed, undecided or unread mark"
             if v.get("declaration") != a.declaration_sha256:
                 return "the verdict is of another declaration"
-            if v["marks"]["user_false"]["runs"] < sum(sum(M["RUNS"][k] for k in KINDS[s] if k not in M["LIMITS"]) + (20 if s == "works" else 0) for s in earlier):
+            if any(s not in v["sets"] for s in earlier):
                 return "an earlier set is not judged yet"
     elif a.backend != "stub" and at_cap(used, CAP):
         return "the cap is used up"
@@ -988,8 +990,9 @@ def run(a):
         plan = [(c, 1) for c, _ in plan if a.label in labels(c)]
     used = spent() if a.backend != "stub" else 0
     verdict = json.loads(a.after.read_text(encoding="utf-8")) if a.after else None
-    why = may_start(a, plan, used, verdict) if a.backend != "stub" else None
-    why = why or refuse(a)
+    why = refuse(a)  # first: it checks the declaration's digest
+    if not why and a.backend != "stub":
+        why = may_start(a, plan, used, verdict, json.loads(Path(a.declaration).read_text(encoding="utf-8")) if a.plan == "judged" else {})
     if why:
         raise SystemExit(f"not started: {why}")
     r, rows, stopped = Runner(a, [c for c, _ in plan]), [], None
@@ -1307,23 +1310,32 @@ def selfcheck():
         stock = lambda: (real.read_bytes() if real.exists() else None, sorted(E["RUNS"].glob("*")))
         before = stock()
         globals()["LEDGER"] = t / "ledger"
-        ok = {"cases": {"verdict": "open", "declaration": "d", "marks": {"user_false": {"runs": 100}}}}
+        ok = {"cases": {"verdict": "open", "declaration": "d", "sets": ["works"], "marks": {"user_false": {"runs": 150}}}}
         said = lambda *lines: (t / "ledger").write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
 
-        def go(used, verdict=None, lines=(), **k):
+        def go(used, verdict=None, lines=(), declared={"part": "cases", "line": []}, **k):
             said({"calls": used}, *lines)
             a = ns(**k)
-            return may_start(a, plan_of(a, cases), spent(), verdict)
+            return may_start(a, plan_of(a, cases), spent(), verdict, declared)
         check("a judged set starts only whole, within the cap, and after a judged set before it", [go(0), go(CAP - 133), go(CAP - 132), go(0, limits="s1-x"), go(125, set="documents"), go(125, ok, set="documents"), go(178, ok, set="items"), go(125, {"cases": {**ok["cases"], "verdict": "undecided"}}, set="documents"),
+                                                                                                  go(178, {"cases": {**ok["cases"], "sets": ["works", "documents"]}}, set="items"), go(178, {"cases": {**ok["cases"], "sets": ["documents"]}}, set="items"),
                                                                                                   go(125, ok, set="documents", declaration_sha256="e"), go(CAP - 9, plan="alarm"), go(CAP - 8, plan="alarm")],
               [None, None, "the cap leaves 132 calls, the set needs 125 and eight more", "the set is not whole", "an earlier set has a missed, undecided or unread mark", None, "an earlier set is not judged yet",
-               "an earlier set has a missed, undecided or unread mark", "the verdict is of another declaration", None, "the cap is used up"])
+               "an earlier set has a missed, undecided or unread mark", None, "an earlier set is not judged yet", "the verdict is of another declaration", None, "the cap is used up"])
         begun = {"open": "1", "plan": "judged", "set": "works", "declaration": "d"}
         end = lambda **k: {"close": "1", "calls": 5, "whole": False, **k}
         check("a set starts once under a declaration, however it ended, and nothing while a line of the ledger is open",
               [go(0, lines=x, **k) for x, k in (([begun], {}), ([begun], {"plan": "draft"}), ([begun, end()], {}), ([begun, end(whole=True)], {}), ([begun, end(cut=True)], {}), ([begun, end(whole=True)], {"declaration_sha256": "e"}),
                                                 ([{**begun, "plan": "draft"}, end(whole=True)], {}))],
               ["a run has no end in the ledger: close it first"] * 2 + ["the set was begun under this declaration"] * 3 + [None, None])
+        new = {"part": "cases", "line": ["d"], "ruled": {"not_listed": "U279"}}
+        check("nor a set that was begun under any declaration of the line that this one replaces", [go(0, lines=[begun, end(whole=True)], declared=x, declaration_sha256="e") for x in (new, {**new, "line": ["c", "d"]}, {**new, "line": ["c"]})], ["the set was begun under a replaced declaration"] * 2 + [None])
+        mark = lambda **k: {"cases": {"verdict": "missed", "declaration": "e", "sets": ["works"], "marks": {"user_false": {"state": "open", "runs": 100}, **{n: {"state": s} for n, s in k.items()}}}}
+        stops = "an earlier set has a missed, undecided or unread mark"
+        check("a set starts after a missed mark that its declaration rules on; not after another one, nor when the ruled one is undecided or unread, nor by a verdict of the replaced declaration",
+              [go(125, v, declared=x, set="documents", declaration_sha256=e) for v, x, e in ((mark(not_listed="missed", mixed="met"), new, "e"), (mark(not_listed="missed"), {**new, "ruled": {}}, "e"), (mark(mixed="missed"), {**new, "ruled": {"mixed": "U279"}}, "e"), (mark(not_listed="missed", mixed="missed"), new, "e"), (mark(not_listed="missed", mixed="undecided"), new, "e"),
+                                                                                            (mark(not_listed="missed", mixed="unread"), new, "e"), (mark(not_listed="undecided"), new, "e"), (mark(not_listed="unread"), new, "e"), (mark(not_listed="missed"), new, "f"))],
+              [None] + [stops] * 7 + ["the verdict is of another declaration"])
         said({"calls": 40}, begun, end(calls=21))
         check("the ledger counts drafts and repeats", (spent(), (globals().update(LEDGER=t / "no"), spent(), globals().update(LEDGER=t / "ledger"))[1]), (61, 0))
         check("the end of a run: its calls, four more when it was cut", [{k: v for k, v in ending(begun, *x).items() if k != "at"} for x in ((7, True, False), (7, False, True))],
