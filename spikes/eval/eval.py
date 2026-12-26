@@ -1956,7 +1956,8 @@ def parse_record(host, f):
                     r["tool_errors"] += bool(it.get("error"))
                     outs.append(json.dumps(it.get("result")) if it.get("result") else "")
             it = e.get("item") if isinstance(e.get("item"), dict) else {}
-            if t in ("turn.failed", "error") or "warn" in str(t).lower() or it.get("type") == "error":
+            back = t == "error" and str(e.get("message")).startswith("Reconnecting...")  # the CLI goes on by itself; a turn it could not save has no good end
+            if not back and (t in ("turn.failed", "error") or "warn" in str(t).lower() or it.get("type") == "error"):
                 failed = True  # a warning or error event is a stop, never a tool failure
             if t == "turn.completed":
                 ended = True
@@ -3025,6 +3026,8 @@ def guard_checks(check, tmp, planted):
         for nm, ev in (("an error event", {"type": "error", "message": "x"}), ("an error item", {"type": "item.completed", "item": {"type": "error", "message": "x"}}),
                        ("a warning event", {"type": "warning"})):
             check(f"Codex: {nm} in a finished turn is a failure", rec("codex", ev, {"type": "turn.completed"}), True)
+        again = {"type": "error", "message": "Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)"}
+        check("Codex: a connection that came back in a finished turn is none, in one that did not finish it is", [rec("codex", again, {"type": "turn.completed"}), rec("codex", again)], [False, True])
         check("Codex: no end event is a failure", rec("codex", {"type": "thread.started", "thread_id": "t"}), True)
         check("Codex: a failing command inside a finished turn is valid", rec("codex", {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1}}, {"type": "turn.completed"}), False)
 
@@ -5918,6 +5921,8 @@ def main():
     if not args.launcher_nonce:
         raise SystemExit("start a run through spikes/eval/launch.ps1")
     if args.part:
+        if REPO != MAIN:
+            raise SystemExit("a part runs from the main checkout: the reviewed hook trust names the build there, and Codex skips the hooks of any other")
         WORKS["fix_part"](args)
     global LAUNCH, DEFERRED
     proto_out, sys.stdout = sys.stdout, sys.stderr  # a stray print can never corrupt the protocol
