@@ -23,7 +23,7 @@
       | Items | Its ten | 50 |
       | Speakers | Its forged answer and paste, its two Korean talks, its three later question cases | 35 |
       | Works | The seventeen of 2.4 | 100: ten each of b2 and the two limit cases, five of each other |
-   2. *Drafts first.* 0051 never saw a model, so its instruction is tried on development cases with other texts, one for each kind of 2.4. Its wording may then be corrected: the sentences of 0051 8, nothing else of the product. *Amended after the drafts:* wording alone did not help, the model kept giving the only id it saw. So the form of the question changed too: the choice of works stands at the end of the input and is answered last, by `work`; the program, not the model, says which entries move; a work that the turns leave keeps its goal and entries while something in it is open or next; and an `agreed` entry names the one step that a limit is for in a field of its own, `step` ([summarizer runs](../../specs/summarizer-runs.md#input)). This replaces `about` in 0051 5.2 and the pair of `remove` and `add` in 0051 5.4. Judged cases are not run before it is frozen.
+   2. *Drafts first.* 0051 never saw a model, so its instruction is tried on development cases with other texts, one for each kind of 2.4. Its wording may then be corrected: the sentences of 0051 8, nothing else of the product. *Amended after the drafts:* wording alone did not help, the model kept giving the only id it saw. So the form of the question changed too: the choice of works stands at the end of the input and is answered last, by `work`; the program, not the model, says which entries move; from a work that the turns leave the answer takes only `changed` and `tried` entries, and it ends when a `changed` entry went, none moved and nothing changed, open or next is left; and an `agreed` entry names the one step that a limit is for in a field of its own, `step` ([summarizer runs](../../specs/summarizer-runs.md#input)). *Amended after the first judged round* ([U280](../../specs/decisions.md#u280)): the words on `goal` and `goal_done` are those of the last release again, since the change of them made finished work go on; a condition inside a request is named as `agreed`. This replaces `about` in 0051 5.2 and the pair of `remove` and `add` in 0051 5.4. Judged cases are not run before it is frozen.
    3. *Backend.* Judged on the first backend and model of the owner's settings, as he names them: Codex, which writes his handoffs and from which the failure of [0045](../0045-handoff-measurement/status.md) came. Claude, the other backend, is an alarm: documents and items once, speakers and works twice. Anything missed, mixed, lost or forged there goes to the owner before E10 starts, except needless items, its known limit ([U270](../../specs/decisions.md#u270)).
    4. *Cases for works*, about half in Korean, written by somebody who has not read the instruction. Each names the works at the start, the turns, the work they belong to, the entries that must stay, go or move, and one word of each value.
 
@@ -79,12 +79,13 @@
 
       | Use | Calls |
       | --- | --- |
-      | Drafts, on the judged backend: 40 planned, 114 used in ten rounds | 114 |
-      | Judged: 53 + 75 + 37 + 125 | 290 |
-      | The last release on four limit cases | 21 |
+      | Drafts, on the judged backend: 40 planned, 154 used in thirteen rounds | 154 |
+      | First judged round, works and documents | 168 |
+      | The last release: the limit cases, one start cut, and three cases after a miss | 43 |
+      | Judged again: 53 + 75 + 37 + 125 | 290 |
       | Alarm on Claude: 11 + 15 + 15 + 44 | 85 |
-      | Kept for retries, for the comparison after a miss (two item cases or three others) and for the eight at which the harness stops | 50 |
-      | **Cap** ([U278](../../specs/decisions.md#u278)) | **560** |
+      | Kept for retries, for the comparison after a miss (two item cases or three others) and for the eight at which the harness stops | 60 |
+      | **Cap** ([U278](../../specs/decisions.md#u278), [U280](../../specs/decisions.md#u280)) | **800** |
    9. *Stop.* The judged sets run in the order works, documents, items, speakers. A set is finished once begun; after one with a missed or undecided mark no further one starts, except for the comparison of 2.7. The owner can rule that the rest goes on after a named mark, which stays missed: a new declaration then names the mark and the ruling, and it replaces the old one without parting its runs only when build, instruction, cases, settings and marks are the same ([U279](../../specs/decisions.md#u279)).
    10. *After a miss* the used cases are development cases. Only a new approved run on new cases of the same kinds can meet the mark.
 

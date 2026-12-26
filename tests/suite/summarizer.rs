@@ -9604,7 +9604,7 @@ fn a_work_begun_beside_a_run_that_showed_none_makes_it_stale() {
     lab.check(t + 12 * MIN);
     assert_eq!(outs(&lab), ["stale", "written"]);
     let input = lab.fake.inputs()[1].clone();
-    assert!(input.contains("work: which work are the turns on?\n") && input.contains(": agent goal"), "{input}");
+    assert!(input.contains("work: which work are the turns on at their end?\n") && input.contains(": agent goal"), "{input}");
     let rows: Vec<(String, i64)> = {
         let c = lab.core.conn();
         let mut q = c.prepare("SELECT goal, (SELECT count(*) FROM handoff_item i WHERE i.work_id=h.id) FROM handoff h ORDER BY id").unwrap();

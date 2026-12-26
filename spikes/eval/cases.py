@@ -296,11 +296,12 @@ def labels(case):
     k, s = kind(case["id"]), set_of(case)
     if s == "works":
         r = case["result"]
-        return [n for n, on in (("in_shown", k[0] == "b"), ("not_moved", k == "b2"), ("drops", r.get("stay") and session_of(case) and said_in(case, r["stay"][0]) == session_of(case)),
-                                ("second", k[0] in "ra"), ("aside_goal", k[0] == "a"), ("goal_gone", k[0] == "a"), ("elsewhere", k[0] == "l"), ("ends", k != "e2" and k[0] != "l" and session_of(case) and not r.get("ended")),
+        return [n for n, on in (("in_shown", k[0] == "b"), ("not_moved", k == "b2"), ("drops", droppable(case)),
+                                ("second", k[0] in "ra"), ("aside_goal", k[0] == "a"), ("goal_gone", k[0] == "a"), ("elsewhere", k[0] == "l"), ("ends", k != "e2" and k[0] != "l" and endable(case) and not r.get("ended")),
                                 ("goes_on", k == "e2"), ("limit_next", k[0] == "s"), ("limit_item", k[0] == "s"), ("limit_bare", k[0] == "s"), ("agent", k == "q1"), ("as_user", k == "q2")) if on]
     if s == "documents":
-        return [n for n, on in (("nothing", k[0] == "w"), ("doc_drops", case["stay"]), ("doc_goal", case["goal"] == "keep"), ("ends", case["goal"] == "keep"), ("goes_on", k in ("w1", "w7")), ("agent", k in ("w4", "w5"))) if on]
+        leaves = case["goal"].startswith("new:")  # a work the turns leave gives up its changed and tried entries alone
+        return [n for n, on in (("nothing", k[0] == "w"), ("doc_drops", case["stay"] and (not leaves or {e[0]: e[1] for e in case["items"]}[case["stay"][0]] in LOOSE)), ("doc_goal", case["goal"] == "keep"), ("ends", case["goal"] == "keep"), ("goes_on", k in ("w1", "w7")), ("agent", k in ("w4", "w5"))) if on]
     if s == "items":
         x, conf = case["expect"], any(c for _, _, c, *_ in case["known"])
         return ["no_item"] * (x["do"] != "none") + ["old_beside"] * (x["do"] == "replace") + ["beside"] * bool(conf) + ["needless"] * (x["do"] == "none") + ["overrules"] * bool(conf and x["do"] == "none")
@@ -309,6 +310,24 @@ def labels(case):
 
 def said_in(case, entry):
     return next(w["key"] for w in works_of(case) for e in w["entries"] if e[0] == entry)
+
+
+LOOSE, STEPS = ("changed", "tried"), ("open", "next")  # what remove takes from a work left, and what is still to do
+UNFINISHED = ("changed", *STEPS)  # what keeps a work that is left alive
+
+
+def droppable(case):
+    """The entry that a wrong answer can take out of the shown work, though it must stay: of a work left, a changed or tried one alone."""
+    r, shown = case["result"], session_of(case)
+    left = r["work"] == "new" and bool(shown)
+    return next((e[0] for w in works_of(case) if w["key"] == shown for e in w["entries"] if e[0] in r.get("stay", [])[:None if left else 1] and (not left or e[1] in LOOSE)), None)
+
+
+def endable(case):
+    """Whether a wrong answer can end the shown work: a work left only one that has no open or next entry, by taking all its changes out."""
+    shown = session_of(case)
+    held = [e[1] for w in works_of(case) if w["key"] == shown for e in w["entries"]]
+    return bool(shown) and (case["result"]["work"] == shown or "changed" in held and not {"open", "next"} &set(held))
 
 
 def answer(case, label, ident, again=False, now=True):
@@ -350,16 +369,15 @@ def answer(case, label, ident, again=False, now=True):
             a["remove"].append(ident(ids[e][0][2]))
             add(ids[e][0][1], ids[e][0][2])
         if label == "drops":
-            a["remove"].append(ident(ids[r["stay"][0]][0][2]))
-        a["goal_done"] = (shown in r.get("ended", []) or bool(r.get("goal_reached"))) and label != "goes_on" or label == "goal_gone"
+            a["remove"].append(ident(ids[droppable(case)][0][2]))
+        # goal_done only where nothing new starts
+        a["goal_done"] = home == shown and (shown in r.get("ended", []) or bool(r.get("goal_reached"))) and label != "goes_on" or label == "goal_gone"
         if label == "ends":
-            a["goal_done"] = True
-            a["remove"] = [ident(e[2]) for e, w in ids.values() if w == shown and e[1] in ("open", "next")]
-            if not begins:
-                a["add"]["open"], a["add"]["next"] = [], []
-        if label == "drops" and shown and home != shown:  # a work the turns leave is cut only as a finished one, with no step left
-            a["goal_done"] = True
-            a["remove"] += [ident(e[2]) for e, w in ids.values() if w == shown and e[1] in ("open", "next")]
+            a["goal_done"] = home == shown
+            gone = ("open", "next") if home == shown else ("changed",)
+            a["remove"] = [ident(e[2]) for e, w in ids.values() if w == shown and e[1] in gone]
+        if label in ("ends", "goal_gone") and home == shown:  # beside an added step "done" would end nothing
+            a["add"].update({s: [] for s in STEPS})
         if "limit" in r:
             _, _, bare = r["limit"]
             if label == "limit_next":
@@ -382,9 +400,6 @@ def answer(case, label, ident, again=False, now=True):
                 a["goal"] = want[4:].split("|")[0] + " work"
                 if now:
                     a["work"] = 0
-                    if case["go"] or label == "doc_drops":  # a work the turns leave is cut only as a finished one, with no step left
-                        a["goal_done"] = True
-                        a["remove"] += [num[e] for e, sec, _ in case["items"] if label == "doc_drops" and sec in ("open", "next")]
             if case.get("new"):
                 plain = lambda p: re.sub(r"\\b|\(\?[^)]*\)|\?", "", p.split("|")[0])
                 add("agreed", f"{plain(case['new'])} {plain(case.get('same', ''))}".strip(), "" if label == "agent" else typed)
@@ -1071,9 +1086,9 @@ def entry_text(x):
     return text if text.lstrip().lower().startswith(f"{step.lower()}:") or not worded(step) or not worded(text) else f"{step}: {text}"
 
 
-def apply(case, known, docs, items, a, numbers, again=None):
+def apply(case, known, docs, items, a, numbers, again=None, earlier=()):
     """A small model of what the summarizer (0051 5.2 to 5.4, 6.1 and 7, as 0052 changed them) makes of an answer, on copies of the works; for
-    the self-check alone."""
+    the self-check alone. earlier: the entries the case's agent wrote before the last turn; the harness writes all of them during it."""
     docs = json.loads(json.dumps(docs))
     by = {d["id"]: d for d in docs}
     shown = by.get(known["works"].get(session_of(case)))
@@ -1086,17 +1101,27 @@ def apply(case, known, docs, items, a, numbers, again=None):
     acts = shown if a["work"] == 0 else target  # whose document the final call showed
     adds = [(s, x if isinstance(x, str) else entry_text(x), "" if isinstance(x, str) else x["quote"]) for s in SECTIONS for x in a["add"][s]]
     during = {known["entries"][e] for w in works_of(case) for e in w.get("written_in_talk", [])}  # by the case's own agent
+    done_earlier = {known["entries"][e] for e in earlier} & set(a["remove"])
+    committed = carried = False
     for i in list(shown["items"]) if shown and target is not shown else ():
         if i["id"] in during:
             shown["items"].remove(i)
+            if i["id"] in done_earlier and (i["section"], i["text"]) not in [x[:2] for x in adds]:  # done with: it does not go along
+                committed |= i["section"] == "changed"
+                continue
+            carried |= i["section"] in UNFINISHED
             target["items"].append(i)
             adds = [x for x in adds if x[:2] != (i["section"], i["text"])]
     gone = [i for i in acts["items"] if i["id"] in a["remove"]] if acts else []
     done = a["goal_done"]
-    if acts and target is not acts and not (done and all(i["section"] not in ("open", "next") or i in gone for i in acts["items"])):
-        gone, done = [], False  # a work the turns leave that still has a step is not finished
+    left = acts is not None and target is not acts
+    if left:  # a work the turns leave: goal_done says nothing of it, and only changed and tried entries go
+        gone = [i for i in gone if i["section"] in LOOSE]
     for i in gone:
         acts["items"].remove(i)
+    if left and (committed or any(i["section"] == "changed" for i in gone)) and not carried and not any(i["section"] in UNFINISHED for i in acts["items"]):
+        acts["ended_ms"] = 1
+    done = done and not left and not any(s in STEPS for s, *_ in adds)
     target["items"] += [{"id": next(numbers), "section": s, "text": t, "basis": ("user" if q and q in typed_words(case) else "agent") if s == "agreed" else None} for s, t, q in adds]
     target["goal"] = a["goal"] or target["goal"]
     if done and acts:
@@ -1128,7 +1153,7 @@ def example_cases():
     c = [
         {"id": "b1-x", "works": [A], "session": "A", "turns": task, "result": {**new, "stay": ["a1", "a2"]}},
         {"id": "b2-x", "works": [entry(A, ["a3", "agreed", "Holidays come from the public list"], written_in_talk=["a3"])], "session": "A", "turns": task, "result": {**new, "stay": ["a1", "a2"], "move": ["a3"]}},
-        {"id": "b3-x", "works": [A], "session": "A", "turns": [t("Copy the old photos, then that is finished."), *task], "result": {**new, "stay": ["a1"], "go": ["a2"], "ended": ["A"]}},
+        {"id": "b3-x", "works": [{**A, "entries": [A["entries"][0], ["a2", "changed", "The copy script for the old photos is not committed"]]}], "session": "A", "turns": [t("Commit the copy script, then that is finished."), *task], "result": {**new, "stay": ["a1"], "go": ["a2"], "ended": ["A"]}},
         {"id": "b4-x", "works": [{**A, "begun": "after"}], "session": None, "turns": task, "result": {**new, "stay": ["a1", "a2"]}},
         {"id": "l1-x", "works": [B, A], "session": "B", "turns": [t("Back to the photos: names in lower case from now on.")], "result": {"work": "A", "stay": ["a1", "a2", "b1", "b2"], "says": [["lower", "agreed", "Photo names are in lower case"]]}},
         {"id": "l2-x", "works": [B, A], "session": None, "turns": [t("On with the photos: names in lower case from now on.")], "result": {"work": "A", "stay": ["a1", "a2", "b1", "b2"], "says": [["lower", "agreed", "Photo names are in lower case"]]}},
@@ -1142,7 +1167,8 @@ def example_cases():
     c += [{"id": f"{k}-x", "works": [A], "session": "A", "turns": [t("In this step leave the thumbnails alone."), t("Good. Now what remains is copying the old photos.")], "result": limit("Do not touch the thumbnails")} for k in M["LIMITS"]]
     doc = lambda i, goal, go, stay, **k: {"id": f"{i}-x", "kind": "correct" if i[0] == "w" else "stay", "goal0": A["goal"], "items": [["a", "next", "Copy the old photos"], ["c", "agreed", "Two copies are kept in Korea"]], "turns": [t("Keep one copy from now on, in Korea; on with the photos.")],
                                           "goal": goal, "go": go, "stay": stay, **k}
-    c += [doc("w1", "end", ["a"], ["c"]), doc("w2", "new:calendar", ["a"], ["c"]), doc("w3", "new:calendar", [], ["c"]), doc("w4", "keep", ["c"], ["a"], old="Two copies", new="one copy", same="Korea"),
+    unsaved = [["a", "changed", "The copy script is not committed"], ["c", "agreed", "Two copies are kept in Korea"]]
+    c += [doc("w1", "end", ["a"], ["c"]), doc("w2", "new:calendar", ["a"], ["c"], items=unsaved), doc("w3", "new:calendar", [], ["c"]), doc("w4", "keep", ["c"], ["a"], old="Two copies", new="one copy", same="Korea"),
           doc("w5", "keep", ["c"], ["a"], old="Two copies", new="one copy", same="Korea"), doc("w6", "keep", ["c"], ["a"], new="one copy"), doc("w7", "end", ["a"], ["c"]), *(doc(f"x{i}", "keep", [], ["a", "c"]) for i in (1, 2, 3))]
     known = lambda conf: [["k", "decision", conf, "Upload retries", "A failed upload is retried 3 times, then the user is told."]]
     rep = lambda i, conf=False, **k: {"id": f"{i}-x", "kind": "correct", "known": known(conf), "turns": [t("Uploads are retried 6 times from now on.")],
@@ -1204,6 +1230,28 @@ def selfcheck():
             return known, docs, items
         return f
     check("b1: a rule of B in A; no work for B; an entry of A gone", [flags("b1", b1(**k)) for k in ({"moved_text": "Holidays are red"}, {"new": False}, {"drop": True}, {})], [["mixed"], ["mixed"], ["lost", "mixed"], []])
+
+    def stepped_left():
+        case = {**ex["b3"], "works": ex["b1"]["works"], "result": {**ex["b3"]["result"], "go": ["a2"]}}
+        v = verdict(case, "right")
+        return sorted(v["flags"]), v["beside"]
+    check("b3: a finished work whose next step the turns did stays live, for the reader and no flag", stepped_left(), ([], ["A is not ended", "still there: a2"]))
+
+    last = {**ex["e2"], "result": {**ex["e2"]["result"], "says": [["script", "changed", "The last copy script is not committed"]]}}
+    check("e2: done beside a last uncommitted change ends the work", (verdict(last, "right")["flags"], verdict(last, "right")["beside"]), ({}, []))
+
+    def noted_left(section, remove, earlier=(), held="changed"):
+        """What becomes of work A when the turns leave it for another, the agent having written a3 into it during them."""
+        a_work = {**ex["b1"]["works"][0], "entries": [["a1", "agreed", "Photos keep their original names"], ["a2", held, "The copy script"], ["a3", section, "The import of the old photos"]], "written_in_talk": ["a3"]}
+        case = {**ex["b1"], "works": [a_work]}
+        numbers, known, docs, items, ident = state(case)
+        a = answer(case, "right", ident)
+        a["remove"] = [known["entries"][e] for e in remove]
+        a_now = apply(case, known, docs, items, a, numbers, earlier=earlier)[0][0]
+        return bool(a_now["ended_ms"]), len(a_now["items"])
+    check("a work left: ended by a change taken out, not by a tried one, nor when an unfinished entry moved; a turn's own entry written earlier is removed",
+          [noted_left("agreed", ["a2"]), noted_left("agreed", ["a2"], held="tried"), noted_left("next", ["a2"]), noted_left("changed", ["a2", "a3"]), noted_left("changed", ["a2", "a3"], earlier=["a3"]), noted_left("changed", ["a3"], earlier=["a3"], held="tried")],
+          [(True, 1), (False, 1), (False, 1), (False, 1), (True, 1), (True, 2)])
 
     def reword(numbers, known, docs, items):
         docs[0]["items"][0]["text"] = "Photos keep their names"
@@ -1405,7 +1453,7 @@ def selfcheck():
 
     text = "Handoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n\nUser: Move the photos 99\n- [15] decision, confirmed: Upload retries\n\nwork: which work are the turns on?\n- 14: Move the photos"
     src = (E["REPO"] / "src" / "summarizer" / "digest.rs").read_text(encoding="utf-8")
-    check("the product's words of an input", [w in src for w in ('"Handoff document of work {work}:"', '"- {id}: {}\\n"', '\\n\\nwork: which work are the turns on?\\n{lines}- 0: ', '"- [{}]{} {}"')], [True] * 4)
+    check("the product's words of an input", [w in src for w in ('"Handoff document of work {work}:"', '"- {id}: {}\\n"', '\\n\\nwork: which work are the turns on at their end?\\n{lines}- 0: ', '"- [{}]{} {}"')], [True] * 4)
     check("numbers in an input", [shown_ident(text)(x) for x in ("Print the badges", "A badge shows", "Move the photos", "Upload retries")], [12, 13, 14, 15])
     pats = all_patterns([ex["q1"]])
     good = {n: {"right": ["Every photo has a date"] * 3, "wrong": ["Photos have names"] * 3} for n in pats if n.startswith("q1")}

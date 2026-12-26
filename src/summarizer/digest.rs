@@ -1503,8 +1503,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 let (n, lost) = if bad.is_empty() { (0, Vec::new()) } else { leave_out(core, &mut answer, &bad) };
                 let left_out = bad.first().map(|&script| (script, n));
                 // only beside a goal the model left blank, or the one the input showed: a goal the checks emptied keeps the document's (0039 spec 1.1)
-                // another work begins with a goal (`work` 0): the end is still the shown work's (0051 spec 5.2)
-                answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal || answer.work == 0;
+                answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal;
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
                 // the check call (0041 spec 4.4): corrections get a short call of their own, unless this backend may make no further call
                 let mut changes = Vec::new();
@@ -1927,7 +1926,7 @@ fn choice(core: &Core, shown: &Shown, list: &[Other]) -> String {
     if lines.is_empty() {
         return lines;
     }
-    format!("\n\nwork: which work are the turns on?\n{lines}- 0: another task, not listed, that the turns moved on to")
+    format!("\n\nwork: which work are the turns on at their end?\n{lines}- 0: another task, not listed, that the turns moved on to")
 }
 
 /// The work the group's turns have now (0051 spec 5.4): one bound during the run has given them one.
@@ -2043,7 +2042,8 @@ fn begins_beside(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) 
 
 /// Applies a summary's edit inside the outcome transaction (0051 spec 5). It goes into the shown work, or, with `work` 0 and a goal or
 /// without a shown work, into a new one (a live one with the same stored goal instead). `remove` and `goal_done` act on the shown work only
-/// (on one the edit does not go into only when they leave it no open or next entry), on the ids the input showed (any other is ignored and counted
+/// (on one the edit does not go into, `goal_done` says nothing and `remove` takes `changed` and `tried` alone, nothing from one the turns did
+/// not have), on the ids the input showed (any other is ignored and counted
 /// `fit:unknown_id`) and on no entry that is fresh after the group's last turn
 /// (`fit:fresh`); an added item equal to one of its section is not added (`fit:duplicate`). A section over its count or characters after the
 /// edit drops first the added items that find no room beside the entries that may not leave for them, then its oldest, `agreed` first those
@@ -2092,6 +2092,8 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     let (first, first_ids) = &wr.first;
     let mut moving: Vec<handoff::Item> = Vec::new();
     let mut taken: Vec<i64> = Vec::new();
+    // a `changed` entry is taken out of the work the turns leave: what can end it
+    let mut committed = false;
     for i in old_doc.into_iter().flat_map(|d| d.items) {
         let mine = i.by.host == h && i.by.session.as_deref() == Some(sid);
         if !(mine && from.is_some_and(|from| i.id > from) && added_by_agent(i.id)?) {
@@ -2100,7 +2102,12 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
         let removed = first_ids.contains(&i.id) && first.remove.contains(&i.id) && !first.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text);
         // not for a new text that is then not stored
         let unstored = wr.lost.contains(&i.section) || !first.add.of(i.section).is_empty() && a.add.of(i.section).is_empty();
-        if removed && !unstored && !fresh(i.id)? { taken.push(i.id) } else { moving.push(i) }
+        if removed && !unstored && !fresh(i.id)? {
+            committed |= old == wr.shown.work && i.section == Section::Changed;
+            taken.push(i.id);
+        } else {
+            moving.push(i)
+        }
     }
     let named: Vec<(i64, Section, String)> = moving.iter().map(|i| (i.id, i.section, i.text.clone())).collect();
     // one the target already holds in the same words stays
@@ -2118,11 +2125,13 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
         }
         if wr.shown.ids.contains(id) { remove.push(*id) } else { unknown += 1 }
     }
-    // a work that the turns leave keeps its entries, unless it is finished
-    if !shown && !a.goal_done {
-        remove.clear();
-    }
     let other = if shown { None } else { doc_of(wr.shown.work)? };
+    // a work that the turns leave keeps what is agreed and what is still to do; one that they did not have, which a second call showed,
+    // keeps everything
+    if !shown {
+        let had_it = old == wr.shown.work;
+        remove.retain(|id| had_it && other.iter().flat_map(|d| &d.items).any(|i| i.id == *id && matches!(i.section, Section::Changed | Section::Tried)));
+    }
     let seen = if shown { &doc } else { &other };
     // an item removed and added again in the same words was meant to stay: it keeps its id, writer and age, and the added one is a duplicate
     if let Some(d) = seen.as_ref().filter(|_| shown) {
@@ -2235,8 +2244,10 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     }
     // one that leaves for space before it came stays where it was
     moving.retain(|m| !leave.contains(&m.id));
+    // "done" beside an added step contradicts itself: it ends nothing. A last uncommitted change beside it does not
+    let done = a.goal_done && [Section::Open, Section::Next].iter().all(|s| a.add.of(*s).is_empty() && !wr.lost.contains(s));
     // the empty goal is the summarizer's end of one ([`handoff::Edit::goal`])
-    let goal = if a.goal_done && shown { Some("") } else { (!a.goal.trim().is_empty()).then_some(a.goal.as_str()) };
+    let goal = if done && shown { Some("") } else { (!a.goal.trim().is_empty()).then_some(a.goal.as_str()) };
     let e = handoff::Edit { goal, add: add.iter().map(|(s, t)| (*s, t.as_str())).collect(), remove: leave, event_id: Some(&wr.event_id) };
     let who = handoff::Who { actor: handoff::Actor::Summarizer, host: h, session: Some(sid) };
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
@@ -2259,16 +2270,20 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             return Ok(Edited::Refused);
         }
     }
-    // what the call showed of a work the edit does not go into: its removals and its end, when they leave it, after what moves has left, no
-    // open or next entry. Else it is not finished, and neither applies
-    if let Some(id) = wr.shown.work.filter(|_| !shown && a.goal_done) {
-        let left = doc_of(Some(id))?;
-        if left.iter().flat_map(|d| &d.items).all(|i| !matches!(i.section, Section::Open | Section::Next) || remove.contains(&i.id)) {
-            let e = handoff::Edit { goal: Some(""), add: vec![], remove, event_id: None };
-            let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], &ctx, w)?;
-            if !matches!(out.outcome, handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged) {
-                return Ok(Edited::Refused);
-            }
+    // what the call showed of a work the edit does not go into: its removals, and its end when a `changed` entry was taken out, nothing
+    // unfinished moved along, and no changed, open or next entry is left, expired rows and a pruned step included; else its goal stays
+    committed |= other.iter().flat_map(|d| &d.items).any(|i| i.section == Section::Changed && remove.contains(&i.id));
+    let carried = moving.iter().any(|m| matches!(m.section, Section::Changed | Section::Open | Section::Next));
+    if let Some(id) = wr.shown.work.filter(|_| !shown && (committed || !remove.is_empty())) {
+        let (lapsed, unfinished): (bool, Vec<i64>) = (
+            tx.query_row("SELECT lapsed FROM handoff WHERE id=?1", [id], |r| r.get(0))?,
+            tx.prepare("SELECT id FROM handoff_item WHERE work_id=?1 AND section IN ('changed', 'open', 'next')")?.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?,
+        );
+        let ends = committed && !carried && !lapsed && unfinished.iter().all(|i| remove.contains(i));
+        let e = handoff::Edit { goal: ends.then_some(""), add: vec![], remove, event_id: None };
+        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], &ctx, w)?;
+        if !matches!(out.outcome, handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged) {
+            return Ok(Edited::Refused);
         }
     }
     if let Some(target) = target {

@@ -95,7 +95,7 @@ E11 = (  # in each direction
 PARTS = {"cases": CASES, "e10": E10, "e11": E11}
 ONE_SUMMARY = 4  # the most calls that one summary makes (first, other work, language, check): logged together at its end, and never when it is stopped
 STOP_AT = 8  # calls left at which a run is stopped: four that a summary may have made unlogged, four for what begins before the next look
-CAPS = {"cases": {"calls": 560}, "e10": {"runs": 12, "calls": 90}, "e11": {"runs": 24, "calls": 70}}
+CAPS = {"cases": {"calls": 800}, "e10": {"runs": 12, "calls": 90}, "e11": {"runs": 24, "calls": 70}}
 MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 showed, for E10
 
 

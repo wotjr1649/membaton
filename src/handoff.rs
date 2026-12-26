@@ -984,12 +984,14 @@ fn apply(conn: &Connection, (project, worktree, work): (&str, &str, Option<&Work
             params![item, id, section.name(), text, by.host, by.session, by.at_ms, by.source, expires, basis],
         )?;
     }
-    // an edit that goes into a work the summarizer ended brings it back, unless it ends it again (0051 spec 6.3); one the user ended stays so
+    // an edit that goes into a work the summarizer ended brings it back, unless it ends it again (0051 spec 6.3) or is a summary that
+    // only takes out; one the user ended stays so
+    let only_takes = who.actor == Actor::Summarizer && ch.add.is_empty() && ch.goal.is_none();
     conn.execute(
         "UPDATE handoff SET revision=?2, updated_ms=?3, host=?4,
-           ended_ms = CASE WHEN ?5 THEN coalesce(ended_ms, ?3) WHEN ended_by='summarizer' THEN NULL ELSE ended_ms END,
-           ended_by = CASE WHEN ?5 THEN coalesce(ended_by, 'summarizer') ELSE nullif(ended_by, 'summarizer') END WHERE id=?1",
-        params![id, rev, now, who.host, ch.finish],
+           ended_ms = CASE WHEN ?5 THEN coalesce(ended_ms, ?3) WHEN ended_by='summarizer' AND NOT ?6 THEN NULL ELSE ended_ms END,
+           ended_by = CASE WHEN ?5 THEN coalesce(ended_by, 'summarizer') WHEN ?6 THEN ended_by ELSE nullif(ended_by, 'summarizer') END WHERE id=?1",
+        params![id, rev, now, who.host, ch.finish, only_takes],
     )?;
     hold(conn, id, retention_ms)?;
     record(conn, id, who, rev, &f, now)?;

@@ -1404,7 +1404,7 @@ fn outcomes(lab: &Lab) -> Vec<String> {
 /// The choice at an input's end: one line for each answer `about` can take.
 fn choice(lines: &[(i64, &str)]) -> String {
     let lines: String = lines.iter().map(|(id, text)| format!("- {id}: {text}\n")).collect();
-    format!("\n\nwork: which work are the turns on?\n{lines}- 0: another task, not listed, that the turns moved on to")
+    format!("\n\nwork: which work are the turns on at their end?\n{lines}- 0: another task, not listed, that the turns moved on to")
 }
 
 #[test]
@@ -1470,7 +1470,7 @@ fn turns_without_a_work_get_the_list_and_begin_no_work_for_each_group() {
     lab.check(t + 20 * MIN);
     let input = lab.fake.inputs()[0].clone();
     assert!(input.contains(&format!("- {a}: goal A")) && input.contains(&format!("- {b}: goal B")) && !input.contains("Goal:") && !input.contains("open of goal"), "{input}");
-    let asked = input.split("work: which work are the turns on?\n").nth(1).unwrap_or_default();
+    let asked = input.split("work: which work are the turns on at their end?\n").nth(1).unwrap_or_default();
     assert!(input.starts_with("Handoff document:\n(empty)\n\n") && asked.lines().count() == 3 && asked.lines().last().unwrap().starts_with("- 0: "), "{input}");
     let c = work_of(&lab, "C").expect("the session goes with its turns");
     assert_eq!((works(&lab), texts(&lab, c)), (before + 1, vec!["one of C".to_string()]));
@@ -1552,8 +1552,8 @@ fn a_new_work_takes_what_this_sessions_agent_wrote_during_the_groups_turns_and_n
     let n = work_of(&lab, "A").unwrap();
     assert_ne!(n, a);
     assert_eq!((goal(&lab, a), goal(&lab, n)), ("goal A".to_string(), "goal N".to_string()));
-    // the work the turns leave keeps what `remove` names, and the copy of a moved entry is dropped
-    assert_eq!((texts(&lab, a), texts(&lab, n)), (vec!["open of goal A".to_string(), "written before".into(), "of another agent".into()], vec!["in the first turn".to_string(), "in the last turn".into(), "new step".into()]));
+    // the work the turns leave gives up the `tried` entry that `remove` names, and the copy of a moved entry is dropped
+    assert_eq!((texts(&lab, a), texts(&lab, n)), (vec!["open of goal A".to_string(), "of another agent".into()], vec!["in the first turn".to_string(), "in the last turn".into(), "new step".into()]));
     assert_eq!((work_holding(&lab, first), work_holding(&lab, last)), (n, n), "each keeps its id");
     assert_eq!(lab.n(&format!("SELECT removed FROM handoff_rev WHERE work_id={a} ORDER BY revision DESC LIMIT 1")), 1);
     // a new work counts as seen
@@ -1591,51 +1591,134 @@ fn a_second_call_moves_the_turns_entries_and_takes_nothing_else_from_the_work_le
     assert_eq!(state_of(&lab, a), (None, "goal A".to_string()));
 }
 
+/// A work the turns leave gives up only `changed` and `tried` entries. It is ended when that takes a `changed` entry out and leaves no
+/// `changed`, `open` or `next` entry; `goal_done` says nothing of it.
 #[test]
-fn a_finished_work_ends_when_another_begins() {
-    let (lab, t, a, _) = works_ab();
-    let open = entry(&lab, "open of goal A");
-    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["kept"]}})).unwrap();
-    turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    // `goal_done` says that the work left is finished: its removals apply
-    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "goal_done": true, "remove": [open], "add": {"open": ["new step"]}})));
-    lab.check(t + 20 * MIN);
-    assert_eq!(state_of(&lab, a), (Some("summarizer".into()), "goal A".into()));
-    assert_eq!(texts(&lab, work_of(&lab, "A").unwrap()), ["new step"]);
+fn a_work_left_is_cut_in_changed_and_tried_alone_and_ends_when_nothing_unfinished_stays() {
+    let mut bad = Vec::new();
+    // the case, what work A holds, what the answer removes, whether A ends and what A keeps
+    for (case, held, remove, ends, keeps) in [
+        ("the last change committed", &["changed", "tried", "agreed"][..], &["changed"][..], true, &["agreed", "tried"][..]),
+        ("a change stays", &["changed", "tried"], &["tried"], false, &["changed"]),
+        ("only `tried` there", &["tried", "agreed"], &["tried"], false, &["agreed"]),
+        ("nothing taken out", &["tried", "agreed"], &[], false, &["agreed", "tried"]),
+        ("steps and rules stay", &["changed", "agreed", "open", "next"], &["changed", "agreed", "open", "next"], false, &["agreed", "open", "next"]),
+        ("an expired step", &["changed", "next"], &["changed"], false, &["next"]),
+        ("another agent's fresh change", &["tried"], &["tried", "theirs"], false, &["theirs"]),
+        ("the change noted in the turns", &["agreed"], &["noted"], true, &["agreed"]),
+    ] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        start(&lab, Host::Claude, "A", t);
+        start(&lab, Host::Codex, "B", t);
+        let add: serde_json::Map<String, Value> = held.iter().map(|s| (s.to_string(), json!([s]))).collect();
+        let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": add})).unwrap()["work"].as_i64().unwrap();
+        if case == "an expired step" {
+            lab.sql("UPDATE handoff_item SET expires_ms=1 WHERE section='next'");
+        }
+        prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+        if case == "the change noted in the turns" {
+            call(&lab, Host::Claude, "A", json!({"add": {"changed": ["noted"]}})).unwrap();
+        }
+        stop(&lab, Host::Claude, "A", "p1", t + 2000);
+        if case == "the change noted in the turns" {
+            // a later turn, so that the entry is not fresh
+            turn(&lab, Host::Claude, "A", "p2", t + 3000);
+        }
+        if case == "another agent's fresh change" {
+            call(&lab, Host::Codex, "B", json!({"work": a, "add": {"changed": ["theirs"]}})).unwrap();
+        }
+        let ids: Vec<i64> = remove.iter().map(|x| entry(&lab, x)).collect();
+        // the input is built after the entries are written, so it shows each id named
+        lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "goal_done": case == "nothing taken out", "remove": ids})));
+        lab.check(t + 20 * MIN);
+        let got = texts(&lab, a);
+        let want = (ends.then(|| "summarizer".to_string()), "goal A".to_string());
+        if state_of(&lab, a) != want || got != keeps {
+            bad.push(format!("{case}: {:?} {got:?}", state_of(&lab, a)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// A work the turns leave is finished only when the answer leaves it no open or next entry: else neither `goal_done` nor `remove` touches it.
+/// What the program moves along is not what was done: a work whose unfinished entry went to the new one stays.
 #[test]
-fn a_work_left_with_an_open_or_next_entry_is_neither_ended_nor_cut() {
+fn a_work_left_whose_unfinished_entry_moved_is_not_ended() {
     let mut bad = Vec::new();
-    for case in ["a next step kept", "another agent's fresh step", "the step written in the turns"] {
-        let (lab, t, a, _) = works_ab();
-        call(&lab, Host::Claude, "A", json!({"add": {"tried": ["done with"]}})).unwrap();
-        turn(&lab, Host::Claude, "A", "p1", t + 1000);
-        let (done, open) = (entry(&lab, "done with"), entry(&lab, "open of goal A"));
-        let remove = match case {
-            "a next step kept" => vec![done],
-            "another agent's fresh step" => {
-                call(&lab, Host::Codex, "B", json!({"work": a, "add": {"next": ["theirs"]}})).unwrap();
-                vec![done, open, entry(&lab, "theirs")]
-            }
-            _ => {
-                call(&lab, Host::Claude, "A", json!({"add": {"next": ["of the new work"]}})).unwrap();
-                vec![done, open]
-            }
-        };
-        // the input is built after the entries are written, so it shows each id named
-        lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "goal_done": true, "remove": remove})));
+    for section in ["changed", "open", "next"] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        start(&lab, Host::Claude, "A", t);
+        let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"changed": ["committed since"]}})).unwrap()["work"].as_i64().unwrap();
+        let committed = entry(&lab, "committed since");
+        prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+        call(&lab, Host::Claude, "A", json!({"add": {section: ["for tomorrow"]}})).unwrap();
+        stop(&lab, Host::Claude, "A", "p1", t + 2000);
+        turn(&lab, Host::Claude, "A", "p2", t + 3000);
+        lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "remove": [committed]})));
         lab.check(t + 20 * MIN);
-        let want = match case {
-            "a next step kept" => ((None, "goal A"), vec!["open of goal A", "done with"]),
-            "another agent's fresh step" => ((None, "goal A"), vec!["open of goal A", "done with", "theirs"]),
-            // what moves has left, so nothing open or next stays
-            _ => ((Some("summarizer".to_string()), "goal A"), vec![]),
-        };
+        let n = work_of(&lab, "A").unwrap();
+        let got = (state_of(&lab, a), texts(&lab, a), texts(&lab, n));
+        if got != ((None, "goal A".to_string()), vec![], vec!["for tomorrow".to_string()]) {
+            bad.push(format!("{section}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The turns were never on a work that only a second call showed them: an answer that then goes elsewhere takes nothing from it.
+#[test]
+fn a_work_that_the_turns_did_not_have_loses_nothing_and_stays() {
+    let (lab, t, a, b) = works_ab();
+    call(&lab, Host::Codex, "B", json!({"add": {"changed": ["of B"], "tried": ["tried in B"]}})).unwrap();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    let remove = [entry(&lab, "of B"), entry(&lab, "tried in B"), entry(&lab, "open of goal B")];
+    lab.fake.push(reply(json!({"work": b})));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "remove": remove})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((state_of(&lab, b), texts(&lab, b)), ((None, "goal B".to_string()), vec!["open of goal B".to_string(), "of B".into(), "tried in B".into()]));
+    assert_eq!((state_of(&lab, a), texts(&lab, a)), ((None, "goal A".to_string()), vec!["open of goal A".to_string()]));
+}
+
+/// A summary that only takes something out of an ended work, one it goes into or one the turns leave, does not bring it back.
+#[test]
+fn a_summary_that_only_takes_out_leaves_an_ended_work_ended() {
+    let mut bad = Vec::new();
+    for way in ["shown", "left"] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        start(&lab, Host::Claude, "A", t);
+        let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"changed": ["last file"], "tried": ["proved wrong"]}})).unwrap()["work"].as_i64().unwrap();
+        let wrong = entry(&lab, "proved wrong");
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        end_by_summary(&lab, a, t + 2000);
+        lab.fake.push(reply(if way == "left" { json!({"work": 0, "goal": "goal N", "remove": [wrong]}) } else { json!({"remove": [wrong]}) }));
+        lab.check(t + 20 * MIN);
         let got = (state_of(&lab, a), texts(&lab, a));
-        if (got.0.0.clone(), got.0.1.as_str()) != want.0 || got.1 != want.1 {
-            bad.push(format!("{case}: {got:?}"));
+        if got != ((Some("summarizer".to_string()), "goal A".to_string()), vec!["last file".to_string()]) {
+            bad.push(format!("{way}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// "Done" beside an added `open` or `next` entry contradicts itself: it ends neither the work nor its goal, and no entry is lost. A last
+/// uncommitted change beside it is no contradiction.
+#[test]
+fn an_answer_that_says_done_and_adds_a_step_ends_nothing() {
+    let mut bad = Vec::new();
+    for section in ["changed", "open", "next"] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        start(&lab, Host::Claude, "A", t);
+        let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"tried": ["step"]}})).unwrap()["work"].as_i64().unwrap();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        lab.fake.push(reply(json!({"goal_done": true, "add": {section: ["added"]}})));
+        lab.check(t + 20 * MIN);
+        let got = (state_of(&lab, a), texts(&lab, a));
+        let ended_by = (section == "changed").then(|| "summarizer".to_string());
+        if got != ((ended_by, "goal A".to_string()), vec!["step".to_string(), "added".into()]) {
+            bad.push(format!("{section}: {got:?}"));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
