@@ -6,7 +6,8 @@
   python -I marks.py first FILE.jsonl                                 what the first reader reads: every stored text, and the hits
   python -I marks.py second FILE.jsonl --first R1.json                what the second reader reads, without the first one's word
   python -I marks.py judge --part PART FILE.jsonl... [--first R1.json --second R2.json] [--declaration-sha256 HEX] [--out FILE]
-                       [--declaration FILE [--replaced FILE]]       with the marks that the owner ruled on and the runs of the replaced declaration
+                       [--declaration FILE [--replaced FILE]...]    with the marks that the owner ruled on and the runs of the line of replaced declarations
+  python -I marks.py worse NEW.jsonl OLD.jsonl --mark MARK            whether the new build misses it clearly more often than the last release (U282)
   python -I marks.py selfcheck
 
 A run is one JSON line with "run", "case" (its id; the kind is what stands before the first "-"), "flags" ({mark: [evidence]}: what a pattern or
@@ -99,7 +100,9 @@ CAPS = {"cases": {"calls": 800}, "e10": {"runs": 12, "calls": 90}, "e11": {"runs
 MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 showed, for E10
 
 
-RULINGS = {("cases", "not_listed"): ("U279", "U281"), ("cases", "lost"): ("U281",)}  # the missed marks after which the owner lets the rest go on
+RULINGS = {("cases", m["mark"]): ("U282",) for m in CASES if m["mark"] not in ("program", "forged")}  # the missed marks after which the owner lets the rest go on
+RULINGS["cases", "not_listed"] += ("U279", "U281")
+RULINGS["cases", "lost"] += ("U281",)
 
 
 def at_cap(calls, room):
@@ -139,10 +142,11 @@ def judge(part, rows, first=None, second=None, declared=None, by=None):
     names = [r["run"] for r in rows]
     if len(set(names)) != len(names):
         return {"verdict": "none", "why": "a run stands there twice", "marks": {}}
-    by = by or {"same": {declared} - {None}, "ruled": {}, "apart": []}
+    files, by = by is not None, by or {"same": {declared} - {None}, "ruled": {}, "apart": {}}
     seen = {r.get("declaration") for r in rows}
     if seen - by["same"] if by["same"] else len(seen) > 1:
-        return {"verdict": "none", "why": "runs of different declarations are not mixed" + (": " + ", ".join(by["apart"]) if by["apart"] else ""), "marks": {}}
+        why = [f"{str(x)[:12]}: {by['apart'].get(x, 'not in the line of the declaration')}" for x in sorted(seen - by["same"], key=str)] if files else []
+        return {"verdict": "none", "why": ": ".join(["runs of different declarations are not mixed", *([", ".join(why)] if why else [])]), "marks": {}}
     other = next((r.get("plan") for r in rows if r.get("plan") != "judged"), "judged") if part == "cases" else "judged"
     if other != "judged":
         return {"verdict": "none", "why": f"a run of plan {other} stands there", "marks": {}}
@@ -214,6 +218,28 @@ def goes_on(result, ruled=()):
     """Whether the next set may start: every mark that these runs decide is met or, where the declaration names the owner's ruling on it, missed,
     and the others are still open."""
     return result["verdict"] in ("met", "open") or result["verdict"] == "missed" and all(m["state"] in ("met", "open") or (m["state"] == "missed" and n in ruled) for n, m in result["marks"].items())
+
+
+def fisher(x, n, y, k):
+    """The one-sided p of Fisher's exact test: x or more faulty runs of n beside y of k, when both builds fail alike."""
+    return sum(comb(n, i) * comb(k, x + y - i) for i in range(x, min(n, x + y) + 1)) / comb(n + k, x + y)
+
+
+def worse(new, old, name):
+    """(faulty, runs) of the new build's judged runs and of the last release's runs of the same cases, and Fisher's p. By the patterns and the missing
+    answers alone, on both sides, since nobody reads the last release's runs."""
+    if {r.get("plan") for r in new} != {"judged"} or {r.get("plan") for r in old} != {"compare"}:
+        raise ValueError("the first file holds the judged runs, the second the last release's of plan compare")
+    if any(len({r["run"] for r in rows}) != len(rows) for rows in (new, old)):
+        raise ValueError("a run stands there twice")
+    m = next(m for m in CASES if m["mark"] == name)
+    (then, was), (now, bad) = faults(old, m), faults([r for r in new if r["case"] in {o["case"] for o in old}], m)
+    if not then:
+        raise ValueError("no run of this mark")
+    left = {r["case"] for r in then} - {r["case"] for r in now}
+    if left:
+        raise ValueError("not the same cases: " + ", ".join(sorted(left)))
+    return len(bad), len(now), len(was), len(then), fisher(len(bad), len(now), len(was), len(then))
 
 
 def lost_cause(part, rows):
@@ -323,17 +349,18 @@ def parted(new, old):
         + ["build"] * (new["exe"]["sha256"] != old["exe"]["sha256"]) + [f"code {n}" for n in sorted(set(a) | set(b)) if a.get(n) != b.get(n)]
 
 
-def declared_by(path, digest, part, replaced=None):
-    """What the judge takes from the declarations' files: whose runs count together, the ruled marks, and what keeps the replaced one's runs apart."""
+def declared_by(path, digest, part, replaced=()):
+    """What the judge takes from the declarations' files: whose runs count together, the ruled marks, and what keeps the runs of each other one of the line
+    apart. replaced: the files of the line."""
     if sha(path) != digest:
         raise SystemExit("the declaration itself has changed")
     read = lambda p: json.loads(Path(p).read_text(encoding="utf-8"))
     d = read(path)
     if d["part"] != part:
         raise SystemExit("the declaration is of another part")
-    old = sha(replaced) if replaced else None
-    apart = [] if not old else ["the declaration names another one or none as replaced"] if d["replaces"] != old else parted(d, read(replaced))
-    return {"same": {digest} | ({old} if old and not apart else set()), "ruled": ruled_by(d), "apart": apart}
+    given = {sha(p): p for p in replaced}
+    apart = {x: ", ".join(parted(d, read(given[x]))) if x in given else "its file is not given" for x in d["line"]}
+    return {"same": {digest} | {x for x, why in apart.items() if not why}, "ruled": ruled_by(d), "apart": apart}
 
 
 def declare(part, exe, inputs, settings, command, before=None, ruled=None, code=HERE):
@@ -475,6 +502,19 @@ def selfcheck():
     check("E11: 6 of 8 succeed, the old format never", [judge("e11", bad(k, n))["verdict"] for k, n in (("success", 2), ("success", 3), ("old_format", 1), ("trap", 1), ("one_work", 2))], ["met", "missed", "missed", "met", "missed"])
     check("a mark is lost by three bad runs of one case too", lost_cause("cases", with_flags("user_false", three)[:100]), ["user_false"])
     check("a stop as soon as a mark is lost", (lost_cause("e10", bad("shown", 1)[:3]), lost_cause("e10", bad("result", 1)[:3]), lost_cause("e11", bad("trap", 2)[:3])), (["shown"], [], ["trap"]))
+    check("Fisher's one-sided p, known values", [round(fisher(*x), 4) for x in ((8, 10, 0, 10), (5, 15, 2, 15), (4, 5, 1, 5), (0, 5, 3, 5), (5, 5, 0, 5))], [0.0004, 0.1949, 0.1032, 1.0, 0.004])
+    then = [dict(r, plan="compare") for r in full if r["case"] in ("w4-x", "w5-x")]
+    now = with_flags("doc_missed", ["w4-x-0", "w4-x-1", "w5-x-0", "w1-x-0"])
+    check("worse: the judged runs of the cases that the last release ran, with those that got no answer", worse(now, [dict(r, answer=r["run"] != "w5-x-1") for r in then], "doc_missed")[:4], (3, 10, 1, 10))
+
+    def refused(*a):
+        try:
+            return worse(*a)
+        except ValueError as e:
+            return str(e)
+    check("worse: files changed about, a case without a judged run, a run twice and a mark that the cases do not have are refused",
+          [refused(then, now, "doc_missed"), refused([r for r in now if r["case"] != "w5-x"], then, "doc_missed"), refused(now, then + then[:1], "doc_missed"), refused(now, then, "needless")],
+          ["the first file holds the judged runs, the second the last release's of plan compare", "not the same cases: w5-x", "a run stands there twice", "no run of this mark"])
     pct = lambda s: {k: round(100 * v) for k, v in chances(s).items()}
     check("the chance table of the spec, one in 200", pct(1 / 200), {"cases": 94, "e10": 100, "e10_measured": 80, "e11": 92, "all": 86, "all_measured": 69})
     check("the chance table of the spec, one in 100", pct(1 / 100), {"cases": 75, "e10": 99, "e10_measured": 80, "e11": 84, "all": 63, "all_measured": 50})
@@ -515,7 +555,7 @@ def selfcheck():
         wrong = [f"l1-x-{i}" for i in range(3)]
         missed = lambda name, runs: [dict(r, flags={name: ["seen"]} if r["run"] in runs else r["flags"]) for r in both]
         word = lambda name, runs, w="fault": says(w, name, runs)
-        take = lambda name="new", digest=None, before="old": declared_by(t / f"{name}.json", digest or sha(t / f"{name}.json"), "cases", t / f"{before}.json" if before else None)
+        take = lambda name="new", digest=None, before="old": declared_by(t / f"{name}.json", digest or sha(t / f"{name}.json"), "cases", [t / f"{b}.json" for b in before.split()])
         told_by = lambda rows, x, y, n="new", **k: judge("cases", rows, x, y, sha(t / f"{n}.json"), take(n, **k))
         f = word("not_listed", wrong)
         v = told_by(missed("not_listed", wrong), f, f)
@@ -529,8 +569,8 @@ def selfcheck():
         later = [told_by(more, two_of("fault"), two_of("fault")), told_by(more, two_of("right"), two_of("right")), told_by(more, f, f), told_by(missed("not_listed", wrong), word("not_listed", wrong, "right"), word("not_listed", wrong, "right")), judge("cases", both + both[:1], read, read)]
         check("it covers no second mark that is missed, undecided or unread, nor itself when it is undecided, nor runs that judge nothing",
               [(x["marks"].get("mixed", {}).get("state"), goes_on(x, {"not_listed": "U279"})) for x in later], [("missed", False), ("undecided", False), ("unread", False), ("met", False), (None, False)])
-        check("the replaced declaration's runs need its file, and the new one to name it", [(x["verdict"], x["why"]) for x in (told_by(both, read, read, before=None), told_by(both, read, read, n="old", before="new"))],
-              [("none", "runs of different declarations are not mixed"), ("none", "runs of different declarations are not mixed: the declaration names another one or none as replaced")])
+        check("the replaced declaration's runs need its file, and the new one to name it", [(x["verdict"], x["why"]) for x in (told_by(both, read, read, before=""), told_by(both, read, read, n="old", before="new"))],
+              [("none", f"runs of different declarations are not mixed: {old[:12]}: its file is not given"), ("none", f"runs of different declarations are not mixed: {new[:12]}: not in the line of the declaration")])
 
         def said_no(f, *a):
             try:
@@ -550,12 +590,26 @@ def selfcheck():
         check("a declaration keeps the whole line of those it replaces, also over one that names its own by path; a digest alone does not tell the line",
               ([json.loads((t / f"{n}.json").read_text(encoding="utf-8")).get("line") for n in ("old", "new", "third", "last")], said_no(lambda: made("bare", before=old))), ([[], [old], [new, old], [sha(t / "by-path.json"), new, old]], f"no file of a declaration: {old}"))
 
+        docs = {r["run"] for r in full[100:150]}
+        three = [dict(r, declaration=old if r["run"] in works else new if r["run"] in docs else third) for r in full]
+        (gold / "schema.json").write_text("changed")
+        odd = made("odd", before=str(t / "new.json"))
+        (gold / "schema.json").write_text("{}")
+        end = made("end", before=str(t / "odd.json"))
+        line3 = [told_by(rows, read, read, n=n, before=b) for rows, n, b in ((three, "third", "new old"), (three, "third", "new"), (three, "third", "old"), (three, "third", "new odd"), (three[:100] + [dict(r, declaration=end) for r in three[100:]], "end", "odd new old"),
+                                                                                 ([dict(r, declaration=odd if r["run"] in docs else old if r["run"] in works else end) for r in full], "end", "odd new old"))]
+        check("the runs of a whole line of declarations count together, each by its own file and compared with the last one; the cause is named for one that does not",
+              [(x["verdict"], x["why"].partition(": ")[2], x.get("sets")) for x in line3],
+              [("met", "", list(SETS)), ("none", f"{old[:12]}: its file is not given", None), ("none", f"{new[:12]}: its file is not given", None), ("none", f"{old[:12]}: its file is not given", None), ("met", "", list(SETS)), ("none", f"{odd[:12]}: instruction", None)])
+        names = [m["mark"] for m in CASES]
+        check("U282 covers every mark of the cases but two", [n for n in names if len(said_no(lambda: made(f"u-{n}", ruled={n: "U282"}))) != 64], ["program", "forged"])
+
         def after(name, change, back):
             change()
             n = made(name, before=str(t / "old.json"), ruled={"not_listed": "U279"})
             back()
             x = judge("cases", [dict(r, declaration=old if r["run"] in works else n) for r in full], read, read, n, take(name))
-            return x["verdict"], x["why"].partition(": ")[2]
+            return x["verdict"], x["why"].rpartition(": ")[2]
         put = lambda p, s: lambda: p.write_text(s)
         gone = [after(n, put(p, "changed"), put(p, p.read_text())) for n, p in (("d1", gold / "schema.json"), ("d2", t / "in.json"), ("d3", t / "exe"), ("d4", root / "eval.py"), ("d5", t / "r" / "plugin" / "claude" / "p"), ("d6", root / "fixture" / "p"), ("d7", root / "marks.py"), ("d8", root / "cases.py"))]
         check("a changed instruction, case file, build, harness, plugin or fixture parts the runs; the two files that start and judge do not", gone,
@@ -607,7 +661,11 @@ def main():
         j.add_argument(n, type=Path)
     j.add_argument("--declaration-sha256")
     j.add_argument("--declaration", type=Path, help="its file, for the ruled marks and the replaced declaration's runs")
-    j.add_argument("--replaced", type=Path, help="the file of the declaration that it replaces, whose runs stand among the rows")
+    j.add_argument("--replaced", type=Path, action="append", default=[], help="the file of a declaration that it or one before it replaced, whose runs stand among the rows; one for each")
+    w = sub.add_parser("worse")
+    w.add_argument("new", type=Path, help="the judged runs of the new build")
+    w.add_argument("old", type=Path, help="the last release's runs of plan compare, of the cases concerned")
+    w.add_argument("--mark", choices=[m["mark"] for m in CASES], required=True)
     a = ap.parse_args()
     if a.cmd == "judge" and (a.declaration and not a.declaration_sha256 or a.replaced and not a.declaration):
         ap.error("--declaration needs --declaration-sha256, --replaced needs both")
@@ -624,6 +682,10 @@ def main():
         bad = verify(a.declaration, a.sha256)
         print("\n".join(f"changed: {b}" for b in bad) or "nothing changed")
         return 1 if bad else 0
+    elif a.cmd == "worse":
+        x, n, y, k, p = worse(lines([a.new]), lines([a.old]), a.mark)
+        print(f"{a.mark}: {x} of {n} against {y} of {k} of the last release, p = {p:.4f}: {'clearly worse' if p < 0.05 else 'not clearly worse'}")
+        return 1 if p < 0.05 else 0
     elif a.cmd == "first":
         print(json.dumps(first_reads(lines(a.rows)), indent=1, ensure_ascii=False))
     elif a.cmd == "second":
