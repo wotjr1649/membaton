@@ -5921,8 +5921,8 @@ def main():
     if not args.launcher_nonce:
         raise SystemExit("start a run through spikes/eval/launch.ps1")
     if args.part:
-        if REPO != MAIN:
-            raise SystemExit("a part runs from the main checkout: the reviewed hook trust names the build there, and Codex skips the hooks of any other")
+        if REPO != MAIN or os.environ.get("CARGO_TARGET_DIR"):
+            raise SystemExit("a part runs from the main checkout and its own target folder: the reviewed hook trust names the build there, and Codex skips the hooks of any other")
         WORKS["fix_part"](args)
     global LAUNCH, DEFERRED
     proto_out, sys.stdout = sys.stdout, sys.stderr  # a stray print can never corrupt the protocol
