@@ -927,12 +927,15 @@ def selfcheck(check, tmp):
     check("part: eight runs of E10, sixteen of E11", (part("p1", {})[:3], part("p2", {}, "e11")[:3]), ((8, "ended", False), (16, "ended", False)))
     miss = {"valid": False}
     check("part: a missed state is run again, three times at most", (part("p3", {o[0]: [miss, miss, {}]})[:2], part("p4", {o[1]: [miss, miss, miss]})[:2]), ((10, "ended"), (4, "setup: a scripted state missed three times")))
-    check("part: the caps hold before a run starts", (part("p5", {k: [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for k in o})[:2], part("p6", {o[i]: [{"provider_calls": 20}] for i in range(8)})[:2], part("p7", {o[i]: [{"provider_calls": None}] for i in range(8)})[:2]),
-          ((16, "setup: the cap of the part: 16 runs, 32 calls"), (4, "setup: the cap of the part: 4 runs, 80 calls"), (1, f"setup: the calls of a run are not counted: {o[0]} 1")))
-    check("part: a run starts only while its calls and eight more are left", (part("p7b", {}, earlier=[{**miss, "provider_calls": 72, "order": o[0], "pair": "x"}])[0], part("p7c", {}, earlier=[{**miss, "provider_calls": 73, "order": o[0], "pair": "x"}])[0]), (1, 0))
-    check("part: a run that was cut, or whose daemon was stopped while a summary was due, counts four calls more", (part("p6c", {o[i]: [{"provider_calls": 20, "cut": True}] for i in range(8)})[:2], part("p6d", {}, earlier=[{**miss, "abort": {"reason": "host"}, "provider_calls": 16, "order": o[0], "pair": "x"}] * 4)[:2]),
-          ((4, "setup: the cap of the part: 4 runs, 96 calls"), (0, "setup: the cap of the part: 4 runs, 80 calls")))
-    check("part: what another declaration spent counts for the cap", part("p6e", {}, spent=[{**miss, "provider_calls": 2, "order": o[0], "pair": "x"}] * 15)[:2], (1, "setup: the cap of the part: 16 runs, 36 calls"))
+    runs, room = M["CAPS"]["e10"]["runs"], M["CAPS"]["e10"]["calls"] - RESERVE["e10"] - M["STOP_AT"]  # room: the most calls made with which another run starts
+    each, lost_one = room // 4 + 1, {**miss, "provider_calls": 2, "order": o[0], "pair": "x"}  # each: four runs of it are over the room, three are not
+    at_cap = lambda n, calls: f"setup: the cap of the part: {n} runs, {calls} calls"
+    check("part: the caps hold before a run starts", (part("p5", {k: [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for k in o}, spent=[lost_one] * (runs - 16))[:2], part("p6", {o[i]: [{"provider_calls": each}] for i in range(8)})[:2], part("p7", {o[i]: [{"provider_calls": None}] for i in range(8)})[:2]),
+          ((16, at_cap(runs, 2 * runs)), (4, at_cap(4, 4 * each)), (1, f"setup: the calls of a run are not counted: {o[0]} 1")))
+    check("part: a run starts only while its calls and eight more are left", (part("p7b", {}, earlier=[{**miss, "provider_calls": room, "order": o[0], "pair": "x"}])[0], part("p7c", {}, earlier=[{**miss, "provider_calls": room + 1, "order": o[0], "pair": "x"}])[0]), (1, 0))
+    check("part: a run that was cut, or whose daemon was stopped while a summary was due, counts four calls more", (part("p6c", {o[i]: [{"provider_calls": each - 4, "cut": True}] for i in range(8)})[:2], part("p6d", {}, earlier=[{**miss, "abort": {"reason": "host"}, "provider_calls": each - 4, "order": o[0], "pair": "x"}] * 4)[:2]),
+          ((4, at_cap(4, 4 * each)), (0, at_cap(4, 4 * each))))
+    check("part: what another declaration spent counts for the cap", part("p6e", {}, spent=[lost_one] * (runs - 1))[:2], (1, at_cap(runs, 2 * (runs - 1) + 6)))
     killed = part("p6f", {o[1]: [{"killed": True}]})
     check("part: a killed run without a record is a stop of the harness, and nothing starts before its calls are counted", (killed[:2], [(r.get("order"), (r.get("abort") or {}).get("reason"), r.get("provider_calls")) for r in killed[3]], stop_cause(killed[3]),
                                                                                                     part("p6g", {}, earlier=[killed[3][-1]])[:2]),
@@ -960,7 +963,7 @@ def selfcheck(check, tmp):
     check("part: the end of a killed run: its daemon is stopped and starts no summary again, then its own database is counted; without a count it stays open",
           (got, asked, json.loads((home / "settings.json").read_text())["summarizer"]["backends"], [(r.get("provider_calls"), cost(r)) for r in results(root / "p6f")][1:] if got[0] != "not there" else None),
           (["the build of the run is no debug build", "its summary log cannot be read", "its daemon still runs", [(f"{o[1]} 1", 1)], []], ["stop", "status", "status"], [], [(1, 5)]))
-    check("part: and what follows counts it with four more", part("p6h", {}, earlier=[results(root / "p6f")[1]] + [{**miss, "provider_calls": 67, "order": o[0], "pair": "x"}])[:2], (1, "setup: the cap of the part: 3 runs, 78 calls"))
+    check("part: and what follows counts it with four more", part("p6h", {}, earlier=[results(root / "p6f")[1]] + [{**miss, "provider_calls": room - 5, "order": o[0], "pair": "x"}])[:2], (1, at_cap(3, room + 6)))
     (root / "p6i" / f"{o[1]} 1").mkdir(parents=True)
     gone_home = lambda: results(root / "p6i")[0].get("provider_calls")
     (root / "p6i" / "started.jsonl").write_text(json.dumps({"rep": f"{o[1]} 1", "order": o[1], "pair": "x", "n": 1, "home": str(root / "nowhere"), "exe": str(root / "nowhere")}) + "\n")

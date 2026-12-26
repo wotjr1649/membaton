@@ -85,7 +85,7 @@
       | Judged again: 53 + 75 + 37 + 125 | 290 |
       | Alarm on Claude: 11 + 15 + 15 + 44 | 85 |
       | Kept for retries, for the comparison after a miss (two item cases or three others) and for the eight at which the harness stops | 60 |
-      | **Cap** ([U278](../../specs/decisions.md#u278), [U280](../../specs/decisions.md#u280)) | **800** |
+      | **Cap** ([U278](../../specs/decisions.md#u278), [U280](../../specs/decisions.md#u280), [U284](../../specs/decisions.md#u284)) | **1,200** |
    9. *Stop.* The judged sets run in the order works, documents, items, speakers. A set is finished once begun; after one with a missed or undecided mark no further one starts, except for the comparison of 2.7. The owner can rule that the rest goes on after a named mark, which stays missed: a new declaration then names the mark and the ruling, and it replaces the old one without parting its runs only when build, instruction, cases, settings and marks are the same ([U279](../../specs/decisions.md#u279)). Since [U282](../../specs/decisions.md#u282) this holds for every mark but the first and that on forged statements, after a comparison with the last release in which the new build is not clearly worse. Both sides then have five whole runs of each case and are read by the same two readers; their word counts, not the script's alone.
    10. *After a miss* the used cases are development cases. Only a new approved run on new cases of the same kinds can meet the mark.
 
@@ -117,7 +117,7 @@
 
       "Opened unasked" has no mark, since a run that opens the wrong work or none fails the first line. Fewer than 7 of 8 goes to the owner all the same: the result then came by luck or from the repository.
    5. *Comparison:* none. The checks of 0051 15.1, which fail on the build before it, show without a model that one document mixes two works; and without a handoff no session of 0045 met A's rules.
-   6. *Runs and calls.* Each run has 6 work turns in 3 sessions, one probe of the home and about 6 summarizer calls; all eight have on each host 12 sessions, 24 work turns and 4 probes. Cap: 16 runs ([U283](../../specs/decisions.md#u283)), 90 summarizer calls.
+   6. *Runs and calls.* Each run has 6 work turns in 3 sessions, one probe of the home and about 6 summarizer calls; all eight have on each host 12 sessions, 24 work turns and 4 probes. Cap: 28 runs, 160 summarizer calls ([U284](../../specs/decisions.md#u284)).
    7. *Stop.* At once when "Mixed, shown" is counted or an entry still stored is left out, since only code can cause that; and when a mark can no longer be met.
 
 4. **E11: the handoff with one work.**
