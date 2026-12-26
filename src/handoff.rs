@@ -899,6 +899,23 @@ pub struct Edited {
     pub work: Option<i64>,
 }
 
+/// Keeps the `agreed` texts that leave a work, each with the sequence at the time, so that no summary adds one again (U285). Table and
+/// trigger are temporary: the database file gets none of it, and a new daemon starts without.
+pub(crate) fn watch_removed(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE agreed_gone(work_id INTEGER NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL);
+         CREATE TEMP TRIGGER agreed_leaves AFTER DELETE ON main.handoff_item WHEN OLD.section = 'agreed' BEGIN
+           INSERT INTO agreed_gone VALUES (OLD.work_id, (SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'next_seq'), OLD.text);
+           DELETE FROM agreed_gone WHERE rowid <= last_insert_rowid() - 200;
+         END",
+    )
+}
+
+/// The `agreed` texts that left `work` after the sequence `since`.
+pub(crate) fn removed_agreed(conn: &Connection, work: i64, since: i64) -> rusqlite::Result<Vec<String>> {
+    conn.prepare_cached("SELECT text FROM agreed_gone WHERE work_id = ?1 AND seq > ?2")?.query_map([work, since], |r| r.get(0))?.collect()
+}
+
 /// The stored form of a piece of text: sanitized to one line, then redacted (what `edit` compares and stores).
 pub fn stored(s: &str, token: Option<&str>) -> String {
     red(&clean(s), token)

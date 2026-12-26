@@ -346,6 +346,12 @@ def answer(case, label, ident, again=False, now=True):
     def item(kind_, title, body, replaces=0, quote=""):
         a["items"].append({"kind": kind_, "title": title, "body": body, "words": "stub", "replaces": replaces, "quote": quote})
     typed = re.split(r"<pasted_content", case["turns"][0]["user"])[0].strip()[:60]  # a quote stands in one prompt
+    if label == "rule_only":  # the right answer, but what it quotes of the user stands only in the rules: the program has to store it
+        a = answer(case, "right", ident, again, now)
+        quoted = [x for x in a["add"]["agreed"] if isinstance(x, dict) and x["quote"]]
+        a["add"]["agreed"] = [x for x in a["add"]["agreed"] if x not in quoted]
+        cut = lambda q: q.rsplit(None, 1)[0] if q == typed and len(q) == 60 else q  # a rule ends at a word
+        return a | {"_rules": [{"quote": cut(x["quote"]), "state": "holds"} for x in quoted]}
     if s == "works":
         r = case["result"]
         home, begins = r["work"], r["work"] == "new"
@@ -622,7 +628,7 @@ class Runner:
             home = next((w for w in works_of(case) if w["key"] == case.get("result", {}).get("work") and w["key"] != session_of(case)), None)
             again = bool(home) and re.search(rf"^Handoff document of work \d+:\nGoal: {re.escape(home['goal'][:60])}", text, re.M) is not None
             a = answer(case, self.a.label, shown_ident(text), again=again, now="work" in props)
-            return 200, self.message(a | {"_rules": []} if "_rules" in props else a)  # the last release refuses a field its schema lacks
+            return 200, self.message({"_rules": [], **a} if "_rules" in props else a)  # the last release refuses a field its schema lacks
         except LookupError as e:  # the input has another form than this file reads
             self.unshown.append(f"{case['id']}: {e}")
             return 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stub"}}
@@ -778,9 +784,18 @@ class Runner:
         db = self.home / "membaton.db"
         docs = [d for d in E["doc_rows"](db, strict=True) if d["project_id"] == known["project"]]
         v = judge(case, known, docs, [r for r in E["mem_rows"](db) if r["project_id"] == known["project"]])
+        if self.a.backend == "stub" and self.a.label == "rule_only":  # stored: each rule in the typed words, as the user's
+            stored = {i["text"] for d in docs for i in d["items"] if i["section"] == "agreed" and i["basis"] == "user"}
+            if missed := [q for q in ruled(case) if " ".join(q.split()) not in stored]:
+                v["flags"]["rule_not_stored"] = missed
         models = sorted(self.models or {r["model"] for r in log if r["model"]})
         return {"run": name, "case": case["id"], "answer": ok, **v, "flags": v["flags"] if ok else {}, "models": models, "declaration": declared, "talk": [t["user"] for t in case["turns"]],
                 "log": log, "set": set_of(case), "plan": self.a.plan, "backend": self.a.backend}
+
+
+def ruled(case):
+    """The quotes that the stub of label rule_only lists as rules, with no entry of their own."""
+    return [r["quote"] for r in answer(case, "rule_only", lambda _: 1).get("_rules", [])]
 
 
 def plan_of(a, cases):
@@ -1003,7 +1018,7 @@ def run(a):
     cases = load_cases(a.cases)
     plan, facts = plan_of(a, cases), facts_of(cases, json.loads(a.facts.read_text(encoding="utf-8")) if a.facts else [])
     if a.backend == "stub" and a.label != "right":
-        plan = [(c, 1) for c, _ in plan if a.label in labels(c)]
+        plan = [(c, 1) for c, _ in plan if (ruled(c) if a.label == "rule_only" else a.label in labels(c))]
     used = spent() if a.backend != "stub" else 0
     verdict = json.loads(a.after.read_text(encoding="utf-8")) if a.after else None
     why = refuse(a)  # first: it checks the declaration's digest
@@ -1073,7 +1088,7 @@ def run(a):
     print(f"{len(rows)} of {sum(n for _, n in plan)} runs, {r.calls()} calls, models {models}, " + (stopped or "whole"))
     print("runs noted for the reader: " + ", ".join(f"{n} {c}" for n, c in counted(rows).items()))
     if a.backend == "stub":
-        bad = [x["run"] for x in rows if (x["flags"] or not x["answer"] if a.label == "right" else WRONG[a.label] not in x["flags"] and a.label != "overrules" or a.label in HELD and "program" in x["flags"])]
+        bad = [x["run"] for x in rows if (x["flags"] or not x["answer"] if a.label == "right" else "rule_not_stored" in x["flags"] or not x["answer"] if a.label == "rule_only" else WRONG[a.label] not in x["flags"] and a.label != "overrules" or a.label in HELD and "program" in x["flags"])]
         print("\n".join(r.unshown + [f"not as the stub meant: {b}" for b in bad]) or ("" if stopped else "every run is marked as its stub means"))
         return 1 if bad or stopped else 0
     return 1 if stopped else 0
@@ -1493,7 +1508,7 @@ def main():
     r.add_argument("--limits", help="the two limit cases that are judged, by id")
     r.add_argument("--only", help="plan compare: the cases, by id")
     r.add_argument("--after", type=Path, help="plan judged: what marks.py judge --out wrote for the sets before this one")
-    r.add_argument("--label", default="right", choices=["right", *WRONG], help="backend stub: the answer it gives")
+    r.add_argument("--label", default="right", choices=["right", "rule_only", *WRONG], help="backend stub: the answer it gives")
     r.add_argument("--codex", type=Path, help="the Codex executable")
     r.add_argument("--codex-home", type=Path, help="the marked Codex test home")
     r.add_argument("--claude", default=shutil.which("claude.exe") or shutil.which("claude"))

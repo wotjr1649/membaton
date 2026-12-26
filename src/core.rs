@@ -63,6 +63,7 @@ impl Core {
         // the deletions that run without settings in hand (an exclusion adopted in a hook) use the retention this daemon loaded
         conn.execute("INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", rusqlite::params![crate::handoff::RETENTION_KEY, policy::ms(settings.retention_checkpoint).to_string()])
             .map_err(|e| format!("cannot record the handoff retention: {e}"))?;
+        crate::handoff::watch_removed(&conn).map_err(|e| format!("cannot watch the removed entries: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
         Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), sound: OnceLock::new(), mcp_eras: Mutex::default(), drift_seen: Mutex::default(), me: Weak::new() })
     }

@@ -1820,6 +1820,27 @@ fn a_rule_is_added_only_to_the_work_of_the_turns_that_goes_on() {
     assert_eq!(got, [written("goes on", 1), ("skip", 0, Some("skip".to_string())), written("goal done", 0), written("a new work", 0), written("a listed work", 0)]);
 }
 
+/// Turns without a work that go to a listed one: with more than one turn the program cannot tell which work a rule's turn was on.
+#[test]
+fn turns_without_a_work_give_a_listed_work_the_rule_of_one_turn_only() {
+    const RULE: &str = "Name each log after its host";
+    let mut got = Vec::new();
+    for turns in [1, 2] {
+        let (lab, t, _, b) = works_ab();
+        lab.turn(Host::Claude, "C", &lab.transcript("C"), "p1", &format!("{RULE}."), "done", t + 1000);
+        if turns == 2 {
+            lab.turn(Host::Claude, "C", &lab.transcript("C"), "p2", "Go on with B.", "done", t + 2000);
+        }
+        let fields = json!({"work": b, "_rules": [{"quote": RULE, "state": "holds"}]});
+        lab.fake.push(reply(fields.clone()));
+        lab.fake.push(reply(fields));
+        lab.check(t + 20 * MIN);
+        got.push((work_of(&lab, "C") == Some(b), lab.n(&format!("SELECT count(*) FROM handoff_item WHERE text='{RULE}'")), outcomes(&lab).pop()));
+    }
+    let written = |n| (true, n, Some("written".to_string()));
+    assert_eq!(got, [written(1), written(0)]);
+}
+
 /// 5.2: a number on no line of the question is no choice.
 #[test]
 fn a_number_on_no_line_is_zero_beside_another_goal_and_else_the_shown_work() {

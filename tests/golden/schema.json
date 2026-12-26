@@ -2,7 +2,7 @@
   "additionalProperties": false,
   "properties": {
     "_rules": {
-      "description": "At most 20: what the user laid down for the work or its result, from the first User: entry to the last; empty when nothing.",
+      "description": "At most 20: what the user laid down for the work or its result, from the first User: entry to the last; a thing to do, now, once or next, is no rule; empty when nothing.",
       "items": {
         "additionalProperties": false,
         "properties": {
@@ -11,7 +11,7 @@
             "type": "string"
           },
           "state": {
-            "description": "holds; replaced: a later User: entry changed it; turn: it bound only that turn or step; listed: an entry shown in the document says it.",
+            "description": "holds; replaced: a later User: entry changed it; turn: it bound only that turn, or a step that is over; listed: an entry shown in the document says it.",
             "type": "string"
           }
         },

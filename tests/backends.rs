@@ -579,7 +579,7 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
     for (api, effort) in [(Api::Anthropic, "low"), (Api::Anthropic, "none"), (Api::OpenAi, "none"), (Api::OpenAi, "low")] {
         let (body, ok) = match api {
             Api::Anthropic => {
-                let mut b = json!({"model": "claude-haiku-5-5", "max_tokens": 4000, "system": i, "messages": [{"role": "user", "content": input}],
+                let mut b = json!({"model": "claude-haiku-5-5", "max_tokens": 8000, "system": i, "messages": [{"role": "user", "content": input}],
                     "output_config": {"format": {"type": "json_schema", "schema": schema}, "effort": "low"}});
                 if effort == "none" {
                     b["thinking"] = json!({"type": "disabled"});
@@ -588,7 +588,7 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
             }
             Api::OpenAi => (
                 json!({"model": "gpt-6-luna", "instructions": i, "input": input, "reasoning": {"effort": effort},
-                    "text": {"format": {"type": "json_schema", "name": "checkpoint", "schema": schema, "strict": true}}, "max_output_tokens": 4000, "store": false}),
+                    "text": {"format": {"type": "json_schema", "name": "checkpoint", "schema": schema, "strict": true}}, "max_output_tokens": 8000, "store": false}),
                 openai_ok(ANSWER),
             ),
         };

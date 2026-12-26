@@ -1195,13 +1195,19 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
             lines.extend(entries);
             prompts.push(text.chars().take(WORDING_CHARS).collect::<String>());
             // a quote counts only inside one preserved span of the typed text of a prompt that is sent (never across a seam or an omission)
-            let typed: Vec<&str> = typed.iter().filter_map(|&(a, b)| text.get(a..b)).collect();
+            let spans_typed = typed;
+            let typed: Vec<&str> = spans_typed.iter().filter_map(|&(a, b)| text.get(a..b)).collect();
             for (theirs, all) in typed.iter().map(|t| core.language.words(t)) {
                 words = (words.0 + theirs, words.1 + all);
             }
             let runs: Vec<String> = typed.into_iter().map(evidence::normalize).filter(|r| !r.is_empty()).collect();
             if !runs.is_empty() {
-                sent.push(SentLine { runs });
+                let cut = transcript::cut_marker(&text);
+                let pieces = spans_typed.iter().filter(|&&(a, b)| text.get(a..b).is_some()).map(|&(a, b)| {
+                    let at_cut = cut.as_ref().map_or((false, false), |c| (c.end == a, c.start == b));
+                    Piece::new(&text, a..b, at_cut)
+                });
+                sent.push(SentLine { runs, typed: pieces.collect() });
             }
         }
         if let Some(text) = answer.filter(|_| keep_a[i]) {
@@ -1417,7 +1423,12 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             Ok(x) if x.skip => {
                 // a skip adds nothing
                 let rules = rules_of(core, &x, &turns.sent, paths.as_ref());
-                note_rules(core, host, 0, rules.add.len() + rules.left);
+                let held: Vec<String> = match shown.work {
+                    Some(id) => handoff::get_work(&core.conn(), id, now())?.map_or_else(Vec::new, |d| d.section(Section::Agreed).map(|i| i.text.clone()).collect()),
+                    None => Vec::new(),
+                };
+                let new = rules.add.iter().chain(&rules.failed).filter(|r| !held.iter().any(|t| holds_words(t, r))).count();
+                note_rules(core, host, 0, new);
                 consumed(vec![row("skip")])
             }
             Ok(x) => {
@@ -1509,7 +1520,11 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 let left_out = bad.first().map(|&script| (script, n));
                 // only beside a goal the model left blank, or the one the input showed: a goal the checks emptied keeps the document's (0039 spec 1.1)
                 answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal;
-                let rules = rules_of(core, &answer, &turns.sent, paths.as_ref());
+                let mut rules = rules_of(core, &answer, &turns.sent, paths.as_ref());
+                // turns without a work, and works to choose from: with more than one turn nothing tells which work a rule was typed for
+                if first_shown.work.is_none() && !others.lines.is_empty() && c.rows.len() > 1 {
+                    rules.failed.append(&mut rules.add);
+                }
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
                 // the check call (0041 spec 4.4): corrections get a short call of their own, unless this backend may make no further call
                 let mut changes = Vec::new();
@@ -2172,7 +2187,12 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     let done = a.goal_done && [Section::Open, Section::Next].iter().all(|s| a.add.of(*s).is_empty() && !wr.lost.contains(s));
     // the rules the program adds (U285): none beside an end, and none into another work than the turns were on
     let rules_go = !done && had.is_none_or(|had| into == Target::Work(had));
-    let (mut ruled, mut unruled) = (Vec::<String>::new(), wr.rules.left);
+    // what left `agreed`: what the answer takes out, and what left the work since the group's first turn
+    let mut left_agreed: Vec<String> = doc.iter().flat_map(|d| d.section(Section::Agreed)).filter(|i| a.remove.contains(&i.id)).map(|i| i.text.clone()).collect();
+    if let Target::Work(id) = into {
+        left_agreed.extend(handoff::removed_agreed(tx, id, c.rows.iter().map(|r| r.turn).min().unwrap_or(0))?);
+    }
+    let (mut ruled, mut unruled) = (Vec::<String>::new(), 0usize);
     // the removals of the edit of the target: the shown work's when it is that one, and what leaves for space
     let mut leave: Vec<i64> = if shown { remove.clone() } else { Vec::new() };
     for (s, lost) in Section::ALL.into_iter().zip(&mut dropped) {
@@ -2242,12 +2262,14 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             leave.extend(list[i].0);
         }
         // a rule that no entry of the section as it will stand holds takes free room only, so it costs no entry (U285)
-        for r in wr.rules.add.iter().filter(|_| s == Section::Agreed) {
-            if list.iter().zip(&gone).any(|(x, gone)| !gone && holds_words(&x.2, r)) {
-                continue;
-            }
+        let stands = |r: &str| list.iter().zip(&gone).any(|(x, gone)| !gone && holds_words(&x.2, r));
+        if s == Section::Agreed {
+            unruled += wr.rules.failed.iter().filter(|r| !stands(r)).count();
+        }
+        for r in wr.rules.add.iter().filter(|r| s == Section::Agreed && !stands(r)) {
+            let taken_back = left_agreed.iter().any(|t| holds_words(t, r) || holds_words(r, t));
             let n = handoff::stored(r, tok).chars().count();
-            if rules_go && ruled.len() < MAX_RULE_ENTRIES && items < max_items && chars + n <= max_chars {
+            if rules_go && !taken_back && ruled.len() < MAX_RULE_ENTRIES && items < max_items && chars + n <= max_chars {
                 (items, chars) = (items + 1, chars + n);
                 ruled.push(r.clone());
             } else {

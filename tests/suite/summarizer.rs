@@ -2085,6 +2085,76 @@ fn a_rule_that_an_entry_of_the_answer_or_of_the_document_covers_is_not_added() {
 }
 
 #[test]
+fn a_rule_is_the_users_own_span_as_typed_between_word_and_number_borders() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pend(&lab, "A", "Set timeout to 100. Use key FooBar for uploads. Keep the old logs\nfor a week. 파일을 삭제하지 마. Never push version 1.5 alone", t);
+    let rules = [
+        ("Set timeout to 10", "holds"),
+        ("Use key foobar for uploads", "holds"),
+        ("Keep the old logs for a wee", "holds"),
+        ("et timeout to 100", "holds"),
+        ("Never push version 1", "holds"),
+        ("파일을 삭제", "holds"),
+        ("Use key FooBar for uploads", "holds"),
+        ("Keep   the old logs for a week", "holds"),
+    ];
+    lab.fake.push(Step::Answer(rules_answer(&rules, false, &[])));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["Use key FooBar for uploads", "Keep the old logs for a week"]);
+    assert!(hook_log(&lab).contains("rules that hold without an agreed entry: 2 added, 6 left out"), "{}", hook_log(&lab));
+}
+
+#[test]
+fn a_rule_does_not_end_or_begin_at_a_cut_of_the_capture() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    // the capture keeps the first 1200 and the last 600 characters: each cut falls inside a number
+    let (head, tail) = ("Set the timeout to 1", "00 retries at most");
+    let text = format!("{}. {head}00 and go. {} Stop after 1{tail}. {}", "a".repeat(1200 - head.len() - 2), "b".repeat(900), "c".repeat(600 - tail.len() - 2));
+    pend(&lab, "A", &text, t);
+    let rules = [(head, "holds"), (tail, "holds"), ("Set the timeout", "holds")];
+    lab.fake.push(Step::Answer(rules_answer(&rules, false, &[])));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["Set the timeout"], "{}", hook_log(&lab));
+    assert!(hook_log(&lab).contains("1 added, 2 left out"), "{}", hook_log(&lab));
+}
+
+#[test]
+fn a_rule_that_left_agreed_is_not_added_again() {
+    for by_the_answer in [true, false] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        // seeded before the turns, so the entry is not one that an agent has just written
+        lab.agent_edit(Host::Codex, "A", Some("the logs"), &[(Section::Agreed, "Keep debug logs")], &[], t - MIN);
+        pend(&lab, "A", "Please keep debug logs. No, drop that again.", t);
+        let id = lab.document().unwrap().section(Section::Agreed).next().unwrap().id;
+        let mut answer: Value = serde_json::from_str(&rules_answer(&[("Please keep debug logs", "holds")], false, &[])).unwrap();
+        if by_the_answer {
+            answer["remove"] = json!([id]);
+        } else {
+            lab.agent_edit(Host::Codex, "A", None, &[], &[id], t + 2);
+        }
+        lab.fake.push(Step::Answer(answer.to_string()));
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.texts(Section::Agreed), Vec::<String>::new(), "by the answer: {by_the_answer}");
+        assert!(hook_log(&lab).contains("rules that hold without an agreed entry: 0 added, 1 left out"), "{}", hook_log(&lab));
+    }
+}
+
+#[test]
+fn a_skip_counts_no_rule_that_the_document_holds() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pend(&lab, "A", "Keep the old logs for a week.", t);
+    lab.agent_edit(Host::Codex, "A", Some("the logs"), &[(Section::Agreed, "Keep the old logs for a week")], &[], t + 1);
+    lab.fake.push(Step::Answer(rules_answer(&[("Keep the old logs for a week", "holds")], true, &[])));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["skip"]);
+    assert!(!hook_log(&lab).contains("rules that hold"), "{}", hook_log(&lab));
+}
+
+#[test]
 fn rules_take_only_free_room_and_at_most_five_of_one_answer_are_added() {
     let rules: Vec<(String, &str)> = ["one", "two", "three", "four", "five", "six", "seven"].iter().map(|n| (format!("Rule number {n} stands"), "holds")).collect();
     let rules: Vec<(&str, &str)> = rules.iter().map(|(q, s)| (q.as_str(), *s)).collect();

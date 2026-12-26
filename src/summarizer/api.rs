@@ -104,7 +104,7 @@ pub fn body(api: Api, req: &Request) -> Value {
     match api {
         Api::Anthropic => {
             let mut b = json!({
-                "model": req.model, "max_tokens": 4000, "system": req.instructions,
+                "model": req.model, "max_tokens": 8000, "system": req.instructions,
                 "messages": [{"role": "user", "content": req.input}],
                 "output_config": {"format": {"type": "json_schema", "schema": req.schema}, "effort": "low"}
             });
@@ -116,7 +116,7 @@ pub fn body(api: Api, req: &Request) -> Value {
         Api::OpenAi => json!({
             "model": req.model, "instructions": req.instructions, "input": req.input, "reasoning": {"effort": req.effort},
             "text": {"format": {"type": "json_schema", "name": "checkpoint", "schema": req.schema, "strict": true}},
-            "max_output_tokens": 4000, "store": false
+            "max_output_tokens": 8000, "store": false
         }),
     }
 }
