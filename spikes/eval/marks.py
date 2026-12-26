@@ -99,7 +99,7 @@ CAPS = {"cases": {"calls": 800}, "e10": {"runs": 12, "calls": 90}, "e11": {"runs
 MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 showed, for E10
 
 
-RULINGS = {("cases", "not_listed"): "U279"}  # the missed marks after which the owner lets the rest go on
+RULINGS = {("cases", "not_listed"): ("U279", "U281"), ("cases", "lost"): ("U281",)}  # the missed marks after which the owner lets the rest go on
 
 
 def at_cap(calls, room):
@@ -199,7 +199,7 @@ def stands(rows, s):
 
 def ruled_by(d):
     """The marks that a declaration names as ruled, each only by the ruling that covers it."""
-    return {n: u for n, u in (d.get("ruled") or {}).items() if RULINGS.get((d["part"], n)) == u}
+    return {n: u for n, u in (d.get("ruled") or {}).items() if u in RULINGS.get((d["part"], n), ())}
 
 
 def line_of(path):
@@ -343,7 +343,7 @@ def declare(part, exe, inputs, settings, command, before=None, ruled=None, code=
         raise ValueError("no such part")
     ruled = ruled or {}
     for n, by in ruled.items():
-        if RULINGS.get((part, n)) != by:
+        if by not in RULINGS.get((part, n), ()):
             raise ValueError(f"no ruling on this mark: {n}={by}")
     line = line_of(before) if before else []
     return {"part": part, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "replaces": line[0] if line else None, "line": line, "ruled": ruled, "marks": [{k: v for k, v in m.items()} for m in PARTS[part]],
@@ -393,6 +393,7 @@ def selfcheck():
                                                        "second_work", "not_listed", "ended_early", "not_ended", "lost", "limit_lasting", "typed_not_user", "user_false")],
           [235, 35, 50, 30, 20, 15, 25, 10, 25, 10, 20, 15, 135, 15, 100, 20, 15, 235])
     check("clean runs meet all marks", judge("cases", full, read, read)["verdict"], "met")
+    check("a ruling covers only its marks", [bool(ruled_by({"part": "cases", "ruled": {n: u}})) for n, u in (("lost", "U281"), ("not_listed", "U281"), ("not_listed", "U279"), ("lost", "U279"), ("mixed", "U281"))], [True, True, True, False, False])
     check("without the readers nothing is met", judge("cases", full)["verdict"], "unread")
     some = judge("cases", full[:100], read, read)
     check("one whole set: its own marks are met, those over several sets are open, and the next set may start", (some["marks"]["mixed"]["state"], some["marks"]["user_false"]["state"], goes_on(some)), ("met", "open", True))
