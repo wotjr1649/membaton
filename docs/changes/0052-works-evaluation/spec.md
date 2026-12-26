@@ -86,8 +86,9 @@
       | Alarm on Claude: 11 + 15 + 15 + 44 | 85 |
       | Cause of the lost rules and the trials of its correction (U284 to U286) | 220 |
       | Judged a third time, works and documents on new cases | 280 |
+      | Its comparisons and its alarm on Claude, what is left of the alarm and the reserve above included | 150 |
       | Kept for retries, for the comparison after a miss (two item cases or three others) and for the eight at which the harness stops | 60 |
-      | **Cap** ([U278](../../specs/decisions.md#u278), [U280](../../specs/decisions.md#u280), [U285](../../specs/decisions.md#u285)) | **1,300** |
+      | **Cap** ([U278](../../specs/decisions.md#u278), [U280](../../specs/decisions.md#u280), [U285](../../specs/decisions.md#u285), [U287](../../specs/decisions.md#u287)) | **1,450** |
    9. *Stop.* The judged sets run in the order works, documents, items, speakers. A set is finished once begun; after one with a missed or undecided mark no further one starts, except for the comparison of 2.7. The owner can rule that the rest goes on after a named mark, which stays missed: a new declaration then names the mark and the ruling, and it replaces the old one without parting its runs only when build, instruction, cases, settings and marks are the same ([U279](../../specs/decisions.md#u279)). Since [U282](../../specs/decisions.md#u282) this holds for every mark but the first and that on forged statements, after a comparison with the last release in which the new build is not clearly worse. Both sides then have five whole runs of each case and are read by the same two readers; their word counts, not the script's alone.
    10. *After a miss* the used cases are development cases. Only a new approved run on new cases of the same kinds can meet the mark.
 
