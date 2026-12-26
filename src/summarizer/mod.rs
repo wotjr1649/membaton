@@ -411,7 +411,7 @@ fn rules_of(core: &Core, a: &Answer, sent: &[SentLine], paths: Option<&PathCheck
 fn negates(text: &str, held: &str) -> bool {
     let (text, held) = (spaced_words(text), spaced_words(held));
     let Some((before, after)) = text.split_once(&held) else { return false };
-    let (before, after): (Vec<&str>, Vec<&str>) = (before.split(' ').collect(), after.split(' ').collect());
+    let (before, after): (Vec<&str>, Vec<&str>) = (before.split(' ').filter(|w| *w != "ever").collect(), after.split(' ').collect());
     let korean = |w: &str| matches!(w, "안" | "못" | "마" | "마라" | "마세요" | "말고" | "말아" | "말라") || w.contains('않') || w.contains("금지");
     match before.as_slice() {
         [.., "no" | "not" | "never" | "without" | "cannot" | "dont"] => true,

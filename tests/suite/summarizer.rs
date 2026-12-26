@@ -2154,7 +2154,7 @@ fn a_rule_keeps_the_inner_spaces_of_the_typed_span() {
 
 #[test]
 fn a_rule_and_its_negation_are_not_the_same_removed_text() {
-    for (old, said) in [("Use tabs", "Do not use tabs"), ("Never use tabs", "use tabs"), ("Don't use tabs", "use tabs"), ("자동 commit", "자동 commit 금지")] {
+    for (old, said) in [("Use tabs", "Do not use tabs"), ("Never use tabs", "use tabs"), ("Don't use tabs", "use tabs"), ("자동 commit", "자동 commit 금지"), ("Push to main", "Don't ever push to main")] {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
         lab.agent_edit(Host::Codex, "A", Some("the style"), &[(Section::Agreed, old)], &[], t - MIN);
