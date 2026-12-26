@@ -13,7 +13,7 @@ class H(BaseHTTPRequestHandler):
         calls[0] += 1
         # the turns stay on the work that the input shows; a number on no line beside another goal would begin one
         shown = re.search(r"Handoff document of work (\d+):", json.dumps(request.get("messages")))
-        answer = {"work": int(shown[1]) if shown else -1, "skip": False, "goal": f"H11 synthetic handoff {calls[0]}", "goal_done": False,
+        answer = {"work": int(shown[1]) if shown else -1, "_rules": [], "skip": False, "goal": f"H11 synthetic handoff {calls[0]}", "goal_done": False,
                   "add": {"changed": ["synthetic change"], "agreed": [], "tried": [], "open": [], "next": ["synthetic next step"]},
                   "remove": [], "items": [], "conflicts": []}
         # the check call asks for `changes` by its schema

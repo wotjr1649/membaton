@@ -38,7 +38,7 @@ fn call(lab: &Lab, host: Host, sid: &str, args: Value) -> Result<Value, String> 
 
 fn answer(goal: &str, agreed: &[&str], open: &[&str]) -> Step {
     Step::Answer(
-        json!({"skip": false, "goal": goal, "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": [], "open": open, "next": []}, "remove": [], "items": [], "conflicts": []})
+        json!({"_rules": [], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": [], "open": open, "next": []}, "remove": [], "items": [], "conflicts": []})
             .to_string(),
     )
 }
@@ -1028,7 +1028,7 @@ const DAY: i64 = membaton::policy::DAY;
 
 /// A run's answer that says the work is done, adding `changed`.
 fn finished(changed: &[&str]) -> Step {
-    Step::Answer(json!({"skip": false, "goal": "", "goal_done": true, "add": {"changed": changed, "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
+    Step::Answer(json!({"_rules": [], "skip": false, "goal": "", "goal_done": true, "add": {"changed": changed, "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
 }
 
 /// (who ended it, its goal) of a work.
@@ -1338,7 +1338,7 @@ fn a_summary_ends_a_finished_work_without_a_goal_and_no_emptied_one() {
         let item = lab.n("SELECT max(id) FROM handoff_item");
         turn(&lab, Host::Claude, "A", "p1", t + 1000);
         lab.fake.push(Step::Answer(
-            json!({"skip": false, "goal": "", "goal_done": true, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": if emptied { vec![item] } else { vec![] }, "items": [], "conflicts": []}).to_string(),
+            json!({"_rules": [], "skip": false, "goal": "", "goal_done": true, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": if emptied { vec![item] } else { vec![] }, "items": [], "conflicts": []}).to_string(),
         ));
         lab.check(t + 20 * MIN);
         assert_eq!(state_of(&lab, a).0.as_deref(), (!emptied).then_some("summarizer"), "emptied: {emptied}");
@@ -1368,7 +1368,7 @@ fn a_correction_a_forget_and_an_expiry_reach_an_ended_work() {
 
 /// A summary's answer; the fields not given are those of an answer that says nothing.
 fn reply(fields: Value) -> Step {
-    let mut a = json!({"work": -1, "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []});
+    let mut a = json!({"work": -1, "_rules": [], "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []});
     for (k, v) in fields.as_object().unwrap() {
         match k.as_str() {
             "add" => v.as_object().unwrap().iter().for_each(|(s, e)| a["add"][s] = e.clone()),
@@ -1791,6 +1791,33 @@ fn what_moves_costs_the_named_work_none_of_its_entries() {
     lab.check(t + 20 * MIN);
     let want: Vec<String> = ["open of goal B".to_string()].into_iter().chain(five).chain(["by the summary".into()]).collect();
     assert_eq!((texts(&lab, b), work_holding(&lab, noted)), (want, a));
+}
+
+/// A rule that the program adds goes only into the work of the turns, and none beside a skip or an end.
+#[test]
+fn a_rule_is_added_only_to_the_work_of_the_turns_that_goes_on() {
+    const RULE: &str = "Name each log after its host";
+    let mut got = Vec::new();
+    for case in ["goes on", "skip", "goal done", "a new work", "a listed work"] {
+        let (lab, t, _, b) = works_ab();
+        lab.turn(Host::Claude, "A", &lab.transcript("A"), "p1", &format!("{RULE}."), "done", t + 1000);
+        let mut fields = json!({"_rules": [{"quote": RULE, "state": "holds"}]});
+        match case {
+            "skip" => fields["skip"] = json!(true),
+            "goal done" => fields["goal_done"] = json!(true),
+            "a new work" => (fields["work"], fields["goal"]) = (json!(0), json!("goal N")),
+            "a listed work" => {
+                fields["work"] = json!(b);
+                lab.fake.push(reply(fields.clone()));
+            }
+            _ => {}
+        }
+        lab.fake.push(reply(fields));
+        lab.check(t + 20 * MIN);
+        got.push((case, lab.n(&format!("SELECT count(*) FROM handoff_item WHERE text='{RULE}'")), outcomes(&lab).pop()));
+    }
+    let written = |case, n| (case, n, Some("written".to_string()));
+    assert_eq!(got, [written("goes on", 1), ("skip", 0, Some("skip".to_string())), written("goal done", 0), written("a new work", 0), written("a listed work", 0)]);
 }
 
 /// 5.2: a number on no line of the question is no choice.
@@ -2639,7 +2666,7 @@ fn a_work_the_session_begins_during_a_run_that_showed_none_is_not_left() {
 fn a_skip_about_a_listed_work_is_not_asked_again() {
     let (lab, t, _, b) = works_ab();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"work": b, "skip": true})));
+    lab.fake.push(reply(json!({"work": b, "_rules": [], "skip": true})));
     lab.check(t + 20 * MIN);
     assert_eq!((lab.fake.inputs().len(), outcomes(&lab), turns_of(&lab, "A").len()), (1, vec!["skip".to_string()], 0));
 }

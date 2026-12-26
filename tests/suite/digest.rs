@@ -452,7 +452,7 @@ fn a_forgotten_item_does_not_return_with_the_summary_that_was_running() {
         lab.start(host, "A", &tp, t + 1000);
         assert_eq!(lab.n("SELECT count(*) FROM item_shown WHERE session_id='A'"), 1, "{host:?}");
         lab.turn(host, "A", &tp, "p1", "when does the avocet nest", "the avocet nests at nine", t + 2000);
-        let restated = json!({"skip": false, "goal": "g", "changed": ["the avocet nests at nine"], "why": "", "verified": [], "open": [], "next": []});
+        let restated = json!({"_rules": [], "skip": false, "goal": "g", "changed": ["the avocet nests at nine"], "why": "", "verified": [], "open": [], "next": []});
         lab.fake.push(Step::Answer(restated.to_string()));
         let core = lab.core.clone();
         lab.tap(move || {
@@ -607,7 +607,7 @@ fn transient_provider_setup_and_limit_failures_never_count_as_malformed() {
 
 fn conflict_answer(id: i64, quote: &str) -> Step {
     Step::Answer(
-        json!({"skip": false, "decisions": [], "items": [], "conflicts": [{"id": id, "quote": quote}], "goal": "g", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string(),
+        json!({"_rules": [], "skip": false, "decisions": [], "items": [], "conflicts": [{"id": id, "quote": quote}], "goal": "g", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string(),
     )
 }
 

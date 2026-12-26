@@ -1,6 +1,28 @@
 {
   "additionalProperties": false,
   "properties": {
+    "_rules": {
+      "description": "At most 20: what the user laid down for the work or its result, from the first User: entry to the last; empty when nothing.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "quote": {
+            "description": "The user's exact typed words for it, 8 to 300 characters of one User: prompt.",
+            "type": "string"
+          },
+          "state": {
+            "description": "holds; replaced: a later User: entry changed it; turn: it bound only that turn or step; listed: an entry shown in the document says it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "quote",
+          "state"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
     "add": {
       "additionalProperties": false,
       "description": "Items to add to each section; only what these turns add and the document lacks.",
@@ -148,6 +170,7 @@
     }
   },
   "required": [
+    "_rules",
     "skip",
     "goal",
     "goal_done",

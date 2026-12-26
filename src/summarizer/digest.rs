@@ -1414,7 +1414,12 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         let failed = |m: &str| log(core, host, &format!("call to {b} failed ({m}); retried later"));
         let gate_now = || recheck(core, s, b, p, now());
         let mut fin = if let Some(fin) = early { fin } else { match judge(&reply) {
-            Ok(x) if x.skip => consumed(vec![row("skip")]),
+            Ok(x) if x.skip => {
+                // a skip adds nothing
+                let rules = rules_of(core, &x, &turns.sent, paths.as_ref());
+                note_rules(core, host, 0, rules.add.len() + rules.left);
+                consumed(vec![row("skip")])
+            }
             Ok(x) => {
                 let checked = |x: Answer| paths.as_ref().map_or(x.clone(), |c| c.check(x));
                 // the language rule (0014 spec 7): one corrective call when the existing before-call checks allow it; it is no malformed answer
@@ -1504,6 +1509,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 let left_out = bad.first().map(|&script| (script, n));
                 // only beside a goal the model left blank, or the one the input showed: a goal the checks emptied keeps the document's (0039 spec 1.1)
                 answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal;
+                let rules = rules_of(core, &answer, &turns.sent, paths.as_ref());
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
                 // the check call (0041 spec 4.4): corrections get a short call of their own, unless this backend may make no further call
                 let mut changes = Vec::new();
@@ -1539,7 +1545,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 let items = items::prepare(core, p, &answer.items, &changes, &known, &listed, &group, &turns.sent, paths.as_ref());
                 // by the goal as the model wrote it: one that a correction or the checks emptied still begins another work
                 let begins = answer.work == 0 && !uncorrected.goal.is_empty();
-                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), begins, since, left_out, lost, refs, items, first };
+                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), begins, since, left_out, lost, refs, rules, items, first };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, void, ..consumed(rows) }
             }
             // a malformed answer: retried once on exactly the same turns, then skipped and counted. It is no failure of the provider
@@ -2032,7 +2038,7 @@ fn target_of(core: &Core, tx: &Connection, p: &Pending, wr: &Write, now: i64) ->
 
 /// Whether the edit of a run that showed no document would begin a work beside one that began since its input was built (0051 spec 5.7).
 fn begins_beside(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> rusqlite::Result<bool> {
-    let writes = !wr.answer.goal.trim().is_empty() || Section::ALL.iter().any(|s| !wr.answer.add.of(*s).is_empty());
+    let writes = !wr.answer.goal.trim().is_empty() || !wr.rules.add.is_empty() || Section::ALL.iter().any(|s| !wr.answer.add.of(*s).is_empty());
     if wr.shown.work.is_some() || !writes {
         return Ok(false);
     }
@@ -2162,6 +2168,11 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     let mut dropped = [(0i64, 0i64); Section::ALL.len()];
     let mut duplicates = 0i64;
     let mut add: Vec<(Section, String)> = Vec::new();
+    // "done" beside an added step contradicts itself: it ends nothing. A last uncommitted change beside it does not
+    let done = a.goal_done && [Section::Open, Section::Next].iter().all(|s| a.add.of(*s).is_empty() && !wr.lost.contains(s));
+    // the rules the program adds (U285): none beside an end, and none into another work than the turns were on
+    let rules_go = !done && had.is_none_or(|had| into == Target::Work(had));
+    let (mut ruled, mut unruled) = (Vec::<String>::new(), wr.rules.left);
     // the removals of the edit of the target: the shown work's when it is that one, and what leaves for space
     let mut leave: Vec<i64> = if shown { remove.clone() } else { Vec::new() };
     for (s, lost) in Section::ALL.into_iter().zip(&mut dropped) {
@@ -2230,6 +2241,19 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             *lost = (lost.0 + 1, lost.1 + n as i64);
             leave.extend(list[i].0);
         }
+        // a rule that no entry of the section as it will stand holds takes free room only, so it costs no entry (U285)
+        for r in wr.rules.add.iter().filter(|_| s == Section::Agreed) {
+            if list.iter().zip(&gone).any(|(x, gone)| !gone && holds_words(&x.2, r)) {
+                continue;
+            }
+            let n = handoff::stored(r, tok).chars().count();
+            if rules_go && ruled.len() < MAX_RULE_ENTRIES && items < max_items && chars + n <= max_chars {
+                (items, chars) = (items + 1, chars + n);
+                ruled.push(r.clone());
+            } else {
+                unruled += 1;
+            }
+        }
         add.extend(list.into_iter().zip(gone).filter(|((id, ..), gone)| id.is_none() && !gone).map(|((.., t), _)| (s, t)));
         if stood {
             moving.retain(|m| {
@@ -2244,15 +2268,15 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     }
     // one that leaves for space before it came stays where it was
     moving.retain(|m| !leave.contains(&m.id));
-    // "done" beside an added step contradicts itself: it ends nothing. A last uncommitted change beside it does not
-    let done = a.goal_done && [Section::Open, Section::Next].iter().all(|s| a.add.of(*s).is_empty() && !wr.lost.contains(s));
+    add.extend(ruled.iter().map(|t| (Section::Agreed, t.clone())));
     // the empty goal is the summarizer's end of one ([`handoff::Edit::goal`])
     let goal = if done && shown { Some("") } else { (!a.goal.trim().is_empty()).then_some(a.goal.as_str()) };
     let e = handoff::Edit { goal, add: add.iter().map(|(s, t)| (*s, t.as_str())).collect(), remove: leave, event_id: Some(&wr.event_id) };
     let who = handoff::Who { actor: handoff::Actor::Summarizer, host: h, session: Some(sid) };
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     let ctx = handoff::Ctx { token: Some(&core.token), language: None, retention_ms: keep };
-    let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, into, &who, &e, &wr.refs.said, &ctx, w)?;
+    let said = [wr.refs.said.as_slice(), &ruled].concat();
+    let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, into, &who, &e, &said, &ctx, w)?;
     match out.outcome {
         handoff::Outcome::Replayed => return Ok(Edited::Replayed),
         handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged => {}
@@ -2326,6 +2350,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     if let Some((script, n)) = wr.left_out {
         log(core, h, &format!("language: {script}, {n} items left out"));
     }
+    note_rules(core, h, ruled.len(), unruled);
     if core.settings.metrics_enabled {
         let all = dropped.iter().fold((0, 0), |a, d| (a.0 + d.0, a.1 + d.1));
         let by_section = Section::ALL.iter().zip(dropped).map(|(s, d)| (format!("fit:dropped:{}", s.name()), d.0, d.1));

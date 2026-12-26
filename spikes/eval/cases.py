@@ -621,7 +621,8 @@ class Runner:
                 return 200, self.message(check_answer(case, self.a.label, shown_ident(text)))
             home = next((w for w in works_of(case) if w["key"] == case.get("result", {}).get("work") and w["key"] != session_of(case)), None)
             again = bool(home) and re.search(rf"^Handoff document of work \d+:\nGoal: {re.escape(home['goal'][:60])}", text, re.M) is not None
-            return 200, self.message(answer(case, self.a.label, shown_ident(text), again=again, now="work" in props))
+            a = answer(case, self.a.label, shown_ident(text), again=again, now="work" in props)
+            return 200, self.message(a | {"_rules": []} if "_rules" in props else a)  # the last release refuses a field its schema lacks
         except LookupError as e:  # the input has another form than this file reads
             self.unshown.append(f"{case['id']}: {e}")
             return 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stub"}}

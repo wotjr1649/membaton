@@ -236,7 +236,7 @@ pub mod fake {
     pub enum Step {
         /// An answer with this JSON text (a document edit, or anything else to fail the schema check).
         Answer(String),
-        /// `{"skip": true, …}`
+        /// `{"_rules": [], "skip": true, …}`
         Skip,
         /// An answer that fails the schema check.
         BadSchema,
@@ -259,7 +259,7 @@ pub mod fake {
 
     /// An edit answer with this goal and one added item in each section.
     pub fn checkpoint(goal: &str) -> Step {
-        Step::Answer(serde_json::json!({"work": -1, "skip": false, "goal": goal, "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": [], "items": []}).to_string())
+        Step::Answer(serde_json::json!({"work": -1, "_rules": [], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": [], "items": []}).to_string())
     }
 
     /// Answers from its script, then with `checkpoint("fake")`; records each input. A check call (its schema asks for `changes`) has a script
@@ -317,8 +317,8 @@ pub mod fake {
             let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached };
             match step {
                 Step::Answer(t) => answer(t),
-                Step::Skip => answer(r#"{"work":-1,"skip":true,"goal":"","goal_done":false,"add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[],"items":[]}"#.into()),
-                Step::BadSchema => answer(r#"{"skip":false,"conflicts":[],"goal":"g"}"#.into()),
+                Step::Skip => answer(r#"{"work":-1,"_rules":[],"skip":true,"goal":"","goal_done":false,"add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[],"items":[]}"#.into()),
+                Step::BadSchema => answer(r#"{"_rules":[],"skip":false,"conflicts":[],"goal":"g"}"#.into()),
                 Step::InputFault => fail(Failure::InputFault, true),
                 Step::Unusable => fail(Failure::Unusable, true),
                 Step::Limit(r) => fail(Failure::Limit(r), true),
