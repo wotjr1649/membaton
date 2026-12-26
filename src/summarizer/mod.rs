@@ -365,11 +365,15 @@ fn overlaps(a: &str, b: &str) -> bool {
     a.contains(b) || b.contains(a) || runs_on(a, b) || runs_on(b, a)
 }
 
+/// The words of a normalized text, one space around each.
+fn spaced_words(s: &str) -> String {
+    format!(" {} ", evidence::normalize(s).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+}
+
 /// Whether `text` holds the words of `quote`, in their order and next to each other.
 fn holds_words(text: &str, quote: &str) -> bool {
-    let words = |s: &str| format!(" {} ", evidence::normalize(s).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
-    let quote = words(quote);
-    !quote.trim().is_empty() && words(text).contains(&quote)
+    let quote = spaced_words(quote);
+    !quote.trim().is_empty() && spaced_words(text).contains(&quote)
 }
 
 /// The rules of `a` that hold and that no quote of its own `agreed` entries covers, judged as an entry: the user typed it in a sent prompt,
@@ -402,12 +406,22 @@ fn rules_of(core: &Core, a: &Answer, sent: &[SentLine], paths: Option<&PathCheck
     out
 }
 
-/// Whether a text has a negation word: a rule and its negation hold each other's words and are not one text (U285).
-fn negated(text: &str) -> bool {
-    evidence::normalize(text).split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’').any(|w| {
-        matches!(w, "no" | "not" | "never" | "without" | "cannot" | "dont" | "안" | "못" | "마" | "마라" | "마세요" | "말고" | "말아" | "말라")
-            || w.ends_with("n't") || w.ends_with("n’t") || w.contains('않') || w.contains("금지")
-    })
+/// Whether `text` is `held` with a negation at it: an English one right before its words, a Korean one right after them. A rule and its
+/// negation hold each other's words and are not one text (U285); a negation of something else in `text` leaves `held` as it is.
+fn negates(text: &str, held: &str) -> bool {
+    let (text, held) = (spaced_words(text), spaced_words(held));
+    let Some((before, after)) = text.split_once(&held) else { return false };
+    let (before, after): (Vec<&str>, Vec<&str>) = (before.split(' ').collect(), after.split(' ').collect());
+    let korean = |w: &str| matches!(w, "안" | "못" | "마" | "마라" | "마세요" | "말고" | "말아" | "말라") || w.contains('않') || w.contains("금지");
+    match before.as_slice() {
+        [.., "no" | "not" | "never" | "without" | "cannot" | "dont"] => true,
+        [.., verb, "t"] if verb.ends_with('n') => true,
+        _ => match after.as_slice() {
+            [w, ..] if korean(w) => true,
+            [w, next, ..] => w.ends_with('지') && korean(next),
+            _ => false,
+        },
+    }
 }
 
 /// The run's log line for them: counts, never a word of them.

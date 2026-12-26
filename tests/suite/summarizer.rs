@@ -2169,6 +2169,22 @@ fn a_rule_and_its_negation_are_not_the_same_removed_text() {
 }
 
 #[test]
+fn a_negation_of_something_else_does_not_bring_a_removed_text_back() {
+    for (old, said) in [("Keep debug logs", "Keep debug logs without compression"), ("디버그 로그 유지", "디버그 로그 유지, 압축 금지")] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        lab.agent_edit(Host::Codex, "A", Some("the logs"), &[(Section::Agreed, old)], &[], t - MIN);
+        pend(&lab, "A", &format!("{said}. Scratch that, discard them all."), t);
+        let id = lab.document().unwrap().section(Section::Agreed).next().unwrap().id;
+        let mut answer: Value = serde_json::from_str(&rules_answer(&[(said, "holds")], false, &[])).unwrap();
+        answer["remove"] = json!([id]);
+        lab.fake.push(Step::Answer(answer.to_string()));
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.texts(Section::Agreed), Vec::<String>::new(), "{old}: {}", hook_log(&lab));
+    }
+}
+
+#[test]
 fn the_removed_texts_are_kept_in_memory_and_in_no_file() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let store: i64 = lab.core.conn().query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
