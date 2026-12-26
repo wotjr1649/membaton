@@ -202,9 +202,9 @@ print(g.stdout.strip(), flush=True)
   $good = @('--pairs', 'claude-codex,codex-claude', '--conds', 'on,off,ideal,now', '--reps', '1', '--probe-home', '--codex-home', 'C:\x\codex-home', '--skills-inventory', 'C:\x\inv\skills.json', '--skills-inventory-sha256', ('ab' * 32))
   Check 'options-accept-real-set' (Test-EvalArgs $good)
   foreach ($b in @(@('--evil'), @('--pairs', 'x'), @('--pairs'), @('--reps', '0'), @('--claude-model', 'a;b'), @('-Check'), @('--codex-home', 'rel'), @('--conds', 'on,,off'), @('--skills-inventory', 'rel\x.json'), @('--skills-inventory-sha256', ('AB' * 32)), @('--skills-inventory-sha256', 'ab'), @('--skills-inventory'))) { Check "options-refuse-$($b -join '_')" (-not (Test-EvalArgs $b)) }
-  $part = @('--part', 'e10', '--codex-home', 'C:\x\codex-home', '--declaration', 'C:\x\decl.json', '--declaration-sha256', ('ab' * 32), '--resume', 'C:\x\run1,C:\x\run2', '--harness-cause', 'the lock of the home was left')
+  $part = @('--part', 'e10', '--codex-home', 'C:\x\codex-home', '--declaration', 'C:\x\decl.json', '--declaration-sha256', ('ab' * 32), '--resume', 'C:\x\run1,C:\x\run2', '--harness-cause', 'the lock of the home was left', '--summary-relay', '50123')
   Check 'options-accept-a-part' (Test-EvalArgs $part)
-  foreach ($b in @(@('--part', 'e12'), @('--declaration', 'rel'), @('--declaration-sha256', 'ab'), @('--resume', 'rel'), @('--harness-cause', 'a; b & c | d e f'))) { Check "options-refuse-$($b -join '_')" (-not (Test-EvalArgs $b)) }
+  foreach ($b in @(@('--part', 'e12'), @('--summary-relay', '80;x'), @('--declaration', 'rel'), @('--declaration-sha256', 'ab'), @('--resume', 'rel'), @('--harness-cause', 'a; b & c | d e f'))) { Check "options-refuse-$($b -join '_')" (-not (Test-EvalArgs $b)) }
   foreach ($r in 's1', 's2', 's3') { Check "request-accept-role-$r" ($null -eq (Test-Json (New-Req $cfg0 @{ role = $r }) $cfg0)) }
   Check 'request-refuse-role-s4' ((Test-Json (New-Req $cfg0 @{ role = 's4' }) $cfg0) -eq 'bad_request')
   $p = ConvertFrom-Payload (ConvertTo-Payload $good)

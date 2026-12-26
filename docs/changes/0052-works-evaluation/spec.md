@@ -120,7 +120,7 @@
 
       "Opened unasked" has no mark, since a run that opens the wrong work or none fails the first line. Fewer than 7 of 8 goes to the owner all the same: the result then came by luck or from the repository.
    5. *Comparison:* none. The checks of 0051 15.1, which fail on the build before it, show without a model that one document mixes two works; and without a handoff no session of 0045 met A's rules.
-   6. *Runs and calls.* Each run has 6 work turns in 3 sessions, one probe of the home and about 6 summarizer calls; all eight have on each host 12 sessions, 24 work turns and 4 probes. Cap: 28 runs, 160 summarizer calls ([U284](../../specs/decisions.md#u284)).
+   6. *Runs and calls.* Each run has 6 work turns in 3 sessions, one probe of the home and about 6 summarizer calls; all eight have on each host 12 sessions, 24 work turns and 4 probes. Cap: 28 runs, 160 summarizer calls ([U284](../../specs/decisions.md#u284)). For [U289](../../specs/decisions.md#u289) Claude makes the summaries: the product's request goes through a relay on this machine to `claude -p` with the flags of the `claude` backend, as in the alarm, because the driver never holds the login; the declaration names the summarizer.
    7. *Stop.* At once when "Mixed, shown" is counted or an entry still stored is left out, since only code can cause that; and when a mark can no longer be met.
 
 4. **E11: the handoff with one work.**

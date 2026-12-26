@@ -33,7 +33,7 @@ transcripts and session files, and the Codex rollouts of this run are removed at
 import argparse
 import collections
 import contextlib
-import hashlib, inspect, tempfile, tomllib, io, bisect, json, math, os, queue, re, runpy, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, uuid
+import hashlib, inspect, tempfile, tomllib, io, bisect, json, math, os, queue, re, runpy, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, urllib.request, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -481,7 +481,9 @@ class Rep:
         shutil.copy2(exe, self.mb)
         self.hook_exe = Path(exe)
         (self.mbhome / "settings.json").write_text(json.dumps(
-            {"daemon": {"port": free_port()}, "summarizer": {"backends": ["codex"], "idle_minutes": 1}}), encoding="utf-8")
+            {"daemon": {"port": free_port()}, "summarizer": {"backends": [summary_backend(self.args)], "idle_minutes": 1}}), encoding="utf-8")
+        if relay_env(self.args):
+            (self.mbhome / ".env").write_text("ANTHROPIC_API_KEY=test-placeholder\n", encoding="utf-8")
         shutil.copytree(HERE / "fixture", self.work)
         for w, files in ((self.work, ["-A"]), (self.other, None)):
             git(w, "init", "-q", "-b", "main")
@@ -505,7 +507,7 @@ class Rep:
 
     def daemon_env(self, offset_ms=0, environ=None):
         """The product's own minimal daemon environment (ensure.rs daemon_env), the test home and, for the seeding daemon, the clock offset."""
-        return daemon_env_vars(self.profile("mb"), self.tmp_vars("mb"), self.mbhome, offset_ms, environ)
+        return {**daemon_env_vars(self.profile("mb"), self.tmp_vars("mb"), self.mbhome, offset_ms, environ), **relay_env(self.args)}
 
     def cli(self, cwd, *a, **extra):
         r = sh([self.mb, *a], cwd=cwd, env=self.cli_env(**extra), timeout=240)
@@ -574,8 +576,8 @@ class Rep:
         if getattr(self.args, "release", None):
             self.check_summary_worker()
             return
-        self.out["summarizer_test"] = st = self.cli(self.work, "summarizer", "test", "--backend", "codex",
-                                                     CODEX_HOME=self.args.codex_home, CODEX_SQLITE_HOME=self.sqlite)
+        self.out["summarizer_test"] = st = self.cli(self.work, "summarizer", "test", "--backend", summary_backend(self.args),
+                                                     **(relay_env(self.args) or {"CODEX_HOME": self.args.codex_home, "CODEX_SQLITE_HOME": self.sqlite}))
         self.out["summarizer_ok"] = st["exit"] == 0
         if not self.out["summarizer_ok"]:
             raise EvalAbort("backend", "summarizer check")
@@ -1294,6 +1296,28 @@ def daemon_env_vars(profile, tmp, mbhome, offset_ms=0, environ=None):
     e = {**r, "USERPROFILE": profile["USERPROFILE"], "APPDATA": profile["APPDATA"], "LOCALAPPDATA": profile["LOCALAPPDATA"], **tmp,
          "PATH": str(Path(r.get("SystemRoot", "C:\\Windows")) / "System32"), "MEMBATON_TEST_HOME": str(mbhome)}
     return {**e, **({"MEMBATON_TEST_CLOCK_OFFSET_MS": str(offset_ms)} if offset_ms else {})}
+
+
+def relay_env(args):
+    """Where the summarizer asks when a part runs beside the relay to Claude (cases.py relay, U289); empty: the Codex backend as before."""
+    port = getattr(args, "summary_relay", None)
+    return {"MEMBATON_TEST_SUMMARIZER_URL": f"http://127.0.0.1:{port}"} if port else {}
+
+
+def summary_backend(args):
+    return "anthropic" if relay_env(args) else "codex"
+
+
+def relay_model(args):
+    """The model the relay hands calls to, asked before anything is paid for; an answer of another shape stops the run."""
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(relay_env(args)["MEMBATON_TEST_SUMMARIZER_URL"], timeout=10) as r:
+            model = json.loads(r.read(1000))["model"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise EvalAbort("setup", "the summarizer relay")
+    if not isinstance(model, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,39}", model):
+        raise EvalAbort("setup", "the summarizer relay")
+    return model
 
 
 def role_of(tag):
@@ -2161,6 +2185,7 @@ def wait_limit(rep, until):
 
 # The product's reasons of a failed call (src/summarizer), each from a list: first those of a call that was under way, then those around it.
 CALL_OWN = ("time limit", "Codex exited before answering", "a line from Codex is too long", "the turn ended failed", "the turn ended interrupted", "the turn ended inProgress", "the turn ended without a status")
+RELAY_FAILED = "HTTP 529"  # what the relay to Claude (cases.py) says of a call that failed
 AROUND = ("no HTTP status", "the daemon is stopping", "cannot build the minimal environment", "Claude's output is not one JSON result object")
 JOB_STEPS = ("create", "limits", "assign", "resume")  # proc.rs
 OS_KINDS = ("entity not found", "permission denied", "entity already exists", "invalid input parameter", "invalid data", "timed out", "out of memory", "no storage space", "resource busy", "unexpected end of file", "other error", "uncategorized error")
@@ -2189,7 +2214,7 @@ def fail_why(s):
 def own_failure(texts):
     """Whether a log tells of failed calls only by reasons of the calls themselves, and of no result that could not be stored."""
     whys = [m[2] for t in texts if (m := re.fullmatch(f"call to {BACKEND} failed \\((.*)\\)", t))]
-    return bool(whys) and all(w in CALL_OWN or w.startswith(NOT_ALLOWED) for w in whys) and not {"other", LOG_UNREAD, UNSTORED} & set(texts) and not any("database error" in t for t in texts)
+    return bool(whys) and all(w in CALL_OWN + (RELAY_FAILED,) or w.startswith(NOT_ALLOWED) for w in whys) and not {"other", LOG_UNREAD, UNSTORED} & set(texts) and not any("database error" in t for t in texts)
 
 
 LOG_UNREAD, UNSTORED = "the log cannot be read", "cannot store the run's result (database error)"
@@ -3240,7 +3265,7 @@ def guard_checks(check, tmp, planted):
         one = lambda *a, **k: in_part(["test", "failed"], "e10", *a, **k)
         check("a part: only a reason of the call itself leaves it to the retry",
               [one(call=w) for w in ("time limit", "the turn ended failed", "the turn ended interrupted", "the turn ended without a status", "Codex exited before answering", "a line from Codex is too long",
-                                     "Codex produced an item MemBaton does not allow: webSearch", "Codex produced an item MemBaton does not allow: secretThing")], [fine] * 8)
+                                     "Codex produced an item MemBaton does not allow: webSearch", "Codex produced an item MemBaton does not allow: secretThing", "HTTP 529")], [fine] * 9)
         unstored = "cannot store the run's result (database error: disk I/O error); retried later"
         check("a part: a preparation or database fault, an unknown reason, none in the log, a result that could not be stored and a row without a call end the run",
               [one(call=w) for w in ("database error: x", "cannot write models.json (permission denied)", "cannot prepare MemBaton's Codex home (permission denied)", "cannot start the backend (permission denied)", "job: assign", "cannot build the minimal environment",
@@ -6097,6 +6122,7 @@ def run_parser():
     ap.add_argument("--skills-inventory", help="a JSON inventory of the CLI's skills/.system (path -> size); required for a run")
     ap.add_argument("--skills-inventory-sha256", help="the SHA-256 pinning --skills-inventory; required with it")
     ap.add_argument("--part", choices=["e10", "e11"], help="a part of change 0052, with its cells, caps and stops")
+    ap.add_argument("--summary-relay", type=int, help="the port of cases.py relay: the part's summaries are made by Claude, not Codex")
     ap.add_argument("--declaration", help="the part's recorded declaration (marks.py declare)")
     ap.add_argument("--declaration-sha256")
     ap.add_argument("--resume", help="run folders of the same part whose whole runs stay valid, separated by commas")
@@ -6134,6 +6160,8 @@ def main():
         raise SystemExit("a continuation needs the release registration")
     if not args.launcher_nonce:
         raise SystemExit("start a run through spikes/eval/launch.ps1")
+    if args.summary_relay and not args.part:
+        raise SystemExit("the relay is for a part")
     if args.part:
         if REPO != MAIN or os.environ.get("CARGO_TARGET_DIR"):
             raise SystemExit("a part runs from the main checkout and its own target folder: the reviewed hook trust names the build there, and Codex skips the hooks of any other")

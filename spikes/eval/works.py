@@ -404,7 +404,8 @@ def fix_part(args):
 
 def settings_of(args, versions):
     return {"claude_model": args.claude_model, "claude_effort": args.claude_effort, "codex_model": args.codex_model, "codex_effort": args.codex_effort,
-            "claude_version": versions["claude"], "codex_version": versions["codex"]}
+            "claude_version": versions["claude"], "codex_version": versions["codex"],
+            **({"summarizer": "claude " + E["relay_model"](args)} if E["relay_env"](args) else {})}
 
 
 def results(folder):
@@ -1185,6 +1186,23 @@ def selfcheck(check, tmp):
     vs = {"claude": "1", "codex": "2", "membaton": "3"}
     (root / "exe").write_text("x")
     args.declaration_sha256 = M["record"](M["declare"]("e10", root / "exe", [], settings_of(args, vs), "run"), dec)
+    asked = []
+    with E["contextlib"].closing(E["socket"].create_server(("127.0.0.1", 0))) as srv:  # stands for the relay: one GET, answered with a model
+        def answer_once():
+            c, _ = srv.accept()
+            asked.append(c.recv(4000).split(b"\r\n")[0])
+            c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{"model": "haiku"}')
+            c.close()
+        E["threading"].Thread(target=answer_once, daemon=True).start()
+        with_relay = types.SimpleNamespace(**vars(args), summary_relay=srv.getsockname()[1])
+        named = settings_of(with_relay, vs)
+    try:
+        dead = settings_of(with_relay, vs)
+    except Abort as e:
+        dead = e.detail
+    check("part: with the relay the declared settings name Claude and the model that the relay says; without one they are as before, and one that does not answer stops the run (U289)",
+          ({k: v for k, v in named.items() if k not in settings_of(args, vs)}, asked, dead, E["summary_backend"](with_relay), E["summary_backend"](args), E["relay_env"](args)),
+          ({"summarizer": "claude haiku"}, [b"GET / HTTP/1.1"], "the summarizer relay", "anthropic", "codex", {}))
 
     def opens(a=args, versions=vs, **k):
         try:

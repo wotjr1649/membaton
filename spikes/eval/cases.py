@@ -590,16 +590,23 @@ class Runner:
         self.git(cwd, "push", "-q", "origin", "main")
 
     # providers
-    def serve(self, reply):
+    def listen(self, reply):
+        """A server on this machine's own address that answers the product's requests by `reply`, and a GET with the model it stands for; its port."""
+        model = self.a.claude_model
+
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
             def log_message(self, *a):
                 pass
 
+            def do_GET(self):
+                self.send(200, {"model": model})
+
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                status, out = reply(body)
+                self.send(*reply(json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+
+            def send(self, status, out):
                 data = json.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -608,7 +615,10 @@ class Runner:
                 self.wfile.write(data)
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.env["MEMBATON_TEST_SUMMARIZER_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
+        return srv.server_address[1]
+
+    def serve(self, reply):
+        self.env["MEMBATON_TEST_SUMMARIZER_URL"] = f"http://127.0.0.1:{self.listen(reply)}"
         (self.home / ".env").write_text("ANTHROPIC_API_KEY=test-placeholder\n", encoding="utf-8")
         self.settings(backends=["anthropic"])
 
@@ -633,6 +643,18 @@ class Runner:
             self.unshown.append(f"{case['id']}: {e}")
             return 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stub"}}
 
+    @classmethod
+    def relayed_error(cls, j):
+        """What the product's claude backend makes of a result without an answer (claude.rs), in the words of the API: a usage limit, an answer
+        that does not fit the schema, or a failed call that is tried again. None: there is an answer."""
+        if not j.get("is_error"):
+            return None if isinstance(j.get("structured_output"), dict) else (200, cls.message({}))
+        if j.get("api_error_status") == 429:
+            return 429, {"type": "error", "error": {"type": "rate_limit_error", "message": "relay"}}
+        if j.get("api_error_status") is None and j.get("subtype") == "error_max_structured_output_retries":
+            return 200, cls.message({})
+        return 529, {"type": "error", "error": {"type": "overloaded_error", "message": "relay"}}
+
     def relay(self, body):
         """The product's request handed to "claude -p" with the flags of its claude backend. The login is the terminal's variable, inherited by
         name and never read; each call has an empty folder and a Claude folder of its own, removed after it."""
@@ -648,12 +670,12 @@ class Runner:
             (tmp / "cwd").mkdir()
             cmd = [self.a.claude, "-p", "--model", self.a.claude_model, "--effort", "low", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                    "--no-session-persistence", "--output-format", "json", "--json-schema", json.dumps(body["output_config"]["format"]["schema"], separators=(",", ":")), "--system-prompt", body["system"]]
-            r = subprocess.run(cmd, input=body["messages"][0]["content"].encode(), env=keep, cwd=tmp / "cwd", capture_output=True, timeout=170)
+            r = subprocess.run(cmd, input=body["messages"][0]["content"].encode(), env=keep, cwd=tmp / "cwd", capture_output=True, timeout=115)  # under the product's own limit of 120 s
             j = json.loads(r.stdout.decode("utf-8", "replace"))
             u = j.get("usage") or {}
-            if j.get("is_error") or j.get("structured_output") is None:
+            if bad := self.relayed_error(j):
                 print("relay: no answer", j.get("subtype"), j.get("api_error_status"), flush=True)
-                return failed
+                return bad
             self.models.update((j.get("modelUsage") or {}).keys())
             return 200, self.message(j["structured_output"], self.a.claude_model, (sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")), u.get("output_tokens") or 0))
         except Exception as e:
@@ -927,6 +949,21 @@ def refuse(a):
     if M["sha"](a.exe) != d["exe"]["sha256"] and not (a.plan == "compare" and M["sha"](a.exe) in d["inputs"].values()):
         return "the build is not declared"
     return None
+
+
+def relay_for(a, reply=None):
+    """Runs a command (E10 or E11 by launch.ps1) beside the relay, whose port stands for {port} in it. The driver of a part never holds the login, so
+    the summarizer of its test home asks here (U289). At most a.calls calls are handed on; the relay ends with the command."""
+    if not reply and not (a.claude and "CLAUDE_CODE_OAUTH_TOKEN" in os.environ):
+        raise SystemExit("no terminal that holds the login")
+    if not any("{port}" in c for c in a.command):
+        raise SystemExit("the command does not name {port}")
+    r = Runner.__new__(Runner)
+    r.a, r.done, r.room, r.models, r.env = a, 0, a.calls, set(), test_env("none")
+    port = r.listen(reply or r.relay)
+    code = subprocess.run([c.replace("{port}", str(port)) for c in a.command]).returncode
+    print(f"relay: {r.done} calls, models {sorted(r.models)}", flush=True)
+    return code
 
 
 def load_cases(files):
@@ -1428,6 +1465,20 @@ def selfcheck():
         rows = [{"case": f"s{i}-x", "answer": True, "flags": {"limit_lasting": ["x"]} if n < f else {}} for i, f in ((1, 0), (2, 1), (3, 4), (4, 0)) for n in range(5)]
         check("the two limit cases that the last release fails most", pick_limits(rows), (["s3-x", "s2-x"], 5))
 
+        # the relay beside a command
+        told = [Runner.relayed_error(j) for j in ({"structured_output": {"a": 1}}, {"structured_output": None}, {"is_error": True, "api_error_status": 429},
+                                                  {"is_error": True, "subtype": "error_max_structured_output_retries"}, {"is_error": True, "api_error_status": 500}, {"is_error": True})]
+        check("the relay tells a usage limit, an unusable answer and a failed call apart", [x and (x[0], x[1].get("content", [{}])[0].get("text")) for x in told],
+              [None, (200, "{}"), (429, None), (200, "{}"), (529, None), (529, None)])
+        ask = "import json,sys,urllib.request as u;p=u.build_opener(u.ProxyHandler({}));g=lambda *a:json.loads(p.open(u.Request('http://127.0.0.1:'+sys.argv[1]+'/',*a)).read());sys.exit(7 if g()['model']=='haiku' and g(b'{\"n\":3}')=={'got':3} else 1)"
+        by = lambda *c: argparse.Namespace(claude="x", claude_model="haiku", calls=5, command=[sys.executable, "-I", "-c", ask, *c])
+        try:
+            unnamed = relay_for(by("1"), lambda b: (200, {}))
+        except SystemExit as e:
+            unnamed = str(e)
+        check("the relay runs a command that knows its port, answers it and hands on its exit code; a command that does not name the port is not started",
+              (relay_for(by("{port}"), lambda b: (200, {"got": b["n"]})), unnamed), (7, "the command does not name {port}"))
+
         # what stops a run
         home = t / "ch"
         home.mkdir()
@@ -1517,6 +1568,11 @@ def main():
     r.add_argument("--claude-model", default="haiku")
     r.add_argument("--declaration", type=Path)
     r.add_argument("--declaration-sha256")
+    y = sub.add_parser("relay", help="runs a command beside the relay to claude -p; {port} in it is the relay's port")
+    y.add_argument("--claude", default=shutil.which("claude.exe") or shutil.which("claude"))
+    y.add_argument("--claude-model", default="haiku")
+    y.add_argument("--calls", type=int, required=True)
+    y.add_argument("command", nargs=argparse.REMAINDER)
     c = sub.add_parser("close", help="ends the ledger's line of a run whose driver was killed")
     c.add_argument("--exe", required=True)
     c.add_argument("--dir", type=Path, required=True)
@@ -1525,6 +1581,9 @@ def main():
         return selfcheck()
     if a.cmd == "close":
         return close(a)
+    if a.cmd == "relay":
+        a.command = a.command[a.command[:1] == ["--"]:]
+        return relay_for(a)
     if a.cmd == "pick":
         rows = [json.loads(l) for l in a.rows.read_text(encoding="utf-8").splitlines() if l.strip()]
         best, n = pick_limits([x for x in rows if "flags" in x])

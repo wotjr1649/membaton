@@ -50,7 +50,7 @@ function Test-EvalArgs($a) {
     '--release-sha256' = '^[0-9a-f]{64}$'
     '--continuation-sha256' = '^[0-9a-f]{64}$'
     '--skills-inventory' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'; '--skills-inventory-sha256' = '^[0-9a-f]{64}$'
-    '--part' = '^(e10|e11)$'; '--declaration' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'; '--declaration-sha256' = '^[0-9a-f]{64}$'
+    '--part' = '^(e10|e11)$'; '--summary-relay' = '^[1-9][0-9]{3,4}$'; '--declaration' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'; '--declaration-sha256' = '^[0-9a-f]{64}$'
     '--resume' = '^[A-Za-z]:\\[^"<>|*?]{1,900}$'; '--harness-cause' = '^[A-Za-z0-9 .,;:()_-]{10,200}$' }
   for ($i = 0; $i -lt $a.Count; $i++) {
     if ($a[$i] -ceq '--probe-home') { continue }
