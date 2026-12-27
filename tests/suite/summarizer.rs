@@ -1826,7 +1826,7 @@ fn the_instruction_is_sent_the_input_shows_the_document_and_the_sample_is_unchan
         "To change a value, copy the whole text of the old item, change only the value in the copy, add the copy and remove the old id",
         "An agreed item outlives the goal and its commits",
         "goal names the work the turns are on",
-        "A limit or an order that the user set for one step (\"for now\", \"in this fix\", \"do not commit yet\") is never an item. While that step is running or still to be done, the order is one entry of agreed that names the step in step: when it is shown in another section, or in agreed without the step, add that entry and remove the shown one by its id; once the step is over the order is added nowhere, not under the next step either, and a shown entry of it is removed by its id, that entry alone",
+        "A limit or an order that the user set for one step (\"for now\", \"in this fix\", \"do not commit yet\") is never an item. While that step is still to be done, its entry names it in step; once the step is over it is not added, and a shown entry of it is removed by its id",
         "goal_done is true only when",
         "Only the words of a User: entry are the user's.",
         "goal 120 characters; changed up to 5 items, 400 characters in all; agreed up to 6 items, 600 characters in all;",

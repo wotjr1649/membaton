@@ -977,12 +977,16 @@ def whole_set(a, plan):
 
 
 def parts():
-    """The parts that were begun, each with its end when it has one; without an end its driver was killed, and it is not whole. past: it was
-    begun before the last line with "round", which is written by hand when another wording begins anew on the owner's ruling."""
+    """The parts that were begun, each with its end when it has one; without an end its driver was killed, and it is not whole. past: it is
+    of another round than the last one named. A line with "round" is written by hand on the owner's ruling: a new number begins another wording anew,
+    an earlier one goes on with the parts of that round; what stands before the first such line is round 1."""
     lines = [json.loads(l) for l in LEDGER.read_text(encoding="utf-8").splitlines() if l.strip()] if LEDGER.exists() else []
     ended = {x["close"]: x for x in lines if "close" in x}
-    last = max((n for n, x in enumerate(lines) if "round" in x), default=-1)
-    return [{**x, "whole": False, **ended.get(x["open"], {}), "past": n < last} for n, x in enumerate(lines) if "open" in x]
+    now, begun = 1, []
+    for x in lines:
+        now = x.get("round", now)
+        begun += [(now, x)] * ("open" in x)
+    return [{**x, "whole": False, **ended.get(x["open"], {}), "past": n != now} for n, x in begun]
 
 
 def judged_before(plan, declared, past):
@@ -1049,7 +1053,8 @@ def may_start(a, plan, declared):
         return "no draft on Codex has ended whole"
     if missing := [p for p in ORDER[1:at] if p not in whole]:
         return "an earlier part has not run whole under this declaration: " + " ".join(missing[0])
-    return None
+    # whatever the declaration: one more needs the owner
+    return "this part has run already in this round" if any((x["plan"], x["set"]) == (a.plan, a.set) for x in (begun if a.plan == "judged" else done)) else None
 
 
 def refuse(a):
@@ -1677,10 +1682,11 @@ def selfcheck():
         check("0053: what is no part of it does not start, nor one on the other backend, nor with a case missing", [go(**k) for k in ({"set": "works"}, {"set": "speakers"}, {"plan": "limit", "set": None}, {"backend": "claude"}, {**claude, "backend": "codex"}, {**claude, "set": "items"})]
               + [may_start(ns(set="steps"), plan_of(ns(set="steps"), [c for c in cases if c["id"] != "t6-x"]), {"line": []})], ["no part of this change"] * 6 + ["the set is not whole"])
         one = begun(1, "judged", "steps")
-        check("a set starts once under a declaration, however it ended and also when its driver was killed; a killed draft holds nothing back",
+        again = "this part has run already in this round"
+        check("a set starts once in a round, under whatever declaration, however it ended and also when its driver was killed; a killed draft holds nothing back",
               [go(drafted + x, **k) for x, k in (([one], {}), ([one], two), ([one, end(1, whole=False)], {}), ([one, end(1)], {}), ([one, end(1)], {"declaration_sha256": "e"}), ([{**one, "plan": "draft"}], {}), ([{**one, "plan": "draft"}], two))],
-              ["the set was begun under this declaration", "a judged set was begun: no draft starts any more"] + ["the set was begun under this declaration"] * 2 + [None] * 3)
-        check("nor a set that was begun under any declaration of the line that this one replaces", [go([*drafted, one, end(1)], {"part": "steps", "line": x}, declaration_sha256="e") for x in (["d"], ["c", "d"], ["c"])], ["the set was begun under a replaced declaration"] * 2 + [None])
+              ["the set was begun under this declaration", "a judged set was begun: no draft starts any more"] + ["the set was begun under this declaration"] * 2 + [again] + [None] * 2)
+        check("nor a set that was begun under any declaration of the line that this one replaces", [go([*drafted, one, end(1)], {"part": "steps", "line": x}, declaration_sha256="e") for x in (["d"], ["c", "d"], ["c"])], ["the set was begun under a replaced declaration"] * 2 + [again])
         anew = {"round": 2, "by": "U293"}
         check("U293: after a line that begins a round, what was run before it neither holds a part back nor counts for one",
               [go([begun(8, "judged", "documents"), end(8), anew, *x], **{"declaration_sha256": "e", **k}) for x, k in (([], two), ([], {}), (drafted, {}), ([*drafted, one, end(1)], {"declaration_sha256": "d"}), ([*drafted, one, end(1)], two))],
@@ -1697,6 +1703,17 @@ def selfcheck():
                 (past(["t1-x"], name=".JSON"), [end(1)], fresh, None), (past(["t1-x"], name=""), [end(1)], fresh, None), (past([]), [end(1)], fresh, None),
                 (past(["z"]), [end(1)], fresh, None), (past(["z"], None, "c"), [end(1)], fresh, None), (past(["z"]), [end(1)], fresh, past(["z"])["declaration"]))],
               ["cases of this set were judged in an earlier round: t1-x"] * 2 + ["the declaration of an earlier round is not there as it was", "an input of an earlier round is not as it was declared"] + ["cases of this set were judged in an earlier round: t1-x"] * 2 + ["the cases of an earlier round cannot be told", None, "this build was judged in an earlier round", "the set was begun under this declaration"])
+        back = {"round": 1, "by": "U294"}
+        check("U294: a line that names an earlier round goes on with its parts, and what was drafted between is none of them",
+              [go([*ran(1), anew, *x, back, *y], **k) for x, y, k in ((drafted, [], {"set": "documents"}), (drafted, [], {}), ([], [], two), (drafted, [begun(1, "judged", "documents"), end(1)], {"set": "items"}), ([begun(5, "judged", "documents"), end(5)], [], {"set": "items", "declaration_sha256": "d"}))],
+              [None, "the set was begun under this declaration", "a judged set was begun: no draft starts any more", None, order + "judged documents"])
+        last = begun(9, "compare", "steps")
+        check("0053 spec 3.6: the alarm and the build before run whole once; one that was cut may be begun again",
+              [go(ran(4), **claude), go([*ran(3), begun(9, "alarm", "steps")], **claude), go([*ran(4), last, end(9)], **before_it), go([*ran(4), last, end(9, whole=False)], **before_it)],
+              [again, None, again, None])
+        check("0053 spec 3.6: what ran under a later declaration does not run again under an earlier one, a judged set not even when it was cut",
+              [go([*ran(n), begun(9, *stages[n], declaration="later"), *e], **k) for n, e, k in ((3, [end(9)], claude), (3, [], claude), (1, [end(9)], {"set": "documents"}), (1, [], {"set": "documents"}))],
+              [again, None, again, again])
         said({**one, "dir": "x", "out": "y"}, {"close": "1", "at": "z", "calls": 15, "cut": False, "whole": True}, begun(2, "draft", None))
         check("a part whose daemon did not end gets no end in the ledger, so it is not whole", (end_line(begun(1, "alarm", "steps"), False, 30, True), {k: v for k, v in end_line(begun(1, "alarm", "steps"), True, 30, True).items() if k != "at"}),
               (None, {"close": "1", "calls": 30, "whole": True}))
