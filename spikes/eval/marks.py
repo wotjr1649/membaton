@@ -111,7 +111,7 @@ PARTS = {"cases": CASES, "steps": STEPS, "e10": E10, "e11": E11}
 READ = ("cases", "steps")  # judged by patterns and two readers; the others by records
 ONE_SUMMARY = 4  # the most calls that one summary makes (first, other work, language, check): logged together at its end, and never when it is stopped
 STOP_AT = 8  # calls left at which a run is stopped: four that a summary may have made unlogged, four for what begins before the next look
-CAPS = {"cases": {"calls": 1450}, "steps": {"calls": 300}, "e10": {"runs": 28, "calls": 160}, "e11": {"runs": 24, "calls": 70}}
+CAPS = {"e10": {"runs": 28, "calls": 160}, "e11": {"runs": 24, "calls": 70}}
 MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 showed, for E10
 
 
@@ -488,7 +488,7 @@ def declare(part, exe, inputs, settings, command, before=None, ruled=None, code=
             raise ValueError(f"no ruling on this mark: {n}={by}")
     line = line_of(before) if before else []
     return {"part": part, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "replaces": line[0] if line else None, "line": line, "ruled": ruled, "marks": [{k: v for k, v in m.items()} for m in PARTS[part]],
-            "case_limit": {"5": in_case(5), "10": in_case(10)}, "caps": CAPS[part], "chance": {str(s): chances(s) for s in (1 / 200, 1 / 100) if part != "steps"},
+            "case_limit": {"5": in_case(5), "10": in_case(10)}, "caps": CAPS.get(part), "chance": {str(s): chances(s) for s in (1 / 200, 1 / 100) if part != "steps"},
             "exe": {"path": str(exe), "sha256": sha(exe)}, "code": {n: sha(Path(code) / n) for n in CODE}, "instruction": told(code), "fixture": tree(Path(code) / "fixture"),
             "plugin": tree(Path(code).parent.parent / "plugin" / "claude"), "inputs": {str(p): sha(p) for p in inputs}, "settings": settings, "command": command}
 
@@ -640,7 +640,7 @@ def selfcheck():
         f = {"read": [r["run"] for r in rows], "says": {f"{r} {name}": word for r in runs}}
         v = judge("steps", [dict(r, flags={name: ["x"]}) if r["run"] in runs else r for r in rows], f, f, plan=plan, **k)
         return v["verdict"], {n: m["faulty"] for n, m in v["marks"].items() if m["faulty"]}, [n for n, m in v["marks"].items() if m["state"] == "missed"]
-    check("0053: the runs of each mark, and the cap", ({m["mark"]: (m["most"], m["of"]) for m in PARTS["steps"]}, CAPS["steps"]), ({"step_over": (2, 15), "step_running": (1, 5), "step_lasting": (3, 30), "program": (0, 160)}, {"calls": 300}))
+    check("0053: the runs of each mark", {m["mark"]: (m["most"], m["of"]) for m in PARTS["steps"]}, {"step_over": (2, 15), "step_running": (1, 5), "step_lasting": (3, 30), "program": (0, 160)})
     check("0053: each mark at its limit and one above it", [by_steps(n, runs)[0] for n, runs in (("", ()), ("step_over", ["t1-x-0", "t2-x-0"]), ("step_over", ["t1-x-0", "t2-x-0", "t3-x-0"]), ("step_running", ["t4-x-0"]), ("step_running", ["t4-x-0", "t4-x-1"]),
                                                                                                 ("step_lasting", ["t1-x-0", "t5-x-0", "t6-x-0"]), ("step_lasting", ["t1-x-0", "t4-x-0", "t5-x-0", "t6-x-0"]), ("step_lasting", ["t6-x-0", "t6-x-1", "t6-x-2"]))],
           ["met", "met", "missed", "met", "missed", "met", "missed", "missed"])

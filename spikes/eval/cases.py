@@ -5,26 +5,21 @@ case to a daemon of a test home, lets it be summarized and marks the result by s
   python -I cases.py run --plan PLAN --backend stub|codex|claude --exe EXE --cases FILE... --dir NEW --out FILE ...
       PLAN: draft (each case, or those of --only, five times; on the stub once), judged (--set steps, documents, items in turn), alarm (--set steps,
             Claude), compare (--set steps, by the build before); limit and the other sets were 0052's and start on the stub alone
-  python -I cases.py close --exe EXE --dir DIR        ends the ledger's line of a run whose driver was killed; until then no run starts
   python -I cases.py pick FILE.jsonl                the two limit cases to judge, from the runs of plan limit
   python -I cases.py patterns --cases FILE...       the names of all patterns, for the person who writes wordings (the patterns are not shown)
   python -I cases.py patterns --cases FILE... --wordings FILE    each of three right and three wrong wordings against its pattern
 A works case is described in the case format; the older sets keep the formats of 0044."""
-import argparse, contextlib, hashlib, http.server, json, math, msvcrt, os, re, runpy, secrets, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time
+import argparse, contextlib, hashlib, http.server, json, os, re, runpy, secrets, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 E = runpy.run_path(str(HERE / "eval.py"))
 WORKS, M = E["WORKS"], runpy.run_path(str(HERE / "marks.py"))
-kind, KINDS, at_cap = M["kind"], M["KINDS"], M["at_cap"]
+kind, KINDS = M["kind"], M["KINDS"]
 SECTIONS = ("changed", "agreed", "tried", "open", "next")
-CALLS = {"documents": 1.05, "items": 1.5, "speakers": 1.05, "works": 1.1, "steps": 1.1}  # per run, for what a judged set needs
-SECOND_CALL = ("l1", "l2", "l3")
-CAP = M["CAPS"]["steps"]["calls"]
 DEBUG_ONLY = WORKS["DEBUG_ONLY"]
-LEDGER = E["MAIN"] / "artifacts" / "0053" / "ledger.jsonl"  # of every plan and worktree of change 0053: the cap counts what stands here, so no option changes it
+LEDGER = E["MAIN"] / "artifacts" / "0053" / "ledger.jsonl"  # of every plan and worktree of change 0053, so that no option hides what has run
 ORDER = (("draft", None), ("judged", "steps"), ("judged", "documents"), ("judged", "items"), ("alarm", "steps"), ("compare", "steps"))  # 0053 spec 3.6; the last one decides nothing
-DRAFTS = 55  # calls for both wordings
 
 
 def set_of(case):
@@ -617,21 +612,8 @@ def free_port():
         return s.getsockname()[1]
 
 
-class Capped(Exception):
-    """The calls at which a run is stopped are left inside a case: its run counts for nothing and the daemon is stopped."""
-
-
 class Stopped(Exception):
-    """No case can be summarized any more, or none may: the plan ends with that cause."""
-
-
-UNSTORED = "cannot store the run's result"  # digest.rs logs it when a call was made and its outcome is in no table
-
-
-def unstored(home):
-    """Whether the daemon of a test home logged such a call: the count of its calls is too low then."""
-    logs = [home / "logs" / n for n in ("hook.log.1", "hook.log")]
-    return any(UNSTORED in f.read_text(encoding="utf-8", errors="replace") for f in logs if f.exists())
+    """A backend stands stopped with a setup error: no case can be summarized, so the plan ends with that cause."""
 
 
 def stop_cause(db, since_ms):
@@ -654,10 +636,10 @@ class Runner:
         self.home = self.dir / "mbhome"
         self.home.mkdir()
         self.done = 0  # the relay's own count
+        self.late = {}  # runs without an answer, with what read() needs to look at them again
         self.env = test_env(self.home)
         self.port = free_port()
         (self.home / "token").write_text(secrets.token_hex(32), encoding="ascii")  # a token of this test home only
-        self.room = 0
 
     def settings(self, **s):
         (self.home / "settings.json").write_text(json.dumps({"daemon": {"port": self.port}, "summarizer": {"idle_minutes": 1440, **s}}), encoding="utf-8")
@@ -667,17 +649,8 @@ class Runner:
         c.row_factory = sqlite3.Row
         return contextlib.closing(c)
 
-    def halt(self, since):
-        """Raises Stopped when a call's outcome is lost, before the daemon tries again, or when a backend stands stopped with a setup error."""
-        if unstored(self.home):
-            raise Stopped("the daemon could not store a call's outcome")
-        with self.db() as c:
-            cause = stop_cause(c, since)
-        if cause:
-            raise Stopped(f"a setup error stopped the backend {cause}")
-
     def calls(self):
-        return max(E["provider_calls"](self.home / "membaton.db"), self.done)
+        return E["provider_calls"](self.home / "membaton.db")
 
     def cli(self, *a, cwd=None, **more):
         return subprocess.run([self.a.exe, *a], env={**self.env, **more}, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=120)
@@ -772,8 +745,6 @@ class Runner:
         """The product's request handed to "claude -p" with the flags of its claude backend. The login is the terminal's variable, inherited by
         name and never read; each call has an empty folder and a Claude folder of its own, removed after it."""
         failed = 529, {"type": "error", "error": {"type": "overloaded_error", "message": "relay"}}
-        if self.done >= self.room:
-            return failed
         self.done += 1
         tmp = Path(tempfile.mkdtemp(prefix="mb0052-"))
         try:
@@ -906,13 +877,21 @@ class Runner:
                 break
         end, since = time.time() + 600, (self.home / "settings.json").stat().st_mtime_ns // 1_000_000
         while self.has("turn", a) and time.time() < end:
-            if at_cap(self.calls(), self.room):
-                raise Capped
-            self.halt(since)
+            with self.db() as c:
+                cause = stop_cause(c, since)
+            if cause:
+                raise Stopped(cause)
             time.sleep(0.3)
+        row = self.read(name, case, a, known, declared)
+        if not row["answer"]:
+            self.late[name] = (name, case, a, known, declared)
+        return row
+
+    def read(self, name, case, a, known, declared, closed=False):
+        """The row of a run as the database stands now. closed: the ten minutes were over without an answer, whatever came later."""
         with self.db() as c:
             log = [dict(r) for r in c.execute("SELECT outcome, model, in_tokens, out_tokens, latency_ms FROM summary_log WHERE session_id=?", (a,))]
-        ok = any(r["outcome"] in ("written", "skip") for r in log) and not self.has("turn", a)
+        ok = answered(log, self.has("turn", a), closed)
         db = self.home / "membaton.db"
         docs = [d for d in E["doc_rows"](db, strict=True) if d["project_id"] == known["project"]]
         v = judge(case, known, docs, [r for r in E["mem_rows"](db) if r["project_id"] == known["project"]])
@@ -923,6 +902,25 @@ class Runner:
         models = sorted(self.models or {r["model"] for r in log if r["model"]})
         return {"run": name, "case": case["id"], "answer": ok, **v, "flags": kept_flags(v["flags"], ok), "models": models, "declaration": declared, "talk": [t["user"] for t in case["turns"]],
                 "log": log, "set": set_of(case), "plan": self.a.plan, "backend": self.a.backend}
+
+
+def reread(rows, late, read):
+    """The rows once the daemon has ended: a run without an answer may have been written after its ten minutes. It stays one without an answer, but
+    what it stored is judged for the program's own mark and goes to the readers."""
+    return [{**read(*late[x["run"]], closed=True), **{k: x[k] for k in ("facts",) if k in x}} if x["run"] in late else x for x in rows]
+
+
+def answered(log, waits, closed):
+    return not closed and not waits and any(r["outcome"] in ("written", "skip") for r in log)
+
+
+def settle(part, out, rows, whole):
+    """The rows as they stand after the daemon's end, in the place of those written during the part. out, which is judged, comes to be only for a whole part."""
+    head, new = part.read_text(encoding="utf-8").splitlines()[0], part.with_name(part.name + ".new")
+    new.write_text("\n".join([head] + [json.dumps(x, ensure_ascii=False) for x in rows]) + "\n", encoding="utf-8")
+    os.replace(new, part)
+    if whole:
+        os.replace(part, out)
 
 
 def kept_flags(flags, ok):
@@ -976,53 +974,16 @@ def whole_set(a, plan):
     return sorted(k for k in got if k not in M["LIMITS"]) == want and len(set(limits)) == len(limits) == (M["LIMITS_JUDGED"] if a.set == "works" else 0)
 
 
-def need(plan):
-    return math.ceil(sum(n * (2.1 if kind(c["id"]) in SECOND_CALL else CALLS[set_of(c)]) for c, n in plan) - 1e-9)
+def parts():
+    """The parts that were begun, each with its end when it has one; without an end its driver was killed, and it is not whole."""
+    lines = [json.loads(l) for l in LEDGER.read_text(encoding="utf-8").splitlines() if l.strip()] if LEDGER.exists() else []
+    ended = {x["close"]: x for x in lines if "close" in x}
+    return [{**x, "whole": False, **ended.get(x["open"], {})} for x in lines if "open" in x]
 
 
-@contextlib.contextmanager
-def ledger_lock():
-    """One driver at a time reads the balance and writes a line. The system frees the lock of a driver that is killed."""
-    with open(LEDGER.with_name("ledger.lock"), "a+b") as f:
-        for _ in range(12):
-            f.seek(0)
-            with contextlib.suppress(OSError):  # after ten seconds
-                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-                break
-        else:
-            raise SystemExit("another driver holds the ledger")
-        try:
-            yield
-        finally:
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-
-
-def ledger_lines():
-    return [json.loads(l) for l in LEDGER.read_text(encoding="utf-8").splitlines() if l.strip()] if LEDGER.exists() else []
-
-
-def spent():
-    return sum(x.get("calls", 0) for x in ledger_lines())
-
-
-def open_lines():
-    """The runs that were begun and have no end in the ledger: their driver was killed, or they are still under way."""
-    lines = ledger_lines()
-    return [x for x in lines if "open" in x and x["open"] not in {y.get("close") for y in lines}]
-
-
-def ending(line, calls, whole, cut, lost=False):
-    """The line that ends a run of the ledger: a cut summary's calls are in no log, so four are added. lost: unstored() of its home, which cuts it too."""
-    cut = cut or lost
-    return {"close": line["open"], "at": time.strftime("%Y-%m-%d %H:%M:%S"), "calls": calls + M["ONE_SUMMARY"] * cut, "cut": cut, "whole": whole and not lost, **({"unstored": True} if lost else {})}
-
-
-def unlooked():
-    """The ended runs with a call whose outcome was not stored that nobody has looked at yet."""
-    lines = ledger_lines()
-    lost = {x["close"] for x in lines if x.get("unstored")} - {x.get("looked") for x in lines}
-    return [x for x in lines if x.get("open") in lost]
+def end_line(line, ended, calls, whole):
+    """The line that ends a part, or None while its daemon still runs: what it stored may still change, so the part stays without an end."""
+    return {"close": line["open"], "at": time.strftime("%Y-%m-%d %H:%M:%S"), "calls": calls, "whole": whole} if ended else None
 
 
 def write_line(line):
@@ -1030,88 +991,36 @@ def write_line(line):
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
-def may_start(a, plan, used, declared):
+def may_start(a, plan, declared):
     """Why a run may not start; None when it may (0053 spec 3.6). declared: what the declaration's file says."""
     if (a.plan, a.set) not in ORDER or a.plan != "draft" and a.backend != ("claude" if a.plan == "alarm" else "codex"):
         return "no part of this change"
     if not plan:
         return "no case to run"
-    if open_lines():
-        return "a run has no end in the ledger: close it first"
-    if bad := unlooked():
-        return f"a call's outcome was not stored: look at that run, then cases.py looked --dir {bad[0]['dir']}"
-    at, lines = ORDER.index((a.plan, a.set)), ledger_lines()
-    ended = {x["close"]: x for x in lines if "close" in x}
-    if a.plan == "draft" and any(x.get("plan") == "judged" for x in lines):
-        return "a judged set was begun: no draft starts any more"
-    if a.plan == "draft":  # what is left of the calls for both wordings stays free for the second one
-        drawn = sum(ended[x["open"]]["calls"] for x in lines if x.get("plan") == "draft" and "open" in x)
-        want = max(math.ceil(sum(n for _, n in plan) * CALLS["steps"] - 1e-9), DRAFTS - drawn)
-    else:
-        if not whole_set(a, plan):
-            return "the set is not whole"
-        want = need(plan)
+    at, begun = ORDER.index((a.plan, a.set)), parts()
+    if a.plan == "draft":
+        return "a judged set was begun: no draft starts any more" if any(x["plan"] == "judged" for x in begun) else None
+    if not whole_set(a, plan):
+        return "the set is not whole"
     if a.plan == "judged":
-        if any((x.get("plan"), x.get("set"), x.get("declaration")) == ("judged", a.set, a.declaration_sha256) for x in ledger_lines()):
+        if any((x["plan"], x["set"], x["declaration"]) == ("judged", a.set, a.declaration_sha256) for x in begun):
             return "the set was begun under this declaration"  # a cut one too: what its rows showed is not judged away
-        if any((x.get("plan"), x.get("set")) == ("judged", a.set) and x.get("declaration") in declared["line"] for x in ledger_lines()):
+        if any((x["plan"], x["set"]) == ("judged", a.set) and x["declaration"] in declared["line"] for x in begun):
             return "the set was begun under a replaced declaration"
 
     def counts(x):
-        """Whether a line's part ran under this declaration, or under one of its line that keeps its runs together with these."""
+        """Whether a part ran under this declaration, or under one of its line that keeps its runs together with these."""
         if x["declaration"] == a.declaration_sha256:
             return True
         f = Path(x.get("declaration_file") or "none")
         return x["declaration"] in declared.get("line", ()) and f.is_file() and M["sha"](f) == x["declaration"] and not M["parted"](declared, json.loads(f.read_text(encoding="utf-8")))
-    done = [x for x in lines if "open" in x and ended[x["open"]]["whole"]]
+    done = [x for x in begun if x["whole"]]
     whole = {(x["plan"], x["set"]) for x in done if x["plan"] != "draft" and counts(x)}
     if at == 1 and not any(x["plan"] == "draft" and x["backend"] == "codex" for x in done):
         return "no draft on Codex has ended whole"
     if missing := [p for p in ORDER[1:at] if p not in whole]:
         return "an earlier part has not run whole under this declaration: " + " ".join(missing[0])
-    rest = sum(need([({"id": k}, M["RUNS"][k]) for k in KINDS[s]]) for _, s in ORDER[at + 1:-1])
-    if used + want + rest + M["STOP_AT"] > CAP:
-        return f"the cap leaves {CAP - used} calls: this part needs {want}, the deciding ones after it {rest}, and eight more"
     return None
-
-
-def begin(a, plan, declared, start):
-    """The balance, the admission and the opening line under one lock, so that of two drivers one starts. start(the calls left) makes the runner."""
-    with ledger_lock():
-        used = spent()
-        if why := may_start(a, plan, used, declared):
-            raise SystemExit(f"not started: {why}")
-        r = start(CAP - used)
-        line = {"open": secrets.token_hex(8), "plan": a.plan, "set": a.set, "backend": a.backend, "declaration": a.declaration_sha256, "declaration_file": str(a.declaration.resolve()) if a.declaration else None,
-                "out": str(a.out), "dir": str(r.dir), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
-        write_line(line)  # before the daemon: a driver that is killed leaves it open
-    return r, line
-
-
-def close(a):
-    """Ends the line of a run whose driver was killed: its daemon is stopped, then its calls are counted."""
-    with ledger_lock():
-        line = next((x for x in open_lines() if Path(x["dir"]) == a.dir.resolve()), None)
-        if line is None:
-            raise SystemExit("no open line of this folder")
-        home = a.dir.resolve() / "mbhome"
-        try:
-            x = ending(line, WORKS["count_home"](a.exe, home, test_env(home)), False, True, unstored(home))
-        except E["EvalAbort"] as e:
-            raise SystemExit(f"not counted: {e.detail}")
-        write_line(x)
-    print(json.dumps(x))
-    return 0
-
-
-def looked(a):
-    """Says in the ledger that somebody looked at a run with a call whose outcome was not stored: the next part may start."""
-    with ledger_lock():
-        line = next((x for x in unlooked() if Path(x["dir"]) == a.dir.resolve()), None)
-        if line is None:
-            raise SystemExit("no such run to look at")
-        write_line({"looked": line["open"], "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-    return 0
 
 
 def refuse(a):
@@ -1152,13 +1061,13 @@ def refuse(a):
 
 def relay_for(a, reply=None):
     """Runs a command (E10 or E11 by launch.ps1) beside the relay, whose port stands for {port} in it. The driver of a part never holds the login, so
-    the summarizer of its test home asks here (U289). At most a.calls calls are handed on; the relay ends with the command."""
+    the summarizer of its test home asks here (U289). The relay ends with the command."""
     if not reply and not (a.claude and "CLAUDE_CODE_OAUTH_TOKEN" in os.environ):
         raise SystemExit("no terminal that holds the login")
     if not any("{port}" in c for c in a.command):
         raise SystemExit("the command does not name {port}")
     r = Runner.__new__(Runner)
-    r.a, r.done, r.room, r.models, r.env = a, 0, a.calls, set(), test_env("none")
+    r.a, r.done, r.models, r.env = a, 0, set(), test_env("none")
     port = r.listen(reply or r.relay)
     code = subprocess.run([c.replace("{port}", str(port)) for c in a.command]).returncode
     print(f"relay: {r.done} calls, models {sorted(r.models)}", flush=True)
@@ -1275,20 +1184,23 @@ def run(a):
     why = refuse(a)  # first: it checks the declaration's digest
     if not why and a.backend != "stub" and a.plan != "draft" and (missing := facts_missing([c for c, _ in plan], names)):
         why = "facts that the readers are not asked for: " + ", ".join(missing)
+    if not why and a.backend != "stub":
+        why = may_start(a, plan, json.loads(Path(a.declaration).read_text(encoding="utf-8")) if a.declaration else {})
+    part = a.out.with_name(a.out.name + ".part")
+    if not why and (a.out.exists() or part.exists()):
+        why = "its rows file is there already"
     if why:
         raise SystemExit(f"not started: {why}")
-
-    def start(room):
-        r = Runner(a, [c for c, _ in plan])
-        r.room = room
-        if a.backend == "codex":
-            # an executable that does not exist: the command records the login link and no call is made; the real path comes after it
-            r.settings(backends=["codex"], codex_path=str(r.dir / "none.exe"))
-        else:
-            r.serve(r.stub if a.backend == "stub" else r.relay)
-        return r
-    r, line = (start(CAP), None) if a.backend == "stub" else begin(a, plan, json.loads(Path(a.declaration).read_text(encoding="utf-8")) if a.declaration else {}, start)
-    rows, stopped = [], None
+    r, rows, stopped = Runner(a, [c for c, _ in plan]), [], None
+    if a.backend == "codex":
+        # an executable that does not exist: the command records the login link and no call is made; the real path comes after it
+        r.settings(backends=["codex"], codex_path=str(r.dir / "none.exe"))
+    else:
+        r.serve(r.stub if a.backend == "stub" else r.relay)
+    line = {"open": secrets.token_hex(8), "plan": a.plan, "set": a.set, "backend": a.backend, "declaration": a.declaration_sha256, "declaration_file": str(a.declaration.resolve()) if a.declaration else None,
+            "out": str(a.out), "dir": str(r.dir), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if a.backend != "stub":
+        write_line(line)  # before the daemon: a judged set whose driver is killed was begun all the same
     daemon, whole = subprocess.Popen([a.exe, "daemon", "run"], env=r.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), False
     try:
         for _ in range(100):
@@ -1299,29 +1211,20 @@ def run(a):
             r.cli("summarizer", "test", "--backend", "codex", CODEX_HOME=str(a.codex_home))
             with r.db() as c:
                 got = c.execute("SELECT v FROM meta WHERE k='summary_codex_home'").fetchone()
-            if r.calls() or not got or got[0] != f"fallback {a.codex_home}":
+            if r.calls() != 0 or not got or got[0] != f"fallback {a.codex_home}":
                 raise SystemExit("isolation: the summarizer has another Codex home than the marked one")
             time.sleep(1.1)
             r.settings(backends=["codex"], codex_path=str(a.codex), codex={"model": a.codex_model, "effort": a.codex_effort})
-        with open(a.out, "x", encoding="utf-8") as f:
+        with open(part, "x", encoding="utf-8") as f:
             f.write(json.dumps({"plan": a.plan, "set": a.set, "backend": a.backend, "exe": M["sha"](a.exe), "declaration": a.declaration_sha256, "at": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
             for n in range(1, max(k for _, k in plan) + 1):
                 for case, runs in plan:
                     if n > runs or stopped:
                         continue
-                    if at_cap(r.calls(), r.room):
-                        stopped = "the cap is used up"
-                        continue
-                    if unstored(r.home):
-                        stopped = "the daemon could not store a call's outcome"
-                        continue
                     try:
                         row = r.one(case, n, a.declaration_sha256)
-                    except Capped:
-                        stopped = f"the cap is used up in {run_name(a.plan, case, n)}"
-                        continue
                     except Stopped as e:
-                        stopped = f"{case['id']}-{n}: {e}"
+                        stopped = f"a setup error in {case['id']}-{n} stopped the backend {e}"
                         continue
                     if case["id"] in facts:
                         row["facts"] = facts[case["id"]]
@@ -1334,16 +1237,14 @@ def run(a):
         print("stop", r.cli("daemon", "stop").stdout.strip())
         with contextlib.suppress(subprocess.TimeoutExpired):
             daemon.wait(20)
-        if a.backend != "stub":
-            if daemon.poll() is None:
-                print("the daemon did not end: its line in the ledger stays open")
-            else:  # only now: a summary that ended while the daemon stopped has logged its calls
-                db = r.home / "membaton.db"
-                x = ending(line, r.calls() if db.exists() else 0, whole, not whole or E["summary_due"](db), unstored(r.home))
-                if x.get("unstored"):
-                    stopped = stopped or "the daemon could not store a call's outcome"
-                with ledger_lock():
-                    write_line(x)
+        ended = daemon.poll() is not None
+        if ended and part.exists():
+            rows = reread(rows, r.late, r.read)
+            settle(part, a.out, rows, whole)  # before the ledger's line: a part whose rows are not there is not whole
+        if not ended:
+            stopped = "the daemon did not end: the part is not whole"
+        if a.backend != "stub" and (closing := end_line(line, ended, r.calls(), whole)):
+            write_line(closing)  # only now: a summary that ended while the daemon stopped has logged its calls
     models = sorted({m for x in rows for m in x["models"]})
     print(f"{len(rows)} of {sum(n for _, n in plan)} runs, {r.calls()} calls, models {models}, " + (stopped or "whole"))
     if a.plan == "draft":
@@ -1702,13 +1603,13 @@ def selfcheck():
         check("seeding: two works with an entry the agent wrote", got["new"], ([("Print", ["A badge", "Choose ", "Written"], ["summarizer"] * 2 + ["agent"], True), ("Move ", ["Photos ", "Copy th"], ["summarizer"] * 2, True)], True))
         check("seeding: the last release's one document", got["old"], ([("Move ", ["Photos ", "Copy th", "Written"], ["summarizer"] * 2 + ["agent"], True)], True))
 
-        # plans, caps and stops
+        # plans and stops
         ns = lambda **k: types.SimpleNamespace(**{"plan": "judged", "set": "works", "backend": "codex", "limits": "s1-x,s3-x", "only": None, "declaration": None, "declaration_sha256": "d", "exe": str(t / "exe"), "dir": t / "run",
                                                   "codex_home": None, "codex": None, "claude": None, "cases": [], "codex_model": "m", "codex_effort": "e", "claude_model": "c", **k})
-        size = lambda **k: (lambda p: (len(p), sum(n for _, n in p), need(p)))(plan_of(ns(**k), cases))
-        check("plans: cases, runs and calls", {k: size(**v) for k, v in {"works": {}, "documents": {"set": "documents"}, "items": {"set": "items"}, "speakers": {"set": "speakers"}, "draft": {"plan": "draft"}, "limit": {"plan": "limit"}, "alarm": {"plan": "alarm", "set": None},
+        size = lambda **k: (lambda p: (len(p), sum(n for _, n in p)))(plan_of(ns(**k), cases))
+        check("plans: cases and runs", {k: size(**v) for k, v in {"works": {}, "documents": {"set": "documents"}, "items": {"set": "items"}, "speakers": {"set": "speakers"}, "draft": {"plan": "draft"}, "limit": {"plan": "limit"}, "alarm": {"plan": "alarm", "set": None},
                                                                      "steps": {"set": "steps"}, "steps alarm": {"plan": "alarm", "set": "steps"}, "steps compare": {"plan": "compare", "set": "steps"}, "draft of two": {"plan": "draft", "only": "q1-x,l3-x"}, "stub": {"plan": "draft", "backend": "stub"}}.items()},
-              {"works": (17, 100, 125), "documents": (10, 50, 53), "items": (10, 50, 75), "speakers": (7, 35, 37), "draft": (52, 260, 317), "limit": (4, 20, 22), "alarm": (50, 98, 117), "steps": (6, 30, 33), "steps alarm": (6, 30, 33), "steps compare": (6, 30, 33), "draft of two": (2, 10, 16), "stub": (52, 52, 64)})
+              {"works": (17, 100), "documents": (10, 50), "items": (10, 50), "speakers": (7, 35), "draft": (52, 260), "limit": (4, 20), "alarm": (50, 98), "steps": (6, 30), "steps alarm": (6, 30), "steps compare": (6, 30), "draft of two": (2, 10), "stub": (52, 52)})
         real = LEDGER
         stock = lambda: (real.read_bytes() if real.exists() else None, sorted(E["RUNS"].glob("*")))
         before = stock()
@@ -1717,126 +1618,62 @@ def selfcheck():
         claude = {"plan": "alarm", "set": "steps", "backend": "claude"}
         two = {"plan": "draft", "set": None, "only": "q1-x,l3-x"}
         before_it = {"plan": "compare", "set": "steps"}
-        parts = [("judged", "steps"), ("judged", "documents"), ("judged", "items"), ("alarm", "steps")]
+        stages = [("judged", "steps"), ("judged", "documents"), ("judged", "items"), ("alarm", "steps")]
         begun = lambda n, plan, set_, **k: {"open": str(n), "plan": plan, "set": set_, "backend": "codex", "declaration": "d", **k}
         end = lambda n, **k: {"close": str(n), "calls": 0, "whole": True, **k}
         drafted = [begun(90, "draft", None), end(90)]
-        ran = lambda n: drafted + [x for i, p in enumerate(parts[:n]) for x in (begun(i, *p), end(i))]
+        ran = lambda n: drafted + [x for i, p in enumerate(stages[:n]) for x in (begun(i, *p), end(i))]
 
-        def go(used, lines=(), declared={"part": "steps", "line": []}, **k):
-            said({"calls": used}, *lines)
+        def go(lines=(), declared={"part": "steps", "line": []}, **k):
+            said(*lines)
             a = ns(**{"set": "steps", **k})
-            return may_start(a, plan_of(a, cases), spent(), declared)
-        short = lambda left, want, rest: f"the cap leaves {left} calls: this part needs {want}, the deciding ones after it {rest}, and eight more"
-        check("0053: a part starts only when what is left covers it, the deciding parts after it and the margin; the last one decides nothing",
-              [go(u, ran(n), **k) for n, k, need_ in ((0, {}, 202), (1, {"set": "documents"}, 169), (2, {"set": "items"}, 116), (3, claude, 41), (4, before_it, 41)) for u in (CAP - need_, CAP - need_ + 1)],
-              [None, short(201, 33, 161), None, short(168, 53, 108), None, short(115, 75, 33), None, short(40, 33, 0), None, short(40, 33, 0)])
-        drawn = [begun(9, "draft", None), end(9, calls=30)]
-        check("0053: a draft leaves room for what is left of both wordings and for every deciding part", [go(43, **two), go(44, **two), go(43, drawn, **two), go(76, drawn, **two), go(77, drawn, **two)], [None, short(256, 55, 194), None, short(194, 25, 194), short(193, 25, 194)])
+            return may_start(a, plan_of(a, cases), declared)
+        lots = lambda n: [{**x, "calls": 10 ** 6} if "close" in x else x for x in ran(n)]
+        check("U292: a part starts whatever number of calls the ledger shows", [go(lots(n), **k) for n, k in ((0, two), (0, {}), (1, {"set": "documents"}), (2, {"set": "items"}), (3, claude), (4, before_it))], [None] * 6)
         order = "an earlier part has not run whole under this declaration: "
-        check("0053: the parts run in their order, each whole", [go(0, ran(0), set="documents"), go(0, ran(1), set="items"), go(0, ran(2), **claude), go(0, ran(3), **before_it), go(0, [begun(0, "judged", "steps"), end(0, whole=False)], set="documents"), go(0, ran(1), set="documents", declaration_sha256="e")],
+        check("0053: the parts run in their order, each whole", [go(ran(0), set="documents"), go(ran(1), set="items"), go(ran(2), **claude), go(ran(3), **before_it), go([begun(0, "judged", "steps"), end(0, whole=False)], set="documents"), go(ran(1), set="documents", declaration_sha256="e")],
               [order + x for x in ("judged steps", "judged documents", "judged items", "alarm steps", "judged steps", "judged steps")])
         decl = {"part": "steps", "marks": 1, "case_limit": 1, "instruction": 1, "fixture": 1, "plugin": 1, "inputs": 1, "settings": 1, "exe": {"sha256": "b"}, "code": {}, "line": []}
         (t / "d-old.json").write_text(json.dumps(decl))
         was = M["sha"](t / "d-old.json")
         kept_ = lambda **k: drafted + [begun(0, "judged", "steps", declaration=was, **{"declaration_file": str(t / "d-old.json"), **k}), end(0)]
         check("0053: a part under a replaced declaration counts only when that one is there and has the same build, instruction and inputs",
-              [go(0, kept_(**k), {**decl, "line": [was], **x}, set="documents", declaration_sha256="e") for k, x in (({}, {}), ({}, {"exe": {"sha256": "c"}}), ({}, {"instruction": 2}), ({}, {"inputs": 2}), ({}, {"line": []}), ({"declaration_file": str(t / "gone")}, {}), ({"declaration_file": None}, {}))],
+              [go(kept_(**k), {**decl, "line": [was], **x}, set="documents", declaration_sha256="e") for k, x in (({}, {}), ({}, {"exe": {"sha256": "c"}}), ({}, {"instruction": 2}), ({}, {"inputs": 2}), ({}, {"line": []}), ({"declaration_file": str(t / "gone")}, {}), ({"declaration_file": None}, {}))],
               [None] + [order + "judged steps"] * 6)
         check("0053: the first judged set needs a draft on Codex that ended whole, and no draft starts after a judged set was begun",
-              [go(0, x, **k) for x, k in (((), {}), ([begun(9, "draft", None), end(9, whole=False)], {}), ([begun(9, "draft", None, backend="claude"), end(9)], {}), (drafted, {}), (drafted, two), (ran(1), two), (drafted + [begun(0, "judged", "steps", declaration="z"), end(0, whole=False)], two))],
+              [go(x, **k) for x, k in (((), {}), ([begun(9, "draft", None), end(9, whole=False)], {}), ([begun(9, "draft", None, backend="claude"), end(9)], {}), (drafted, {}), (drafted, two), (ran(1), two), (drafted + [begun(0, "judged", "steps", declaration="z"), end(0, whole=False)], two))],
               ["no draft on Codex has ended whole"] * 3 + [None, None] + ["a judged set was begun: no draft starts any more"] * 2)
 
-        def race():
-            said(*drafted)
-            a, got = ns(set="steps", out=t / "o", declaration=t / "d-old.json"), []
-
-            def driver(i):
-                try:
-                    got.append(begin(a, plan_of(a, cases), decl, lambda room: (time.sleep(0.3), types.SimpleNamespace(dir=t / str(i), room=room))[1])[0].room)
-                except SystemExit as e:
-                    got.append(str(e))
-            both_ = [threading.Thread(target=driver, args=(i,)) for i in range(2)]
-            [x.start() for x in both_], [x.join() for x in both_]
-            return got, len(open_lines()), open_lines()[0].get("declaration_file") == str((t / "d-old.json").resolve())
-        check("0053: of two drivers that begin at once one starts, the other finds its line", race(), ([CAP, "not started: a run has no end in the ledger: close it first"], 1, True))
-
-        def closed():
-            said(begun(1, "draft", None, dir=str((t / "killed").resolve())))
-            real_count, seen = WORKS["count_home"], []
-
-            def count(*_):
-                with open(LEDGER.with_name("ledger.lock"), "a+b") as f:
-                    f.seek(0)
-                    try:
-                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                        seen.append("free")
-                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        seen.append("held")
-                return 3
-            WORKS["count_home"] = count
-            try:
-                with contextlib.redirect_stdout(None):
-                    close(types.SimpleNamespace(dir=t / "killed", exe="x"))
-            finally:
-                WORKS["count_home"] = real_count
-            return seen, spent(), open_lines()
-        check("0053: close holds the same lock", closed(), (["held"], 7, []))
-
-        def lost():
-            home = t / "lost" / "mbhome"
-            (home / "logs").mkdir(parents=True)
-            log = home / "logs" / "hook.log"
-            told_ = lambda s: log.write_text(f"2026-01-01T00:00:00Z codex summarizer {s}\n", encoding="utf-8")
-            seen = [unstored(home)]
-            told_("the backend gave no usable reply")
-            seen.append(unstored(home))
-            told_("cannot store the run's result (database error: disk I/O error); retried later")
-            seen.append(unstored(home))
-            log.replace(log.with_name("hook.log.1"))
-            told_("another line")
-            seen.append(unstored(home))
-            halted = Runner(ns(dir=t / "halted"), [])
-            shutil.copytree(home / "logs", halted.home / "logs")
-            try:
-                halted.halt(0)
-            except Stopped as e:
-                seen.append(str(e))
-            said(*drafted, begun(1, "draft", None, dir=str((t / "lost").resolve())))
-            real_count, a = WORKS["count_home"], ns(**two)
-            WORKS["count_home"] = lambda *_: 3
-            try:
-                with contextlib.redirect_stdout(None):
-                    close(types.SimpleNamespace(dir=t / "lost", exe="x"))
-            finally:
-                WORKS["count_home"] = real_count
-            seen.append({k: v for k, v in ledger_lines()[-1].items() if k not in ("close", "at")})
-            for _ in range(2):
-                seen.append(may_start(a, plan_of(a, cases), spent(), {}))
-                try:
-                    looked(types.SimpleNamespace(dir=t / "lost"))
-                except SystemExit as e:
-                    seen.append(str(e))
-            return seen
-        check("0053: a call whose outcome the daemon could not store ends its part as cut with four calls more, and nothing starts until it was looked at", lost(),
-              [False, False, True, True, "the daemon could not store a call's outcome", {"calls": 7, "cut": True, "whole": False, "unstored": True},
-               "a call's outcome was not stored: look at that run, then cases.py looked --dir " + str((t / "lost").resolve()), None, "no such run to look at"])
-        check("0053: a whole part with such a call is not whole, and the line is the product's own", ({k: v for k, v in ending(begun(1, "judged", "steps"), 7, True, False, True).items() if k != "at"}, UNSTORED in (HERE.parent.parent / "src" / "summarizer" / "digest.rs").read_text(encoding="utf-8")),
-              ({"close": "1", "calls": 11, "cut": True, "whole": False, "unstored": True}, True))
-        check("0053: what is no part of it does not start, nor one on the other backend, nor with a case missing", [go(0, **k) for k in ({"set": "works"}, {"set": "speakers"}, {"plan": "limit", "set": None}, {"backend": "claude"}, {**claude, "backend": "codex"}, {**claude, "set": "items"})]
-              + [may_start(ns(set="steps"), plan_of(ns(set="steps"), [c for c in cases if c["id"] != "t6-x"]), 0, {"line": []})], ["no part of this change"] * 6 + ["the set is not whole"])
+        check("0053: what is no part of it does not start, nor one on the other backend, nor with a case missing", [go(**k) for k in ({"set": "works"}, {"set": "speakers"}, {"plan": "limit", "set": None}, {"backend": "claude"}, {**claude, "backend": "codex"}, {**claude, "set": "items"})]
+              + [may_start(ns(set="steps"), plan_of(ns(set="steps"), [c for c in cases if c["id"] != "t6-x"]), {"line": []})], ["no part of this change"] * 6 + ["the set is not whole"])
         one = begun(1, "judged", "steps")
-        check("a set starts once under a declaration, however it ended, and nothing while a line of the ledger is open",
-              [go(0, drafted + x, **k) for x, k in (([one], {}), ([one], two), ([one, end(1, whole=False)], {}), ([one, end(1)], {}), ([one, end(1, cut=True)], {}), ([one, end(1)], {"declaration_sha256": "e"}), ([{**one, "plan": "draft"}, end(1)], {}))],
-              ["a run has no end in the ledger: close it first"] * 2 + ["the set was begun under this declaration"] * 3 + [None, None])
-        check("nor a set that was begun under any declaration of the line that this one replaces", [go(0, [*drafted, one, end(1)], {"part": "steps", "line": x}, declaration_sha256="e") for x in (["d"], ["c", "d"], ["c"])], ["the set was begun under a replaced declaration"] * 2 + [None])
-        begun, end = begun(1, "judged", "steps"), lambda **k: {"close": "1", "calls": 5, "whole": False, **k}
-        said({"calls": 40}, begun, end(calls=21))
-        check("the ledger counts drafts and repeats", (spent(), (globals().update(LEDGER=t / "no"), spent(), globals().update(LEDGER=t / "ledger"))[1]), (61, 0))
-        check("the end of a run: its calls, four more when it was cut", [{k: v for k, v in ending(begun, *x).items() if k != "at"} for x in ((7, True, False), (7, False, True))],
-              [{"close": "1", "calls": 7, "cut": False, "whole": True}, {"close": "1", "calls": 11, "cut": True, "whole": False}])
-        check("a case is stopped, and none starts, when eight calls are left", [at_cap(c, 20) for c in (11, 12, 19)], [False, True, True])
+        check("a set starts once under a declaration, however it ended and also when its driver was killed; a killed draft holds nothing back",
+              [go(drafted + x, **k) for x, k in (([one], {}), ([one], two), ([one, end(1, whole=False)], {}), ([one, end(1)], {}), ([one, end(1)], {"declaration_sha256": "e"}), ([{**one, "plan": "draft"}], {}), ([{**one, "plan": "draft"}], two))],
+              ["the set was begun under this declaration", "a judged set was begun: no draft starts any more"] + ["the set was begun under this declaration"] * 2 + [None] * 3)
+        check("nor a set that was begun under any declaration of the line that this one replaces", [go([*drafted, one, end(1)], {"part": "steps", "line": x}, declaration_sha256="e") for x in (["d"], ["c", "d"], ["c"])], ["the set was begun under a replaced declaration"] * 2 + [None])
+        said({**one, "dir": "x", "out": "y"}, {"close": "1", "at": "z", "calls": 15, "cut": False, "whole": True}, begun(2, "draft", None))
+        check("a part whose daemon did not end gets no end in the ledger, so it is not whole", (end_line(begun(1, "alarm", "steps"), False, 30, True), {k: v for k, v in end_line(begun(1, "alarm", "steps"), True, 30, True).items() if k != "at"}),
+              (None, {"close": "1", "calls": 30, "whole": True}))
+        late = {"b": ("b", "case")}
+        check("a run without an answer is read again after the daemon's end, and stays without one", reread([{"run": "a", "answer": True}, {"run": "b", "answer": False, "texts": [], "facts": {"x": "y"}}], late,
+              lambda name, case, closed: {"run": name, "answer": not closed, "texts": ["written late"], "flags": kept_flags({"program": ["p"], "step_over": ["o"]}, not closed)}),
+              [{"run": "a", "answer": True}, {"run": "b", "answer": False, "texts": ["written late"], "flags": {"program": ["p"]}, "facts": {"x": "y"}}])
+        wrote = [{"outcome": "failed"}, {"outcome": "written"}]
+        check("an answer counts when it is stored, nothing waits and the ten minutes were not over", [answered(*x) for x in ((wrote, 0, False), (wrote, 0, True), (wrote, 1, False), (wrote[:1], 0, False))], [True, False, False, False])
+        part, out = t / "rows.jsonl.part", t / "rows.jsonl"
+        part.write_text("head\nold\n")
+        settle(part, out, [{"run": "a"}], False)
+        cut = (out.exists(), part.read_text())
+        (t / "rows.jsonl.part.new").mkdir()  # nothing can be written there
+        with contextlib.suppress(OSError):
+            settle(part, out, [{"run": "b"}], True)
+        failed = (out.exists(), part.read_text())
+        (t / "rows.jsonl.part.new").rmdir()
+        settle(part, out, [{"run": "b"}], True)
+        check("the rows file is there only for a whole part, and a failed write leaves the rows as they were", (cut, failed, out.read_text(), part.exists()),
+              ((False, 'head\n{"run": "a"}\n'),) * 2 + ('head\n{"run": "b"}\n', False))
+        check("the ledger's parts, also of the lines from before U292; one without an end is not whole", [{k: x.get(k) for k in ("plan", "set", "dir", "calls", "whole")} for x in parts()],
+              [{"plan": "judged", "set": "steps", "dir": "x", "calls": 15, "whole": True}, {"plan": "draft", "set": None, "dir": None, "calls": None, "whole": False}])
 
         # git without the owner's configuration: a hook that it names must not run
         own = t / "owner"
@@ -1866,7 +1703,7 @@ def selfcheck():
         check("the relay tells a usage limit, an unusable answer and a failed call apart", [x and (x[0], x[1].get("content", [{}])[0].get("text")) for x in told],
               [None, (200, "{}"), (429, None), (200, "{}"), (529, None), (529, None)])
         ask = "import json,sys,urllib.request as u;p=u.build_opener(u.ProxyHandler({}));g=lambda *a:json.loads(p.open(u.Request('http://127.0.0.1:'+sys.argv[1]+'/',*a)).read());sys.exit(7 if g()['model']=='haiku' and g(b'{\"n\":3}')=={'got':3} else 1)"
-        by = lambda *c: argparse.Namespace(claude="x", claude_model="haiku", calls=5, command=[sys.executable, "-I", "-c", ask, *c])
+        by = lambda *c: argparse.Namespace(claude="x", claude_model="haiku", command=[sys.executable, "-I", "-c", ask, *c])
         try:
             unnamed = relay_for(by("1"), lambda b: (200, {}))
         except SystemExit as e:
@@ -1909,10 +1746,10 @@ def selfcheck():
               ["the build is no debug build: it would open the real ~/.membaton", "isolation: no marked Codex test home", "isolation: codex_home, no marked Codex test home", "isolation: no marked Codex test home", "no declaration", None,
                "changed since the declaration: setting codex_model", "a case file is not declared", "the build is not declared", None, "plan compare runs the build before, not the judged one", "isolation: membaton_home", "isolation: the Codex test home holds instructions or settings"])
 
-        no = [subprocess.run([sys.executable, "-I", "-X", "utf8", __file__, *x, "--ledger", str(t / "x")], capture_output=True, text=True, encoding="utf-8").stderr for x in
-              (("run", "--plan", "limit", "--backend", "stub", "--exe", str(t / "x"), "--cases", str(t / "x"), "--dir", str(t / "x"), "--out", str(t / "x")), ("close", "--exe", str(t / "x"), "--dir", str(t / "x")))]
+        no = subprocess.run([sys.executable, "-I", "-X", "utf8", __file__, "run", "--plan", "limit", "--backend", "stub", "--exe", str(t / "x"), "--cases", str(t / "x"), "--dir", str(t / "x"), "--out", str(t / "x"), "--ledger", str(t / "x")],
+                            capture_output=True, text=True, encoding="utf-8").stderr
         check("one ledger for all plans and worktrees: in the main checkout, no option changes it, the self-check does not write there",
-              (real, ["unrecognized arguments: --ledger" in e for e in no], stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0053" / "ledger.jsonl", [True, True], True))
+              (real, "unrecognized arguments: --ledger" in no, stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0053" / "ledger.jsonl", True, True))
         globals()["LEDGER"] = real
 
     text = "Handoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n\nUser: Move the photos 99\n- [15] decision, confirmed: Upload retries\n\nwork: which work are the turns on?\n- 14: Move the photos"
@@ -1967,20 +1804,10 @@ def main():
     y = sub.add_parser("relay", help="runs a command beside the relay to claude -p; {port} in it is the relay's port")
     y.add_argument("--claude", default=shutil.which("claude.exe") or shutil.which("claude"))
     y.add_argument("--claude-model", default="haiku")
-    y.add_argument("--calls", type=int, required=True)
     y.add_argument("command", nargs=argparse.REMAINDER)
-    c = sub.add_parser("close", help="ends the ledger's line of a run whose driver was killed")
-    c.add_argument("--exe", required=True)
-    c.add_argument("--dir", type=Path, required=True)
-    k = sub.add_parser("looked", help="lets the next part start after a run with a call whose outcome the daemon could not store was looked at")
-    k.add_argument("--dir", type=Path, required=True)
     a = ap.parse_args()
     if a.cmd == "selfcheck":
         return selfcheck()
-    if a.cmd == "looked":
-        return looked(a)
-    if a.cmd == "close":
-        return close(a)
     if a.cmd == "relay":
         a.command = a.command[a.command[:1] == ["--"]:]
         return relay_for(a)
