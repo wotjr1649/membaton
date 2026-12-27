@@ -1,0 +1,5 @@
+# 0057 Works in order: Status
+
+- State: **open** since 2026-12-27 on the owner's word ([U301](../../specs/decisions.md#u301)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md). [0054](../0054-release-0-23-0/status.md) stays paused beside it for its observation, which goes on with 0.24.0 since the owner's PC was updated on the same day.
+- P0 done: the independent [U15](../../specs/decisions.md#u15) audit of the spec, the plan and U301 is **PASS** in its seventh round; all findings are taken. The first round led to a simpler model: turns on record instead of memberships, and an end that follows from the turns instead of a wait.
+- Next: P1.
