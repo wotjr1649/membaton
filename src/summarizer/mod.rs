@@ -354,6 +354,7 @@ const MAX_RULE_ENTRIES: usize = 5;
 /// entry. None is cut or reworded.
 #[derive(Default)]
 struct Rules {
+    /// As typed, a line break kept: a clause ends there. It is stored with a space in its place.
     add: Vec<String>,
     /// Those that failed a check: left out, and counted unless an entry holds their words.
     failed: Vec<String>,
@@ -361,7 +362,8 @@ struct Rules {
 
 /// Whether two normalized quotes overlap: one holds the other, or one ends as the other begins over at least the length of a quote.
 fn overlaps(a: &str, b: &str) -> bool {
-    let runs_on = |a: &str, b: &str| a.char_indices().any(|(i, _)| a[i..].chars().count() >= evidence::QUOTE_MIN && b.starts_with(&a[i..]));
+    // the end of `a` that `b` can begin with is no longer than `b`: a quote of any length costs one walk
+    let runs_on = |a: &str, b: &str| a.char_indices().any(|(i, _)| a.len() - i <= b.len() && b.starts_with(&a[i..]) && a[i..].chars().count() >= evidence::QUOTE_MIN);
     a.contains(b) || b.contains(a) || runs_on(a, b) || runs_on(b, a)
 }
 
@@ -391,37 +393,97 @@ fn rules_of(core: &Core, a: &Answer, sent: &[SentLine], paths: Option<&PathCheck
         let text = one_line(handoff::unlabelled(r.quote.trim())).trim().to_string();
         let stored = handoff::stored(&text, Some(&core.token));
         // as typed: the text that is stored is then the user's own span, not the model's copy of it
-        let passes = sent.iter().any(|l| l.typed.iter().any(|p| p.holds_whole(&text)))
-            && quoted(&text).is_some()
+        let typed = sent.iter().flat_map(|l| &l.typed).find_map(|p| p.holds_whole(&text));
+        let passes = quoted(&text).is_some()
             && stored.chars().count() <= Section::Agreed.limit().1
             && paths.is_none_or(|p| p.text(&text) == text)
             && core.language.violating(&stored).is_empty();
-        if !passes {
-            out.failed.push(text);
-        } else if !out.add.iter().any(|x| holds_words(x, &text)) {
-            out.add.retain(|x| !holds_words(&text, x));
-            out.add.push(text);
+        match typed {
+            Some(typed) if passes => {
+                if !out.add.iter().any(|x| holds_words(x, &text)) {
+                    out.add.retain(|x| !holds_words(&text, x));
+                    out.add.push(typed.to_string());
+                }
+            }
+            _ => out.failed.push(text),
         }
     }
     out
 }
 
-/// Whether `text` is `held` with a negation at it: an English one right before its words, a Korean one right after them. A rule and its
-/// negation hold each other's words and are not one text (U285); a negation of something else in `text` leaves `held` as it is.
-fn negates(text: &str, held: &str) -> bool {
-    let (text, held) = (spaced_words(text), spaced_words(held));
-    let Some((before, after)) = text.split_once(&held) else { return false };
-    let (before, after): (Vec<&str>, Vec<&str>) = (before.split(' ').filter(|w| *w != "ever").collect(), after.split(' ').collect());
-    let korean = |w: &str| matches!(w, "안" | "못" | "마" | "마라" | "마세요" | "말고" | "말아" | "말라") || w.contains('않') || w.contains("금지");
-    match before.as_slice() {
-        [.., "no" | "not" | "never" | "without" | "cannot" | "dont"] => true,
-        [.., verb, "t"] if verb.ends_with('n') => true,
-        _ => match after.as_slice() {
-            [w, ..] if korean(w) => true,
-            [w, next, ..] => w.ends_with('지') && korean(next),
-            _ => false,
-        },
+/// The words of `s`, a contraction as one, each with whether its clause ends after it: at a line break, or at a mark that no word goes on
+/// from. An end before the first word stands after an empty one.
+fn clause_words(s: &str) -> Vec<(String, bool)> {
+    let mut words: Vec<(String, bool)> = Vec::new();
+    for (n, line) in s.split('\n').enumerate() {
+        let line = evidence::normalize(line);
+        let (mut ends, mut inside) = (n > 0, false);
+        let mut chars = line.chars().peekable();
+        loop {
+            if std::mem::take(&mut ends) {
+                match words.last_mut() {
+                    Some(w) => w.1 = true,
+                    None => words.push((String::new(), true)),
+                }
+            }
+            let Some(c) = chars.next() else { break };
+            let goes_on = chars.peek().is_some_and(|n| n.is_alphanumeric());
+            if c.is_alphanumeric() || inside && goes_on && "'’".contains(c) {
+                let c = if c == '’' { '\'' } else { c };
+                match words.last_mut() {
+                    Some(w) if inside => w.0.push(c),
+                    _ => words.push((c.to_string(), false)),
+                }
+                inside = true;
+            } else {
+                (ends, inside) = (!goes_on && ".!?;:,…。".contains(c), false);
+            }
+        }
     }
+    words
+}
+
+fn negation_en(w: &str) -> bool {
+    matches!(w, "no" | "not" | "never" | "without" | "cannot" | "dont") || w.ends_with("n't")
+}
+
+fn negation_ko(w: &str) -> bool {
+    matches!(w, "안" | "못" | "마" | "마라" | "마세요" | "말고" | "말아" | "말라") || w.contains('않') || w.contains("금지")
+}
+
+/// Whether `text` is `held` with a negation at it, in one clause: an English one right before its words, a Korean one right after them. A
+/// rule and its negation hold each other's words and are not one text (U285); a negation of something else in `text` leaves `held` as it is.
+fn negates(text: &str, held: &str) -> bool {
+    let (text, mut held) = (clause_words(text), clause_words(held));
+    held.retain(|w| !w.0.is_empty());
+    !held.is_empty()
+        && text.windows(held.len()).enumerate().any(|(i, at)| {
+            let ends = at.last().is_some_and(|w| w.1);
+            let after = if ends { &[] } else { &text[i + held.len()..] };
+            // a clause that ends among the words and not in `held` makes them other words
+            at.iter().zip(&held).enumerate().all(|(n, (a, b))| a.0 == b.0 && (!a.1 || b.1 || n + 1 == held.len()))
+                && (text[..i].iter().rev().take_while(|w| !w.1).find(|w| w.0 != "ever").is_some_and(|w| negation_en(&w.0))
+                    || match after {
+                        // a stored text has lost its line breaks: "금지" before a further word can begin the next thing said
+                        [w, rest @ ..] if negation_ko(&w.0) => w.0 != "금지" || w.1 || rest.is_empty(),
+                        // "쓰지 마": the verb's ending, then its negation
+                        [w, next, ..] => !w.1 && w.0.ends_with('지') && next.0 != "금지" && negation_ko(&next.0),
+                        _ => false,
+                    })
+        })
+}
+
+/// Whether `quote`, typed between `before` and `after`, leaves out a negation of its own clause, so that it can say the opposite: an English
+/// one on either side, or a Korean one after it. A word that joins two clauses ends one too, and "not only" denies nothing.
+fn leaves_negation(before: &str, quote: &str, after: &str) -> bool {
+    let joins = |w: &str| matches!(w, "and" | "but" | "then") || w.ends_with('고') || w.ends_with("지만");
+    let english = |words: &[(String, bool)], i: usize| negation_en(&words[i].0) && !(words[i].0 == "not" && words.get(i + 1).is_some_and(|w| w.0 == "only"));
+    // the quote ends its clause itself: nothing after it belongs to it
+    let whole = clause_words(quote).last().is_none_or(|w| w.1 || joins(&w.0));
+    let (before, after) = (clause_words(before), clause_words(after));
+    let end = after.iter().position(|w| w.1 || joins(&w.0)).map_or(after.len(), |i| i + 1);
+    let start = before.iter().rposition(|w| w.1 || joins(&w.0)).map_or(0, |i| i + 1);
+    (start..before.len()).any(|i| english(&before, i)) || !whole && (0..end).any(|i| english(&after, i) || negation_ko(&after[i].0))
 }
 
 /// The run's log line for them: counts, never a word of them.
@@ -2072,16 +2134,23 @@ struct SentLine {
 /// One piece of typed text on one line, with what stands beside it in the prompt, so that a border is judged also at its ends.
 struct Piece {
     line: String,
+    /// `line` with a line break where the prompt had one, at the same place: a clause ends there.
+    broken: String,
     span: std::ops::Range<usize>,
 }
 
 /// Sanitized, on one line: a line break and the white space around it as one space, every other space as typed.
 fn one_line(s: &str) -> String {
+    joined(s, ' ')
+}
+
+/// The same with `by` in the place of that space.
+fn joined(s: &str, by: char) -> String {
     let mut out = String::with_capacity(s.len());
     for (i, line) in sanitize::sanitize(s, true).split('\n').enumerate() {
         if i > 0 {
             out.truncate(out.trim_end().len());
-            out.push(' ');
+            out.push(by);
         }
         out.push_str(if i > 0 { line.trim_start() } else { line });
     }
@@ -2108,18 +2177,24 @@ impl Piece {
         // two characters of each side are what a border is judged by
         let before: String = text[..span.start].chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
         let after: String = text[span.end..].chars().take(2).collect();
-        let side = |cut: bool, s: String| if cut { "x".to_string() } else { one_line(&s) };
-        let (before, inner, after) = (side(cut.0, before), one_line(&text[span]), side(cut.1, after));
+        let side = |cut: bool, s: String| if cut { "x".to_string() } else { joined(&s, '\n') };
+        let (before, inner, after) = (side(cut.0, before), joined(&text[span], '\n'), side(cut.1, after));
         let span = before.len()..before.len() + inner.len();
-        Piece { line: before + &inner + &after, span }
+        let broken = before + &inner + &after;
+        Piece { line: broken.replace('\n', " "), broken, span }
     }
 
-    /// Whether `quote` (one line) stands here as typed, letter case included, from a word or number border to one.
-    fn holds_whole(&self, quote: &str) -> bool {
-        !quote.is_empty() && self.line.match_indices(quote).any(|(i, _)| {
-            let end = i + quote.len();
-            i >= self.span.start && end <= self.span.end && !splits(&self.line, i) && !splits(&self.line, end)
+    /// Where `quote` (one line) stands here as typed, letter case included, from a word or number border to one, and leaves out no negation of
+    /// its clause: that text, its line breaks kept.
+    fn holds_whole(&self, quote: &str) -> Option<&str> {
+        self.line.match_indices(quote).filter(|_| !quote.is_empty()).map(|(i, _)| (i, i + quote.len())).find(|&(i, end)| {
+            i >= self.span.start
+                && end <= self.span.end
+                && !splits(&self.line, i)
+                && !splits(&self.line, end)
+                && !leaves_negation(&self.broken[..i], quote, &self.broken[end..])
         })
+        .map(|(i, end)| &self.broken[i..end])
     }
 }
 
@@ -2711,7 +2786,7 @@ mod tests {
 
     #[test]
     fn a_typed_piece_holds_a_quote_only_from_a_border_to_a_border() {
-        let holds = |text: &str, span: std::ops::Range<usize>, cut: (bool, bool), quote: &str| Piece::new(text, span, cut).holds_whole(quote);
+        let holds = |text: &str, span: std::ops::Range<usize>, cut: (bool, bool), quote: &str| Piece::new(text, span, cut).holds_whole(quote).is_some();
         let text = "Set timeout to 1[cut]00 and retry";
         // the capture cut the prompt inside a number: what stands beside the cut is not known to be whole, on either side
         assert!(!holds(text, 0..16, (false, true), "Set timeout to 1"));

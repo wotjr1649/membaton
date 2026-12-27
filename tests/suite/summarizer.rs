@@ -2155,7 +2155,7 @@ fn a_rule_keeps_the_inner_spaces_of_the_typed_span() {
 
 #[test]
 fn a_rule_and_its_negation_are_not_the_same_removed_text() {
-    for (old, said) in [("Use tabs", "Do not use tabs"), ("Never use tabs", "use tabs"), ("Don't use tabs", "use tabs"), ("자동 commit", "자동 commit 금지"), ("Push to main", "Don't ever push to main")] {
+    for (old, said) in [("Use tabs", "Do not use tabs"), ("Never use tabs", "use tabs"), ("Don't use tabs", "use tabs"), ("자동 commit", "자동 commit 금지"), ("Push to main", "Don't ever push to main"), ("Use tabs", "Use tabs? Do not use tabs")] {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
         lab.agent_edit(Host::Codex, "A", Some("the style"), &[(Section::Agreed, old)], &[], t - MIN);
@@ -2171,7 +2171,7 @@ fn a_rule_and_its_negation_are_not_the_same_removed_text() {
 
 #[test]
 fn a_negation_of_something_else_does_not_bring_a_removed_text_back() {
-    for (old, said) in [("Keep debug logs", "Keep debug logs without compression"), ("디버그 로그 유지", "디버그 로그 유지, 압축 금지")] {
+    for (old, said) in [("Keep debug logs", "Keep debug logs without compression"), ("디버그 로그 유지", "디버그 로그 유지, 압축 금지"), ("디버그 로그 유지", "디버그 로그 유지. 금지 목록도 보관"), ("디버그 로그 유지", "디버그 로그 유지\n금지 목록도 보관"), ("Use tabs in generated code", "Do not use tabs. In generated code, remove trailing spaces")] {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
         lab.agent_edit(Host::Codex, "A", Some("the logs"), &[(Section::Agreed, old)], &[], t - MIN);
@@ -2183,6 +2183,68 @@ fn a_negation_of_something_else_does_not_bring_a_removed_text_back() {
         lab.check(t + 6 * MIN);
         assert_eq!(lab.texts(Section::Agreed), Vec::<String>::new(), "{old}: {}", hook_log(&lab));
     }
+}
+
+#[test]
+fn a_removed_rule_of_two_lines_does_not_come_back_by_the_word_that_its_second_line_begins_with() {
+    for second in ["금지 목록도 보관", "공지 금지 대상 목록도 보관"] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let typed = format!("디버그 로그 유지\n{second}");
+        pend(&lab, "A", &typed, t);
+        lab.fake.push(Step::Answer(rules_answer(&[(&typed, "holds")], false, &[])));
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.texts(Section::Agreed), [format!("디버그 로그 유지 {second}")], "{}", hook_log(&lab));
+        let id = lab.document().unwrap().section(Section::Agreed).next().unwrap().id;
+        pend(&lab, "A", "디버그 로그 유지. 아니, 이 지시는 취소해. 목록만 보관해.", t + 14 * MIN);
+        let mut answer: Value = serde_json::from_str(&rules_answer(&[("디버그 로그 유지", "holds")], false, &[])).unwrap();
+        answer["remove"] = json!([id]);
+        lab.fake.push(Step::Answer(answer.to_string()));
+        lab.check(t + 20 * MIN);
+        assert_eq!(lab.texts(Section::Agreed), Vec::<String>::new(), "{second}: {}", hook_log(&lab));
+    }
+}
+
+#[test]
+fn a_quote_that_leaves_out_a_negation_of_its_clause_is_not_added() {
+    for (typed, quote, added) in [
+        ("Do not use tabs in the ledger.", "use tabs in the ledger", false),
+        ("Do not use tabs in the ledger.", "tabs in the ledger", false),
+        ("Don’t ever put tabs in the ledger.", "put tabs in the ledger", false),
+        ("Tabs in the ledger are not allowed.", "Tabs in the ledger", false),
+        ("main 브랜치에 바로 push 하지 마.", "main 브랜치에 바로 push", false),
+        ("Do not use tabs in the ledger.", "Do not use tabs in the ledger", true),
+        ("Do not commit yet. Use tabs in the ledger.", "Use tabs in the ledger", true),
+        ("Do not commit yet. Use tabs in the ledger. Never mind the rest.", "Use tabs in the ledger.", true),
+        ("do not commit yet\nuse tabs in the ledger\nno other change", "use tabs in the ledger", true),
+        ("No, use tabs in the ledger.", "use tabs in the ledger", true),
+        ("Don't compress the logs and keep them for a week.", "keep them for a week", true),
+        ("Keep the logs for a week and don't compress them.", "Keep the logs for a week", true),
+        ("로그는 일주일 유지하고 캐시는 쓰지 마.", "로그는 일주일 유지하고", true),
+        ("캐시는 쓰지 말고 로그는 일주일 유지해.", "로그는 일주일 유지해", true),
+        ("We should not only use tabs in the ledger but also align the headings.", "use tabs in the ledger", true),
+        ("창고 안 벽은 흰색으로 유지해.", "벽은 흰색으로 유지해", true),
+    ] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        pend(&lab, "A", typed, t);
+        lab.fake.push(Step::Answer(rules_answer(&[(quote, "holds")], false, &[])));
+        lab.check(t + 6 * MIN);
+        let want: Vec<String> = if added { vec![quote.to_string()] } else { Vec::new() };
+        assert_eq!(lab.texts(Section::Agreed), want, "{typed}: {}", hook_log(&lab));
+    }
+}
+
+#[test]
+fn an_overlong_quote_is_left_out_at_once() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pend(&lab, "A", "Keep audit logs.", t);
+    lab.fake.push(Step::Answer(rules_answer(&[(&"a".repeat(1_000_000), "holds")], false, &["Keep audit logs"])));
+    let from = std::time::Instant::now();
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["Keep audit logs"]);
+    assert!(from.elapsed() < std::time::Duration::from_secs(10), "{:?}", from.elapsed());
 }
 
 #[test]
