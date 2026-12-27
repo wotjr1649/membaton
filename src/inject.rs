@@ -524,7 +524,7 @@ fn own_work(conn: &Connection, ses: &Session) -> rusqlite::Result<Option<handoff
 fn ended_line(conn: &Connection, home: &std::path::Path, s: &Settings, h: &handoff::Work, drifted: Option<&HashSet<i64>>, w: i64) -> rusqlite::Result<Option<handoff::Headline>> {
     let Some((goal, by, source)) = handoff::headline(conn, home, h.id, drifted, w)? else { return Ok(None) };
     let last = handoff::last_day(h, policy::ms(s.retention_grace));
-    Ok(Some((format!("Work {} \"{goal}\" was ended by its summary. Until {} the next edit of this session brings it back.", h.id, ymd(last)), by, source)))
+    Ok(Some((format!("Work {} \"{goal}\" was ended by its summary. Until {} the next prompt or edit brings it back.", h.id, ymd(last)), by, source)))
 }
 
 /// What an answer reads before it places the document: the recent turns, the count of other sessions' turns for the head line and the document,
@@ -1025,6 +1025,8 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     let Some((_, _, seen, owed, start_served)) = current.filter(|(p, wt, ..)| *p == ses.project_id && *wt == ses.worktree_id) else { return Ok(Answer::default()) };
     let now = policy::clock(&tx, w)?.now;
     delivery::prompt_arrived(&tx, ses, w)?;
+    // one that a summary ended is live again for a prompt of a session on it
+    let back = handoff::come_back(&tx, cx.record.home(), ses, now)?;
     // 0051 spec 3: what the session's work was before this answer, and an unbound session follows the one live work, whose document it is owed
     let here = |h: &&handoff::Work| h.worktree == ses.worktree_id && h.project == ses.project_id;
     let was = handoff::session_work(&tx, ses.host.as_str(), &ses.session_id)?;
@@ -1035,7 +1037,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         _ => false,
     };
     let newly = handoff::bind_session(&tx, cx.record.home(), ses, false, now)?;
-    let owed = owed || newly;
+    let owed = owed || newly || back;
     let seen_then = seen;
     let seen = if newly { 0 } else { seen };
     let lost = delivery::lost_unshown(&tx, ses)?;
@@ -1062,7 +1064,8 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     let live = handoff::live_works(&tx, &ses.project_id, &ses.worktree_id, now, -1)?;
     let without = match own {
         Some(h) => !live.iter().any(|l| l.id == h.id),
-        None => live.len() > 1,
+        // bound to none here: there are several, or one that is said to be done
+        None => live.len() > 1 || live.iter().any(|l| l.done),
     };
     let mut others = live.iter().filter(|l| own.is_none_or(|h| h.id != l.id)).peekable();
     let list_due = !late

@@ -243,7 +243,7 @@ impl Core {
         if r.off {
             switch_off()?;
         }
-        // before the mark that hands the waiting work of the worktree over, which then takes the replaced session along
+        // before the mark that hands the waiting work of the worktree over ([`summarizer::hand_over`]), which then takes the replaced session along
         if reg.new && r.event == "session-start" && r.source.as_deref() == Some("clear") {
             summarizer::turn::on_clear(self, ses, w)?;
         }
@@ -252,6 +252,7 @@ impl Core {
         if let Some(held) = self.held_back(host, &r.session_id, &log)? {
             return Ok(held);
         }
+        self.summarizer.probe("choose");
         // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer
         if r.event == "session-start" || (r.event != "prompt" && (reg.new || reg.moved)) {
             let after_clear = r.event == "session-start" && r.source.as_deref() == Some("clear");
@@ -259,6 +260,10 @@ impl Core {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = policy::rule_now(&tx, w)?;
             handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, now)?;
+            // reading: compaction is not a trigger (U29), so a compaction session-start marks no handoff
+            if r.event == "session-start" && r.source.as_deref() != Some("compact") {
+                summarizer::hand_over(self, &tx, ses)?;
+            }
             tx.commit()?;
         }
         let mut notice = None;
@@ -318,6 +323,8 @@ impl Core {
                 (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, None, lost)
             }
             "prompt" => {
+                // from before its work is read to the end of this arm, where its turn is captured or none
+                let _under_way = self.summarizer.prompt_begins(host, &r.session_id);
                 self.summarizer.probe("serve");
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
@@ -336,6 +343,10 @@ impl Core {
                     return Ok(held);
                 }
                 let a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()));
+                // an answer that was made has chosen the session's work
+                if a.is_ok() && let Err(e) = summarizer::hand_over(self, &self.conn(), ses) {
+                    hooklog::append(&self.summarizer.home, host.as_str(), "prompt", &format!("the work that waits here not handed off: database error: {e}"));
+                }
                 // the turn digest (0022), judged again for the exclusion gate: a failure never costs the answer
                 self.summarizer.probe("capture");
                 if let Ok(inject::Answer { served: true, .. }) = &a
@@ -734,6 +745,7 @@ impl Core {
                             return Err(format!("work {id} cannot be restored: nothing in it has stayed unexpired"));
                         }
                         handoff::revive(&tx, id, &handoff::Who::USER, now).map_err(db)?;
+                        handoff::goes_on(&tx, id).map_err(db)?;
                         let live = handoff::live_works(&tx, &h.project, &h.worktree, now, -1).map_err(db)?;
                         let twin = live.iter().find(|o| o.id != id && !h.live_goal(now).is_empty() && o.live_goal(now) == h.live_goal(now));
                         twin.map_or_else(|| format!("Work {id} is live again."), |o| format!("Work {id} is live again; work {} is live here with the same goal.", o.id))

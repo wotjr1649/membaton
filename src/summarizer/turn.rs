@@ -12,6 +12,7 @@ use crate::scope::{Host, Session};
 use crate::settings::SummarizerSettings;
 use crate::{policy, proc, sanitize};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, char::canonical_combining_class, is_nfc_quick};
@@ -203,7 +204,7 @@ fn near(conn: &Connection, who: (&str, &str), s: Stretch) -> rusqlite::Result<Ve
 pub(crate) struct Others(HashMap<(String, String), Other>);
 
 enum Other {
-    /// Switched off, by a marker on the disk alone too: it is beside nobody and was there before nobody.
+    /// Switched off, by a marker on the disk alone too: it is beside nobody, was there before nobody and holds nothing up.
     Off,
     Live,
     /// Gone and last seen at `seen`, by a row that then said `row`.
@@ -218,7 +219,8 @@ pub(crate) fn others(core: &Core, conn: &Connection, who: (&str, &str), stretche
 }
 
 /// The sessions to look at, their markers read: what is left needs no connection, so that a file system that does not answer holds up no hook.
-pub(crate) struct Asked(Vec<(bool, Near)>);
+#[derive(Default)]
+pub(crate) struct Asked(HashMap<(String, String), (bool, Near)>);
 
 pub(crate) fn asked(core: &Core, conn: &Connection, who: (&str, &str), stretches: &[Stretch]) -> rusqlite::Result<Asked> {
     let mut asked: HashMap<(String, String), Near> = HashMap::new();
@@ -229,19 +231,38 @@ pub(crate) fn asked(core: &Core, conn: &Connection, who: (&str, &str), stretches
             }
         }
     }
-    let mut found = Vec::new();
+    let mut found = HashMap::new();
     for (key, n) in asked {
         core.summarizer.probe(&format!("beside {}", key.1));
-        found.push((exclusion::peek(conn, &core.summarizer.home, &key.0, &key.1)? == exclusion::State::Off, n));
+        let off = exclusion::peek(conn, &core.summarizer.home, &key.0, &key.1)? == exclusion::State::Off;
+        found.insert(key, (off, n));
     }
     Ok(Asked(found))
 }
 
 impl Asked {
+    /// With the other sessions than `who` that have an open turn on `work`, which holds its end up while they live ([`held_up`]). Their markers are not
+    /// read: one that only the disk has is adopted by the session's next hook or the next check, and its turns go then.
+    pub(crate) fn and_open_on(mut self, conn: &Connection, who: (&str, &str), work: i64) -> rusqlite::Result<Asked> {
+        let open: Vec<Near> = conn
+            .prepare_cached(
+                "SELECT t.host, t.session_id, s.last_seen_ms, s.transcript_path, s.host_pid, s.host_ctime
+                   FROM turn t INDEXED BY turn_work JOIN session s ON s.host = t.host AND s.session_id = t.session_id
+                  WHERE t.work_id=?1 AND t.closed_ms IS NULL AND NOT (t.host=?2 AND t.session_id=?3)",
+            )?
+            .query_map(params![work, who.0, who.1], |r| Ok(Near { key: (r.get(0)?, r.get(1)?), over: None, last_seen: r.get(2)?, path: r.get(3)?, pid: r.get(4)?, ctime: r.get(5)? }))?
+            .collect::<rusqlite::Result<_>>()?;
+        for n in open {
+            let off = self.0.get(&n.key).is_some_and(|a| a.0);
+            self.0.insert(n.key.clone(), (off, n));
+        }
+        Ok(self)
+    }
+
     pub(crate) fn look(self, core: &Core, w: i64) -> Others {
         let quiet = super::quiet_ms(core);
         let mut found = HashMap::new();
-        for (off, n) in self.0 {
+        for (off, n) in self.0.into_values() {
             let other = if off {
                 Other::Off
             } else if let (None, Some(row)) = (n.over, n.last_seen) {
@@ -266,6 +287,44 @@ pub(crate) fn beside(conn: &Connection, who: (&str, &str), s: Stretch, others: &
         (Some(Other::Gone { seen, row }), None) => *seen > s.since || n.last_seen.is_some_and(|now| now > *row),
         _ => true,
     }))
+}
+
+/// Who holds up the end of work ?1 (0057 spec 4.2): the sessions with an open or waiting turn on it, but for the open one of a session of ?2 (each
+/// as host, session and, when that is known to be gone, the `last_seen_ms` it was looked at by), and those of ?3, whose prompt is under way, that
+/// are on it.
+const HOLDS: &str = "SELECT t.host AS host, t.session_id AS sid
+      FROM turn t INDEXED BY turn_work JOIN handoff h ON h.id = t.work_id AND h.worktree_id = coalesce(t.stop_worktree, t.worktree_id)
+      JOIN session s ON s.host = t.host AND s.session_id = t.session_id
+     WHERE t.work_id = ?1 AND (t.closed_ms IS NOT NULL OR NOT EXISTS (SELECT 1 FROM json_each(?2) g
+             WHERE json_extract(g.value, '$[0]') = t.host AND json_extract(g.value, '$[1]') = t.session_id AND coalesce(json_extract(g.value, '$[2]') = s.last_seen_ms, 1)))
+    UNION ALL
+    SELECT s.host, s.session_id FROM json_each(?3) p
+      JOIN session s ON s.host = json_extract(p.value, '$[0]') AND s.session_id = json_extract(p.value, '$[1]') WHERE s.work_id = ?1";
+
+/// The sessions with a turn on a work that is said to be done and not ended.
+pub(crate) fn on_done(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    conn.prepare_cached(
+        "SELECT DISTINCT t.host, t.session_id FROM handoff h JOIN turn t INDEXED BY turn_work ON t.work_id = h.id
+          WHERE h.done_ms IS NOT NULL AND h.ended_ms IS NULL",
+    )?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+/// Whether a turn, or a prompt whose turn is not captured yet, holds up the end of `work` ([`HOLDS`]), one of another session than `but` when that is
+/// given. A session that `others` did not look at counts as live, and so does one of which a hook came since.
+pub(crate) fn held_up(core: &Core, conn: &Connection, work: i64, but: Option<(&str, &str)>, others: &Others) -> rusqlite::Result<bool> {
+    let over: Vec<_> = others
+        .0
+        .iter()
+        .filter_map(|((host, sid), o)| match o {
+            Other::Off => Some((host, sid, None)),
+            Other::Gone { row, .. } => Some((host, sid, Some(*row))),
+            Other::Live => None,
+        })
+        .collect();
+    conn.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM ({HOLDS}) WHERE NOT (host IS ?4 AND sid IS ?5))"))?
+        .query_row(params![work, json!(over).to_string(), json!(core.summarizer.prompts()).to_string(), but.map(|b| b.0), but.map(|b| b.1)], |r| r.get(0))
 }
 
 /// Forgets a session's turns, identity marks and place in the works (an exclusion that became final).

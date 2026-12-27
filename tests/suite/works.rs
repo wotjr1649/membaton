@@ -537,7 +537,7 @@ fn end_by_summary(lab: &Lab, id: i64, w: i64) {
 }
 
 #[test]
-fn a_session_whose_work_was_ended_by_a_summary_is_told_once_and_listed_the_others() {
+fn a_session_whose_work_a_summary_ended_is_told_at_its_start_and_has_it_back_at_its_prompt() {
     let lab = Lab::new(json!({}));
     let t = lab.t;
     start(&lab, Host::Codex, "B", t);
@@ -546,17 +546,24 @@ fn a_session_whose_work_was_ended_by_a_summary_is_told_once_and_listed_the_other
     let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "work": 0})).unwrap()["work"].as_i64().unwrap();
     end_by_summary(&lab, a, t + 100);
     let out = prompt(&lab, Host::Claude, "A", "a1", t + 1000);
-    let line = format!("Work {a} \"goal A\" was ended.");
-    assert!(out.contains(&line) && out.contains(LIST) && out.find(&line) < out.find(LIST), "{out}");
+    assert!(out.contains("Goal: goal A") && !out.contains("was ended") && !out.contains(LIST), "{out}");
+    assert_eq!(state_of(&lab, a).0, None);
     let next = prompt(&lab, Host::Claude, "A", "a2", t + 2000);
-    assert!(!next.contains("was ended") && !next.contains(LIST), "{next}");
-    start(&lab, Host::Codex, "C", t + 2000);
-    let c = begin(&lab, Host::Codex, "C", "goal C");
-    let out = prompt(&lab, Host::Claude, "A", "a3", t + 3000);
-    assert!(out.contains(LIST) && out.contains(&format!("- {c}: goal C")), "{out}");
-    // a start says until when the next edit brings it back, and the edit does
+    assert!(!next.contains("Goal: goal A") && !next.contains(LIST), "once: {next}");
+    end_by_summary(&lab, a, t + 3000);
+    // a start says until when a prompt or an edit brings it back, and both do
+    let told = |out: &str| out.contains(&format!("Work {a} \"goal A\" was ended by its summary. Until ")) && out.contains(" the next prompt or edit brings it back.") && out.contains(&format!("- {b}: goal B"));
     let out = start(&lab, Host::Claude, "A", t + 4000);
-    assert!(out.contains(&format!("Work {a} \"goal A\" was ended by its summary. Until ")) && out.contains(&format!("- {b}: goal B")), "{out}");
+    assert!(told(&out), "{out}");
+    // the host dropped that line: the end is undone when it would be sent again, and is told neither then nor later
+    lab.sql("UPDATE delivery SET state='missed' WHERE session_id='A' AND state<>'missed'");
+    for (id, given) in [("a3", 1), ("a4", 0)] {
+        let out = prompt(&lab, Host::Claude, "A", id, t + 5000);
+        assert!(out.matches("Goal: goal A").count() == given && !out.contains("was ended"), "{id}: {out}");
+    }
+    end_by_summary(&lab, a, t + 6000);
+    let out = start(&lab, Host::Claude, "A", t + 7000);
+    assert!(told(&out), "{out}");
     call(&lab, Host::Claude, "A", json!({"add": {"next": ["back again"]}})).unwrap();
     assert_eq!(lab.n(&format!("SELECT count(*) FROM handoff WHERE id={a} AND ended_ms IS NULL AND ended_by IS NULL")), 1);
 }
@@ -1095,8 +1102,9 @@ fn a_prune_deletes_a_work_after_its_grace_and_settles_its_turns() {
     turn(&lab, Host::Claude, "A", "before-end", t + 1000);
     turn(&lab, Host::Codex, "B", "of-expired", t + 1000);
     turn(&lab, Host::Codex, "B", "rowless", t + 3000);
-    end_by_summary(&lab, a, t + 5000);
+    // a turn that came after the end, whatever put it there: a prompt of its session would have brought the work back
     turn(&lab, Host::Claude, "A", "after-end", t + 9000);
+    end_by_summary(&lab, a, t + 5000);
     lab.sql(&format!("UPDATE handoff SET expires_ms={0}, goal_expires_ms={0} WHERE id={b}; UPDATE handoff_item SET expires_ms={0} WHERE work_id={b}", t + 6000));
     let prune = |at: i64| handoff::prune(&lab.core.conn(), at, 7 * DAY, 30 * DAY).unwrap();
     assert_eq!(prune(t + 6 * DAY), 0, "within the grace");
@@ -4032,7 +4040,12 @@ fn a_summary_of_earlier_turns_costs_nothing_later() {
         if let Some(r) = later.get_mut("remove") {
             *r = json!(ids(&["older step"]));
         }
+        // a waiting turn on the work would keep the goal (4.1): here it comes to the work after the end
+        if case == "a goal ended" {
+            lab.sql("UPDATE turn SET work_id=NULL WHERE session_id='A'");
+        }
         before_a(&lab, t, reply(later));
+        lab.sql(&format!("UPDATE turn SET work_id={a} WHERE session_id='A'"));
         let mut late = late;
         late["remove"] = json!(ids(remove));
         lab.fake.push(reply(late));
@@ -4646,4 +4659,673 @@ fn a_summary_looks_at_other_sessions_only_where_their_state_decides() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// ---- 0057 P3: done is a claim, and the end follows from it ----
+
+/// Work A as the only one of the worktree, holding nothing unfinished: the Claude session A began it and the Codex session C is on it too.
+fn one_a() -> (Lab, i64, i64) {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "A", t);
+    let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"tried": ["kept"]}})).unwrap()["work"].as_i64().unwrap();
+    start(&lab, Host::Codex, "C", t + 10);
+    assert_eq!(work_of(&lab, "C"), Some(a));
+    (lab, t, a)
+}
+
+type Mark = Option<(i64, i64, String, String)>;
+
+/// Who said that a work is done, and at which position.
+fn mark_of(lab: &Lab, work: i64) -> Mark {
+    let row: (Option<i64>, Option<i64>, Option<String>, Option<String>) =
+        lab.core.conn().query_row("SELECT done_ms, done_pos, done_host, done_session FROM handoff WHERE id=?1", [work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+    row.0.map(|at| (at, row.1.unwrap(), row.2.unwrap(), row.3.unwrap()))
+}
+
+fn mark_at(at: Pos, host: &str, sid: &str) -> Mark {
+    Some((at.0.unwrap(), at.1.unwrap(), host.into(), sid.into()))
+}
+
+/// The last revision of a work: who wrote it, for which session, and its flags together.
+fn last_rev(lab: &Lab, work: i64) -> (String, Option<String>, i64) {
+    lab.core.conn().query_row("SELECT actor, session_id, removed + goal_changed + cleared FROM handoff_rev WHERE work_id=?1 ORDER BY revision DESC LIMIT 1", [work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+}
+
+/// A closed turn of A, handed off by nobody, whose summary at `w` says that the work is done; gives its position.
+fn says_done(lab: &Lab, id: &str, turn_at: i64, w: i64) -> Pos {
+    turn(lab, Host::Claude, "A", id, turn_at);
+    let at = last_of(lab, "A");
+    lab.fake.push(finished(&[]));
+    lab.check(w);
+    at
+}
+
+/// [`says_done`] beside the open turn of C, which came to the work later: A has said that it is done, and C holds it up.
+fn done_beside_c(lab: &Lab, t: i64) -> Pos {
+    turn(lab, Host::Claude, "A", "a1", t + 1000);
+    let at = last_of(lab, "A");
+    prompt(lab, Host::Codex, "C", "c1", t + 3000);
+    lab.fake.push(finished(&[]));
+    lab.check(t + 20 * MIN);
+    at
+}
+
+fn ended(lab: &Lab, work: i64) -> bool {
+    state_of(lab, work).0.is_some()
+}
+
+/// A session of whose host process nothing is left.
+fn gone(lab: &Lab, sid: &str) {
+    lab.sql(&format!("UPDATE session SET host_pid=2147483644, host_ctime=7 WHERE session_id='{sid}'"));
+}
+
+/// 4.1, 4.2: a summary marks the work done with its position, and it ends in the same transaction when no turn is on it, else it waits.
+#[test]
+fn a_work_said_to_be_done_ends_when_no_turn_is_on_it() {
+    let (claude, codex) = (Host::Claude, Host::Codex);
+    let mut bad = Vec::new();
+    for (case, ends) in [
+        ("nobody's", true),
+        ("a turn on another work", true),
+        ("the open turn of a session that is gone", true),
+        ("another's open turn", false),
+        ("its own open turn", false),
+        ("another's waiting turn", false),
+        ("the waiting turn of a session that is gone", false),
+    ] {
+        let (lab, t, a) = one_a();
+        turn(&lab, claude, "A", "a1", t + 1000);
+        let at = last_of(&lab, "A");
+        match case {
+            "its own open turn" => {
+                prompt(&lab, claude, "A", "a2", t + 3000);
+                // what waits of it is due all the same
+                lab.sql("UPDATE session SET handoff=1 WHERE session_id='A'");
+            }
+            "nobody's" => {}
+            "a turn on another work" => {
+                begin(&lab, codex, "C", "goal B");
+                prompt(&lab, codex, "C", "c1", t + 3000);
+            }
+            _ if case.contains("waiting") => {
+                turn(&lab, codex, "C", "c1", t + 3000);
+                lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient' WHERE session_id='C'", t + DAY));
+            }
+            _ => drop(prompt(&lab, codex, "C", "c1", t + 3000)),
+        }
+        if case.ends_with("gone") {
+            gone(&lab, "C");
+        }
+        let revs = lab.n(&format!("SELECT count(*) FROM handoff_rev WHERE work_id={a}"));
+        lab.fake.push(finished(&[]));
+        lab.check(t + 20 * MIN);
+        let one = lab.n(&format!("SELECT count(*) FROM handoff_rev WHERE work_id={a}")) - revs;
+        let got = (mark_of(&lab, a), state_of(&lab, a), pos_of(&lab, a, "end_pos"), one);
+        let want = if ends { (mark_at(at, "claude", "A"), (Some("summarizer".to_string()), "goal A".to_string()), at, 1) } else { (mark_at(at, "claude", "A"), (None, "goal A".to_string()), (None, None), 0) };
+        if got != want || ends && last_rev(&lab, a) != ("summarizer".into(), Some("A".into()), 0) {
+            bad.push(format!("{case}: {got:?} {:?}", last_rev(&lab, a)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 4.2: what was held up ends with the outcome that takes the last turn off it, or at a check when that turn goes another way; the end has the
+/// position of the mark, and its time and revision are of the ending. The mark outlives a restart.
+#[test]
+fn a_held_up_work_ends_with_the_outcome_or_the_check_that_finds_it_free() {
+    let mut bad = Vec::new();
+    for way in ["its summary", "its session goes to another work", "its session is switched off", "its session is gone", "a restart"] {
+        let (mut lab, t, a) = one_a();
+        let at = done_beside_c(&lab, t);
+        lab.check(t + 21 * MIN);
+        assert!(!ended(&lab, a) && mark_of(&lab, a).is_some(), "{way}: held up");
+        let w = t + 40 * MIN;
+        match way {
+            "its summary" => {
+                stop(&lab, Host::Codex, "C", "c1", t + 22 * MIN);
+                lab.fake.push(reply(json!({})));
+            }
+            "its session goes to another work" => drop(begin(&lab, Host::Codex, "C", "goal B")),
+            "its session is switched off" => mark_off(&lab, Host::Codex, "C", false),
+            "a restart" => {
+                gone(&lab, "C");
+                lab.reopen();
+            }
+            _ => gone(&lab, "C"),
+        }
+        let before = lab.n("SELECT CAST(v AS INTEGER) FROM meta WHERE k='next_seq'");
+        if way == "its session is switched off" {
+            // the marker of its host is adopted by its next hook
+            stop(&lab, Host::Codex, "C", "c1", t + 22 * MIN);
+        }
+        lab.check(w);
+        if way == "its summary" {
+            // 5: it was wronged by no end, as its summary is shown its document
+            assert!(lab.fake.inputs()[1].contains("goal A"));
+        }
+        let (time, rev) = edit_of(&lab, a);
+        let got = (state_of(&lab, a).0, pos_of(&lab, a, "end_pos"), lab.n(&format!("SELECT ended_ms FROM handoff WHERE id={a}")), last_rev(&lab, a));
+        if got != (Some("summarizer".into()), at, w, ("summarizer".into(), Some("A".into()), 0)) || time != Some(w) || rev < Some(before) {
+            bad.push(format!("{way}: {got:?} {time:?} {rev:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 4.3: a prompt of a session whose work a summary ended finds it live, with its document, and the turn is on it. The mark still stands: when the
+/// turn adds nothing the work ends again without a new "done". So it is for another session on it, and after a start.
+#[test]
+fn a_prompt_brings_the_ended_work_back_and_the_mark_ends_it_again() {
+    let (lab, t, a) = one_a();
+    let at = says_done(&lab, "a1", t + 1000, t + 20 * MIN);
+    assert!(ended(&lab, a));
+    let mut w = t + 30 * MIN;
+    for (host, sid) in [(Host::Claude, "A"), (Host::Codex, "C")] {
+        let id = format!("{sid}-back");
+        assert!(start(&lab, host, sid, w - 1000).contains(&format!("Work {a} \"goal A\" was ended by its summary.")), "a start brings nothing back");
+        let out = prompt(&lab, host, sid, &id, w);
+        assert!(out.contains("Goal: goal A") && !out.contains("was ended"), "{sid}: {out}");
+        assert_eq!((state_of(&lab, a).0, pos_of(&lab, a, "end_pos"), turns_of(&lab, sid), last_rev(&lab, a).2), (None, (None, None), vec![Some(a)], 0), "{sid}");
+        assert_eq!(mark_of(&lab, a), mark_at(at, "claude", "A"));
+        stop(&lab, host, sid, &id, w + 1000);
+        lab.fake.push(reply(json!({})));
+        lab.check(w + 20 * MIN);
+        assert_eq!((state_of(&lab, a).0.as_deref(), pos_of(&lab, a, "end_pos")), (Some("summarizer"), at), "{sid}: ended again");
+        w += 30 * MIN;
+    }
+    // a turn that goes to another work leaves it free too
+    prompt(&lab, Host::Claude, "A", "away", w);
+    assert!(!ended(&lab, a));
+    begin(&lab, Host::Claude, "A", "goal N");
+    lab.check(w + MIN);
+    assert!(ended(&lab, a));
+    // nothing of it is unexpired: it stays ended, and that is told
+    lab.sql(&format!("UPDATE handoff_item SET expires_ms=1 WHERE work_id={a}; UPDATE handoff SET goal_expires_ms=1 WHERE id={a}"));
+    prompt(&lab, Host::Codex, "C", "late", w + 2 * MIN);
+    assert!(ended(&lab, a));
+}
+
+/// 4.3: from the prompt's choice of its work to the capture, a check ends nothing under it: neither of a session long on the work, nor of one
+/// that gets it now, nor of one that brings it back. A prompt that is found to be no turn holds nothing up afterwards.
+#[test]
+fn a_check_between_a_prompt_and_its_capture_does_not_end_its_work() {
+    let mut bad = Vec::new();
+    for case in ["long on it", "gets it now", "brings it back", "no new turn"] {
+        let (lab, t, a) = one_a();
+        let (host, sid) = match case {
+            "gets it now" => (Host::Codex, "D"),
+            "brings it back" => (Host::Claude, "A"),
+            _ => (Host::Codex, "C"),
+        };
+        if case == "gets it now" {
+            // there before any work, so its prompt chooses one
+            start(&lab, host, sid, t + 20);
+            lab.sql("UPDATE session SET work_id=NULL, doc_seen=0, doc_served=0, doc_owed=0 WHERE session_id='D'");
+        }
+        if case == "no new turn" {
+            turn(&lab, host, sid, "c1", t + 500);
+            lab.fake.push(reply(json!({})));
+            lab.check(t + 15 * MIN);
+        }
+        if case == "brings it back" {
+            says_done(&lab, "a1", t + 1000, t + 20 * MIN);
+        } else {
+            turn(&lab, Host::Claude, "A", "a1", t + 16 * MIN);
+            lab.fake.push(finished(&[]));
+        }
+        let core = std::sync::Arc::downgrade(&lab.core);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |what| {
+            if what == "capture" {
+                let core = core.upgrade().unwrap();
+                summarizer::check(&core, &|| t + 31 * MIN);
+                let c = core.conn();
+                s.lock().unwrap().push(c.query_row("SELECT ended_ms IS NULL, done_ms IS NOT NULL FROM handoff WHERE id=?1", [a], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))).unwrap());
+            }
+        }));
+        prompt(&lab, host, sid, "c1", t + 30 * MIN);
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(|_| {}));
+        let during = seen.lock().unwrap().clone();
+        let (none, turns) = (case == "no new turn", turns_of(&lab, sid));
+        lab.check(t + 32 * MIN);
+        if during != [(true, true)] || turns != if none { vec![] } else { vec![Some(a)] } || ended(&lab, a) != none {
+            bad.push(format!("{case}: {during:?} {turns:?} {}", ended(&lab, a)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 4.3: a hook makes the waiting turns of the other sessions due no earlier than it has chosen its work: a check before that runs none of them,
+/// so what their summary ends is not gone when the session looks for it.
+#[test]
+fn the_turns_of_others_are_due_only_after_the_hooks_choice_of_a_work() {
+    for event in ["session-start", "prompt"] {
+        let (lab, t, a) = one_a();
+        if event == "prompt" {
+            start(&lab, Host::Codex, "D", t + 20);
+            lab.sql("UPDATE session SET work_id=NULL, doc_seen=0, doc_served=0, doc_owed=0 WHERE session_id='D'");
+        }
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        lab.fake.push(finished(&[]));
+        let core = std::sync::Arc::downgrade(&lab.core);
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |what| {
+            if what == "choose" {
+                summarizer::check(&core.upgrade().unwrap(), &|| t + MIN);
+            }
+        }));
+        let out = send(&lab, Host::Codex, event, "D", t + MIN, |r| (r.rid, r.prompt) = (hookcli::request_digest(Host::Codex, &json!({"turn_id": "d1"})), Some("go".into()))).output;
+        assert_eq!((outcomes(&lab), work_of(&lab, "D"), col(&lab, "A", "handoff")), (vec![], Some(a), 1), "{event}");
+        assert!(out.contains("Goal: goal A"), "{event}: {out}");
+        lab.check(t + 2 * MIN);
+        assert_eq!((outcomes(&lab), mark_of(&lab, a).is_some(), ended(&lab, a)), (vec!["written".to_string()], true, event == "session-start"), "{event}");
+    }
+}
+
+/// 4.4: what takes the mark away, by whomever and whatever its position, and what leaves it.
+#[test]
+fn the_mark_goes_when_the_work_goes_on() {
+    let codex = Host::Codex;
+    let mut bad = Vec::new();
+    for (case, stands) in [
+        ("an added changed", false),
+        ("an added open", false),
+        ("an added next", false),
+        ("another goal", false),
+        ("a step by a summary of earlier turns", false),
+        ("a restore", false),
+        ("an opening by its number", false),
+        ("a clear", false),
+        ("a purge", false),
+        ("the exclusion of the session that said it", false),
+        ("the exclusion of another", true),
+        ("an agreed entry", true),
+        ("the same words again", true),
+        ("a removal", true),
+        ("the document read", true),
+    ] {
+        let (lab, t, a) = one_a();
+        start(&lab, codex, "E", t + 20);
+        begin(&lab, codex, "E", "goal B");
+        call(&lab, codex, "C", json!({"add": {"changed": ["of C"]}})).unwrap();
+        if case == "a step by a summary of earlier turns" {
+            turn(&lab, codex, "C", "c0", t + 500);
+            lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient' WHERE session_id='C'", t + 30 * MIN));
+        }
+        let at = done_beside_c(&lab, t);
+        assert_eq!((mark_of(&lab, a), ended(&lab, a)), (mark_at(at, "claude", "A"), false), "{case}: setup");
+        let w = t + 40 * MIN;
+        match case {
+            "an added changed" => drop(call(&lab, codex, "C", json!({"add": {"changed": ["more"]}})).unwrap()),
+            "an added open" => drop(call(&lab, codex, "C", json!({"add": {"open": ["more"]}})).unwrap()),
+            "an added next" => drop(call(&lab, codex, "C", json!({"add": {"next": ["more"]}})).unwrap()),
+            "another goal" => drop(call(&lab, codex, "C", json!({"work": a, "goal": "goal A, reworded"})).unwrap()),
+            "a step by a summary of earlier turns" => {
+                lab.fake.push(reply(json!({"add": {"next": ["left over"]}})));
+                lab.check(w);
+                assert!(texts(&lab, a).contains(&"left over".into()), "{case}: {:?}", outcomes(&lab));
+            }
+            "a restore" => {
+                cli(&lab, "end", Some(a), w).unwrap();
+                cli(&lab, "restore", Some(a), w).unwrap();
+            }
+            "an opening by its number" => drop(call(&lab, codex, "E", json!({"work": a})).unwrap()),
+            "a clear" => drop(cli(&lab, "clear", Some(a), w).unwrap()),
+            "a purge" => {
+                let project: String = lab.core.conn().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
+                handoff::cut(&lab.core.conn(), &handoff::Within::Project(&project), &handoff::Cut::All, &handoff::Who::USER, DAY, w).unwrap();
+            }
+            "the exclusion of the session that said it" => handoff::exclude(&lab.core.conn(), "claude", "A").unwrap(),
+            "the exclusion of another" => handoff::exclude(&lab.core.conn(), "codex", "C").unwrap(),
+            "an agreed entry" => drop(call(&lab, codex, "C", json!({"add": {"agreed": ["more"]}})).unwrap()),
+            "the same words again" => drop(call(&lab, codex, "C", json!({"goal": "goal A", "add": {"changed": ["of C"]}})).unwrap()),
+            "a removal" => drop(call(&lab, codex, "C", json!({"remove": [entry(&lab, "of C")]})).unwrap()),
+            _ => drop(call(&lab, codex, "C", json!({})).unwrap()),
+        }
+        if mark_of(&lab, a) != if stands { mark_at(at, "claude", "A") } else { None } || ended(&lab, a) {
+            bad.push(format!("{case}: {:?} {:?}", mark_of(&lab, a), state_of(&lab, a)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 4.4: a work that is ended stays so when its author is excluded or it is cleared, and keeps the position of its end; brought back at a prompt it
+/// then lives until it is said to be done anew. A cleared one holds nothing to bring back.
+#[test]
+fn an_ended_work_without_its_mark_comes_back_for_good() {
+    for case in ["excluded", "cleared", "ended before schema 17"] {
+        let (mut lab, t, a) = one_a();
+        call(&lab, Host::Codex, "C", json!({"add": {"agreed": ["of C"]}})).unwrap();
+        let at = says_done(&lab, "a1", t + 1000, t + 20 * MIN);
+        match case {
+            "excluded" => handoff::exclude(&lab.core.conn(), "claude", "A").unwrap(),
+            "cleared" => drop(cli(&lab, "clear", Some(a), t + 21 * MIN).unwrap()),
+            _ => {
+                to_schema_16(&lab.core.conn());
+                lab.reopen();
+            }
+        }
+        let end = if case.starts_with("ended") { (Some(lab.n("SELECT ended_ms FROM handoff")), Some(lab.n("SELECT revision FROM handoff"))) } else { at };
+        assert_eq!((state_of(&lab, a).0.as_deref(), pos_of(&lab, a, "end_pos"), mark_of(&lab, a)), (Some("summarizer"), end, None), "{case}");
+        let out = prompt(&lab, Host::Codex, "C", "c1", t + 30 * MIN);
+        assert_eq!((ended(&lab, a), out.contains("(agent) of C")), if case == "cleared" { (true, false) } else { (false, true) }, "{case}: {out}");
+        stop(&lab, Host::Codex, "C", "c1", t + 31 * MIN);
+        lab.fake.push(reply(json!({})));
+        lab.check(t + 50 * MIN);
+        assert_eq!(ended(&lab, a), case == "cleared", "{case}: nobody has said it anew");
+        if case != "cleared" {
+            turn(&lab, Host::Codex, "C", "c2", t + 60 * MIN);
+            let at = last_of(&lab, "C");
+            lab.fake.push(finished(&[]));
+            lab.check(t + 80 * MIN);
+            assert_eq!((pos_of(&lab, a, "end_pos"), mark_of(&lab, a)), (at, mark_at(at, "codex", "C")), "{case}");
+        }
+    }
+}
+
+/// 4.4: the look before the end.
+#[test]
+fn a_work_said_to_be_done_that_has_a_step_or_nothing_left_is_not_ended() {
+    let mut bad = Vec::new();
+    for (case, change) in [
+        ("a step", "UPDATE handoff_item SET section='open'"),
+        ("an expired step", "INSERT INTO handoff_item(id, work_id, section, text, host, written_ms, expires_ms) SELECT 999999, id, 'next', 'old', 'claude', 1, 1 FROM handoff"),
+        ("a lapsed one", "UPDATE handoff SET lapsed=1"),
+        ("nothing unexpired", "UPDATE handoff SET goal_expires_ms=1; UPDATE handoff_item SET expires_ms=1"),
+        ("nothing", "UPDATE handoff SET goal=''; DELETE FROM handoff_item"),
+    ] {
+        let (lab, t, a) = one_a();
+        done_beside_c(&lab, t);
+        assert!(mark_of(&lab, a).is_some() && !ended(&lab, a), "{case}: setup");
+        lab.sql(change);
+        lab.check(t + 21 * MIN);
+        assert!(mark_of(&lab, a).is_some(), "{case}: looked at when it is free");
+        gone(&lab, "C");
+        let rev = lab.n("SELECT revision FROM handoff");
+        lab.check(t + 22 * MIN);
+        if (mark_of(&lab, a), ended(&lab, a), lab.n("SELECT revision FROM handoff")) != (None, false, rev) {
+            bad.push(format!("{case}: {:?} {:?}", mark_of(&lab, a), state_of(&lab, a)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 4.5: the summary of an earlier turn, here of a session that was gone, is applied to the ended work and brings it back only with a step.
+#[test]
+fn a_late_summary_leaves_an_ended_work_ended_unless_it_adds_a_step() {
+    for (section, back) in [("agreed", false), ("tried", false), ("changed", true), ("next", true)] {
+        for later in [false, true] {
+            let (lab, t, a) = one_a();
+            prompt(&lab, Host::Codex, "C", "c1", t + 500);
+            gone(&lab, "C");
+            let at = says_done(&lab, "a1", t + 1000, t + 20 * MIN);
+            assert!(ended(&lab, a), "setup");
+            // its turn is closed by the time of its last sign, before the end or, by a host that wrote on, after it
+            lab.sql(&format!("UPDATE turn SET closed_ms={}, close_gen=1, stop_worktree=worktree_id, stop_branch='main' WHERE session_id='C'; UPDATE session SET pending_ms=1, turn_open=0 WHERE session_id='C'", if later { t + 5 * MIN } else { t + 600 }));
+            lab.fake.push(reply(json!({"add": {section: ["said late"]}})));
+            lab.check(t + 40 * MIN);
+            assert!(texts(&lab, a).contains(&"said late".into()), "{section}: {:?}", outcomes(&lab));
+            assert_eq!((ended(&lab, a), mark_of(&lab, a).is_some()), (!back, !back), "{section}, later {later}");
+            if !back {
+                assert_eq!(pos_of(&lab, a, "end_pos"), at, "{section}, later {later}");
+            }
+        }
+    }
+}
+
+/// 4.5: a prune consumes the turns that closed at or before the position of the end; later ones have no work from then on.
+#[test]
+fn a_prune_takes_the_turns_up_to_the_position_of_the_end() {
+    for case in ["marked", "excluded"] {
+        let (lab, t, a) = one_a();
+        let at = says_done(&lab, "a1", t + 5000, t + 20 * MIN);
+        for (id, n) in [("early", 1), ("same", 2), ("late", 3)] {
+            turn(&lab, Host::Codex, "C", id, t + 30 * MIN + n * 10_000);
+        }
+        if case == "excluded" {
+            handoff::exclude(&lab.core.conn(), "claude", "A").unwrap();
+        }
+        // three turns of a session that was gone: they came before the end was written, two of them after its position
+        let set = |id: &str, closed: i64| lab.sql(&format!("UPDATE turn SET captured_ms={0}, closed_ms={closed} WHERE prompt='words of {id}'", t + 100));
+        set("early", at.0.unwrap() - 1);
+        set("same", at.0.unwrap());
+        set("late", at.0.unwrap() + 1);
+        lab.sql(&format!("UPDATE handoff SET ended_ms={}, ended_by='summarizer', end_pos_ms={}, end_pos={} WHERE id={a}", t + 40 * MIN, at.0.unwrap(), at.1.unwrap()));
+        assert_eq!(handoff::prune(&lab.core.conn(), t + 8 * DAY, 7 * DAY, 30 * DAY).unwrap(), 1);
+        let c = lab.core.conn();
+        let left: Vec<(String, Option<i64>)> = c.prepare("SELECT prompt, work_id FROM turn ORDER BY turn").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        // at the same time the number decides: the turn is of a later number than the one the end was said at
+        assert_eq!(left, [("words of same".to_string(), None), ("words of late".to_string(), None)], "{case}");
+    }
+}
+
+/// 4.6: done and not ended it is live in every read and list, which add what is said of it; a session without a work does not get it, and one
+/// that sets another goal begins a new work.
+#[test]
+fn a_work_said_to_be_done_is_live_and_listed_and_nobody_gets_it_unasked() {
+    let (claude, codex) = (Host::Claude, Host::Codex);
+    let (lab, t, a) = one_a();
+    start(&lab, codex, "D", t + 20);
+    lab.sql("UPDATE session SET work_id=NULL, doc_seen=0, doc_served=0, doc_owed=0 WHERE session_id='D'");
+    done_beside_c(&lab, t);
+    let line = |out: &str| out.lines().any(|l| l.starts_with(&format!("- {a}: goal A (claude, ")) && l.ends_with(" ago) (said to be done)"));
+    let w = t + 21 * MIN;
+    assert!(start(&lab, claude, "A", w).contains("Goal: goal A"), "a session on it has its document");
+    let out = start(&lab, claude, "S", w);
+    assert!(line(&out) && work_of(&lab, "S").is_none(), "a start: {out}");
+    let out = prompt(&lab, codex, "D", "d1", w);
+    assert!(line(&out) && work_of(&lab, "D").is_none(), "a prompt: {out}");
+    assert!(!prompt(&lab, codex, "D", "d2", w).contains(LIST), "once");
+    let read = call(&lab, codex, "D", json!({})).unwrap();
+    assert!(line(read["others"].as_str().unwrap_or_default()) && read.get("document").is_none() && work_of(&lab, "D").is_none(), "a reading call: {read}");
+    let refused = call(&lab, codex, "D", json!({"add": {"next": ["blind"]}})).unwrap_err();
+    assert!(refused.starts_with("this session is on no work") && line(&refused), "{refused}");
+    assert!(line(&cli(&lab, "list", None, w).unwrap()));
+    // beside another one, that is the one live work
+    let b = begin(&lab, codex, "D", "goal B");
+    start(&lab, claude, "S2", w);
+    assert_eq!(work_of(&lab, "S2"), Some(b));
+    assert_eq!(work_of(&lab, "S"), None);
+    assert!(call(&lab, claude, "S", json!({})).unwrap()["document"].as_str().unwrap().contains("Goal: goal B"));
+    // another goal without `work`, by a session on it
+    let n = call(&lab, codex, "C", json!({"goal": "goal C"})).unwrap()["work"].as_i64().unwrap();
+    assert!(n != a && n != b && goal(&lab, a) == "goal A" && work_of(&lab, "C") == Some(n));
+}
+
+/// 4.1: "done" that cannot end the whole work ends its goal, unless another session has a turn there.
+#[test]
+fn the_goal_alone_ends_only_when_no_other_session_has_a_turn_on_the_work() {
+    let mut bad = Vec::new();
+    for reason in ["a step", "a lapsed one"] {
+        for (beside, ends) in [("nobody", true), ("its own open turn", true), ("a session that is gone", true), ("a session that came later", false), ("a waiting turn", false)] {
+            let (lab, t, a) = one_a();
+            if reason == "a step" {
+                call(&lab, Host::Claude, "A", json!({"add": {"open": ["left"]}})).unwrap();
+            } else {
+                lab.sql("UPDATE handoff SET lapsed=1");
+            }
+            turn(&lab, Host::Claude, "A", "a1", t + 1000);
+            match beside {
+                "nobody" => {}
+                "its own open turn" => {
+                    prompt(&lab, Host::Claude, "A", "a2", t + 5000);
+                    lab.sql("UPDATE session SET handoff=1 WHERE session_id='A'");
+                }
+                "a waiting turn" => {
+                    turn(&lab, Host::Codex, "C", "c1", t + 5000);
+                    lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient' WHERE session_id='C'", t + DAY));
+                }
+                _ => drop(prompt(&lab, Host::Codex, "C", "c1", t + 5000)),
+            }
+            if beside == "a session that is gone" {
+                gone(&lab, "C");
+            }
+            lab.fake.push(finished(&[]));
+            lab.check(t + 20 * MIN);
+            if state_of(&lab, a) != (None, if ends { String::new() } else { "goal A".into() }) || mark_of(&lab, a).is_some() {
+                bad.push(format!("{reason}, {beside}: {:?} {:?}", state_of(&lab, a), mark_of(&lab, a)));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 4.1: a work that the turns leave finished is said to be done, and ends when nobody is on it.
+#[test]
+fn a_work_left_finished_ends_when_nobody_is_on_it() {
+    let (lab, t, a) = one_a();
+    call(&lab, Host::Claude, "A", json!({"add": {"changed": ["uncommitted"]}})).unwrap();
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    let at = last_of(&lab, "A");
+    prompt(&lab, Host::Codex, "C", "c1", t + 3000);
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "remove": [entry(&lab, "uncommitted")], "add": {"open": ["of N"]}})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((mark_of(&lab, a), ended(&lab, a), goal(&lab, a)), (mark_at(at, "claude", "A"), false, "goal A".to_string()));
+    call(&lab, Host::Codex, "C", json!({"work": work_of(&lab, "A").unwrap()})).unwrap();
+    lab.check(t + 21 * MIN);
+    assert_eq!((ended(&lab, a), pos_of(&lab, a, "end_pos")), (true, at));
+}
+
+/// 4.2: a check looks at a file or process only of a session with an open turn on a work that is said to be done, and holds no connection then
+/// (it would hang here).
+#[test]
+fn a_check_looks_only_at_who_holds_up_a_work_said_to_be_done() {
+    let (lab, t, a) = one_a();
+    start(&lab, Host::Codex, "B", t + 20);
+    begin(&lab, Host::Codex, "B", "goal B");
+    prompt(&lab, Host::Codex, "B", "b1", t + 500);
+    let look = |lab: &Lab, w: i64| {
+        let (core, seen) = (std::sync::Arc::downgrade(&lab.core), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let s = seen.clone();
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |what| {
+            if what.starts_with("beside") {
+                s.lock().unwrap().push((what.to_string(), core.upgrade().unwrap().conn().query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).unwrap()));
+            }
+        }));
+        lab.check(w);
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(|_| {}));
+        seen.lock().unwrap().clone()
+    };
+    assert_eq!(look(&lab, t + 700), []);
+    done_beside_c(&lab, t);
+    assert!(mark_of(&lab, a).is_some() && !ended(&lab, a));
+    assert_eq!(look(&lab, t + 21 * MIN), [("beside-live C".to_string(), 1)]);
+    // a hook of it that comes after the look makes it live again
+    gone(&lab, "C");
+    let core = std::sync::Arc::downgrade(&lab.core);
+    lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |what| {
+        if what == "beside-live C" {
+            core.upgrade().unwrap().conn().execute("UPDATE session SET last_seen_ms=last_seen_ms+1 WHERE session_id='C'", []).unwrap();
+        }
+    }));
+    lab.check(t + 22 * MIN);
+    assert!(!ended(&lab, a));
+    lab.core.summarizer.set_test_probe(std::sync::Arc::new(|_| {}));
+    lab.check(t + 23 * MIN);
+    assert!(ended(&lab, a));
+    assert_eq!(look(&lab, t + 24 * MIN), []);
+}
+
+/// 4.2, 4.3: a session replaced by `/clear` leaves an open turn, which is closed and summarized as before; its end holds up no longer than that,
+/// and when the replaced session comes back its prompt finds its work.
+#[test]
+fn a_session_replaced_by_clear_ends_its_work_and_finds_it_on_its_return() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    of_process(&lab, "session-start", "A1", 100, Some("startup"), t, |_| {});
+    let a = call(&lab, Host::Claude, "A1", json!({"goal": "goal A", "add": {"tried": ["kept"]}})).unwrap()["work"].as_i64().unwrap();
+    let say = |r: &mut HookRequest, id: &str| (r.rid, r.prompt) = (hookcli::request_digest(Host::Claude, &json!({"prompt_id": id})), Some("go".into()));
+    of_process(&lab, "prompt", "A1", 100, None, t + 1000, |r| say(r, "a1"));
+    of_process(&lab, "session-start", "A2", 100, Some("clear"), t + 5000, |_| {});
+    summarizer::restart_reads(&lab.core).unwrap();
+    assert_eq!((work_of(&lab, "A2"), ended(&lab, a)), (Some(a), false));
+    lab.fake.push(finished(&[]));
+    lab.check(t + 6000);
+    assert_eq!((outcomes(&lab), ended(&lab, a)), (vec!["written".to_string()], true));
+    of_process(&lab, "prompt", "A1", 100, None, t + 10 * MIN, |r| say(r, "a2"));
+    assert_eq!((ended(&lab, a), turns_of(&lab, "A1")), (false, vec![Some(a)]));
+}
+
+/// 4.1: what moves with the turns into the work that the answer names is judged with it: a step or a later change there leaves the work unfinished,
+/// and then its goal alone ends, when no other session has a turn on it.
+#[test]
+fn what_moves_into_a_work_said_to_be_done_is_judged_with_it() {
+    let mut bad = Vec::new();
+    for (case, section, later, beside, want) in [
+        ("an earlier change", "changed", false, false, (true, "goal B")),
+        ("a later change", "changed", true, false, (false, "")),
+        ("a later rule", "agreed", true, false, (true, "goal B")),
+        ("a step", "next", false, false, (false, "")),
+        ("a later step", "open", true, false, (false, "")),
+        ("a step beside another session", "next", false, true, (false, "goal B")),
+    ] {
+        let (lab, t, a, b) = works_ab();
+        call(&lab, Host::Codex, "B", json!({"remove": [entry(&lab, "open of goal B")], "add": {"tried": ["of B"]}})).unwrap();
+        let write = || drop(call(&lab, Host::Claude, "A", json!({"add": {section: ["goes along"]}})).unwrap());
+        prompt(&lab, Host::Claude, "A", "a1", t + 1000);
+        if !later {
+            write();
+        }
+        stop(&lab, Host::Claude, "A", "a1", t + 2000);
+        let at = last_of(&lab, "A");
+        prompt(&lab, Host::Claude, "A", "a2", t + 3000);
+        if later {
+            write();
+        }
+        if beside {
+            prompt(&lab, Host::Codex, "B", "b1", t + 4000);
+        }
+        lab.sql("UPDATE session SET handoff=1 WHERE session_id='A'");
+        lab.fake.push(reply(json!({"work": b})));
+        lab.fake.push(reply(json!({"work": b, "goal_done": true})));
+        lab.check(t + 20 * MIN);
+        assert_eq!((work_of(&lab, "A"), texts(&lab, b), texts(&lab, a)), (Some(b), vec!["of B".to_string(), "goes along".into()], vec!["open of goal A".to_string()]), "{case}: {:?}", outcomes(&lab));
+        if (mark_of(&lab, b), goal(&lab, b).as_str()) != (if want.0 { mark_at(at, "claude", "A") } else { None }, want.1) {
+            bad.push(format!("{case}: {:?} {:?}", mark_of(&lab, b), goal(&lab, b)));
+        }
+        // nothing is on it any more: only what was said to be done ends
+        lab.sql("DELETE FROM turn");
+        lab.check(t + 21 * MIN);
+        if ended(&lab, b) != want.0 {
+            bad.push(format!("{case}: ended {}", ended(&lab, b)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 4.2: a session that is switched off by the marker on the disk alone, whose hook never came, holds nothing up: the check adopts the marker first.
+#[test]
+fn a_check_adopts_the_marker_of_a_session_that_holds_up_an_end() {
+    for turns in ["open", "waiting"] {
+        let (lab, t, a) = one_a();
+        done_beside_c(&lab, t);
+        if turns == "waiting" {
+            stop(&lab, Host::Codex, "C", "c1", t + 21 * MIN);
+            lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient' WHERE session_id='C'", t + DAY));
+        }
+        // no transcript is known to the program, so no other look comes to it
+        lab.sql("UPDATE turn SET anchor=NULL, anchor_path=NULL WHERE session_id='C'; UPDATE session SET transcript_path=NULL WHERE session_id='C'");
+        lab.check(t + 22 * MIN);
+        assert!(mark_of(&lab, a).is_some() && !ended(&lab, a), "{turns}: held up");
+        mark_off(&lab, Host::Codex, "C", false);
+        lab.check(t + 23 * MIN);
+        assert_eq!((ended(&lab, a), turns_of(&lab, "C")), (true, vec![]), "{turns}");
+        assert!(exclusion::is_marked(&lab.core.conn(), "codex", "C").unwrap(), "{turns}");
+    }
+}
+
+/// 4.2: an outcome that cannot be written leaves neither the mark nor the end, and the turns are summarized again.
+#[test]
+fn an_outcome_that_is_rolled_back_leaves_no_mark() {
+    let (lab, t, a) = one_a();
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    lab.sql("CREATE TEMP TRIGGER no_end BEFORE INSERT ON main.handoff_rev WHEN NEW.actor='summarizer' BEGIN SELECT RAISE(ABORT, 'no'); END");
+    lab.fake.push(finished(&[]));
+    lab.check(t + 20 * MIN);
+    assert_eq!((mark_of(&lab, a), ended(&lab, a), turns_of(&lab, "A")), (None, false, vec![Some(a)]));
+    lab.sql("DROP TRIGGER no_end");
+    lab.fake.push(finished(&[]));
+    lab.check(t + 60 * MIN);
+    assert!(mark_of(&lab, a).is_some() && ended(&lab, a), "{:?}", outcomes(&lab));
 }

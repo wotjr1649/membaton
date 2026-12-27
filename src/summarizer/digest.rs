@@ -2003,6 +2003,8 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                 }
             }
         }
+        // what this said to be done, and what these turns alone held up
+        handoff::end_done(core, &tx, &others, policy::clock(&tx, w)?.now)?;
         if let Some((until, reason)) = f.defer {
             tx.execute(
                 "UPDATE session SET retry_ms=?3, retry_reason=?4 WHERE host=?1 AND session_id=?2 AND (retry_ms IS NULL OR retry_ms < ?3)",
@@ -2248,8 +2250,8 @@ fn stretch(conn: &Connection, c: &Call, had: Option<i64>, work: i64) -> rusqlite
 }
 
 /// The look at the other sessions beside the group, before the outcome transaction, on the works whose [`Rights`] the edit will ask about them: the
-/// one it goes into, and the one left when something is removed. A rule needs none, as it takes free room only. The works are those of this moment;
-/// when the transaction finds another one, a session that was not looked at here counts as there.
+/// one it goes into, for an end also at those who came to it later, and the one left when something is removed. A rule needs none, as it takes free
+/// room only. The works are those of this moment; when the transaction finds another one, a session that was not looked at here counts as there.
 fn look_beside(core: &Core, c: &Call, wr: &Write, w: i64) -> rusqlite::Result<turn::Others> {
     let (p, a) = (&c.p, &wr.answer);
     let removes = !a.remove.is_empty() || !wr.first.0.remove.is_empty();
@@ -2264,7 +2266,12 @@ fn look_beside(core: &Core, c: &Call, wr: &Write, w: i64) -> rusqlite::Result<tu
     let left = p.stop_work.filter(|old| removes && onto != Some(*old));
     let had = turns_work(&conn, c)?;
     let on = onto.into_iter().chain(left).map(|work| stretch(&conn, c, had, work)).collect::<rusqlite::Result<Vec<_>>>()?;
-    let asked = turn::asked(core, &conn, (p.host.as_str(), &p.session_id), &on)?;
+    let me = (p.host.as_str(), p.session_id.as_str());
+    let mut asked = turn::asked(core, &conn, me, &on)?;
+    // whether the goal alone may end, and the work at once, is a matter of every open turn there
+    if let Some(work) = onto.filter(|_| a.goal_done) {
+        asked = asked.and_open_on(&conn, me, work)?;
+    }
     drop(conn);
     Ok(asked.look(core, w))
 }
@@ -2555,7 +2562,14 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn:
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     let ctx = handoff::Ctx { token: Some(&core.token), language: None, retention_ms: keep };
     let said = [wr.refs.said.as_slice(), &ruled].concat();
-    let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, into, &who, &e, &said, Some(at), &ctx, w)?;
+    // an end of the goal alone waits for nobody and is not made up for, so another session's turn on the work keeps it (0057 spec 4.1)
+    let goal_alone = match onto.filter(|_| goal == Some("")) {
+        Some(id) => !turn::held_up(core, tx, id, Some((h, sid)), others)?,
+        None => false,
+    };
+    let into_work = Some(handoff::Group { at, moving: &moving, goal_alone });
+    let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, into, &who, &e, &said, into_work, &ctx, w)?;
+    let of_left = Some(handoff::Group { at, moving: &[], goal_alone: false });
     match out.outcome {
         handoff::Outcome::Replayed => return Ok(Edited::Replayed),
         handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged => {}
@@ -2576,7 +2590,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn:
     // what the answer takes out of the turns' own entries of the work left
     if let Some(id) = old.filter(|_| !taken.is_empty()) {
         let e = handoff::Edit { goal: None, add: vec![], remove: taken, event_id: None };
-        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], Some(at), &ctx, w)?;
+        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], of_left, &ctx, w)?;
         match out.outcome {
             handoff::Outcome::Applied { .. } => handoff::note_applied(tx, id, at)?,
             handoff::Outcome::Unchanged => {}
@@ -2594,7 +2608,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn:
         );
         let ends = left.goal && committed && !carried && !lapsed && unfinished.iter().all(|i| remove.contains(i));
         let e = handoff::Edit { goal: ends.then_some(""), add: vec![], remove, event_id: None };
-        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], Some(at), &ctx, w)?;
+        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], of_left, &ctx, w)?;
         match out.outcome {
             handoff::Outcome::Applied { .. } => handoff::note_applied(tx, id, at)?,
             handoff::Outcome::Unchanged => {}

@@ -736,6 +736,9 @@ pub struct State {
     judge_after: Mutex<Option<Key>>,
     /// Sessions with a run in progress: no prune takes their rows.
     running: Mutex<Vec<Key>>,
+    /// The sessions with a prompt under way: from before its work is read until its turn is captured or found to be none, the prompt counts as an
+    /// open turn on that work (0057 spec 4.3). Memory only: a daemon that starts has none.
+    prompts: Mutex<Vec<Key>>,
     /// The wait of a start for its catch-up, in milliseconds (debug builds only: a test sets it).
     #[cfg(debug_assertions)]
     catch_up_wait: std::sync::atomic::AtomicU64,
@@ -752,6 +755,19 @@ pub struct State {
     test_prepare: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(debug_assertions)]
     rule_on: std::sync::atomic::AtomicBool,
+}
+
+/// A prompt under way ([`State::prompt_begins`]), whatever way its hook ends.
+pub(crate) struct UnderWay<'a>(&'a State, Key);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        // one of them: another hook of the session can be under way too
+        if let Some(i) = all.iter().position(|k| *k == self.1) {
+            all.swap_remove(i);
+        }
+    }
 }
 
 impl State {
@@ -779,6 +795,7 @@ impl State {
             judge_left: std::sync::atomic::AtomicU64::new(JUDGE_BYTES),
             judge_after: Mutex::default(),
             running: Mutex::default(),
+            prompts: Mutex::default(),
             #[cfg(debug_assertions)]
             catch_up_wait: std::sync::atomic::AtomicU64::new(CATCH_UP_WAIT.as_millis() as u64),
             #[cfg(debug_assertions)]
@@ -803,6 +820,18 @@ impl State {
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.judged.keep(&keep);
+    }
+
+    /// A prompt of the session is under way until what this gives is dropped.
+    pub(crate) fn prompt_begins(&self, host: Host, session: &str) -> UnderWay<'_> {
+        let key = (host.as_str(), session.to_string());
+        self.prompts.lock().unwrap_or_else(|e| e.into_inner()).push(key.clone());
+        UnderWay(self, key)
+    }
+
+    /// The sessions with a prompt under way.
+    pub(crate) fn prompts(&self) -> Vec<Key> {
+        self.prompts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// A session switched off (U120): its label, head and scan entries and quote offer go.
@@ -1077,8 +1106,7 @@ fn clear_claude(core: &Core, host: &str) -> Result<bool, &'static str> {
 
 /// The summary state a hook records after registration (`new`: this hook registered the row):
 /// `transcript_path` and `summary_offset`,
-/// `turn_open`, Stop's `stop_seq`, `pending_ms` and cleared branch read, and the handoff mark of
-/// other sessions of the worktree. Stop runs no git here; the daemon reads the branch afterwards.
+/// `turn_open`, Stop's `stop_seq`, `pending_ms` and cleared branch read. Stop runs no git here; the daemon reads the branch afterwards.
 pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
     let stop = r.event == "stop";
     // U120: a delayed hook of a session switched off changes no summary state
@@ -1146,15 +1174,9 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
             params![key.0, key.1, end, p, fresh],
         )?;
     }
-    let handoff = |tx: &Connection| tx.execute(HANDOFF_MARK_SQL, params![key.0, key.1, ses.worktree_id]);
     match r.event.as_str() {
         "prompt" => {
             tx.execute("UPDATE session SET turn_open=1 WHERE host=?1 AND session_id=?2", key)?;
-            handoff(&tx)?;
-        }
-        // reading: compaction is not a trigger (U29), so a compaction session-start marks no handoff
-        "session-start" if r.source.as_deref() != Some("compact") => {
-            handoff(&tx)?;
         }
         "stop" => {
             tx.execute(
@@ -1203,6 +1225,17 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     // a quote check; any other registration (Stop, no path, a file already there) withdraws the former offer
     let offer = absent.filter(|_| !had_stored && given.is_none() && matches!(r.event.as_str(), "session-start" | "prompt")).map(String::from);
     core.summarizer.candidates.set(key.0, key.1, ses.hook_seq, offer);
+    Ok(())
+}
+
+/// The mark of [`HANDOFF_MARK_SQL`] by a prompt or a start of `ses`, which has chosen its work by now: what a summary that is due from here on ends
+/// finds the session on it (0057 spec 4.3). As in [`on_hook`], a hook that a newer registration overtook marks nothing.
+pub(crate) fn hand_over(core: &Core, conn: &Connection, ses: &Session) -> rusqlite::Result<()> {
+    let key = (ses.host.as_str(), ses.session_id.as_str());
+    let newest: bool = conn.query_row("SELECT hook_seq = ?3 FROM session WHERE host=?1 AND session_id=?2", params![key.0, key.1, ses.hook_seq], |r| r.get(0)).optional()?.unwrap_or(false);
+    if newest && !exclusion::is_off(conn, &core.summarizer.home, key.0, key.1)? {
+        conn.execute(HANDOFF_MARK_SQL, params![key.0, key.1, ses.worktree_id])?;
+    }
     Ok(())
 }
 
@@ -1459,6 +1492,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     // a wait that ended since the last hook ends its episode, so a later one is told anew
     wait::sweep(core, &Zone::detect(), now())?;
     stand_ins(core, &s, now())?;
+    end_done(core, now())?;
     crate::delivery::scheduler(core, now())?;
     core.summarizer.examined.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // a list that no longer names both vendors ends an open episode; one not yet shown is still shown
@@ -1489,6 +1523,35 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     }
     *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()) = round;
     r.and(judged)
+}
+
+/// Ends the works that are said to be done and that no turn holds up any more (0057 spec 4.2). Of the sessions with a turn on one, a marker that only
+/// the disk has is adopted first, which takes their turns away; the process or transcript of one with an open turn is looked at without the connection.
+fn end_done(core: &Core, w: i64) -> rusqlite::Result<()> {
+    let on_done = turn::on_done(&core.conn())?;
+    for (h, sid) in on_done {
+        if core.summarizer.stopping() {
+            return Ok(());
+        }
+        exclusion::gate(core, Host::parse(&h).unwrap_or(Host::Claude), &sid)?;
+    }
+    let mut asked = turn::Asked::default();
+    {
+        let conn = core.conn();
+        let done = handoff::said_done(&conn)?;
+        if done.is_empty() {
+            return Ok(());
+        }
+        for work in done {
+            asked = asked.and_open_on(&conn, ("", ""), work)?;
+        }
+    }
+    let others = asked.look(core, w);
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = policy::clock(&tx, w)?.now;
+    handoff::end_done(core, &tx, &others, now)?;
+    tx.commit()
 }
 
 /// Whether `summarizer.backends` names a backend: without one (a pause or a list error) no transcript is read.

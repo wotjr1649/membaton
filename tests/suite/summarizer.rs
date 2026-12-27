@@ -2413,17 +2413,17 @@ fn an_ended_goal_is_in_no_start_or_delta_and_an_emptied_document_is_cleared_for_
         lab.fake.push(edit_answer("", true, &[], &[]));
         lab.check(t + 6 * MIN);
         assert_eq!(lab.goal(), "");
-        let other = prompt_output(&lab, Host::Claude, "B", t + 7 * MIN);
-        let own = prompt_output(&lab, Host::Codex, "A", t + 7 * MIN);
-        assert!(!other.contains("Goal:") && !own.contains("Goal:") && !own.contains(membaton::inject::CLEARED_LINE), "{with_item}: {other} / {own}");
-        // with nothing open or next the whole work ends (0051 spec 6.1): it keeps its goal, and each session gets the line of its end
-        assert!(!other.contains(membaton::inject::CLEARED_LINE), "{with_item}: {other}");
-        assert_eq!(other.contains("\"seed goal\" was ended."), !with_item, "{with_item}: {other}");
-        assert_eq!(own.contains("was ended by its summary."), !with_item, "{with_item}: {own}");
-        assert_eq!(other.contains("seeded step"), with_item, "{with_item}: {other}");
-        let next = start("C", t + 8 * MIN);
+        let next = start("C", t + 7 * MIN);
         assert!(!next.contains("Goal:") && !next.contains("seed goal"), "{with_item}: {next}");
         assert_eq!(next.contains("seeded step"), with_item, "{with_item}: {next}");
+        // with nothing open or next the whole work ends (0051 spec 6.1): it keeps its goal, and a prompt of a session on it brings it back (0057 spec 4.3)
+        let other = prompt_output(&lab, Host::Claude, "B", t + 8 * MIN);
+        let own = prompt_output(&lab, Host::Codex, "A", t + 8 * MIN);
+        for out in [&other, &own] {
+            assert!(!out.contains(membaton::inject::CLEARED_LINE) && !out.contains("was ended"), "{with_item}: {out}");
+            assert_eq!(out.contains("Goal: seed goal"), !with_item, "{with_item}: {out}");
+        }
+        assert_eq!(other.contains("seeded step"), with_item, "{with_item}: {other}");
     }
 }
 

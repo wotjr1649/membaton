@@ -452,10 +452,7 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
         Some(id) => handoff::head(&conn, id).map_err(db_err)?.filter(|h| h.worktree == ses.worktree_id && h.project == ses.project_id).map(|h| h.id),
         None => match handoff::bound(&conn, ses.host.as_str(), &ses.session_id).map_err(db_err)? {
             Some(own) => Some(own.id),
-            None => match handoff::live_works(&conn, &ses.project_id, &ses.worktree_id, now, 2).map_err(db_err)?.as_slice() {
-                [only] => Some(only.id),
-                _ => None,
-            },
+            None => handoff::the_one(&handoff::live_works(&conn, &ses.project_id, &ses.worktree_id, now, -1).map_err(db_err)?).map(|h| h.id),
         },
     };
     if let Some(id) = read

@@ -299,7 +299,7 @@ fn the_summarizers_empty_goal_ends_the_goal_in_one_revision_and_an_agents_change
 }
 
 #[test]
-fn an_end_needs_a_live_goal_never_restarts_an_expired_document_and_ends_a_finished_work() {
+fn an_end_needs_a_live_goal_never_restarts_an_expired_document_and_marks_a_finished_work_done() {
     let end = |key: &'static str| Edit { goal: Some(""), event_id: Some(key), ..Edit::default() };
     // a goal that lapsed beside a live entry
     let mut d = db();
@@ -318,12 +318,12 @@ fn an_end_needs_a_live_goal_never_restarts_an_expired_document_and_ends_a_finish
     assert_eq!(doc(&d.conn), before);
     applied(&put(&mut d.conn, &SUM, Edit { goal: Some(""), ..add(Section::Changed, "fresh") }, late));
     assert_eq!((doc(&d.conn).goal.as_str(), texts(&d.conn, Section::Open), texts(&d.conn, Section::Changed)), ("", vec![], vec!["fresh".to_string()]));
-    // nothing open or next: the whole work ends and keeps its goal (0051 spec 6.1)
+    // nothing open or next: the whole work is said to be done and keeps its goal, live until the program ends it (0057 spec 4)
     let mut d = db();
-    applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship"), ..Edit::default() }, T0));
-    applied(&put(&mut d.conn, &SUM, end("sum-1"), T0 + D));
-    assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff WHERE ended_by='summarizer' AND goal='Ship'"), 1);
-    assert!(handoff::load(&d.conn, "p", "w").unwrap().is_none(), "an ended work is not the worktree's document");
+    let made = applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship"), ..Edit::default() }, T0));
+    assert_eq!(put(&mut d.conn, &SUM, end("sum-1"), T0 + D).outcome, Outcome::Unchanged);
+    assert_eq!(n(&d.conn, &format!("SELECT count(*) FROM handoff WHERE done_ms={} AND done_host='codex' AND done_session='S1' AND ended_ms IS NULL AND revision={made}", T0 + D)), 1);
+    assert_eq!(doc(&d.conn).goal, "Ship");
 }
 
 #[test]

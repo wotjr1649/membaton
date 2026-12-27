@@ -249,7 +249,7 @@ fn author(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Option<Author>> {
 /// The columns of [`Work::row`], of the table as `h`.
 macro_rules! work_cols {
     () => {
-        "h.id, h.project_id, h.goal, h.expires_ms, h.revision, h.base_rev, h.worktree_id, h.goal_expires_ms, h.ended_ms, h.ended_by, h.branch, h.host, h.updated_ms"
+        "h.id, h.project_id, h.goal, h.expires_ms, h.revision, h.base_rev, h.worktree_id, h.goal_expires_ms, h.ended_ms, h.ended_by, h.branch, h.host, h.updated_ms, h.done_ms IS NOT NULL"
     };
 }
 
@@ -280,6 +280,8 @@ pub(crate) struct Work {
     /// The host of the last edit and its time.
     pub host: String,
     pub updated_ms: i64,
+    /// A summary said that it is done (0057 spec 4), and nothing has taken that back. It can be live or ended.
+    pub done: bool,
 }
 
 impl Work {
@@ -311,6 +313,7 @@ impl Work {
             branch: r.get(10)?,
             host: r.get(11)?,
             updated_ms: r.get(12)?,
+            done: r.get(13)?,
         })
     }
 }
@@ -363,6 +366,12 @@ pub(crate) fn live_works(conn: &Connection, project: &str, worktree: &str, now: 
     ))?
     .query_map(params![worktree, now, project, limit], Work::row)?
     .collect()
+}
+
+/// Of the `live` works the one that a session without a work goes to: the only one, where one that is said to be done does not count (0057 spec 4.6).
+pub(crate) fn the_one(live: &[Work]) -> Option<&Work> {
+    let mut open = live.iter().filter(|h| !h.done);
+    open.next().filter(|_| open.next().is_none())
 }
 
 // ---- which work a session belongs to (0051 spec 1) ----
@@ -420,8 +429,7 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
     if bound(conn, host, sid)?.is_some() || exclusion::state(conn, home, host, sid)? != State::Normal {
         return Ok(false);
     }
-    // after `/clear` any live work may be the one before
-    let live = live_works(conn, &ses.project_id, &ses.worktree_id, now, if after_clear { -1 } else { 2 })?;
+    let live = live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?;
     let put = |work: i64| -> rusqlite::Result<()> {
         set_work(conn, host, sid, Some(work))?;
         conn.execute("UPDATE session SET doc_owed=1 WHERE host=?1 AND session_id=?2", [host, sid])?;
@@ -435,7 +443,7 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
         put(work)?;
         return Ok(true);
     }
-    let [only] = live.as_slice() else { return Ok(false) };
+    let Some(only) = the_one(&live) else { return Ok(false) };
     put(only.id)?;
     give_turns(conn, ses, only.id, now)?;
     Ok(true)
@@ -800,7 +808,8 @@ fn listing_of(conn: &Connection, home: &Path, (project, worktree): (&str, &str),
         l.items.push(source);
         let other = h.branch.as_deref().filter(|b| branch.is_some_and(|now| now != *b));
         let on = other.map_or_else(String::new, |b| format!(", branch {}", b.chars().take(40).collect::<String>()));
-        l.lines.push(format!("- {}: {text} ({}, {} ago{on})", h.id, h.host, age(now - h.updated_ms)));
+        let done = if h.done { " (said to be done)" } else { "" };
+        l.lines.push(format!("- {}: {text} ({}, {} ago{on}){done}", h.id, h.host, age(now - h.updated_ms)));
         if !author.1.is_empty() && !l.authors.contains(&author) {
             l.authors.push(author);
         }
@@ -1016,6 +1025,13 @@ macro_rules! no_goal {
     };
 }
 
+/// The columns of a work that is not said to be done (0057 spec 4).
+macro_rules! no_mark {
+    () => {
+        "done_ms=NULL, done_pos=NULL, done_host=NULL, done_session=NULL"
+    };
+}
+
 /// What an edit that passed every check writes.
 struct Change {
     /// None: the edit's own time and revision.
@@ -1025,8 +1041,8 @@ struct Change {
     remove: Vec<i64>,
     goal: Option<(String, Author)>,
     end_goal: bool,
-    /// The summarizer ends the whole work (0051 spec 6.1): goal and entries stay.
-    finish: bool,
+    /// The edit brings a work that a summary ended back.
+    back: bool,
     add: Vec<(Section, String, Author, &'static str)>,
 }
 
@@ -1078,17 +1094,10 @@ fn apply(conn: &Connection, (project, worktree, work): (&str, &str, Option<&Work
             params![item, id, section.name(), text, by.host, by.session, by.at_ms, by.source, expires, basis, at.0, at.1],
         )?;
     }
-    // an edit that goes into a work the summarizer ended brings it back, unless it ends it again (0051 spec 6.3) or is a summary that
-    // only takes out; one the user ended stays so
-    let only_takes = who.actor == Actor::Summarizer && ch.add.is_empty() && ch.goal.is_none();
-    conn.execute(
-        "UPDATE handoff SET revision=?2, updated_ms=?3, host=?4,
-           ended_ms = CASE WHEN ?5 THEN coalesce(ended_ms, ?3) WHEN ended_by='summarizer' AND NOT ?6 THEN NULL ELSE ended_ms END,
-           ended_by = CASE WHEN ?5 THEN coalesce(ended_by, 'summarizer') WHEN ?6 THEN ended_by ELSE nullif(ended_by, 'summarizer') END,
-           end_pos_ms = CASE WHEN ended_by='user' THEN NULL WHEN ?5 THEN coalesce(end_pos_ms, ?7) WHEN ?6 THEN end_pos_ms END,
-           end_pos = CASE WHEN ended_by='user' THEN NULL WHEN ?5 THEN coalesce(end_pos, ?8) WHEN ?6 THEN end_pos END WHERE id=?1",
-        params![id, rev, now, who.host, ch.finish, only_takes, at.0, at.1],
-    )?;
+    conn.execute("UPDATE handoff SET revision=?2, updated_ms=?3, host=?4 WHERE id=?1", params![id, rev, now, who.host])?;
+    if ch.back {
+        conn.execute(LIVE_AGAIN, [id])?;
+    }
     hold(conn, id, retention_ms)?;
     record(conn, id, who, rev, &f, now)?;
     if let Some((key, sha)) = event {
@@ -1097,8 +1106,12 @@ fn apply(conn: &Connection, (project, worktree, work): (&str, &str, Option<&Work
     Ok((id, rev))
 }
 
-/// Entries that a summary moves from one work of the worktree to another (0051 spec 5.4): each keeps all but its work, its position too, and both works take a
-/// revision, the one they leave saying that it removed something.
+/// A work that was ended is not any more, in the revision of whoever brings it back; what a summary said of it stays.
+const LIVE_AGAIN: &str = "UPDATE handoff SET ended_ms=NULL, ended_by=NULL, end_pos_ms=NULL, end_pos=NULL WHERE id=?1";
+
+/// Entries that a summary moves from one work of the worktree to another (0051 spec 5.4): each keeps all but its work, its position too, and both
+/// works take a revision, the one they leave saying that it removed something. The edit before it has judged them as part of the work they come to
+/// ([`Group::moving`]).
 pub(crate) fn move_items(conn: &Connection, ids: &[i64], (from, to): (i64, i64), who: &Who, now: i64, retention_ms: i64) -> rusqlite::Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -1137,8 +1150,61 @@ pub(crate) fn unexpired(conn: &Connection, h: &Work, now: i64) -> rusqlite::Resu
 /// An ended work is live again (0051 spec 6.5, 6.6): no text and no expiry changes, one revision with its actor and no flag.
 pub(crate) fn revive(conn: &Connection, work: i64, who: &Who, now: i64) -> rusqlite::Result<()> {
     let rev = policy::next_seq(conn)?;
-    conn.execute("UPDATE handoff SET revision=?2, ended_ms=NULL, ended_by=NULL, end_pos_ms=NULL, end_pos=NULL WHERE id=?1", params![work, rev])?;
+    conn.execute("UPDATE handoff SET revision=?2 WHERE id=?1", params![work, rev])?;
+    conn.execute(LIVE_AGAIN, [work])?;
     record(conn, work, who, rev, &Flags::default(), now)
+}
+
+/// A prompt of a session whose work a summary ended brings it back, when anything of it is unexpired, and owes the session its document (0057 spec
+/// 4.3): the user goes on with it, so the revision is the user's. What the summary said stands, and ends the work again when the turn adds nothing.
+/// True when it did. The caller's transaction.
+pub(crate) fn come_back(conn: &Connection, home: &Path, ses: &Session, now: i64) -> rusqlite::Result<bool> {
+    let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
+    let Some(h) = session_work(conn, host, sid)?.filter(|h| h.ended_by_summarizer() && h.worktree == ses.worktree_id && h.project == ses.project_id) else { return Ok(false) };
+    if !unexpired(conn, &h, now)? || exclusion::state(conn, home, host, sid)? != State::Normal {
+        return Ok(false);
+    }
+    revive(conn, h.id, &Who::USER, now)?;
+    conn.execute("UPDATE session SET doc_owed=1 WHERE host=?1 AND session_id=?2", [host, sid])?;
+    Ok(true)
+}
+
+// ---- done, and the end that follows from it (0057 spec 4) ----
+
+/// The mark goes: the work is not said to be done any more.
+pub(crate) fn goes_on(conn: &Connection, work: i64) -> rusqlite::Result<()> {
+    conn.execute(concat!("UPDATE handoff SET ", no_mark!(), " WHERE id=?1"), [work])?;
+    Ok(())
+}
+
+/// The works that are said to be done and not ended.
+pub(crate) fn said_done(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare_cached("SELECT id FROM handoff WHERE done_ms IS NOT NULL AND ended_ms IS NULL ORDER BY id")?.query_map([], |r| r.get(0))?.collect()
+}
+
+/// Ends what is done and free (0057 spec 4.2), the only place that does: each work that is said to be done and that no turn holds up, by a revision
+/// of the summarizer in the name of the session that said it, at the position of that. One that has a step after all, or holds nothing unexpired,
+/// loses the mark instead. `others`: who was looked at before this transaction. The caller's transaction.
+pub(crate) fn end_done(core: &Core, conn: &Connection, others: &turn::Others, now: i64) -> rusqlite::Result<()> {
+    for work in said_done(conn)? {
+        if turn::held_up(core, conn, work, None, others)? {
+            continue;
+        }
+        let Some(h) = head(conn, work)? else { continue };
+        let (host, session, unfinished): (String, String, bool) = conn.query_row(
+            "SELECT done_host, done_session, lapsed OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.work_id = h.id AND i.section IN ('open', 'next')) FROM handoff h WHERE id=?1",
+            [work],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if unfinished || !unexpired(conn, &h, now)? {
+            goes_on(conn, work)?;
+            continue;
+        }
+        let rev = policy::next_seq(conn)?;
+        conn.execute("UPDATE handoff SET revision=?2, ended_ms=?3, ended_by='summarizer', end_pos_ms=done_ms, end_pos=done_pos WHERE id=?1", params![work, rev, now])?;
+        record(conn, work, &Who { actor: Actor::Summarizer, host: &host, session: Some(&session) }, rev, &Flags::default(), now)?;
+    }
+    Ok(())
 }
 
 /// A document lasts as long as what it holds, the latest of the goal's and the entries' own expiries; holding nothing, `retention_ms` from its
@@ -1275,9 +1341,19 @@ fn prepare(who: &Who, e: &Edit, said: &[String], c: &Ctx) -> Result<Prepared, Bo
     Ok(Prepared { goal, end, add, remove, key: e.event_id.map(policy::event_key) })
 }
 
+/// What the edit of a summary brings besides itself.
+#[derive(Clone, Copy)]
+pub(crate) struct Group<'a> {
+    pub at: Position,
+    /// The entries that come into the work with this edit, by [`move_items`] after it: the work is judged as it stands then (0057 spec 4.1).
+    pub moving: &'a [Item],
+    /// Its end of a goal may end that alone, where the whole work cannot end (0057 spec 4.1).
+    pub goal_alone: bool,
+}
+
 /// [`edit_in`] into a named work, at a summary's position (none: the edit's own).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn edit_at(tx: &Connection, project: &str, worktree: &str, target: Target, who: &Who, e: &Edit, said: &[String], at: Option<Position>, c: &Ctx, w: i64) -> rusqlite::Result<Edited> {
+pub(crate) fn edit_at(tx: &Connection, project: &str, worktree: &str, target: Target, who: &Who, e: &Edit, said: &[String], at: Option<Group>, c: &Ctx, w: i64) -> rusqlite::Result<Edited> {
     match prepare(who, e, said, c) {
         Ok(p) => edit_prepared(tx, project, worktree, target, who, p, None, at, c, w),
         Err(refused) => Ok(*refused),
@@ -1286,7 +1362,8 @@ pub(crate) fn edit_at(tx: &Connection, project: &str, worktree: &str, target: Ta
 
 /// [`edit_at`] of an edit already in its stored form; `named` is the work the caller named, which joins the digest of an event key.
 #[allow(clippy::too_many_arguments)]
-fn edit_prepared(tx: &Connection, project: &str, worktree: &str, target: Target, who: &Who, p: Prepared, named: Option<i64>, pos: Option<Position>, c: &Ctx, w: i64) -> rusqlite::Result<Edited> {
+fn edit_prepared(tx: &Connection, project: &str, worktree: &str, target: Target, who: &Who, p: Prepared, named: Option<i64>, by: Option<Group>, c: &Ctx, w: i64) -> rusqlite::Result<Edited> {
+    let pos = by.map(|g| g.at);
     let payload = p.payload(named);
     let content = p.content();
     let Prepared { goal, end, add, remove, key } = p;
@@ -1396,25 +1473,58 @@ fn edit_prepared(tx: &Connection, project: &str, worktree: &str, target: Target,
     for (entry, source) in names {
         tx.execute("UPDATE handoff_item SET source_memory_id = ?2 WHERE id = ?1", [entry, source])?;
     }
-    // the summarizer's end ends the whole work when no `open` or `next` row is left, none has lapsed (0051 spec 6.1) and no change was noted
-    // after it, else the goal only
+    // the summarizer's end says that the whole work is done when no `open` or `next` row is left, none has lapsed (0051 spec 6.1) and no change was
+    // noted after it, else that the goal is
     let mut finish = false;
-    if end && let Some(h) = &present && !(doc.items.is_empty() && added.is_empty() && doc.goal.is_empty()) {
+    let moving = by.map_or(&[][..], |g| g.moving);
+    if end && let Some(h) = &present && !(doc.items.is_empty() && added.is_empty() && moving.is_empty() && doc.goal.is_empty()) {
         let lapsed: bool = tx.query_row("SELECT lapsed FROM handoff WHERE id=?1", [h.id], |r| r.get(0))?;
         let rows: Vec<i64> = tx
             .prepare_cached(
-                "SELECT id FROM handoff_item WHERE work_id=?1
+                "SELECT id FROM handoff_item WHERE (work_id=?1 OR id IN (SELECT value FROM json_each(?4)))
                     AND (section IN ('open', 'next') OR section = 'changed' AND (coalesce(pos_ms, written_ms), coalesce(pos, id)) > (?2, ?3))",
             )?
-            .query_map(params![h.id, pos.map(|p| p.0), pos.map(|p| p.1)], |r| r.get(0))?
+            .query_map(params![h.id, pos.map(|p| p.0), pos.map(|p| p.1), json!(moving.iter().map(|m| m.id).collect::<Vec<_>>()).to_string()], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         finish = !lapsed && rows.iter().all(|id| removing.contains(id)) && !added.iter().any(|(s, ..)| matches!(s, Section::Open | Section::Next));
     }
-    let ends_goal = end && !finish && !doc.goal.is_empty();
-    // to end again what is already ended is no change
-    let ended_now = finish && present.as_ref().is_some_and(|h| h.ended_by.is_none());
-    let changed = wipes || !removing.is_empty() || new_goal.is_some() || ends_goal || ended_now || !added.is_empty();
+    let ends_goal = end && !finish && !doc.goal.is_empty() && by.is_none_or(|g| g.goal_alone);
+    let mark = |tx: &Connection, id: i64| -> rusqlite::Result<()> {
+        if finish {
+            let at = pos.map_or_else(|| Ok((now, policy::next_seq(tx)?)), Ok::<_, rusqlite::Error>)?;
+            tx.execute(
+                "UPDATE handoff SET done_ms=?2, done_pos=?3, done_host=?4, done_session=?5 WHERE id=?1 AND (done_ms IS NULL OR (done_ms, done_pos) < (?2, ?3))",
+                params![id, at.0, at.1, who.host, who.session],
+            )?;
+        }
+        Ok(())
+    };
+    let changed = wipes || !removing.is_empty() || new_goal.is_some() || ends_goal || !added.is_empty();
+    // a step, a change or another goal goes on with the work, whatever its position: what was said before does not stand (0057 spec 4.4)
+    let goes_on_now = expired && content || new_goal.is_some() || added.iter().map(|a| a.0).chain(moving.iter().map(|m| m.section)).any(|s| matches!(s, Section::Changed | Section::Open | Section::Next));
+    // an edit brings a work that a summary ended back (0051 spec 6.3); a summary that does not go on with it does so only from after the end, and
+    // not when it only takes out
+    let stays = |h: &Work| -> rusqlite::Result<bool> {
+        let Some(at) = pos.filter(|_| !goes_on_now) else { return Ok(false) };
+        let before: bool = tx.query_row("SELECT (?2, ?3) <= (coalesce(end_pos_ms, ended_ms), coalesce(end_pos, revision)) FROM handoff WHERE id=?1", params![h.id, at.0, at.1], |r| r.get(0))?;
+        Ok(before || added.is_empty())
+    };
+    let back = match present.as_ref().filter(|h| h.ended_by_summarizer()) {
+        Some(h) => !stays(h)?,
+        None => false,
+    };
     if !changed {
+        if let Some(id) = id {
+            // here only what moves in goes on with the work, and that writes the revision
+            if goes_on_now {
+                goes_on(tx, id)?;
+                if back {
+                    tx.execute(LIVE_AGAIN, [id])?;
+                }
+            }
+            // what is said of a work is no change of it
+            mark(tx, id)?;
+        }
         if let Some(id) = id.filter(|_| goal_again || !again.is_empty()) {
             // no revision is written: the number is the one it would have had
             let at = pos.map_or_else(|| Ok((now, policy::next_seq(tx)?)), Ok::<_, rusqlite::Error>)?;
@@ -1426,8 +1536,12 @@ fn edit_prepared(tx: &Connection, project: &str, worktree: &str, target: Target,
         }
         return done(tx, Outcome::Unchanged);
     }
-    let ch = Change { at: pos, restart: expired && content, remove: removing, goal: new_goal.map(|g| (g, at.clone())), end_goal: ends_goal, finish, add: added };
+    let ch = Change { at: pos, restart: expired && content, remove: removing, goal: new_goal.map(|g| (g, at.clone())), end_goal: ends_goal, back, add: added };
     let (made, revision) = apply(tx, (project, worktree, present.as_ref()), who, &ch, now, c.retention_ms, key.as_deref().map(|k| (k, payload.as_str())))?;
+    if goes_on_now {
+        goes_on(tx, made)?;
+    }
+    mark(tx, made)?;
     raise(tx, made, &again, goal_again, pos.unwrap_or((now, revision)))?;
     answered(tx, Outcome::Applied { revision }, Some(made))
 }
@@ -1486,11 +1600,13 @@ pub(crate) fn call((core, w): (&Core, i64), conn: &mut Connection, ses: &Session
         // made in no work that is still there: answered as a read that binds nothing
         let read = match &own {
             Some(o) => Some(o.id),
-            None => match live_works(&tx, project, worktree, now, 2)?.as_slice() {
-                [] => None,
-                [only] => Some(only.id),
-                _ => return Ok(Called::Several),
-            },
+            None => {
+                let live = live_works(&tx, project, worktree, now, -1)?;
+                match the_one(&live) {
+                    None if !live.is_empty() => return Ok(Called::Several),
+                    only => only.map(|h| h.id),
+                }
+            }
         };
         let doc = read.map(|id| get_work(&tx, id, now)).transpose()?.flatten();
         record_given(&tx, ses, doc.as_ref())?;
@@ -1518,7 +1634,7 @@ pub(crate) fn call((core, w): (&Core, i64), conn: &mut Connection, ses: &Session
             Target::Work(id)
         }
         (None, Some(o)) => match &p.goal {
-            Some(goal) if o.ended_by_summarizer() && goal != o.live_goal(now) => same_goal(goal),
+            Some(goal) if (o.ended_by_summarizer() || o.done) && goal != o.live_goal(now) => same_goal(goal),
             Some(goal) if live.iter().any(|h| h.id == o.id) && !o.live_goal(now).is_empty() && goal != o.live_goal(now) => {
                 return Ok(Called::Refused(format!(
                     "this goal differs from the goal of work {0}; nothing was stored. To reword it pass `work: {0}`; to begin another work pass `work: 0`",
@@ -1532,8 +1648,10 @@ pub(crate) fn call((core, w): (&Core, i64), conn: &mut Connection, ses: &Session
             [] if content || p.key.is_some() => Target::New,
             [] => return Ok(Called::One(Edited { outcome: Outcome::Unchanged, doc: None, work: None }, Held::default())),
             _ if content => return Ok(Called::Refused(LIST_REFUSAL.into())),
-            [only] => Target::Work(only.id),
-            _ => return Ok(Called::Several),
+            _ => match the_one(&live) {
+                Some(only) => Target::Work(only.id),
+                None => return Ok(Called::Several),
+            },
         },
     };
     // beside the open turn of a live session that was there before, another session's entry goes only for a call that names the work (0057 spec
@@ -1565,6 +1683,10 @@ pub(crate) fn call((core, w): (&Core, i64), conn: &mut Connection, ses: &Session
     };
     let left = own.as_ref().map(|o| o.id);
     let opened = left != Some(work);
+    // who opens a work by its number, or brings it back so, means to go on with it (0057 spec 4.4)
+    if named_work.is_some() && (opened || revived.is_some()) {
+        goes_on(&tx, work)?;
+    }
     if opened {
         set_work(&tx, host, sid, Some(work))?;
         if binds_as_a_start {
@@ -1694,6 +1816,10 @@ fn candidates(conn: &Connection, within: &Within, what: &Cut) -> rusqlite::Resul
 /// had expired is hidden, so the edit restarts it as every edit does: all of its goal and items go, with a new `base_rev`, and nothing of it is exposed again.
 /// A cut of everything also starts a new `base_rev`. Documents are found by key (see `candidates`). Returns the worktree of each work changed.
 pub fn cut(conn: &Connection, within: &Within, what: &Cut, who: &Who, retention_ms: i64, w: i64) -> rusqlite::Result<Vec<String>> {
+    // what an excluded session said of a work goes with what it wrote (0057 spec 4.4)
+    if let Cut::Author(host, session) = what {
+        conn.execute(concat!("UPDATE handoff SET ", no_mark!(), " WHERE done_host=?1 AND done_session=?2"), [host, session])?;
+    }
     let cands = candidates(conn, within, what)?;
     if cands.is_empty() {
         return Ok(Vec::new());
@@ -1726,6 +1852,7 @@ pub fn cut(conn: &Connection, within: &Within, what: &Cut, who: &Who, retention_
         if all {
             // a clear also takes the record of who was on the work, of one that holds nothing too (0057 spec 1.2)
             conn.execute("DELETE FROM work_turn WHERE work_id=?1", [work])?;
+            goes_on(conn, work)?;
         }
         if !(goal_hit || item_hit) {
             continue;
@@ -1836,8 +1963,12 @@ pub fn clear_work(conn: &mut Connection, work: i64, keep_ms: i64, w: i64) -> rus
 pub fn prune(conn: &Connection, now: i64, grace: i64, keep: i64) -> rusqlite::Result<usize> {
     // an ended work goes `grace` after its expiry or its end, whichever comes first (0051 spec 6.2)
     let gone = "SELECT id FROM handoff WHERE min(expires_ms, coalesce(ended_ms, expires_ms)) + ?1 <= ?2";
-    // its turns are settled with it (spec 5.9): those closed and captured before its end are consumed, the others have no work from then on
-    let before_end = format!("EXISTS (SELECT 1 FROM handoff h WHERE h.id = turn.work_id AND turn.captured_ms < h.ended_ms AND min(h.expires_ms, h.ended_ms) + {grace} <= {now})");
+    // its turns are settled with it (spec 5.9): those closed and captured before the user's end, or closed at or before the position of a summary's
+    // (0057 spec 4.5), are consumed, the others have no work from then on
+    let before_end = format!(
+        "EXISTS (SELECT 1 FROM handoff h WHERE h.id = turn.work_id AND min(h.expires_ms, h.ended_ms) + {grace} <= {now}
+           AND CASE h.ended_by WHEN 'summarizer' THEN (turn.closed_ms, turn.turn) <= (coalesce(h.end_pos_ms, h.ended_ms), coalesce(h.end_pos, h.revision)) ELSE turn.captured_ms < h.ended_ms END)"
+    );
     crate::summarizer::turn::consume_where(conn, &before_end, keep)?;
     conn.execute(&format!("UPDATE turn SET work_id=NULL, work_ms=NULL WHERE work_id IN ({gone})"), params![grace, now])?;
     // a number without a row, as a build of 0050 leaves it
