@@ -9,6 +9,8 @@ use crate::policy;
 use crate::redact::{self, Opts};
 use crate::scope::{GitState, Host, Session, sha256_hex};
 use crate::sanitize::{self, Excess};
+use crate::core::Core;
+use crate::summarizer::turn;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::json;
@@ -386,11 +388,12 @@ pub(crate) fn set_work(conn: &Connection, host: &str, session: &str, work: Optio
     Ok(())
 }
 
-/// The session's open and waiting turns of this worktree that have no work get this one (spec 1.1.3).
-fn give_turns(conn: &Connection, ses: &Session, work: i64) -> rusqlite::Result<()> {
+/// The session's open and waiting turns of this worktree that have no work get this one (spec 1.1.3), to which they come now, a closed one
+/// too (0057).
+fn give_turns(conn: &Connection, ses: &Session, work: i64, now: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE turn SET work_id=?4, work_ms=NULL WHERE host=?1 AND session_id=?2 AND worktree_id=?3 AND work_id IS NULL",
-        params![ses.host.as_str(), ses.session_id, ses.worktree_id, work],
+        "UPDATE turn SET work_id=?4, work_ms=?5 WHERE host=?1 AND session_id=?2 AND worktree_id=?3 AND work_id IS NULL",
+        params![ses.host.as_str(), ses.session_id, ses.worktree_id, work, now],
     )?;
     Ok(())
 }
@@ -434,7 +437,7 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
     }
     let [only] = live.as_slice() else { return Ok(false) };
     put(only.id)?;
-    give_turns(conn, ses, only.id)?;
+    give_turns(conn, ses, only.id, now)?;
     Ok(true)
 }
 
@@ -1393,11 +1396,18 @@ fn edit_prepared(tx: &Connection, project: &str, worktree: &str, target: Target,
     for (entry, source) in names {
         tx.execute("UPDATE handoff_item SET source_memory_id = ?2 WHERE id = ?1", [entry, source])?;
     }
-    // the summarizer's end ends the whole work when no `open` or `next` row is left and none has lapsed (0051 spec 6.1), else the goal only
+    // the summarizer's end ends the whole work when no `open` or `next` row is left, none has lapsed (0051 spec 6.1) and no change was noted
+    // after it, else the goal only
     let mut finish = false;
     if end && let Some(h) = &present && !(doc.items.is_empty() && added.is_empty() && doc.goal.is_empty()) {
         let lapsed: bool = tx.query_row("SELECT lapsed FROM handoff WHERE id=?1", [h.id], |r| r.get(0))?;
-        let rows: Vec<i64> = tx.prepare_cached("SELECT id FROM handoff_item WHERE work_id=?1 AND section IN ('open', 'next')")?.query_map([h.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let rows: Vec<i64> = tx
+            .prepare_cached(
+                "SELECT id FROM handoff_item WHERE work_id=?1
+                    AND (section IN ('open', 'next') OR section = 'changed' AND (coalesce(pos_ms, written_ms), coalesce(pos, id)) > (?2, ?3))",
+            )?
+            .query_map(params![h.id, pos.map(|p| p.0), pos.map(|p| p.1)], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
         finish = !lapsed && rows.iter().all(|id| removing.contains(id)) && !added.iter().any(|(s, ..)| matches!(s, Section::Open | Section::Next));
     }
     let ends_goal = end && !finish && !doc.goal.is_empty();
@@ -1447,7 +1457,7 @@ pub(crate) struct Held {
 pub(crate) const LIST_REFUSAL: &str = "this session is on no work and works are live here; nothing was stored. Pass `work`: the id of the one to edit, or 0 to begin another.";
 
 /// The tool's edit: the work it goes into, the session's binding and the edit, in one transaction.
-pub(crate) fn call(conn: &mut Connection, ses: &Session, who: &Who, named_work: Option<i64>, e: &Edit, c: &Ctx, w: i64) -> rusqlite::Result<Called> {
+pub(crate) fn call((core, w): (&Core, i64), conn: &mut Connection, ses: &Session, who: &Who, named_work: Option<i64>, e: &Edit, c: &Ctx) -> rusqlite::Result<Called> {
     let p = match prepare(who, e, &[], c) {
         Ok(p) => p,
         Err(refused) => return Ok(Called::One(*refused, Held::default())),
@@ -1526,6 +1536,20 @@ pub(crate) fn call(conn: &mut Connection, ses: &Session, who: &Who, named_work: 
             _ => return Ok(Called::Several),
         },
     };
+    // beside the open turn of a live session that was there before, another session's entry goes only for a call that names the work (0057 spec
+    // 3.3). The sessions are looked at inside the transaction: only here is it known whether that decides anything, and the connection is held anyway
+    if let (None, Target::Work(id)) = (named_work, target)
+        && live.iter().any(|h| h.id == id)
+        && let Some(entry) = anothers(&tx, id, (host, sid), &p.remove, now)?
+    {
+        let open = turn::Stretch { work: id, since: i64::MAX, until: i64::MAX, stood: true };
+        let others = turn::others(core, &tx, (host, sid), &[open], w)?;
+        if turn::beside(&tx, (host, sid), open, &others)? {
+            return Ok(Called::Refused(format!(
+                "entry {entry} was written by another session, and one that was on this work before you is on it now; nothing was stored. To remove it all the same, pass `work`: {id}."
+            )));
+        }
+    }
     if let Some(id) = revived {
         revive(&tx, id, who, now)?;
     }
@@ -1544,7 +1568,7 @@ pub(crate) fn call(conn: &mut Connection, ses: &Session, who: &Who, named_work: 
     if opened {
         set_work(&tx, host, sid, Some(work))?;
         if binds_as_a_start {
-            give_turns(&tx, ses, work)?;
+            give_turns(&tx, ses, work, now)?;
         }
         move_turns(&tx, ses, left, work, now)?;
     }
@@ -1552,6 +1576,21 @@ pub(crate) fn call(conn: &mut Connection, ses: &Session, who: &Who, named_work: 
     record_given(&tx, ses, out.doc.as_ref())?;
     tx.commit()?;
     Ok(Called::One(out, Held { own: true, opened }))
+}
+
+/// The first of `entries` that `work` holds from another session than `who`; one of the user or without a session is nobody's, and one that has
+/// expired is not there.
+fn anothers(conn: &Connection, work: i64, who: (&str, &str), entries: &[i64], now: i64) -> rusqlite::Result<Option<i64>> {
+    for id in entries {
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoff_item WHERE id=?1 AND work_id=?2 AND session_id IS NOT NULL AND NOT (host=?3 AND session_id=?4) AND coalesce(expires_ms > ?5, 1))",
+            params![id, work, who.0, who.1, now],
+            |r| r.get(0),
+        )? {
+            return Ok(Some(*id));
+        }
+    }
+    Ok(None)
 }
 
 /// An agent is answered with the document: the items its entries record are recorded as shown.

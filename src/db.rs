@@ -401,8 +401,8 @@ pub fn migrate_16(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
 /// - `handoff`: the position of the goal (kept when the goal is cleared), of the last summary applied (`applied`), of "done" with the session
 ///   that said it, and of the end of a work that a summary ended. `handoff_item`: the position of the entry. A goal or entry without one counts
 ///   by its `goal_ms` or `written_ms` and its revision or id.
-/// - `work_turn`: the consumed and aged-out turns of a work. The session has no reference: its row can go before.
-/// - `turn.work_ms`: since when the turn is on its work, when it was moved there; NULL: since its capture. The index finds the sessions
+/// - `work_turn`: the consumed and aged-out turns of a work, with the time each came to it (`came_ms`), which can be after its close. The session has no reference: its row can go before.
+/// - `turn.work_ms`: when the turn got its work, open or closed, when that was after its capture; NULL: at its capture. The index finds the sessions
 ///   with closed turns that wait on a work, each with its first.
 /// - An end that a summary made stands at its time and the work's present revision. Nothing else is made up.
 #[doc(hidden)]
@@ -420,11 +420,11 @@ pub const MIGRATE_17: [&str; 19] = [
     "ALTER TABLE handoff_item ADD COLUMN pos_ms INTEGER",
     "ALTER TABLE handoff_item ADD COLUMN pos INTEGER",
     "CREATE TABLE work_turn(work_id INTEGER NOT NULL REFERENCES handoff(id) ON DELETE CASCADE, host TEXT NOT NULL, session_id TEXT NOT NULL,
-       turn INTEGER NOT NULL, captured_ms INTEGER NOT NULL, closed_ms INTEGER NOT NULL, PRIMARY KEY(host, session_id, turn)) WITHOUT ROWID",
+       turn INTEGER NOT NULL, came_ms INTEGER NOT NULL, closed_ms INTEGER NOT NULL, PRIMARY KEY(host, session_id, turn)) WITHOUT ROWID",
     "CREATE INDEX work_turn_work ON work_turn(work_id, closed_ms)",
     "CREATE INDEX work_turn_closed ON work_turn(closed_ms)",
     "ALTER TABLE turn ADD COLUMN work_ms INTEGER",
-    "CREATE INDEX turn_waiting ON turn(work_id, host, session_id, closed_ms, turn) WHERE closed_ms IS NOT NULL",
+    "CREATE INDEX turn_work ON turn(work_id, host, session_id, closed_ms, turn)",
     "UPDATE handoff SET end_pos_ms = ended_ms, end_pos = revision WHERE ended_by = 'summarizer'",
     "UPDATE meta SET v='17' WHERE k='schema_version'",
 ];

@@ -264,7 +264,7 @@ pub fn to_schema_16(conn: &Connection) {
         return;
     }
     conn.execute_batch(
-        "DROP TABLE work_turn; DROP INDEX turn_waiting; ALTER TABLE turn DROP COLUMN work_ms;
+        "DROP TABLE work_turn; DROP INDEX turn_work; ALTER TABLE turn DROP COLUMN work_ms;
          ALTER TABLE handoff DROP COLUMN goal_pos_ms; ALTER TABLE handoff DROP COLUMN goal_pos; ALTER TABLE handoff DROP COLUMN applied_ms;
          ALTER TABLE handoff DROP COLUMN applied; ALTER TABLE handoff DROP COLUMN done_ms; ALTER TABLE handoff DROP COLUMN done_pos;
          ALTER TABLE handoff DROP COLUMN done_host; ALTER TABLE handoff DROP COLUMN done_session; ALTER TABLE handoff DROP COLUMN end_pos_ms;

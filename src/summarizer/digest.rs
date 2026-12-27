@@ -116,7 +116,7 @@ impl Ran {
 fn waiting_on(core: &Core, work: i64, but: &Key, known: &HashMap<(i64, Key), handoff::Position>) -> rusqlite::Result<Vec<(handoff::Position, Key)>> {
     let conn = core.conn();
     let mut st = conn.prepare_cached(
-        "SELECT host, session_id, closed_ms, turn FROM turn INDEXED BY turn_waiting
+        "SELECT host, session_id, closed_ms, turn FROM turn INDEXED BY turn_work
           WHERE work_id=?1 AND closed_ms IS NOT NULL AND (host, session_id) > (?2, ?3) ORDER BY host, session_id, closed_ms, turn LIMIT 1",
     )?;
     let (mut found, mut last) = (Vec::new(), (String::new(), String::new()));
@@ -1866,8 +1866,8 @@ impl Fin {
 }
 
 /// Deletes exactly the snapshot's (row, version) pairs and keeps each identity as a mark until the retention of its turn ends, and when each
-/// was on its work (`put`: the one that only this outcome puts them on).
-fn consume(core: &Core, tx: &Connection, c: &Call, put: Option<i64>) -> rusqlite::Result<()> {
+/// was on its work (`put`: as [`turn::leave`] has it).
+fn consume(core: &Core, tx: &Connection, c: &Call, put: Option<(i64, i64)>) -> rusqlite::Result<()> {
     let (h, sid) = (c.p.host.as_str(), c.p.session_id.as_str());
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     for r in &c.rows {
@@ -1890,6 +1890,11 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     core.summarizer.probe("apply");
     let held = exclusion::gate(core, p.host, sid)?;
+    let others = match &f.write {
+        Some(wr) if !held && !f.void => look_beside(core, c, wr, w)?,
+        _ => turn::Others::default(),
+    };
+    core.summarizer.probe("looked");
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     type Cur = (Option<String>, i64, String, bool, String);
@@ -1942,7 +1947,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         // a refusal of the edit path (a conflicting event key or a limit the fitting should have kept: no real run reaches it): the rows are
         // kept and the call backs off like a failed one
         let edited = match &f.write {
-            Some(wr) => Some((wr, apply_edit(core, &tx, c, wr, w)?)),
+            Some(wr) => Some((wr, apply_edit(core, &tx, c, wr, &others, w)?)),
             None => None,
         };
         let refused = matches!(edited, Some((_, Edited::Refused)));
@@ -2199,8 +2204,8 @@ fn document_holds(core: &Core, tx: &Connection, p: &Pending, shown: &Shown, w: i
 /// What the edit path did with a summary's edit.
 #[derive(Clone, Copy)]
 enum Edited {
-    /// `put`: the work it went into, when the turns were not on it before.
-    Applied { put: Option<i64> },
+    /// `put`: the work it went into, when the turns were not on it before, and the time.
+    Applied { put: Option<(i64, i64)> },
     /// The same event: nothing applies again.
     Replayed,
     Refused,
@@ -2227,24 +2232,104 @@ fn begins_beside(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) 
     Ok(target_of(core, tx, p, wr, now)? == Target::New && handoff::live_works(tx, &p.project_id, &p.stop_worktree, now, -1)?.iter().any(|h| h.base_rev > wr.since))
 }
 
+/// The group's stretch on `work`. `had`: the work the turns are on now, since the first of them came to it; on another one only this outcome puts them,
+/// and the whole group is compared.
+fn stretch(conn: &Connection, c: &Call, had: Option<i64>, work: i64) -> rusqlite::Result<turn::Stretch> {
+    let (stood, until) = (had == Some(work), c.at().0);
+    // read again: a binding during the run can have given the turns their work
+    let since: Option<i64> = conn
+        .query_row(
+            "SELECT coalesce(CASE WHEN ?4 THEN min(work_ms, closed_ms) END, captured_ms) FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3",
+            params![c.p.host.as_str(), c.p.session_id, c.rows.first().map(|r| r.turn), stood],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(turn::Stretch { work, since: since.unwrap_or(until), until, stood })
+}
+
+/// The look at the other sessions beside the group, before the outcome transaction, on the works whose [`Rights`] the edit will ask about them: the
+/// one it goes into, and the one left when something is removed. A rule needs none, as it takes free room only. The works are those of this moment;
+/// when the transaction finds another one, a session that was not looked at here counts as there.
+fn look_beside(core: &Core, c: &Call, wr: &Write, w: i64) -> rusqlite::Result<turn::Others> {
+    let (p, a) = (&c.p, &wr.answer);
+    let removes = !a.remove.is_empty() || !wr.first.0.remove.is_empty();
+    if !(removes || a.goal_done || !a.goal.trim().is_empty() || Section::ALL.iter().any(|s| !a.add.of(*s).is_empty())) {
+        return Ok(turn::Others::default());
+    }
+    let conn = core.conn();
+    let onto = match target_of(core, &conn, p, wr, policy::clock(&conn, w)?.now)? {
+        Target::Work(id) => Some(id),
+        _ => None,
+    };
+    let left = p.stop_work.filter(|old| removes && onto != Some(*old));
+    let had = turns_work(&conn, c)?;
+    let on = onto.into_iter().chain(left).map(|work| stretch(&conn, c, had, work)).collect::<rusqlite::Result<Vec<_>>>()?;
+    let asked = turn::asked(core, &conn, (p.host.as_str(), &p.session_id), &on)?;
+    drop(conn);
+    Ok(asked.look(core, w))
+}
+
+/// What a summary may do to one work (0057 spec 3), judged once in its outcome transaction, before anything is written.
+struct Rights<'a> {
+    me: (&'a str, &'a str),
+    /// Another session was on the work before this one and beside the group's turns.
+    guest: bool,
+    /// The entries with a later position than the group's.
+    later: HashSet<i64>,
+    /// Its goal may be set and ended, and the work too.
+    goal: bool,
+    /// No later summary was applied.
+    newest: bool,
+}
+
+impl<'a> Rights<'a> {
+    /// `had`: as [`stretch`] has it. Without a `work` there is nothing to spare.
+    fn of(tx: &Connection, c: &'a Call, had: Option<i64>, work: Option<i64>, others: &turn::Others) -> rusqlite::Result<Rights<'a>> {
+        let me = (c.p.host.as_str(), c.p.session_id.as_str());
+        let Some(id) = work else { return Ok(Rights { me, guest: false, later: HashSet::new(), goal: true, newest: true }) };
+        let at = c.at();
+        let guest = turn::beside(tx, me, stretch(tx, c, had, id)?, others)?;
+        let later = tx
+            .prepare_cached("SELECT id FROM handoff_item WHERE work_id=?1 AND (coalesce(pos_ms, written_ms), coalesce(pos, id)) > (?2, ?3)")?
+            .query_map(params![id, at.0, at.1], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        // a work can be gone by now: that is told where the edit goes into it
+        let found: Option<(bool, bool)> = tx
+            .query_row(
+                "SELECT coalesce((coalesce(goal_pos_ms, goal_ms), coalesce(goal_pos, revision)) <= (?2, ?3), 1), coalesce((applied_ms, applied) <= (?2, ?3), 1) FROM handoff WHERE id=?1",
+                params![id, at.0, at.1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (goal, newest) = found.unwrap_or((true, true));
+        Ok(Rights { me, guest, later, goal: goal && !guest, newest })
+    }
+
+    fn removes(&self, i: &handoff::Item) -> bool {
+        !self.later.contains(&i.id) && (!self.guest || self.wrote(i))
+    }
+
+    fn wrote(&self, i: &handoff::Item) -> bool {
+        (i.by.host.as_str(), i.by.session.as_deref()) == (self.me.0, Some(self.me.1))
+    }
+}
+
 /// Applies a summary's edit inside the outcome transaction (0051 spec 5). It goes into the shown work, or, with `work` 0 and a goal or
 /// without a shown work, into a new one (a live one with the same stored goal instead). `remove` and `goal_done` act on the shown work only
 /// (on one the edit does not go into, `goal_done` says nothing and `remove` takes `changed` and `tried` alone, nothing from one the turns did
 /// not have), on the ids the input showed (any other is ignored and counted
-/// `fit:unknown_id`) and on no entry that is fresh after the group's last turn
-/// (`fit:fresh`); an added item equal to one of its section is not added (`fit:duplicate`). A section over its count or characters after the
-/// edit drops first the added items that find no room beside the entries that may not leave for them, then its oldest, `agreed` first those
-/// that a live item holds (`fit:dropped`, and `fit:dropped:<section>`); into a work whose document was not shown, entries take free room
-/// only. When the edit goes into another work than the turns have, the session, its turns and what this session's agent wrote into that work
+/// `fit:unknown_id`), and no edit does more than its [`Rights`] (what they hold back: `fit:fresh`); an added item equal to one of its section is
+/// not added (`fit:duplicate`). A section over its count or characters after the edit drops its oldest, `agreed` first those that a live item
+/// holds (`fit:dropped`, and `fit:dropped:<section>`); into a work whose document was not shown, as a guest and beside a later entry, entries
+/// take free room only. When the edit goes into another work than the turns have, the session, its turns and what this session's agent wrote into that work
 /// during them go along, but for what the first answer removes of it.
 /// Conflicts are verified and flagged as ever.
-fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rusqlite::Result<Edited> {
+fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn::Others, w: i64) -> rusqlite::Result<Edited> {
     let p = &c.p;
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     let now = policy::clock(tx, w)?.now;
     let tok = Some(core.token.as_str());
     let a = &wr.answer;
-    let last_turn = c.rows.iter().map(|r| r.turn).max().unwrap_or(0);
     let at = c.at();
     let had = turns_work(tx, c)?;
     let into = target_of(core, tx, p, wr, now)?;
@@ -2252,10 +2337,12 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     let shown = matches!(into, Target::Work(id) if Some(id) == wr.shown.work);
     let closed = !shown && into != Target::New;
     let doc_of = |work: Option<i64>| -> rusqlite::Result<Option<handoff::Document>> { Ok(work.map(|id| handoff::get_work(tx, id, now)).transpose()?.flatten()) };
-    let doc = doc_of(match into {
+    let onto = match into {
         Target::Work(id) => Some(id),
         _ => None,
-    })?;
+    };
+    let doc = doc_of(onto)?;
+    let there = Rights::of(tx, c, had, onto, others)?;
     // Turn numbers, entry ids and revisions are of one sequence, so no time is compared: the revision that added an entry is the greatest
     // below its id, among all works of the worktree, so a moved entry keeps who added it
     let added_by_agent = |id: i64| -> rusqlite::Result<bool> {
@@ -2268,32 +2355,35 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             .optional()?;
         Ok(by.as_deref() == Some("agent"))
     };
-    // fresh: an agent added it after the group's last turn
-    let fresh = |id: i64| -> rusqlite::Result<bool> { Ok(id > last_turn && added_by_agent(id)?) };
     // what this session's agent wrote into the work of the turns during them, which no summary has covered, goes along to another work, and
     // a copy of one that the answer adds is dropped. Counted from the group's first turn after the work's content began: what a work held
     // when it began, also one begun inside the group, is its own. One that the first answer removes and does not add again in the same
-    // words is done with or replaced: it leaves instead, unless it is fresh
+    // words is done with or replaced: it leaves instead, unless it is later
     let old = p.stop_work.filter(|old| into != Target::Work(*old));
     let old_doc = doc_of(old)?;
+    let left = Rights::of(tx, c, had, old, others)?;
     let from = old_doc.as_ref().and_then(|d| c.rows.iter().map(|r| r.turn).filter(|&t| t > d.base_rev).min());
     let (first, first_ids) = &wr.first;
     let mut moving: Vec<handoff::Item> = Vec::new();
     let mut taken: Vec<i64> = Vec::new();
+    // what the rights held back: the removals and the goal, and the characters of the entries
+    let mut spared = (0i64, 0i64);
     // a `changed` entry is taken out of the work the turns leave: what can end it
     let mut committed = false;
     for i in old_doc.into_iter().flat_map(|d| d.items) {
-        let mine = i.by.host == h && i.by.session.as_deref() == Some(sid);
-        if !(mine && from.is_some_and(|from| i.id > from) && added_by_agent(i.id)?) {
+        if !(left.wrote(&i) && from.is_some_and(|from| i.id > from) && added_by_agent(i.id)?) {
             continue;
         }
         let removed = first_ids.contains(&i.id) && first.remove.contains(&i.id) && !first.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text);
         // not for a new text that is then not stored
         let unstored = wr.lost.contains(&i.section) || !first.add.of(i.section).is_empty() && a.add.of(i.section).is_empty();
-        if removed && !unstored && !fresh(i.id)? {
+        if removed && !unstored && left.removes(&i) {
             committed |= old == wr.shown.work && i.section == Section::Changed;
             taken.push(i.id);
         } else {
+            if removed && !unstored {
+                spared = (spared.0 + 1, spared.1 + i.text.chars().count() as i64);
+            }
             moving.push(i)
         }
     }
@@ -2325,22 +2415,17 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     if let Some(d) = seen.as_ref().filter(|_| shown) {
         remove.retain(|id| !d.items.iter().any(|i| i.id == *id && a.add.of(i.section).iter().any(|t| handoff::stored(t, tok) == i.text)));
     }
-    // the removals not applied, their characters and their sections
-    let mut spared = (0i64, 0i64);
+    // the sections with a removal that is not applied: none is from a section whose new text the language rule left out. A work left is the one
+    // the turns had, or nothing is taken out of it
     let mut blocked: Vec<Section> = Vec::new();
-    // none from a section whose new text the language rule left out
-    for i in seen.iter().flat_map(|d| &d.items).filter(|i| wr.lost.contains(&i.section)) {
-        if remove.contains(&i.id) {
-            remove.retain(|id| *id != i.id);
-            if shown {
-                blocked.push(i.section);
-            }
-        }
-    }
+    let rights = if shown { &there } else { &left };
     for i in seen.iter().flat_map(|d| &d.items) {
-        if remove.contains(&i.id) && fresh(i.id)? {
+        let lost = wr.lost.contains(&i.section);
+        if remove.contains(&i.id) && (lost || !rights.removes(i)) {
             remove.retain(|id| *id != i.id);
-            spared = (spared.0 + 1, spared.1 + i.text.chars().count() as i64);
+            if !lost {
+                spared = (spared.0 + 1, spared.1 + i.text.chars().count() as i64);
+            }
             if shown {
                 blocked.push(i.section);
             }
@@ -2353,11 +2438,12 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     let mut again: Vec<i64> = Vec::new();
     let mut add: Vec<(Section, String)> = Vec::new();
     // "done" beside an added step contradicts itself: it ends nothing. A last uncommitted change beside it does not
-    let done = a.goal_done && [Section::Open, Section::Next].iter().all(|s| a.add.of(*s).is_empty() && !wr.lost.contains(s));
+    let says_done = a.goal_done && [Section::Open, Section::Next].iter().all(|s| a.add.of(*s).is_empty() && !wr.lost.contains(s));
+    let done = says_done && there.goal;
     // the rules the program adds (U285): none beside an end, and none into another work than the turns were on
     let rules_go = !done && had.is_none_or(|had| into == Target::Work(had));
-    // what left `agreed`: what the answer takes out, and what left the work since the group's first turn
-    let mut left_agreed: Vec<String> = doc.iter().flat_map(|d| d.section(Section::Agreed)).filter(|i| a.remove.contains(&i.id)).map(|i| i.text.clone()).collect();
+    // what left `agreed`: what the answer does take out, and what left the work since the group's first turn
+    let mut left_agreed: Vec<String> = doc.iter().flat_map(|d| d.section(Section::Agreed)).filter(|i| remove.contains(&i.id)).map(|i| i.text.clone()).collect();
     if let Target::Work(id) = into {
         left_agreed.extend(handoff::removed_agreed(tx, id, c.rows.iter().map(|r| r.turn).min().unwrap_or(0))?);
     }
@@ -2395,34 +2481,26 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
         let mut chars: usize = list.iter().map(|x| x.2.chars().count()).sum();
         let mut order: Vec<usize> = (0..list.len()).collect();
         if items > max_items || chars > max_chars {
-            // `stays`: no added item costs it, which is every entry of a work that was not shown, every entry of a section whose removal was
-            // not applied, else a fresh one that no live item holds
-            let (mut held, mut stays) = (vec![false; list.len()], vec![false; list.len()]);
-            for (i, x) in list.iter().enumerate() {
-                let new = x.0.map(&fresh).transpose()?.unwrap_or(false);
-                if new || s == Section::Agreed {
-                    held[i] = handoff::item_holds(tx, &p.project_id, x.1, &x.2, now)?;
-                }
-                stays[i] = x.0.is_some() && (closed || blocked.contains(&s) || new && !held[i]);
-            }
-            let room = list.iter().zip(&stays).filter(|x| *x.1).fold((0, 0), |a, x| (a.0 + 1, a.1 + x.0.2.chars().count()));
-            let no_room = |i: usize| list[i].0.is_none() && (room.0 >= max_items || room.1 + list[i].2.chars().count() > max_chars);
-            order.retain(|&i| !stays[i]);
-            if closed || blocked.contains(&s) {
+            let later = |id: &i64| there.later.contains(id) || left.later.contains(id);
+            if closed || there.guest || blocked.contains(&s) || list.iter().any(|x| x.0.as_ref().is_some_and(later)) {
                 // only the free room is left: the added items take it in their own order, each if it still fits
-                let (mut n, mut used) = room;
+                let (mut n, mut used) = list.iter().filter(|x| x.0.is_some()).fold((0, 0), |a, x| (a.0 + 1, a.1 + x.2.chars().count()));
                 order.retain(|&i| {
                     let chars = list[i].2.chars().count();
-                    let fits = n < max_items && used + chars <= max_chars;
-                    if fits {
+                    let fits = list[i].0.is_some() || n < max_items && used + chars <= max_chars;
+                    if fits && list[i].0.is_none() {
                         (n, used) = (n + 1, used + chars);
                     }
                     !fits
                 });
             } else {
-                // first the added items with no room beside those, then oldest first; in `agreed` those that a live item holds before the others
+                // first an added item that has no room even alone, then oldest first; in `agreed` those that a live item holds before the others
                 // (0044 spec 2.1)
-                order.sort_by_key(|&i| (!no_room(i), s != Section::Agreed || !held[i]));
+                let mut held = vec![false; list.len()];
+                for (i, x) in list.iter().enumerate().filter(|_| s == Section::Agreed) {
+                    held[i] = handoff::item_holds(tx, &p.project_id, x.1, &x.2, now)?;
+                }
+                order.sort_by_key(|&i| (list[i].2.chars().count() <= max_chars, s != Section::Agreed || !held[i]));
             }
         }
         let mut gone = vec![false; list.len()];
@@ -2467,7 +2545,11 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     moving.retain(|m| !leave.contains(&m.id));
     add.extend(ruled.iter().map(|t| (Section::Agreed, t.clone())));
     // the empty goal is the summarizer's end of one ([`handoff::Edit::goal`])
-    let goal = if done && shown { Some("") } else { (!a.goal.trim().is_empty()).then_some(a.goal.as_str()) };
+    let goal = if done && shown { Some("") } else { (!a.goal.trim().is_empty() && there.goal).then_some(a.goal.as_str()) };
+    let goal_again = doc.as_ref().is_some_and(|d| !d.goal.is_empty() && handoff::stored(&a.goal, tok) == d.goal);
+    if !there.goal && (says_done && shown && doc.as_ref().is_some_and(|d| !d.goal.is_empty()) || !a.goal.trim().is_empty() && !goal_again) {
+        spared.0 += 1;
+    }
     let e = handoff::Edit { goal, add: add.iter().map(|(s, t)| (*s, t.as_str())).collect(), remove: leave, event_id: Some(&wr.event_id) };
     let who = handoff::Who { actor: handoff::Actor::Summarizer, host: h, session: Some(sid) };
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
@@ -2484,7 +2566,6 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
         handoff::move_items(tx, &moving.iter().map(|m| m.id).collect::<Vec<_>>(), (old, target), &who, now, keep)?;
     }
     if let Some(target) = target {
-        let goal_again = doc.as_ref().is_some_and(|d| !d.goal.is_empty() && handoff::stored(&a.goal, tok) == d.goal);
         handoff::raise(tx, target, &again, goal_again, at)?;
         handoff::note_applied(tx, target, at)?;
     }
@@ -2511,7 +2592,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             tx.query_row("SELECT lapsed FROM handoff WHERE id=?1", [id], |r| r.get(0))?,
             tx.prepare("SELECT id FROM handoff_item WHERE work_id=?1 AND section IN ('changed', 'open', 'next')")?.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?,
         );
-        let ends = committed && !carried && !lapsed && unfinished.iter().all(|i| remove.contains(i));
+        let ends = left.goal && committed && !carried && !lapsed && unfinished.iter().all(|i| remove.contains(i));
         let e = handoff::Edit { goal: ends.then_some(""), add: vec![], remove, event_id: None };
         let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], Some(at), &ctx, w)?;
         match out.outcome {
@@ -2521,7 +2602,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
         }
     }
     if let Some(target) = target {
-        if ![UNKNOWN_BRANCH, NO_GIT_BRANCH].contains(&p.stop_branch.as_str()) {
+        if there.newest && ![UNKNOWN_BRANCH, NO_GIT_BRANCH].contains(&p.stop_branch.as_str()) {
             handoff::set_branch(tx, target, &p.stop_branch)?;
         }
         // another work than the turns have: the session goes with them, if it is still on their work, and its open and waiting turns (5.4).
@@ -2530,7 +2611,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
         let chosen_since: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM handoff h JOIN handoff_rev r ON r.work_id = h.id AND r.revision = h.base_rev
               WHERE h.id=?1 AND h.base_rev > ?2 AND r.actor = 'agent' AND r.host=?3 AND r.session_id=?4)",
-            params![had, last_turn, h, sid],
+            params![had, at.1, h, sid],
             |r| r.get(0),
         )?;
         if had != Some(target) && !chosen_since {
@@ -2541,9 +2622,9 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
                     AND (work_id IS ?5 OR ?5 IS NULL AND work_id IN (SELECT id FROM handoff WHERE ended_by = 'user'))",
                 params![h, sid, p.stop_worktree, target, had, new],
             )?;
-            // only this outcome puts them there: a waiting one is on that work at its close, an open one from now on (0057 spec 1.2)
+            // only this outcome puts them there: they come to that work now, a waiting one too (0057 spec 1.2)
             tx.execute(
-                "UPDATE turn SET work_id=?4, work_ms=coalesce(closed_ms, ?6) WHERE host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?5",
+                "UPDATE turn SET work_id=?4, work_ms=?6 WHERE host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?5",
                 params![h, sid, p.stop_worktree, target, had, now],
             )?;
         }
@@ -2578,7 +2659,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             }
         }
     }
-    Ok(Edited::Applied { put: target.filter(|t| had != Some(*t)) })
+    Ok(Edited::Applied { put: target.filter(|t| had != Some(*t)).map(|t| (t, now)) })
 }
 
 #[cfg(test)]

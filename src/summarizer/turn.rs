@@ -3,7 +3,7 @@
 //! share one. This file captures and maintains the rows; `digest.rs` reads them as the summarizer's input.
 // reading: no text of a prompt or an answer is ever logged, returned in an error or shown by a Debug impl here; the log lines are fixed.
 
-use super::{mtime_ms, transcript};
+use super::{gone_since, mtime_ms, transcript};
 use crate::core::Core;
 use crate::exclusion;
 use crate::hook::HookRequest;
@@ -140,17 +140,132 @@ pub fn digest(core: &Core, raw: &str) -> Digest {
     Digest { text: Some(text), spans }
 }
 
-/// Leaves in `work_turn` when a turn that an outcome consumes, or that ages out, was on its work (0057 spec 1.2), before its row goes. `put`: the
-/// work that only the outcome puts it on, on which it is at its close and not before; one moved earlier is on it from then on (`work_ms`).
-pub(super) fn leave(tx: &Connection, host: &str, sid: &str, turn: i64, put: Option<i64>) -> rusqlite::Result<()> {
+/// Leaves in `work_turn` when a turn that an outcome consumes, or that ages out, came to its work and closed (0057 spec 1.2), before its row
+/// goes. `put`: the work that only the outcome puts it on, and the time of that.
+pub(super) fn leave(tx: &Connection, host: &str, sid: &str, turn: i64, put: Option<(i64, i64)>) -> rusqlite::Result<()> {
     tx.execute(
-        "INSERT OR REPLACE INTO work_turn(work_id, host, session_id, turn, captured_ms, closed_ms)
-         SELECT h.id, t.host, t.session_id, t.turn, CASE WHEN ?4 IS NULL THEN min(coalesce(t.work_ms, t.captured_ms), t.closed_ms) ELSE t.closed_ms END, t.closed_ms
+        "INSERT OR REPLACE INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms)
+         SELECT h.id, t.host, t.session_id, t.turn, coalesce(?5, t.work_ms, t.captured_ms), t.closed_ms
            FROM turn t JOIN handoff h ON h.id = coalesce(?4, t.work_id) AND h.worktree_id = coalesce(t.stop_worktree, t.worktree_id)
           WHERE t.host=?1 AND t.session_id=?2 AND t.turn=?3 AND t.closed_ms IS NOT NULL",
-        params![host, sid, turn, put],
+        params![host, sid, turn, put.map(|p| p.0), put.map(|p| p.1)],
     )?;
     Ok(())
+}
+
+/// The turns on work ?1: those that left and the open and waiting ones of the worktree of the work, each with when it came to it. That can be
+/// after its close, at which it is on the work then.
+const STAYS: &str = "WITH stay(host, session_id, turn, came, over) AS (
+       SELECT host, session_id, turn, came_ms, closed_ms FROM work_turn WHERE work_id=?1
+       UNION ALL
+       SELECT t.host, t.session_id, t.turn, coalesce(t.work_ms, t.captured_ms), t.closed_ms
+         FROM turn t INDEXED BY turn_work JOIN handoff h ON h.id = t.work_id AND h.worktree_id = coalesce(t.stop_worktree, t.worktree_id) WHERE t.work_id=?1)";
+
+/// What a session does on `work` between `since` and `until`, for who was there beside it.
+#[derive(Clone, Copy)]
+pub(crate) struct Stretch {
+    pub(crate) work: i64,
+    pub(crate) since: i64,
+    pub(crate) until: i64,
+    /// Who was before is told by when the first turns on record came to the work; else every other session was there before.
+    pub(crate) stood: bool,
+}
+
+/// A turn of another session beside a stretch, with the row of its session.
+struct Near {
+    key: (String, String),
+    over: Option<i64>,
+    last_seen: Option<i64>,
+    path: Option<String>,
+    pid: Option<i64>,
+    ctime: Option<i64>,
+}
+
+/// The turns of the sessions that were on the work before the session `who` that begin before the stretch ends and are over after it began (0057
+/// spec 3.2), as the rows have it: an open one is not over. Without a turn of `who` there every other session was before.
+fn near(conn: &Connection, who: (&str, &str), s: Stretch) -> rusqlite::Result<Vec<Near>> {
+    conn.prepare_cached(&format!(
+        "{STAYS}, mine AS (SELECT came, turn FROM stay WHERE ?6 AND host=?2 AND session_id=?3 ORDER BY came, turn LIMIT 1)
+         SELECT o.host, o.session_id, o.over, s.last_seen_ms, s.transcript_path, s.host_pid, s.host_ctime
+           FROM stay o LEFT JOIN session s ON s.host = o.host AND s.session_id = o.session_id
+          WHERE NOT (o.host=?2 AND o.session_id=?3) AND min(o.came, coalesce(o.over, o.came)) < ?5 AND (o.over IS NULL OR o.over > ?4)
+            AND (NOT EXISTS (SELECT 1 FROM mine)
+                 OR EXISTS (SELECT 1 FROM stay e, mine m WHERE e.host = o.host AND e.session_id = o.session_id AND (e.came, e.turn) < (m.came, m.turn)))"
+    ))?
+    .query_map(params![s.work, who.0, who.1, s.since, s.until, s.stood], |r| {
+        Ok(Near { key: (r.get(0)?, r.get(1)?), over: r.get(2)?, last_seen: r.get(3)?, path: r.get(4)?, pid: r.get(5)?, ctime: r.get(6)? })
+    })?
+    .collect()
+}
+
+/// What the disk and the process table say of the other sessions beside a stretch. A summary looks before its write transaction.
+#[derive(Default)]
+pub(crate) struct Others(HashMap<(String, String), Other>);
+
+enum Other {
+    /// Switched off, by a marker on the disk alone too: it is beside nobody and was there before nobody.
+    Off,
+    Live,
+    /// Gone and last seen at `seen`, by a row that then said `row`.
+    Gone { seen: i64, row: i64 },
+}
+
+/// Looks at the sessions beside the `stretches` of `who`: at the marker of each, and at the process or transcript of those with an open turn there,
+/// since a closed one is over whether its session lives or not. A marker that cannot be read says nothing: the session counts as there, so that
+/// nothing of it is lost.
+pub(crate) fn others(core: &Core, conn: &Connection, who: (&str, &str), stretches: &[Stretch], w: i64) -> rusqlite::Result<Others> {
+    Ok(asked(core, conn, who, stretches)?.look(core, w))
+}
+
+/// The sessions to look at, their markers read: what is left needs no connection, so that a file system that does not answer holds up no hook.
+pub(crate) struct Asked(Vec<(bool, Near)>);
+
+pub(crate) fn asked(core: &Core, conn: &Connection, who: (&str, &str), stretches: &[Stretch]) -> rusqlite::Result<Asked> {
+    let mut asked: HashMap<(String, String), Near> = HashMap::new();
+    for s in stretches {
+        for n in near(conn, who, *s)? {
+            if n.over.is_none() || !asked.contains_key(&n.key) {
+                asked.insert(n.key.clone(), n);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (key, n) in asked {
+        core.summarizer.probe(&format!("beside {}", key.1));
+        found.push((exclusion::peek(conn, &core.summarizer.home, &key.0, &key.1)? == exclusion::State::Off, n));
+    }
+    Ok(Asked(found))
+}
+
+impl Asked {
+    pub(crate) fn look(self, core: &Core, w: i64) -> Others {
+        let quiet = super::quiet_ms(core);
+        let mut found = HashMap::new();
+        for (off, n) in self.0 {
+            let other = if off {
+                Other::Off
+            } else if let (None, Some(row)) = (n.over, n.last_seen) {
+                core.summarizer.probe(&format!("beside-live {}", n.key.1));
+                gone_since(quiet, w, row, n.path, n.pid, n.ctime).map_or(Other::Live, |seen| Other::Gone { seen, row })
+            } else {
+                Other::Live
+            };
+            found.insert(n.key, other);
+        }
+        Others(found)
+    }
+}
+
+/// Whether another session was there before `who` and beside its stretch (0057 spec 3.2). An open turn of a live session is not over; one of a
+/// session that is gone was over when that was last seen. One that `others` did not look at counts as there and live, and so does one that was gone
+/// and of which a hook came since. What else changes on the disk or in the process table between the look and here is accepted: no file is read
+/// under the write lock of a summary for it.
+pub(crate) fn beside(conn: &Connection, who: (&str, &str), s: Stretch, others: &Others) -> rusqlite::Result<bool> {
+    Ok(near(conn, who, s)?.iter().any(|n| match (others.0.get(&n.key), n.over) {
+        (Some(Other::Off), _) => false,
+        (Some(Other::Gone { seen, row }), None) => *seen > s.since || n.last_seen.is_some_and(|now| now > *row),
+        _ => true,
+    }))
 }
 
 /// Forgets a session's turns, identity marks and place in the works (an exclusion that became final).

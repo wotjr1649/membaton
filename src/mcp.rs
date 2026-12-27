@@ -476,7 +476,7 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
     };
     let who = Who { actor: Actor::Agent, host: ses.host.as_str(), session: Some(&ses.session_id) };
     let c = handoff::Ctx { token: Some(&core.token), language: Some(&core.language), retention_ms: policy::ms(core.settings.retention_checkpoint) };
-    let (out, held, refusal) = match handoff::call(&mut conn, ses, &who, a.work, &e, &c, w).map_err(db_err)? {
+    let (out, held, refusal) = match handoff::call((core, w), &mut conn, ses, &who, a.work, &e, &c).map_err(db_err)? {
         handoff::Called::One(out, held) => (Some(out), held, false),
         handoff::Called::Several => (None, Default::default(), false),
         handoff::Called::Refused(m) if m == handoff::LIST_REFUSAL => (None, Default::default(), true),

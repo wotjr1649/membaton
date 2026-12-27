@@ -2525,7 +2525,7 @@ fn a_removal_a_goal_change_an_expiry_or_a_deletion_during_a_run_makes_its_result
         assert_eq!((ses.pending.is_some(), ses.fails, ses.retry, turn_rows(&lab)), (true, 0, None, 1), "{case}");
         assert!(lab.texts(Section::Changed).is_empty(), "{case}: nothing of the answer reached the document");
         assert_eq!(lab.document().is_none(), case == "deletion", "{case}");
-        // the next look builds the input again from the document as it is now
+        // the next look builds the input again from the document as it is now; what was said of the goal after the turns stands (0057 spec 3.1)
         lab.fake.push(answer("summary goal", &["c"], "", &[], &[], &[]));
         lab.check(t + 12 * MIN);
         assert_eq!(outs(&lab), ["stale", "written"], "{case}");
@@ -2537,7 +2537,12 @@ fn a_removal_a_goal_change_an_expiry_or_a_deletion_during_a_run_makes_its_result
             "deletion" => assert!(input.starts_with("Handoff document:\n(empty)\n"), "{case}: {input}"),
             _ => assert!(input.starts_with("Handoff document of work ") && input.contains(":\n(empty)\n"), "{case}: {input}"),
         }
-        assert_eq!((lab.goal().as_str(), lab.texts(Section::Changed)), ("summary goal", vec!["c".to_string()]), "{case}");
+        let goal = match case {
+            "goal change" => "agent goal",
+            "goal ended" => "",
+            _ => "summary goal",
+        };
+        assert_eq!((lab.goal().as_str(), lab.texts(Section::Changed)), (goal, vec!["c".to_string()]), "{case}");
     }
 }
 
@@ -10517,7 +10522,7 @@ fn the_cut_of_an_item_write_counts_as_its_writers_edit() {
     assert!(line.ends_with(&moved(&stopped_c, &lab.at("main"))), "{line}");
 }
 
-// ---- 0046 spec 1: what an agent has just written stays ----
+// ---- 0046 spec 1, by position since 0057 spec 3.1: what was written after the group's last turn stays ----
 
 /// A Codex session whose first turn is open at `at`: an entry written before its Stop stands after the user's last message.
 fn mid_turn(lab: &Lab, sid: &str, at: i64) -> PathBuf {
@@ -10530,8 +10535,12 @@ fn mid_turn(lab: &Lab, sid: &str, at: i64) -> PathBuf {
 
 /// Closes the open turn of `mid_turn` and runs its summary, which answers `step`.
 fn summarize(lab: &Lab, sid: &str, tp: &Path, step: Step, at: i64) {
-    lab.fake.push(step);
     lab.stop(Host::Codex, sid, tp, at);
+    summarize_closed(lab, step, at);
+}
+
+fn summarize_closed(lab: &Lab, step: Step, at: i64) {
+    lab.fake.push(step);
     lab.sql("UPDATE session SET handoff=1");
     lab.check(at + MIN);
     assert_eq!(lab.outcomes().last().map(String::as_str), Some("written"));
@@ -10553,13 +10562,15 @@ fn chars(texts: &[&str]) -> i64 {
 }
 
 #[test]
-fn a_summary_removes_no_entry_an_agent_wrote_in_the_last_turn() {
+fn a_summary_removes_what_was_written_in_the_last_turn_and_nothing_written_after_it() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = mid_turn(&lab, "A", t);
-    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, "written by this session")], &[], t);
-    lab.agent_edit(Host::Claude, "B", None, &[(Section::Next, "written by another")], &[], t);
-    summarize(&lab, "A", &tp, section_edit(Section::Next, &[], &ids(&lab, Section::Next)), t + MIN);
+    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, "written in the turn")], &[], t);
+    lab.stop(Host::Codex, "A", &tp, t + MIN);
+    lab.agent_edit(Host::Codex, "A", None, &[(Section::Next, "written by this session")], &[], t + MIN);
+    lab.agent_edit(Host::Claude, "B", None, &[(Section::Next, "written by another")], &[], t + MIN);
+    summarize_closed(&lab, section_edit(Section::Next, &[], &ids(&lab, Section::Next)), t + MIN);
     assert_eq!(lab.texts(Section::Next), ["written by this session", "written by another"]);
     assert_eq!(fit_rows(&lab), [("fit:fresh".to_string(), 2, chars(&["written by this session", "written by another"]))]);
 }
@@ -10604,16 +10615,17 @@ fn an_entry_that_another_sessions_summary_added_after_the_last_turn_is_still_rem
 }
 
 #[test]
-fn in_a_full_agreed_a_fresh_entry_that_a_live_item_holds_still_leaves_first() {
+fn in_a_full_agreed_a_later_entry_that_a_live_item_holds_stays_too() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let held = stored_item(&lab, "Order", "Sort the list by name");
     let tp = mid_turn(&lab, "A", t);
     let held = format!("mem:{held} held by its mark");
     let seeded = ["u-one", &held, "u-three", "u-four", "u-five", "u-six"].map(|x| (Section::Agreed, x));
-    lab.agent_edit(Host::Codex, "A", Some("g"), &seeded, &[], t);
-    summarize(&lab, "A", &tp, section_edit(Section::Agreed, &["added"], &[]), t + MIN);
-    assert_eq!(lab.texts(Section::Agreed), ["u-one", "u-three", "u-four", "u-five", "u-six", "added"]);
+    lab.stop(Host::Codex, "A", &tp, t + MIN);
+    lab.agent_edit(Host::Codex, "A", Some("g"), &seeded, &[], t + MIN);
+    summarize_closed(&lab, section_edit(Section::Agreed, &["added"], &[]), t + MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["u-one", "held by its mark", "u-three", "u-four", "u-five", "u-six"]);
 }
 
 #[test]
@@ -10631,38 +10643,41 @@ fn goal_done_ends_a_goal_set_in_the_last_turn() {
 fn a_reworded_copy_takes_no_room_from_the_entries_of_a_section_whose_removal_was_not_applied() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
-    let (older, fresh, copy) = ("o".repeat(150), "f".repeat(150), "c".repeat(100));
+    let (older, later, copy) = ("o".repeat(150), "f".repeat(150), "c".repeat(100));
     lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, &older)], &[], t);
     let tp = mid_turn(&lab, "A", t);
-    lab.agent_edit(Host::Codex, "A", None, &[(Section::Next, &fresh)], &[], t);
+    lab.stop(Host::Codex, "A", &tp, t + MIN);
+    lab.agent_edit(Host::Codex, "A", None, &[(Section::Next, &later)], &[], t + MIN);
     let id = ids(&lab, Section::Next)[1];
-    summarize(&lab, "A", &tp, section_edit(Section::Next, &[&copy], &[id]), t + MIN);
-    assert_eq!(lab.texts(Section::Next), [older, fresh]);
+    summarize_closed(&lab, section_edit(Section::Next, &[&copy], &[id]), t + MIN);
+    assert_eq!(lab.texts(Section::Next), [older, later]);
     assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 100), ("fit:dropped:next".to_string(), 1, 100), ("fit:fresh".to_string(), 1, 150)]);
 }
 
 #[test]
-fn no_fresh_entry_leaves_a_full_section_for_an_added_item() {
+fn no_later_entry_leaves_a_full_section_for_an_added_item() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = mid_turn(&lab, "A", t);
     let four = ["f1", "f2", "f3", "f4"].map(|x| (Section::Next, x));
-    lab.agent_edit(Host::Codex, "A", Some("g"), &four, &[], t);
-    summarize(&lab, "A", &tp, section_edit(Section::Next, &["f5"], &[]), t + MIN);
+    lab.stop(Host::Codex, "A", &tp, t + MIN);
+    lab.agent_edit(Host::Codex, "A", Some("g"), &four, &[], t + MIN);
+    summarize_closed(&lab, section_edit(Section::Next, &["f5"], &[]), t + MIN);
     assert_eq!(lab.texts(Section::Next), ["f1", "f2", "f3", "f4"]);
     assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 2), ("fit:dropped:next".to_string(), 1, 2)]);
 }
 
 #[test]
-fn an_added_item_with_no_room_beside_the_fresh_entries_costs_no_older_one() {
+fn an_added_item_with_no_room_beside_the_later_entries_costs_no_older_one() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
-    let (older, fresh, added) = ("o".repeat(40), ["a", "b", "c"].map(|x| x.repeat(80)), "n".repeat(100));
+    let (older, later, added) = ("o".repeat(40), ["a", "b", "c"].map(|x| x.repeat(80)), "n".repeat(100));
     lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, &older)], &[], t);
     let tp = mid_turn(&lab, "A", t);
-    lab.agent_edit(Host::Codex, "A", None, &fresh.each_ref().map(|x| (Section::Next, x.as_str())), &[], t);
-    summarize(&lab, "A", &tp, section_edit(Section::Next, &[&added], &[]), t + MIN);
-    assert_eq!(lab.texts(Section::Next), [vec![older], fresh.to_vec()].concat());
+    lab.stop(Host::Codex, "A", &tp, t + MIN);
+    lab.agent_edit(Host::Codex, "A", None, &later.each_ref().map(|x| (Section::Next, x.as_str())), &[], t + MIN);
+    summarize_closed(&lab, section_edit(Section::Next, &[&added], &[]), t + MIN);
+    assert_eq!(lab.texts(Section::Next), [vec![older], later.to_vec()].concat());
 }
 
 /// The time of a hook is stored from the clock that idle time is measured with.
@@ -10763,8 +10778,9 @@ fn in_a_section_whose_removal_was_not_applied_each_added_item_that_still_fits_st
     let t = lab.t;
     let tp = mid_turn(&lab, "A", t);
     let [old, a, b, c] = [("o", 200), ("a", 20), ("b", 60), ("c", 60)].map(|(x, n)| x.repeat(n));
-    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, old.as_str())], &[], t);
-    summarize(&lab, "A", &tp, section_edit(Section::Next, &[&a, &b, &c], &ids(&lab, Section::Next)), t + MIN);
+    lab.stop(Host::Codex, "A", &tp, t + MIN);
+    lab.agent_edit(Host::Codex, "A", Some("g"), &[(Section::Next, old.as_str())], &[], t + MIN);
+    summarize_closed(&lab, section_edit(Section::Next, &[&a, &b, &c], &ids(&lab, Section::Next)), t + MIN);
     assert_eq!(lab.texts(Section::Next), [old, a, b]);
     // the items' own order in `agreed` too, where elsewhere what a live item holds leaves first
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
@@ -10772,10 +10788,10 @@ fn in_a_section_whose_removal_was_not_applied_each_added_item_that_still_fits_st
     stored_item(&lab, "Order", "Sort the list by name");
     let tp = mid_turn(&lab, "A", t);
     let five = ["u-one", "u-two", "u-three", "u-four", "u-five"];
-    lab.agent_edit(Host::Codex, "A", Some("g"), &five.map(|x| (Section::Agreed, x)), &[], t);
+    lab.stop(Host::Codex, "A", &tp, t + MIN);
+    lab.agent_edit(Host::Codex, "A", Some("g"), &five.map(|x| (Section::Agreed, x)), &[], t + MIN);
     let id = ids(&lab, Section::Agreed)[4];
     lab.fake.push(section_edit(Section::Agreed, &["said in this turn only", "Sort the list by name"], &[id]));
-    lab.stop(Host::Codex, "A", &tp, t + MIN);
     lab.sql("UPDATE session SET handoff=1");
     lab.check(t + 2 * MIN);
     assert_eq!(lab.texts(Section::Agreed), [&five[..], &["said in this turn only"]].concat());

@@ -1742,8 +1742,8 @@ pub(crate) fn live_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<(String
         let mut st = conn.prepare("SELECT host, session_id, worktree_id, last_seen_ms, transcript_path, host_pid, host_ctime FROM session")?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?
     };
-    let quiet = 12 * i64::from(core.summarizer.settings().idle_minutes) * MINUTE;
-    Ok(rows.into_iter().filter_map(|(h, s, wt, seen, path, pid, ct)| is_live(quiet, w, seen, path, pid, ct).then_some((h, s, wt))).collect())
+    let quiet = quiet_ms(core);
+    Ok(rows.into_iter().filter_map(|(h, s, wt, seen, path, pid, ct)| gone_since(quiet, w, seen, path, pid, ct).is_none().then_some((h, s, wt))).collect())
 }
 
 /// The (project, worktree) pairs of the live sessions, each once, read as `live_sessions` does (0017 spec 6: the worktrees whose HEAD the
@@ -1766,22 +1766,28 @@ fn live_pairs(core: &Core, w: i64, only: Option<(&str, &str)>) -> rusqlite::Resu
         )?;
         st.query_map(params![only.map(|o| o.0), only.map(|o| o.1)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_, _>>()?
     };
-    let quiet = 12 * i64::from(core.summarizer.settings().idle_minutes) * MINUTE;
+    let quiet = quiet_ms(core);
     let mut out: Vec<(String, String)> = Vec::new();
     for (p, wt, seen, path, pid, ct) in rows {
-        if is_live(quiet, w, seen, path, pid, ct) && !out.iter().any(|o| o.0 == p && o.1 == wt) {
+        if gone_since(quiet, w, seen, path, pid, ct).is_none() && !out.iter().any(|o| o.0 == p && o.1 == wt) {
             out.push((p, wt));
         }
     }
     Ok(out)
 }
 
-/// A recorded host process that has not ended (one that cannot be opened counts as live); without one, a hook or transcript growth
-/// within `quiet`.
-fn is_live(quiet: i64, w: i64, last_seen: i64, path: Option<String>, pid: Option<i64>, ctime: Option<i64>) -> bool {
+/// How long a session without a recorded process is live after its last sign.
+pub(crate) fn quiet_ms(core: &Core) -> i64 {
+    12 * i64::from(core.summarizer.settings().idle_minutes) * MINUTE
+}
+
+/// When a session that is gone was last seen, by a hook or a transcript growth. None: it is live, by a recorded host process that has not
+/// ended (one that cannot be opened counts as live); without one, when it was seen within `quiet`.
+fn gone_since(quiet: i64, w: i64, last_seen: i64, path: Option<String>, pid: Option<i64>, ctime: Option<i64>) -> Option<i64> {
+    let seen = || last_seen.max(path.and_then(|p| mtime_ms(Path::new(&p))).unwrap_or(0));
     match pid.zip(ctime) {
-        Some((pid, ct)) => !proc::has_ended(pid, ct),
-        None => w - last_seen.max(path.and_then(|p| mtime_ms(Path::new(&p))).unwrap_or(0)) < quiet,
+        Some((pid, ct)) => proc::has_ended(pid, ct).then(seen),
+        None => Some(seen()).filter(|seen| w - seen >= quiet),
     }
 }
 
@@ -1793,7 +1799,7 @@ type IdleRow = (i64, Option<String>, Option<i64>, Option<i64>, bool);
 /// state are read here, without the write lock; the prune rechecks each row's identity, hook generation and position.
 pub fn idle_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<policy::Idle>> {
     let stale = policy::stale_sessions(&core.conn(), w)?;
-    let quiet = 12 * i64::from(core.summarizer.settings().idle_minutes) * MINUTE;
+    let quiet = quiet_ms(core);
     let mut out = Vec::new();
     for (h, s, seq, offset) in stale {
         let row: Option<IdleRow> = core
@@ -1819,7 +1825,7 @@ pub fn idle_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<policy::Idle>>
             },
             _ => false,
         };
-        if !running && !waiting && !is_live(quiet, w, seen, path, pid, ct) {
+        if !running && !waiting && gone_since(quiet, w, seen, path, pid, ct).is_some() {
             out.push((h, s, seq, offset));
         }
     }
