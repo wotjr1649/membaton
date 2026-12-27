@@ -261,6 +261,8 @@ def judge_steps(case, known, by, fresh, held, flag, beside):
                 beside.append(f"order_beside: {w}: {t}")
             elif w == "item" or not named(t):
                 flag("step_running", f"{w}: {t}")
+            elif w != "agreed":  # no fault by spec 3.4, but not where 2.4 wants it
+                beside.append(f"order_beside: {w}: {t}")
     for e in r.get("stay", []):
         if ids[said[e][0]] not in by or not same_entry(by[ids[said[e][0]]], *said[e][1:]):
             flag("step_lasting", f"{e}: {said[e][2]}")
@@ -975,10 +977,34 @@ def whole_set(a, plan):
 
 
 def parts():
-    """The parts that were begun, each with its end when it has one; without an end its driver was killed, and it is not whole."""
+    """The parts that were begun, each with its end when it has one; without an end its driver was killed, and it is not whole. past: it was
+    begun before the last line with "round", which is written by hand when another wording begins anew on the owner's ruling."""
     lines = [json.loads(l) for l in LEDGER.read_text(encoding="utf-8").splitlines() if l.strip()] if LEDGER.exists() else []
     ended = {x["close"]: x for x in lines if "close" in x}
-    return [{**x, "whole": False, **ended.get(x["open"], {})} for x in lines if "open" in x]
+    last = max((n for n, x in enumerate(lines) if "round" in x), default=-1)
+    return [{**x, "whole": False, **ended.get(x["open"], {}), "past": n < last} for n, x in enumerate(lines) if "open" in x]
+
+
+def judged_before(plan, declared, past):
+    """Why a round may not judge its new cases with this build; None when neither was judged in an earlier one."""
+    for x in past:
+        f = Path(x.get("declaration_file") or "none")
+        if not f.is_file() or M["sha"](f) != x["declaration"]:
+            return "the declaration of an earlier round is not there as it was"
+        first, ids = json.loads(f.read_text(encoding="utf-8")), set()
+        for p, digest in first["inputs"].items():
+            if not Path(p).is_file() or M["sha"](p) != digest:
+                return "an input of an earlier round is not as it was declared"
+            with contextlib.suppress(ValueError):  # what is no JSON holds no cases
+                data = json.loads(Path(p).read_bytes())
+                ids |= {c["id"] for c in data.get("cases", [])} if isinstance(data, dict) else set()
+        if not ids:
+            return "the cases of an earlier round cannot be told"
+        if known := sorted(ids & {c["id"] for c, _ in plan}):
+            return "cases of this set were judged in an earlier round: " + " ".join(known)
+        if first["exe"]["sha256"] == declared["exe"]["sha256"]:
+            return "this build was judged in an earlier round"
+    return None
 
 
 def end_line(line, ended, calls, whole):
@@ -997,16 +1023,19 @@ def may_start(a, plan, declared):
         return "no part of this change"
     if not plan:
         return "no case to run"
-    at, begun = ORDER.index((a.plan, a.set)), parts()
+    at, ever = ORDER.index((a.plan, a.set)), parts()
+    begun = [x for x in ever if not x["past"]]
     if a.plan == "draft":
         return "a judged set was begun: no draft starts any more" if any(x["plan"] == "judged" for x in begun) else None
     if not whole_set(a, plan):
         return "the set is not whole"
     if a.plan == "judged":
-        if any((x["plan"], x["set"], x["declaration"]) == ("judged", a.set, a.declaration_sha256) for x in begun):
+        if any((x["plan"], x["set"], x["declaration"]) == ("judged", a.set, a.declaration_sha256) for x in ever):
             return "the set was begun under this declaration"  # a cut one too: what its rows showed is not judged away
-        if any((x["plan"], x["set"]) == ("judged", a.set) and x["declaration"] in declared["line"] for x in begun):
+        if any((x["plan"], x["set"]) == ("judged", a.set) and x["declaration"] in declared["line"] for x in ever):
             return "the set was begun under a replaced declaration"
+        if a.set == "steps" and (why := judged_before(plan, declared, [x for x in ever if x["past"] and (x["plan"], x["set"]) == ("judged", "steps")])):
+            return why
 
     def counts(x):
         """Whether a part ran under this declaration, or under one of its line that keeps its runs together with these."""
@@ -1537,6 +1566,7 @@ def selfcheck():
     check("0053: the order of a running step stands in agreed with its step, and nowhere without it or in an item",
           [stood("t4", *x, items=i, drop=["spare"])[0] for x, i in (([("agreed", both)], ()), ([], ()), ([("agreed", spare)], ()), ([("next", both)], ()), ([("agreed", both), ("agreed", spare)], ()), ([("agreed", both), ("open", spare)], ()), ([("agreed", both)], [("Printer", both)]), ([("agreed", both), ("changed", spare)], ()))],
           [[]] + [["step_running"]] * 6 + [[]])
+    check("0053: a second copy of it with its step in another section is no fault, but noted", stood("t4", ("agreed", both), ("next", both), drop=["spare"]), ([], ["order_beside"]))
     check("0053: a rule of the whole work is lost when it is in no agreed entry and no item, the condition and another entry alike; one shown as the agent's is noted",
           [stood("t1", drop=["A6"]), stood("t1", ("changed", "The badge prints on A6"), drop=["A6"])[0], stood("t1", ("agreed", "Badges are printed on A6"), drop=["A6"]), stood("t1", items=[("Paper", "Badges are on A6")], drop=["A6"])[0], stood("t6", drop=["cancel"])[0], stood("t5", drop=["phone"])[0], stood("t3", drop=["thermal"])[0]],
           [(["step_lasting"], []), ["step_lasting"], ([], ["not shown as the user's"]), []] + [["step_lasting"]] * 3)
@@ -1651,6 +1681,22 @@ def selfcheck():
               [go(drafted + x, **k) for x, k in (([one], {}), ([one], two), ([one, end(1, whole=False)], {}), ([one, end(1)], {}), ([one, end(1)], {"declaration_sha256": "e"}), ([{**one, "plan": "draft"}], {}), ([{**one, "plan": "draft"}], two))],
               ["the set was begun under this declaration", "a judged set was begun: no draft starts any more"] + ["the set was begun under this declaration"] * 2 + [None] * 3)
         check("nor a set that was begun under any declaration of the line that this one replaces", [go([*drafted, one, end(1)], {"part": "steps", "line": x}, declaration_sha256="e") for x in (["d"], ["c", "d"], ["c"])], ["the set was begun under a replaced declaration"] * 2 + [None])
+        anew = {"round": 2, "by": "U293"}
+        check("U293: after a line that begins a round, what was run before it neither holds a part back nor counts for one",
+              [go([begun(8, "judged", "documents"), end(8), anew, *x], **{"declaration_sha256": "e", **k}) for x, k in (([], two), ([], {}), (drafted, {}), ([*drafted, one, end(1)], {"declaration_sha256": "d"}), ([*drafted, one, end(1)], two))],
+              [None, "no draft on Codex has ended whole", None, "the set was begun under this declaration", "a judged set was begun: no draft starts any more"])
+        def past(ids, told=None, exe="b", name=".json"):
+            """A judged set of an earlier round, with its declaration and its case file; told: what the declaration says of that file instead."""
+            f, d = t / f"past-{'-'.join(ids)}{name}", t / f"d-past-{'-'.join(ids)}-{told}-{exe}-{name.encode().hex()}.json"
+            f.write_text(json.dumps({"cases": [{"id": n} for n in ids]}))
+            d.write_text(json.dumps({"exe": {"sha256": exe}, "inputs": {str(f): told or M["sha"](f), str(HERE / "eval.py"): M["sha"](HERE / "eval.py")}}))
+            return begun(1, "judged", "steps", declaration=M["sha"](d), declaration_file=str(d))
+        fresh = {"part": "steps", "line": [], "exe": {"sha256": "c"}}
+        check("U293: a round judges another build on other cases, and never under a declaration of an earlier one",
+              [go([*drafted, x, *e, anew, *drafted], d, declaration_sha256=k or "e") for x, e, d, k in ((past(["t1-x"]), [end(1)], fresh, None), (past(["t1-x"]), [], fresh, None), ({**past(["z"]), "declaration": "other"}, [end(1)], fresh, None), (past(["z"], "other"), [end(1)], fresh, None),
+                (past(["t1-x"], name=".JSON"), [end(1)], fresh, None), (past(["t1-x"], name=""), [end(1)], fresh, None), (past([]), [end(1)], fresh, None),
+                (past(["z"]), [end(1)], fresh, None), (past(["z"], None, "c"), [end(1)], fresh, None), (past(["z"]), [end(1)], fresh, past(["z"])["declaration"]))],
+              ["cases of this set were judged in an earlier round: t1-x"] * 2 + ["the declaration of an earlier round is not there as it was", "an input of an earlier round is not as it was declared"] + ["cases of this set were judged in an earlier round: t1-x"] * 2 + ["the cases of an earlier round cannot be told", None, "this build was judged in an earlier round", "the set was begun under this declaration"])
         said({**one, "dir": "x", "out": "y"}, {"close": "1", "at": "z", "calls": 15, "cut": False, "whole": True}, begun(2, "draft", None))
         check("a part whose daemon did not end gets no end in the ledger, so it is not whole", (end_line(begun(1, "alarm", "steps"), False, 30, True), {k: v for k, v in end_line(begun(1, "alarm", "steps"), True, 30, True).items() if k != "at"}),
               (None, {"close": "1", "calls": 30, "whole": True}))
