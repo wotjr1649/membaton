@@ -71,7 +71,7 @@ fn user_home(dir: &Path) -> PathBuf {
     deny_read(&dir.join("auth.json"));
     let cache = json!({"etag": "e", "models": [
         {"slug": "other-model", "apply_patch_tool_type": "freeform"},
-        {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3},
+        {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]},
     ]});
     std::fs::write(dir.join("models_cache.json"), cache.to_string()).unwrap();
     dir.to_path_buf()
@@ -403,7 +403,7 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
     assert_eq!((&cfg["project_doc_max_bytes"], &cfg["web_search"], &cfg["notify"]), (&json!(0), &json!("disabled"), &json!([])));
     assert_eq!(rig.sent("mcpServerStatus/list")["params"]["threadId"], json!("thread-1"));
     let turn = &rig.sent("turn/start")["params"];
-    assert_eq!((&turn["model"], &turn["effort"], &turn["outputSchema"]), (&json!("gpt-6-luna"), &json!("low"), &summarizer::schema()));
+    assert_eq!((&turn["model"], &turn["effort"], &turn["outputSchema"]), (&json!("gpt-6-luna"), &json!("medium"), &summarizer::schema()));
     assert_eq!(turn["input"], json!([{"type": "text", "text": "INPUT"}]));
     let reply = |id: i64| got.iter().find(|m| m["id"] == id && m.get("method").is_none()).cloned().unwrap();
     assert_eq!(reply(900)["result"], json!({"decision": "decline"}));
@@ -846,7 +846,7 @@ fn models_json_is_written_from_the_cache_and_rewritten_when_cache_model_or_execu
     rig.record(&Login::Fallback(rig.user.clone()));
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
     let cat: Value = serde_json::from_slice(&std::fs::read(rig.catalog()).unwrap()).unwrap();
-    let entry = json!({"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": null, "priority": 3,
+    let entry = json!({"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": null, "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}],
         "tool_mode": "direct", "experimental_supported_tools": []});
     assert_eq!(cat, json!({"models": [entry]}));
     let mark = || std::fs::write(rig.catalog(), "{}").unwrap();
@@ -866,7 +866,7 @@ fn models_json_is_written_from_the_cache_and_rewritten_when_cache_model_or_execu
     let set = |model: &str| {
         let p = rig.home.join("settings.json");
         let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        v["summarizer"]["codex"]["model"] = json!(model);
+        v["summarizer"]["codex"] = json!({"model": model, "effort": "low"});
         std::fs::write(&p, v.to_string()).unwrap();
         set_mtime(&p, SystemTime::now() + Duration::from_secs(if model == "other-model" { 120 } else { 180 }));
     };
@@ -911,9 +911,17 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
         hours.set(hours.get() + 1);
         hours.get()
     };
-    // a legacy entry (no effort metadata) runs the default low
-    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
-    assert_eq!(efforts(&rig), [json!("low")]);
+    // the default is medium: an entry that does not advertise it, by its list or by having none (a legacy one), starts no Codex until low is set
+    for levels in [json!([{"effort": "low"}]), Value::Null] {
+        advertise(&rig, levels, at());
+        put_codex(&rig, "effort", Value::Null, at());
+        let (before, ran) = (rig.starts().len(), efforts(&rig).len());
+        rig.setup_error(codex::NO_EFFORT, false);
+        assert_eq!(rig.starts().len(), before);
+        put_codex(&rig, "effort", json!("low"), at());
+        assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+        assert_eq!(efforts(&rig)[ran..], [json!("low")]);
+    }
     let started = rig.starts().len();
     // without metadata only low runs; a wrong value or model is refused too; each refusal is a setup error that never reached Codex
     for (key, v, cause) in [
@@ -926,7 +934,7 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
     ] {
         put_codex(&rig, key, v.clone(), at());
         rig.setup_error(cause, false);
-        put_codex(&rig, key, Value::Null, at());
+        put_codex(&rig, key, if key == "effort" { json!("low") } else { Value::Null }, at());
         assert!(rig.meta("summary_catalog_src").is_some_and(|s| s.contains("|gpt-6-luna|low|")), "{key}={v}: the catalog is untouched");
     }
     assert_eq!(rig.starts().len(), started, "no process was started for a refused pair");
@@ -934,11 +942,11 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
     advertise(&rig, json!([{"effort": "low"}, {"effort": "none"}]), at());
     put_codex(&rig, "effort", json!("none"), at());
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
-    assert_eq!(efforts(&rig), [json!("low"), json!("none")]);
+    assert_eq!(efforts(&rig)[1..], [json!("low"), json!("none")]);
     assert!(rig.meta("summary_catalog_src").is_some_and(|s| s.contains("|gpt-6-luna|none|")));
     put_codex(&rig, "effort", json!("high"), at());
     rig.setup_error(codex::NO_EFFORT, false);
-    // the advertised list decides: low is not swapped in when only none is advertised
+    // the advertised list decides: nothing is swapped in for the default when only none is advertised
     advertise(&rig, json!(["none"]), at());
     put_codex(&rig, "effort", Value::Null, at());
     rig.setup_error(codex::NO_EFFORT, false);
@@ -949,9 +957,9 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
     // the pair belongs to one model: another model's entry has its own advertisement (here none)
     put_codex(&rig, "model", json!("other-model"), at());
     rig.setup_error(codex::NO_EFFORT, false);
-    put_codex(&rig, "effort", Value::Null, at());
+    put_codex(&rig, "effort", json!("low"), at());
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
-    assert_eq!(efforts(&rig), [json!("low"), json!("none"), json!("none"), json!("low")]);
+    assert_eq!(efforts(&rig)[1..], [json!("low"), json!("none"), json!("none"), json!("low")]);
     assert_eq!(rig.starts().len(), started + 3, "only the three valid calls started Codex");
     // a call whose pair is not the one the catalog was checked for never starts
     rig.core.summarizer.reload();
@@ -966,7 +974,7 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
 fn a_refused_codex_pair_stops_before_any_call_keeps_the_input_and_a_valid_change_resumes_it() {
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
-    // none is not advertised by the legacy entry
+    // none is not advertised by the entry
     put_codex(&rig, "effort", json!("none"), 1);
     rig.pending("A", rig.t);
     summarizer::check(&rig.core, &|| rig.t + 6 * MIN);

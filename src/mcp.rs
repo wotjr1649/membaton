@@ -762,7 +762,10 @@ impl Mcp {
             let read = |conn: &rusqlite::Connection| -> Result<_, String> {
                 let w = policy::wall_ms();
                 let Some((r, src, view)) = policy::get_view(conn, &ses.project_id, a.id, w, &core.settings).map_err(db_err)? else {
-                    return Err(format!("not found: {}", a.id));
+                    let now = policy::rule_now(conn, w).map_err(db_err)?; // the lookup above has recorded the clock
+                    let work = handoff::names_work(conn, &core.summarizer.home, (&ses.project_id, &ses.worktree_id), a.id, now).map_err(db_err)?;
+                    let how = if work { format!(". {0} is a work, not a memory: open it with handoff_edit and only `work`: {0}", a.id) } else { String::new() };
+                    return Err(format!("not found: {}{how}", a.id));
                 };
                 let meta = (r.kind != "checkpoint").then(|| policy::item_meta(conn, r.id, policy::clock(conn, w)?.now)).transpose().map_err(db_err)?;
                 Ok((r, src, view, meta))

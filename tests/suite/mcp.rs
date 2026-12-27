@@ -303,6 +303,85 @@ fn memory_get_of_an_old_checkpoint_lists_ten_source_titles_and_the_count_of_the_
     assert_eq!((many["sources"].clone(), many["sources_more"].clone()), (json!(expect), json!(2)));
 }
 
+/// 0055 spec 7: a session gave the number of a work from its list to `memory_get`; the refusal says what the number is, only for a work
+/// whose document it could be shown now, and does nothing else.
+#[test]
+fn memory_get_of_a_live_works_number_says_how_to_open_it_and_does_nothing() {
+    let env = Env::start();
+    let (_t1, r1) = repo("wn-a");
+    let (_t2, r2) = repo("wn-b");
+    let start = |sid: &str, r: &Path| codex(&env, sid, r);
+    for sid in ["A", "B", "gone", "dim"] {
+        start(sid, &r1);
+    }
+    let begin = |sid: &str, goal: &str| env.call_ok(Era::Init, "handoff_edit", json!({"goal": goal, "work": 0, "add": {"open": ["a step"]}}), None, Some(sid))["work"].as_i64().unwrap();
+    let (a, b) = (begin("A", "goal A"), begin("B", "goal B"));
+    let (ended, expired, empty) = (begin("B", "ended"), begin("B", "expired"), begin("B", "empty"));
+    let (off, unsure) = (begin("gone", "goal of one who left"), begin("B", "a goal of B"));
+    env.call_ok(Era::Init, "handoff_edit", json!({"work": unsure, "add": {"next": ["an entry of dim"]}}), None, Some("dim"));
+    let wt = r1.with_file_name("other-tree");
+    git(&r1, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "other"]);
+    start("W", &wt);
+    start("P", &r2);
+    let (elsewhere, foreign) = (begin("W", "in another worktree"), begin("P", "in another project"));
+    start("S", &r1);
+    let db = env.db();
+    db.execute_batch(&format!(
+        "UPDATE handoff SET ended_ms=1, ended_by='user' WHERE id={ended};
+         UPDATE handoff SET expires_ms=1, goal_expires_ms=1 WHERE id={expired}; UPDATE handoff_item SET expires_ms=1 WHERE work_id={expired};
+         UPDATE handoff SET goal='' WHERE id={empty}; DELETE FROM handoff_item WHERE work_id={empty};"
+    ))
+    .unwrap();
+    let marker = |sid: &str| membaton::exclusion::marker_path(env.dir.path(), membaton::scope::Host::Codex, sid);
+    std::fs::create_dir_all(marker("gone").parent().unwrap()).unwrap();
+    std::fs::write(marker("gone"), "").unwrap();
+    std::fs::create_dir_all(marker("dim")).unwrap();
+    // of these two only the one condition differs from a work of S: the worktree of the first, the project of the second
+    let of = |id: i64| -> (String, String) { db.query_row("SELECT project_id, worktree_id FROM handoff WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+    let here = of(a);
+    db.execute("UPDATE handoff SET worktree_id=?1 WHERE id=?2", rusqlite::params![here.1, foreign]).unwrap();
+    assert!(of(elsewhere).0 == here.0 && of(elsewhere).1 != here.1 && of(foreign).0 != here.0 && of(foreign).1 == here.1);
+    let entry = count(&db, &format!("SELECT max(id) FROM handoff_item WHERE work_id={a}"));
+    let rows = |q: &str| -> Vec<String> {
+        let mut st = db.prepare(q).unwrap();
+        let n = st.column_count();
+        st.query_map([], |r| (0..n).map(|i| r.get_ref(i).map(|v| format!("{v:?}"))).collect::<Result<Vec<_>, _>>().map(|v| v.join("|"))).unwrap().map(Result::unwrap).collect()
+    };
+    let state = || {
+        ["SELECT session_id, work_id, doc_seen, doc_served, doc_owed FROM session ORDER BY session_id", "SELECT * FROM turn ORDER BY 1", "SELECT * FROM delivery ORDER BY 1",
+         "SELECT * FROM handoff ORDER BY id", "SELECT * FROM handoff_item ORDER BY id", "SELECT * FROM handoff_rev ORDER BY revision", "SELECT * FROM item_shown ORDER BY 1, 2, 3",
+         "SELECT k, v FROM meta WHERE k LIKE '%exclu%' OR k LIKE '%off%' ORDER BY k"].map(rows)
+    };
+    let before = state();
+    let get = |id: i64| env.call(Era::Init, "memory_get", json!({"id": id}), None, Some("S"));
+    for work in [a, b] {
+        assert_eq!(get(work), (true, format!("not found: {work}. {work} is a work, not a memory: open it with handoff_edit and only `work`: {work}")));
+    }
+    for (what, id) in [("ended", ended), ("expired", expired), ("empty", empty), ("another worktree", elsewhere), ("another project", foreign), ("an entry", entry), ("nothing", 99_999), ("off", off), ("unsure", unsure)] {
+        assert_eq!(get(id), (true, format!("not found: {id}")), "{what}");
+    }
+    assert_eq!(state(), before, "a refusal writes nothing");
+    // nor the clock a second time: the lookup of the item records it once (the least of three, since a tick may record it too)
+    db.execute_batch("CREATE TABLE clocked(k); CREATE TRIGGER clocked_t AFTER UPDATE ON meta WHEN new.k='high_water_ms' BEGIN INSERT INTO clocked VALUES (1); END").unwrap();
+    let clocked = |id: i64| {
+        let n = || count(&db, "SELECT count(*) FROM clocked");
+        (0..3).map(|_| (n(), get(id), n())).map(|(x, _, y)| y - x).min().unwrap()
+    };
+    assert_eq!((clocked(a), clocked(99_999)), (1, 1));
+    db.execute_batch("DROP TRIGGER clocked_t; DROP TABLE clocked").unwrap();
+    // the call that the refusal names
+    let v = env.call_ok(Era::Init, "handoff_edit", json!({"work": a}), None, Some("S"));
+    assert_eq!((&v["work"], &v["applied"]), (&json!(a), &json!(false)), "{v}");
+    assert!(v["document"].as_str().unwrap().contains("Goal: goal A"), "{v}");
+    let bound = rows("SELECT work_id, doc_seen, doc_owed FROM session WHERE session_id='S'");
+    assert_eq!(bound, [format!("Integer({a})|Integer({})|Integer(0)", v["revision"])]);
+    // an item under the number of a live work is the item
+    let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "same-number", "title": "an item", "body": "its body"}), None, Some("S"));
+    db.execute_batch(&format!("PRAGMA foreign_keys=OFF; UPDATE memory SET id={b} WHERE id={}", d["id"])).unwrap();
+    let (err, text) = get(b);
+    assert!(!err && text.contains("its body"), "{text}");
+}
+
 #[test]
 fn the_summarizers_event_id_prefix_is_refused_by_handoff_edit_over_mcp() {
     let env = Env::start();

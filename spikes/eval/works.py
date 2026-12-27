@@ -398,6 +398,8 @@ def fix_part(args):
         raise SystemExit("a part runs only with its recorded declaration")
     if args.release_sha256 or args.continuation_sha256:
         raise SystemExit("a part is no release trial")
+    if args.part == "e10" and E["relay_env"](args):
+        raise SystemExit("this change's E10 asks the product's own summarizer (0055 spec 6)")
     args.probe_home = True
     args.conds, args.reps, args.pairs = "on", 8 if args.part == "e11" else 1, "claude-codex,codex-claude"
 
@@ -405,7 +407,7 @@ def fix_part(args):
 def settings_of(args, versions):
     return {"claude_model": args.claude_model, "claude_effort": args.claude_effort, "codex_model": args.codex_model, "codex_effort": args.codex_effort,
             "claude_version": versions["claude"], "codex_version": versions["codex"],
-            **({"summarizer": "claude " + E["relay_model"](args)} if E["relay_env"](args) else {})}
+            "summarizer": "claude " + E["relay_model"](args) if E["relay_env"](args) else f"codex {E['SUMMARY_MODEL']} {E['SUMMARY_EFFORT']}"}
 
 
 def results(folder):
@@ -450,6 +452,12 @@ def carried(folder, part, path, digest):
     return [r if not whole(r) or failed(r) == 0 else {**r, "error": "a call failed"} for r in rows]
 
 
+def same_change(folder, part):
+    """Whether what a folder of the part has spent counts for this change's cap; without its declaration it does."""
+    f, ran = Path(folder) / "declaration.json", json.loads((Path(folder) / "run.json").read_text(encoding="utf-8"))["args"]
+    return not f.is_file() or M["sha"](f) != ran.get("declaration_sha256") or (json.loads(f.read_text(encoding="utf-8")).get("caps") or {}).get("change") == M["CAPS"][part].get("change")
+
+
 def open_part(args, run_dir, exe, versions):
     """Before the first prompt: nothing has changed since the declaration, and an earlier run may be gone on from."""
     bad = M["verify"](args.declaration, args.declaration_sha256, args.part, settings_of(args, versions), exe)
@@ -463,8 +471,8 @@ def open_part(args, run_dir, exe, versions):
         old = json.loads((d / "run.json").read_text(encoding="utf-8"))["args"]
         if old.get("declaration_sha256") == args.declaration_sha256:
             raise Abort("setup", f"an earlier run of this declaration is not named: {d.name}")
-        if old.get("part") == args.part:
-            args.spent += results(d)  # judged apart, but the cap is one
+        if old.get("part") == args.part and same_change(d, args.part):
+            args.spent += results(d)  # judged apart, but the cap of a change is one
     [cost(r) for r in args.spent]
     for d in args.resume.split(",") if args.resume else ():
         old, rows = json.loads((Path(d) / "run.json").read_text(encoding="utf-8")), results(d)
@@ -559,7 +567,8 @@ def run_part(args, run_dir, exe, conds=None, main_conds=None, one=None):
             rows = args.earlier + results(run_dir)
             made = rows + getattr(args, "spent", [])
             calls = sum(cost(r) for r in made)
-            if len(made) >= caps["runs"] or calls + RESERVE[part] + M["STOP_AT"] > caps["calls"]:
+            left = sum(not any(whole(r) and key_of(part, r) == k for r in rows) for k in plan)  # none starts when what is left cannot be made whole any more
+            if len(made) + left > caps["runs"] or calls + RESERVE[part] + M["STOP_AT"] > caps["calls"]:
                 raise Abort("setup", f"the cap of the part: {len(made)} runs, {calls} calls")
             args.room = caps["calls"] - calls
             valid = one(key, attempt)
@@ -932,11 +941,12 @@ def selfcheck(check, tmp):
     each, lost_one = room // 4 + 1, {**miss, "provider_calls": 2, "order": o[0], "pair": "x"}  # each: four runs of it are over the room, three are not
     at_cap = lambda n, calls: f"setup: the cap of the part: {n} runs, {calls} calls"
     check("part: the caps hold before a run starts", (part("p5", {k: [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for k in o}, spent=[lost_one] * (runs - 16))[:2], part("p6", {o[i]: [{"provider_calls": each}] for i in range(8)})[:2], part("p7", {o[i]: [{"provider_calls": None}] for i in range(8)})[:2]),
-          ((16, at_cap(runs, 2 * runs)), (4, at_cap(4, 4 * each)), (1, f"setup: the calls of a run are not counted: {o[0]} 1")))
+          ((13, at_cap(13, 26)), (4, at_cap(4, 4 * each)), (1, f"setup: the calls of a run are not counted: {o[0]} 1")))
     check("part: a run starts only while its calls and eight more are left", (part("p7b", {}, earlier=[{**miss, "provider_calls": room, "order": o[0], "pair": "x"}])[0], part("p7c", {}, earlier=[{**miss, "provider_calls": room + 1, "order": o[0], "pair": "x"}])[0]), (1, 0))
     check("part: a run that was cut, or whose daemon was stopped while a summary was due, counts four calls more", (part("p6c", {o[i]: [{"provider_calls": each - 4, "cut": True}] for i in range(8)})[:2], part("p6d", {}, earlier=[{**miss, "abort": {"reason": "host"}, "provider_calls": each - 4, "order": o[0], "pair": "x"}] * 4)[:2]),
           ((4, at_cap(4, 4 * each)), (0, at_cap(4, 4 * each))))
-    check("part: what another declaration spent counts for the cap", part("p6e", {}, spent=[lost_one] * (runs - 1))[:2], (1, at_cap(runs, 2 * (runs - 1) + 6)))
+    check("part: what another declaration spent counts for the cap", part("p6e", {}, spent=[lost_one] * (runs - 8))[:2], (8, "ended"))
+    check("part: none starts when the runs left are too few for what is planned", part("p6j", {}, spent=[lost_one] * (runs - 7))[:2], (0, at_cap(runs - 7, 2 * (runs - 7))))
     killed = part("p6f", {o[1]: [{"killed": True}]})
     check("part: a killed run without a record is a stop of the harness, and nothing starts before its calls are counted", (killed[:2], [(r.get("order"), (r.get("abort") or {}).get("reason"), r.get("provider_calls")) for r in killed[3]], stop_cause(killed[3]),
                                                                                                     part("p6g", {}, earlier=[killed[3][-1]])[:2]),
@@ -980,7 +990,7 @@ def selfcheck(check, tmp):
     E["Rep"].count_records(early := types.SimpleNamespace(mbhome=root / "nowhere", out={}))
     check("a run that ended before its daemon started has made no call", (early.out["provider_calls"], early.out["cut"]), (0, False))
     check("part: E11's caps, 24 runs and 70 calls", (part("p5b", {f"{p} {i}": [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for p in ("claude-codex", "codex-claude") for i in range(1, 9)}, "e11")[:2], part("p6b", {f"claude-codex {i}": [{"provider_calls": 13}] for i in range(1, 9)}, "e11")[:2]),
-          ((24, "setup: the cap of the part: 24 runs, 48 calls"), (5, "setup: the cap of the part: 5 runs, 65 calls")))
+          ((13, "setup: the cap of the part: 13 runs, 26 calls"), (5, "setup: the cap of the part: 5 runs, 65 calls")))
 
     def capped(room, faults=()):
         """The stop inside a run: one call in the log, "room" calls left."""
@@ -1073,7 +1083,7 @@ def selfcheck(check, tmp):
     tests.mkdir()
     (tests / "exe").write_bytes(b"build")
     def declared(name, before=None, change=None, which="e10"):
-        d = M["declare"](which, tests / "exe", [HERE / "scenario.json"], {**say, "claude_version": "1", "codex_version": "2"}, "run", str(before) if before else None)
+        d = M["declare"](which, tests / "exe", [HERE / "scenario.json"], {**say, "claude_version": "1", "codex_version": "2", "summarizer": "codex gpt-6-luna medium"}, "run", str(before) if before else None)
         (change or (lambda d: None))(d)
         M["record"](d, tests / f"{name}.json")
         return tests / f"{name}.json"
@@ -1200,9 +1210,9 @@ def selfcheck(check, tmp):
         dead = settings_of(with_relay, vs)
     except Abort as e:
         dead = e.detail
-    check("part: with the relay the declared settings name Claude and the model that the relay says; without one they are as before, and one that does not answer stops the run (U289)",
-          ({k: v for k, v in named.items() if k not in settings_of(args, vs)}, asked, dead, E["summary_backend"](with_relay), E["summary_backend"](args), E["relay_env"](args)),
-          ({"summarizer": "claude haiku"}, [b"GET / HTTP/1.1"], "the summarizer relay", "anthropic", "codex", {}))
+    check("part: the declared settings name the summarizer: with the relay Claude and the model that the relay says, else the product's own; a relay that does not answer stops the run (U289)",
+          ({k: v for k, v in named.items() if v != settings_of(args, vs)[k]}, settings_of(args, vs)["summarizer"], asked, dead, E["summary_backend"](with_relay), E["summary_backend"](args), E["relay_env"](args)),
+          ({"summarizer": "claude haiku"}, "codex gpt-6-luna medium", [b"GET / HTTP/1.1"], "the summarizer relay", "anthropic", "codex", {}))
 
     def opens(a=args, versions=vs, **k):
         try:
@@ -1231,6 +1241,11 @@ def selfcheck(check, tmp):
           ["opens", "changed since the declaration: setting codex_version", "changed since the declaration: the declaration itself", "opens", "the product stopped the earlier run", "a stop of the harness needs its cause", "opens", "an earlier run of this declaration is not named: old", "an earlier run of this declaration is not named: old", "the calls of a run are not counted: r", "a stop of the harness needs its cause", "opens"])
     (old / "run.json").write_text(json.dumps({"args": {"declaration_sha256": "z", "part": "e10"}, "versions": vs}))
     check("part: runs of another declaration of the part do not stop it, and are counted", (opens(), opens.spent), ("opens", [ORDERS[0]]))
+    (old / "declaration.json").write_text(json.dumps({"caps": {"runs": 28, "calls": 160}}))
+    unlike = (opens(), opens.spent)
+    (old / "run.json").write_text(json.dumps({"args": {"declaration_sha256": M["sha"](old / "declaration.json"), "part": "e10"}, "versions": vs}))
+    check("part: those of another change are not, when the folder's declaration is the one they ran under", (unlike, (opens(), opens.spent)), (("opens", [ORDERS[0]]), ("opens", [])))
+    (old / "declaration.json").unlink()
     (old / "results.jsonl").unlink()
     check("part: nor does one start beside a killed run of another declaration that is not counted", opens(), "the calls of a run are not counted: r")
     try:
@@ -1238,3 +1253,8 @@ def selfcheck(check, tmp):
         check("part: none without a declaration", "started", "refused")
     except SystemExit:
         check("part: none without a declaration", "refused", "refused")
+    try:
+        fix_part(types.SimpleNamespace(part="e10", declaration="d", declaration_sha256="d", release_sha256=None, continuation_sha256=None, summary_relay=1))
+        check("part: no E10 beside the relay", "started", "refused")
+    except SystemExit:
+        check("part: no E10 beside the relay", "refused", "refused")

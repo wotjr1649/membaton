@@ -206,7 +206,7 @@ fn summarizer_test_over_the_list_makes_the_codex_link_calls_the_daemon_and_exits
     let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
     let user_codex = t.path().join("user-codex");
     unreadable(&user_codex.join("auth.json"));
-    let cache = json!({"etag": "e", "models": [{"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3}]});
+    let cache = json!({"etag": "e", "models": [{"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]}]});
     std::fs::write(user_codex.join("models_cache.json"), cache.to_string()).unwrap();
     let env = Env::start_env(json!({"summarizer": {"backends": ["codex", "openai"]}}), &[("PATH", path.as_os_str())]);
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };

@@ -323,6 +323,31 @@ pub(crate) fn head(conn: &Connection, id: i64) -> rusqlite::Result<Option<Work>>
     conn.prepare_cached(concat!("SELECT ", work_cols!(), " FROM handoff h WHERE h.id = ?1"))?.query_row([id], Work::row).optional()
 }
 
+/// Whether `id` is a live work of the project and worktree whose document could be shown now (0055 spec 7): every author of what is live in it
+/// is normal by the look that records nothing. No goal and no entry text is read.
+pub(crate) fn names_work(conn: &Connection, home: &Path, (project, worktree): (&str, &str), id: i64, now: i64) -> rusqlite::Result<bool> {
+    let authors = conn
+        .prepare_cached(
+            "SELECT h.goal_host, h.goal_session FROM handoff h
+              WHERE h.id = ?1 AND h.project_id = ?2 AND h.worktree_id = ?3 AND h.ended_ms IS NULL AND h.expires_ms > ?4
+                AND h.goal <> '' AND coalesce(h.goal_expires_ms, h.expires_ms) > ?4
+             UNION
+             SELECT i.host, i.session_id FROM handoff h JOIN handoff_item i ON i.work_id = h.id
+              WHERE h.id = ?1 AND h.project_id = ?2 AND h.worktree_id = ?3 AND h.ended_ms IS NULL AND h.expires_ms > ?4
+                AND coalesce(i.expires_ms, h.expires_ms) > ?4",
+        )?
+        .query_map(params![id, project, worktree, now], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(Option<String>, Option<String>)>>>()?;
+    for (host, session) in &authors {
+        if let (Some(host), Some(session)) = (host, session)
+            && exclusion::peek(conn, home, host, session)? != State::Normal
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!authors.is_empty())
+}
+
 /// The live works of a worktree (0051): not ended, not expired, and holding a goal or an entry; the greatest revision first. At most
 /// `limit` of them: 2 says whether none, one or several are live, -1 reads all.
 pub(crate) fn live_works(conn: &Connection, project: &str, worktree: &str, now: i64, limit: i64) -> rusqlite::Result<Vec<Work>> {

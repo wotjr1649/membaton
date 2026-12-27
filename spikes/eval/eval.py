@@ -581,6 +581,8 @@ class Rep:
         self.out["summarizer_ok"] = st["exit"] == 0
         if not self.out["summarizer_ok"]:
             raise EvalAbort("backend", "summarizer check")
+        if summary_backend(self.args) == "codex" and (got := summary_pair(self.mbhome / "membaton.db")) != f"{SUMMARY_MODEL} {SUMMARY_EFFORT}":
+            raise EvalAbort("setup", f"the summarizer ran as {got}")  # another build than the one that is meant
 
     def check_summary_worker(self):
         """The product can fall back to the host profile. A release trial cannot."""
@@ -1355,7 +1357,7 @@ def bootstrap_token(home):
 
 TEST_DIR_RE = r"eval-[A-Za-z0-9._+-]{1,120}"  # a repetition's folder: run name (directions joined by '+') and repetition id; launch-lib.ps1 validates the same shape
 HOMES_RE = r"tmp[0-9a-f]{12}"
-SUMMARY_MODEL = "gpt-6-luna"  # the product's default Codex summarizer model (settings.rs)
+SUMMARY_MODEL, SUMMARY_EFFORT = "gpt-6-luna", "medium"  # the product's default Codex summarizer model and effort (settings.rs)
 # SHA-256 of the exact four-line official noninteractive approval advisory of the reviewed CLI (its lines joined by LF): the only stderr a turn may have unnoticed
 ADVISORY = "10002EF5D318D1C716212C0EA4ECF015D404EDB3D1C2396D9FD517D32894DF85"
 
@@ -2105,6 +2107,16 @@ def summary_evidence(db, home):
             return mode, counts, reached
     except (OSError, ValueError, sqlite3.Error):
         return "unavailable", {}, None
+
+
+def summary_pair(db):
+    """The model and effort that the product's last Codex call was prepared for, as it noted them; None when it noted none."""
+    try:
+        with contextlib.closing(sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            row = conn.execute("SELECT v FROM meta WHERE k='summary_catalog_src'").fetchone()
+        return " ".join(row[0].split("|")[2:4]) if row else None
+    except (OSError, ValueError, sqlite3.Error):
+        return None
 
 
 def summary_stop_code(db):
@@ -3436,7 +3448,7 @@ def guard_checks(check, tmp, planted):
         # ---- seed: a setup fault ends before the paid summarizer check ----
         g["bootstrap_token"] = lambda home: None
         g["mem_rows"] = lambda db: planted
-        home_ok = mkhome(tmp / "seed-home")
+        home_ok, real_pair = mkhome(tmp / "seed-home"), summary_pair
 
         private = tmp / "summary-profile"
         worker_temp = Path(profile_vars(private, "mb")["LOCALAPPDATA"]) / "Temp"
@@ -3450,7 +3462,8 @@ def guard_checks(check, tmp, planted):
         else:
             check("summary child TEMP collision refused", False, True)
 
-        def seeded(fail=None, home=home_ok, sum_exit=0):
+        def seeded(fail=None, home=home_ok, sum_exit=0, pair="gpt-6-luna medium"):
+            g["summary_pair"] = lambda db: pair
             rep = mk("seed-" + secrets.token_hex(3), codex_home=home)
             seen = []
 
@@ -3465,12 +3478,15 @@ def guard_checks(check, tmp, planted):
                 got = "ok"
             except EvalAbort as e:
                 got = e.reason
+            finally:
+                g["summary_pair"] = real_pair
             return got, "summarizer" in seen
         check("seed: all good reaches the summarizer check", seeded(), ("ok", True))
         check("seed: a failing seed command aborts before the paid check", seeded(fail="decision"), ("setup", False))
         check("seed: a failing list aborts before the paid check", seeded(fail="list"), ("setup", False))
         check("seed: a missing catalog aborts before the paid check", seeded(home=mkhome(tmp / "h-nocat", models=False)), ("setup", False))
         check("seed: a failing summarizer check is a backend abort", seeded(sum_exit=1), ("backend", True))
+        check("seed: a summarizer of another effort, or one that noted none, aborts", [seeded(pair=p) for p in ("gpt-6-luna low", None)], [("setup", True)] * 2)
 
         # No host or account. The executable stub must not even be called on a machine without link support.
         def probe(kind):
@@ -3517,6 +3533,10 @@ def guard_checks(check, tmp, planted):
         with contextlib.closing(sqlite3.connect(codes)) as conn:
             conn.execute("CREATE TABLE meta(k PRIMARY KEY,v)")
             check("no recorded stop", summary_stop_code(codes), "none")
+            check("no pair noted yet", summary_pair(codes), None)
+            conn.execute("INSERT INTO meta VALUES ('summary_catalog_src', 'C:/h/models_cache.json|17|gpt-6-luna|low|C:/x/codex.exe|18|3')")
+            conn.commit()
+            check("the pair that the product noted", summary_pair(codes), "gpt-6-luna low")
             for value, label in [("Codex rejected the login", "login"), ("Codex left an MCP server on", "mcp"),
                                  ("Codex rejected the login: untrusted text", "unknown")]:
                 conn.execute("INSERT OR REPLACE INTO meta VALUES('summary_stop_cause_codex', ?)", (value,))

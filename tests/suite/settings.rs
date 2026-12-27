@@ -196,7 +196,7 @@ fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     let s = load(d.path(), &no_env).settings.summarizer;
     assert_eq!((s.backends.clone(), s.cross_vendor, s.idle_minutes, s.leftover_daily_stop, s.timeout_seconds), (Ok(vec![]), false, 5, false, 120));
     let defaults: Vec<(&str, &str)> = BACKENDS.iter().map(|b| (s.model(b), s.effort(b))).collect();
-    assert_eq!(defaults, [("gpt-6-luna", "low"), ("haiku", "low"), ("claude-haiku-5-5", "low"), ("gpt-6-luna", "low")]);
+    assert_eq!(defaults, [("gpt-6-luna", "medium"), ("haiku", "low"), ("claude-haiku-5-5", "low"), ("gpt-6-luna", "low")]);
     assert_eq!((&s.codex_path, &s.claude_path), (&None, &None));
     for (k, v) in [
         ("summarizer.backends", r#"["ollama"]"#),
@@ -246,7 +246,7 @@ fn a_wrong_codex_pair_never_falls_back_to_its_defaults() {
         (s.model("codex").to_string(), s.effort("codex").to_string(), l.errors.len())
     };
     let g = |m: &str, e: &str, n| (m.to_string(), e.to_string(), n);
-    assert_eq!(pair(r#"{"summarizer": {"codex": {"effort": null, "model": null}}}"#), g("gpt-6-luna", "low", 0));
+    assert_eq!(pair(r#"{"summarizer": {"codex": {"effort": null, "model": null}}}"#), g("gpt-6-luna", "medium", 0));
     assert_eq!(pair(r#"{"summarizer": {"codex": {"effort": 5}}}"#), g("gpt-6-luna", "", 1));
     assert_eq!(pair(r#"{"summarizer.codex.effort": ""}"#), g("gpt-6-luna", "", 1));
     assert_eq!(pair(r#"{"summarizer": {"codex": {"model": 5, "effort": "none"}}}"#), g("", "none", 1));
@@ -443,6 +443,7 @@ fn the_example_file_names_each_activated_key_at_its_default_and_leaves_the_defer
         assert!(STANDING.contains(&key), "{key} is one of the activated keys");
         assert_eq!(at(key), Some(value), "{key} in settings.example.json");
     }
+    assert_eq!(at("summarizer.codex.effort"), Some(serde_json::json!("medium")));
     for key in DEFERRED {
         assert_eq!(at(key), None, "{key} is deferred and stays out of the example");
         assert!(!keys().any(|k| k == key));
