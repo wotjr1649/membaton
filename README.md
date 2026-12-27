@@ -59,6 +59,8 @@ Your words, your CLI command or cited lines that match verify an item. Nothing e
 
 ### Updating stored memories
 
+Schema 17 adds room for when an entry, a goal or the end of a work happened and for which session was on a work when, without any text. It is filled from then on: what stood there before stays as it was and counts by its stored time. An older executable cannot open it.
+
 Schema 16 keeps the handoff by work: each worktree's document becomes one work with its goal and entries as they were, and an older executable cannot open it.
 
 Schema 15 only adds columns: an older executable cannot open it, and MemBaton now keeps just the newest upgrade backup, deleting it once it is older than `retention.backup` (7 days by default).
