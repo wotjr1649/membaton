@@ -47,4 +47,5 @@ What each stage of the [knowledge core](knowledge.md) must show, declared before
   - The build before is compared only on the limit cases, of which it chooses the two that are judged, and on the cases of a missed mark.
   - A `confirmed` item is never changed without the user's words; its new value beside it, or in it by words that do not say it, has a mark of its own.
   - Where a document case begins other work, what must stay may stand in the old work or in the new one.
+- **Orders for one step.** The six kinds of cases and their marks are those of [0053 spec](../changes/0053-codex-tools-and-step-orders/spec.md) 3.3 and 3.4.
 - E1 at T2 also decides the question of [U241](decisions.md#u241). The owner is asked again about a local model when recall@5 over both languages is below 0.90, or when joining the results of a local model adds 0.05 or more. The comparison runs in a spike, uses paired resampling and reports its interval. Writing the search words takes a model, so this run is *paid*.

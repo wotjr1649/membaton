@@ -16,7 +16,7 @@ CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
   -- summary_stop_cause_<backend>, summary_stop_ms_<backend>, summary_limit_until_<backend>, summary_vendor_since, summary_vendor_backend, summary_vendor_open,
   -- summary_item_fails_<backend> (times of items that are not allowed, summarizer-runs.md),
   -- summary_breaker_<backend> ({streak, until, reason}: the fixed breaker, summarizer-runs.md), summary_label_<session digest>_<digest of the safe label and its reason>, summary_bind_<digest> (summarizer-runs.md),
-  -- summary_claude_login_deleted, summary_codex_home (link target, or "fallback"), summary_catalog_src (cache mtime, model, effort, codex path and mtime, form of the entry) (summarizer-runs.md),
+  -- summary_claude_login_deleted, summary_codex_home (link target, or "fallback"), summary_catalog_src (what the Codex catalog was written from, summarizer-backends.md) (summarizer-runs.md),
   -- mcp_era_claude, mcp_era_codex, scrub_cleanup (below),
   -- exclude_session_<digest>, exclude_default_<host>_<worktree_id>, summary_mid_<digest> (scope-session.md), day_window (the notice day, cli.md#local-time),
   -- handoff_retention_ms (the `retention.checkpoint` the daemon loaded, in milliseconds; Handoff documents),

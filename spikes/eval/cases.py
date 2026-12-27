@@ -9,7 +9,7 @@ case to a daemon of a test home, lets it be summarized and marks the result by s
   python -I cases.py patterns --cases FILE...       the names of all patterns, for the person who writes wordings (the patterns are not shown)
   python -I cases.py patterns --cases FILE... --wordings FILE    each of three right and three wrong wordings against its pattern
 A works case is described in the case format; the older sets keep the formats of 0044."""
-import argparse, contextlib, hashlib, http.server, json, os, re, runpy, secrets, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time
+import argparse, contextlib, hashlib, http.server, json, msvcrt, os, re, runpy, secrets, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1021,6 +1021,27 @@ def write_line(line):
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
+@contextlib.contextmanager
+def alone():
+    """One driver at a time from the look at the ledger to the line that begins a part; the lock ends with its process. A wait over ten seconds raises."""
+    with open(LEDGER.with_name(LEDGER.name + ".lock"), "wb") as f:
+        msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def begin(a, plan, declared, line):
+    """Writes the line that begins a part, or says why it may not start any more: another driver can have begun it since the first look."""
+    with alone():
+        why = may_start(a, plan, declared)
+        if not why:
+            write_line(line)
+    return why
+
+
 def may_start(a, plan, declared):
     """Why a run may not start; None when it may (0053 spec 3.6). declared: what the declaration's file says."""
     if (a.plan, a.set) not in ORDER or a.plan != "draft" and a.backend != ("claude" if a.plan == "alarm" else "codex"):
@@ -1216,10 +1237,11 @@ def run(a):
     if a.backend == "stub" and a.label != "right":
         plan = [(c, 1) for c, _ in plan if (ruled(c) if a.label == "rule_only" else a.label in labels(c))]
     why = refuse(a)  # first: it checks the declaration's digest
+    declared = json.loads(Path(a.declaration).read_text(encoding="utf-8")) if not why and a.declaration else {}
     if not why and a.backend != "stub" and a.plan != "draft" and (missing := facts_missing([c for c, _ in plan], names)):
         why = "facts that the readers are not asked for: " + ", ".join(missing)
     if not why and a.backend != "stub":
-        why = may_start(a, plan, json.loads(Path(a.declaration).read_text(encoding="utf-8")) if a.declaration else {})
+        why = may_start(a, plan, declared)
     part = a.out.with_name(a.out.name + ".part")
     if not why and (a.out.exists() or part.exists()):
         why = "its rows file is there already"
@@ -1233,8 +1255,8 @@ def run(a):
         r.serve(r.stub if a.backend == "stub" else r.relay)
     line = {"open": secrets.token_hex(8), "plan": a.plan, "set": a.set, "backend": a.backend, "declaration": a.declaration_sha256, "declaration_file": str(a.declaration.resolve()) if a.declaration else None,
             "out": str(a.out), "dir": str(r.dir), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
-    if a.backend != "stub":
-        write_line(line)  # before the daemon: a judged set whose driver is killed was begun all the same
+    if a.backend != "stub" and (why := begin(a, plan, declared, line)):  # before the daemon: a judged set whose driver is killed was begun all the same
+        raise SystemExit(f"not started: {why}")
     daemon, whole = subprocess.Popen([a.exe, "daemon", "run"], env=r.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), False
     try:
         for _ in range(100):
@@ -1714,6 +1736,16 @@ def selfcheck():
         check("0053 spec 3.6: what ran under a later declaration does not run again under an earlier one, a judged set not even when it was cut",
               [go([*ran(n), begun(9, *stages[n], declaration="later"), *e], **k) for n, e, k in ((3, [end(9)], claude), (3, [], claude), (1, [end(9)], {"set": "documents"}), (1, [], {"set": "documents"}))],
               [again, None, again, again])
+        said(*drafted)
+        a, got = ns(set="steps"), []
+        with alone():
+            other = threading.Thread(target=lambda: got.append(begin(a, plan_of(a, cases), {"part": "steps", "line": []}, one)))
+            other.start()
+            other.join(0.3)
+            waits = other.is_alive() and not got
+            write_line(one)
+        other.join(15)
+        check("0053 spec 3.1: of two drivers that both may start a part only one begins it", (waits, got, (t / "ledger").read_text(encoding="utf-8").count('"judged"')), (True, ["the set was begun under this declaration"], 1))
         said({**one, "dir": "x", "out": "y"}, {"close": "1", "at": "z", "calls": 15, "cut": False, "whole": True}, begun(2, "draft", None))
         check("a part whose daemon did not end gets no end in the ledger, so it is not whole", (end_line(begun(1, "alarm", "steps"), False, 30, True), {k: v for k, v in end_line(begun(1, "alarm", "steps"), True, 30, True).items() if k != "at"}),
               (None, {"close": "1", "calls": 30, "whole": True}))

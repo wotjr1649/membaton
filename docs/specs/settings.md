@@ -50,6 +50,7 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `summarizer.backends` | `[]` (no summarizer; an ordered list of `codex`, `claude`, `anthropic`, `openai`) | No |
 | `summarizer.cross_vendor` | `false` | No |
 | `summarizer.codex.model` / `.claude.model` / `.anthropic.model` / `.openai.model` | `gpt-6-luna` / `haiku` / `claude-haiku-5-5` / `gpt-6-luna` | No |
+| `summarizer.codex.effort` | `low` ([which values the model allows](summarizer-backends.md)) | No |
 | `summarizer.anthropic.effort` / `.openai.effort` | `low` (or `none`) | No |
 | `summarizer.idle_minutes` | 5 (1-1440) | No |
 | `summarizer.stuck_retry_minutes` / `.limit_retry_minutes` | 360 / 60 | No |
