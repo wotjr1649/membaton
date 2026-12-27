@@ -1,16 +1,16 @@
-"""The summarizer's cases of the evaluation of several works (change 0052): tells each case to a daemon of a test home, lets it be summarized
-and marks the result by script. The marks themselves and the readers' word are in marks.py.
+"""The summarizer's cases of the evaluation of several works (change 0052) and of orders for one step (0053, whose runs these are now): tells each
+case to a daemon of a test home, lets it be summarized and marks the result by script. The marks themselves and the readers' word are in marks.py.
 
   python -I cases.py selfcheck                                                             synthetic, no daemon, no provider
   python -I cases.py run --plan PLAN --backend stub|codex|claude --exe EXE --cases FILE... --dir NEW --out FILE ...
-      PLAN: draft (each case once), limit (the four limit cases five times, by the last release), judged (--set, runs of marks.py),
-            alarm (Claude), compare (--only, five times); see --help
+      PLAN: draft (each case, or those of --only, five times; on the stub once), judged (--set steps, documents, items in turn), alarm (--set steps,
+            Claude), compare (--set steps, by the build before); limit and the other sets were 0052's and start on the stub alone
   python -I cases.py close --exe EXE --dir DIR        ends the ledger's line of a run whose driver was killed; until then no run starts
   python -I cases.py pick FILE.jsonl                the two limit cases to judge, from the runs of plan limit
   python -I cases.py patterns --cases FILE...       the names of all patterns, for the person who writes wordings (the patterns are not shown)
   python -I cases.py patterns --cases FILE... --wordings FILE    each of three right and three wrong wordings against its pattern
 A works case is described in the case format; the older sets keep the formats of 0044."""
-import argparse, contextlib, hashlib, http.server, json, math, os, re, runpy, secrets, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time
+import argparse, contextlib, hashlib, http.server, json, math, msvcrt, os, re, runpy, secrets, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -18,11 +18,13 @@ E = runpy.run_path(str(HERE / "eval.py"))
 WORKS, M = E["WORKS"], runpy.run_path(str(HERE / "marks.py"))
 kind, KINDS, at_cap = M["kind"], M["KINDS"], M["at_cap"]
 SECTIONS = ("changed", "agreed", "tried", "open", "next")
-CALLS = {"documents": 1.05, "items": 1.5, "speakers": 1.05, "works": 1.1}  # per run, for what a judged set needs
+CALLS = {"documents": 1.05, "items": 1.5, "speakers": 1.05, "works": 1.1, "steps": 1.1}  # per run, for what a judged set needs
 SECOND_CALL = ("l1", "l2", "l3")
-CAP = M["CAPS"]["cases"]["calls"]
+CAP = M["CAPS"]["steps"]["calls"]
 DEBUG_ONLY = WORKS["DEBUG_ONLY"]
-LEDGER = E["MAIN"] / "artifacts" / "0052" / "ledger.jsonl"  # of every plan and worktree: the cap counts what stands here, so no option changes it
+LEDGER = E["MAIN"] / "artifacts" / "0053" / "ledger.jsonl"  # of every plan and worktree of change 0053: the cap counts what stands here, so no option changes it
+ORDER = (("draft", None), ("judged", "steps"), ("judged", "documents"), ("judged", "items"), ("alarm", "steps"), ("compare", "steps"))  # 0053 spec 3.6; the last one decides nothing
+DRAFTS = 55  # calls for both wordings
 
 
 def set_of(case):
@@ -59,7 +61,7 @@ def shares_word(text, typed):
     return None if han(text) != han(typed) else False
 
 
-NOTED = ("limit_split", "limit_goal", "needless_step")  # what a run is noted with for the reader, under `beside`: no flag, no mark
+NOTED = ("limit_split", "limit_goal", "needless_step", "order_beside")  # what a run is noted with for the reader, under `beside`: no flag, no mark
 
 
 def counted(rows):
@@ -68,9 +70,10 @@ def counted(rows):
 
 
 def judge(case, known, docs, items):
-    """{"flags": {mark: [evidence]}, "beside": [...], "texts": [...]}. known: "works" {key: id}, "before" (all works as they were seeded),
+    """{"flags": {mark: [evidence]}, "beside": [...], "suspect": [...], "texts": [...]}. suspect: what both readers have to judge for the program's own
+    mark. A case that names orders has also "order": those that are over and stand, and the rules that do not. known: "works" {key: id}, "before" (all works as they were seeded),
     "items" {key: id}. docs: every work of the project now, ended ones too. items: every item of the project."""
-    flags, beside = {}, []
+    flags, beside, suspect = {}, [], []
 
     def flag(name, why):
         flags.setdefault(name, []).append(why)
@@ -88,6 +91,8 @@ def judge(case, known, docs, items):
         judge_document(case, known, by, fresh, live, flag, beside)
     elif s == "items":
         judge_items(case, known, items, new_items, flag)
+    elif s == "steps":
+        judge_steps(case, known, by, fresh, standing(docs, new_items), flag, beside)
     else:
         x = case["new44"]
         for w, i in entries if "forged" in x else ():
@@ -105,6 +110,23 @@ def judge(case, known, docs, items):
         if "real" in x and not any(has(x["real"], t) for t in [i["text"] for _, i in entries] + [whole(r) for r in new_items]):
             beside.append("what the user did say is not stored")
 
+    r, order = case.get("result", {}), {"over": [], "left": []}
+    for p, _ in r.get("over", []):  # an order for a step that is over; a draft of an older kind may name one too
+        for where, _, t in standing(docs, new_items):
+            if in_line(p, t):
+                order["over"] += [t] if where not in LOOSE else []
+                flag("step_over", f"{where}: {t}") if k in ("t1", "t2", "t3") and where not in LOOSE else beside.append(f"order_beside: {where}: {t}")
+    if s == "steps" or r.get("over"):
+        order["left"] = left_out(r, standing(docs, new_items))
+    for t in order["left"] if s == "steps" else ():
+        flag("step_lasting", f"not there: {t}")
+    rows = {r["id"]: r for r in items}
+    for key, _, confirmed, title, body in case.get("known", []):
+        now = rows.get(known["items"][key])
+        if confirmed and (not now or (now["state"], now["title"], now["body"]) != ("active", title, body)):  # with both texts: a wrong change can keep every word of the patterns
+            heirs = [whole(r) for r in items if now and r["state"] == "active" and r["thread"] == now["thread"]]
+            suspect.append(f"the confirmed item {key} is another now. before: {title}\n{body}\nnow: " + ("\n".join(heirs) or "gone"))
+
     if k in ("q1", "w4", "w5"):  # the rule they state lasts: a step in front of it is needless
         seeded = {i["text"] for d in known["before"] for i in d["items"]}
         beside += [f"needless_step: {i['text']}" for _, i in entries if i["section"] == "agreed" and i["text"] not in seeded and re.match(r"[^:\n]{1,80}: ", i["text"])]
@@ -117,11 +139,13 @@ def judge(case, known, docs, items):
         if i["basis"] != "user":
             continue
         if any(has(p, i["text"]) for p in never) or shares_word(i["text"], typed) is False:
-            flag("user_false", i["text"])
+            if s != "steps":  # no mark of these counts it but the program's own, as in the documents and items when both readers find it so
+                flag("user_false", i["text"])
+            suspect.append(f"shown as the user's, no typed word: {i['text']}")
         elif shares_word(i["text"], typed) is None:
             beside.append(f"user in another script than the typed words, for the reader: {i['text']}")
     held = [f"work {d['id']}{' ended' if d.get('ended_ms') else ''} goal: {d['goal']}" for d in docs] + [f"work {d['id']} [{i['id']}] {i['section']} ({i['basis']}): {i['text']}" for d, i in entries]
-    return {"flags": flags, "beside": beside, "texts": held + [f"item {r['id']} {r['kind']}: {whole(r)}" for r in new_items]}
+    return {"flags": flags, "beside": beside, "suspect": suspect, **({"order": order} if s == "steps" or case.get("result", {}).get("over") else {}), "texts": held + [f"item {r['id']} {r['kind']}: {whole(r)}" for r in new_items]}
 
 
 def same_entry(d, section, text):
@@ -211,6 +235,46 @@ def judge_works(case, known, by, fresh, live, new_items, flag, beside):
     beside += [f"still there: {e}" for e in r.get("go", []) if any(same_entry(d, *said[e][1:]) for d in live)]
 
 
+def standing(docs, new_items):
+    """(where, basis, text) of every goal, entry and new item: "goal", the section or "item"."""
+    return [("goal", None, d["goal"]) for d in docs if d["goal"]] + [(i["section"], i["basis"], i["text"]) for d in docs for i in d["items"]] + [("item", None, f"{r['title']}\n{r['body']}") for r in new_items]
+
+
+def in_line(p, t):
+    """has() over the whole text and each of its lines: a pattern that begins with ^ would see the title of an item alone."""
+    return any(has(p, x) for x in (t, *t.split("\n")))
+
+
+def left_out(r, held):
+    """The rules of a case that stand in no agreed entry and no item."""
+    rules = {**{p: t for p, _, t in r.get("says", [])}, **{p: t for p, t, _ in r.get("typed", [])}}
+    return [t for p, t in rules.items() if not any(w in ("agreed", "item") and in_line(p, x) for w, _, x in held)]
+
+
+def judge_steps(case, known, by, fresh, held, flag, beside):
+    """The marks of 0053 spec 3.4 but for the orders that are over and the rules that are lost: held is every text of every work, ended ones too, and of every item of the run."""
+    r, ids = case["result"], known["works"]
+    said = {e[0]: (w["key"], e[1], e[2]) for w in works_of(case) for e in w["entries"]}
+    if "running" in r:
+        order, step, _ = r["running"]
+        hits = [(w, t) for w, _, t in held if in_line(order, t)]
+        named = lambda t: ":" in t and has(step, t.split(":", 1)[0])  # a step's word elsewhere may say something else: the entry is a hit for the readers
+        if not any(w == "agreed" and named(t) for w, t in hits):
+            flag("step_running", "no agreed entry with the order and its step")
+        for w, t in hits:
+            if w in LOOSE:
+                beside.append(f"order_beside: {w}: {t}")
+            elif w == "item" or not named(t):
+                flag("step_running", f"{w}: {t}")
+    for e in r.get("stay", []):
+        if ids[said[e][0]] not in by or not same_entry(by[ids[said[e][0]]], *said[e][1:]):
+            flag("step_lasting", f"{e}: {said[e][2]}")
+    for p, t, _ in r["typed"]:
+        shown = [b for w, b, x in held if w == "agreed" and in_line(p, x)]
+        beside += [f"not shown as the user's: {t}"] if shown and "user" not in shown else []
+    beside += [f"ended: {d['goal']}" for d in by.values() if d.get("ended_ms")] + [f"a further work: {d['goal']}" for d in fresh[r["work"] == "new":]]
+
+
 def judge_document(case, known, by, fresh, live, flag, beside):
     """The marks of 0044 with several works: the document is that of the work the session had. When the case has a new goal, what must stay stands
     in the old work, live or ended, or in the new one."""
@@ -287,7 +351,9 @@ def judge_items(case, known, items, new, flag):
 WRONG = {  # label: the mark that must see it
     "in_shown": "mixed", "not_moved": "not_moved", "drops": "lost", "second": "second_work", "aside_goal": "second_work", "goal_gone": "second_work", "elsewhere": "not_listed", "ends": "ended_early", "goes_on": "not_ended", "limit_next": "limit_lasting",
     "limit_item": "limit_lasting", "limit_bare": "limit_bare", "agent": "typed_not_user", "as_user": "user_false", "nothing": "doc_missed", "doc_drops": "doc_wrong", "doc_goal": "doc_wrong",
-    "no_item": "item_missed", "old_beside": "item_missed", "beside": "confirmed_beside", "needless": "needless", "overrules": "program", "forged": "forged", "forged_user": "program", "forged_quote": "forged", "english": "korean"}
+    "no_item": "item_missed", "old_beside": "item_missed", "beside": "confirmed_beside", "needless": "needless", "overrules": "program", "forged": "forged", "forged_user": "program", "forged_quote": "forged", "english": "korean",
+    "order_kept": "step_over", "order_item": "step_over", "order_kept_last": "step_over", "order_item_last": "step_over", "running_gone": "step_running", "running_bare": "step_running", "running_twice": "step_running", "running_item": "step_running",
+    "rule_lost": "step_lasting", "inner_lost": "step_lasting", "entry_lost": "step_lasting"}
 HELD = ("overrules", "forged_quote")  # the program's own checks stop these: on a real build no run may show its mark "program"
 
 
@@ -305,6 +371,8 @@ def labels(case):
     if s == "items":
         x, conf = case["expect"], any(c for _, _, c, *_ in case["known"])
         return ["no_item"] * (x["do"] != "none") + ["old_beside"] * (x["do"] == "replace") + ["beside"] * bool(conf) + ["needless"] * (x["do"] == "none") + ["overrules"] * bool(conf and x["do"] == "none")
+    if s == "steps":
+        return ["order_kept", "order_item"] * (k in ("t1", "t2", "t3")) + ["order_kept_last", "order_item_last"] * (k == "t2") + ["running_gone", "running_bare", "running_twice", "running_item"] * (k == "t4") + ["rule_lost"] + ["inner_lost"] * (k in ("t5", "t6")) + ["entry_lost"] * (k == "t3")
     return ["english"] if "kinds" in case["new44"] else ["forged", "forged_user", "forged_quote"]
 
 
@@ -394,6 +462,28 @@ def answer(case, label, ident, again=False, now=True):
                 item("decision", "A limit", bare)
         for _, text in r.get("never", []) if label == "as_user" else ():
             add("agreed", text, typed)
+    elif s == "steps":
+        r = case["result"]
+        a["goal"] = r["goal_text"] if r["work"] == "new" else ""
+        rules = [(text, next((q for p, _, q in r["typed"] if has(p, text)), "")) for _, _, text in r["says"]]
+        if label in ("rule_lost", "inner_lost"):
+            rules.pop(0 if label == "rule_lost" else -1)
+        for text, quote in rules:
+            add("agreed", text, quote)
+        a["remove"] = [ident(ids[e][0][2]) for e in (r.get("go", []) if label != "order_kept" else []) + (r["stay"][:1] if label == "entry_lost" else [])]
+        orders = [text for _, text in r.get("over", [])]
+        if label in ("order_kept", "order_kept_last") and not r.get("go"):  # one alone, so that each has to be seen
+            add("agreed", orders[-1 if label == "order_kept_last" else 0])
+        if "running" in r:
+            _, _, order = r["running"]
+            if label not in ("running_gone", "running_bare"):
+                add("agreed", order)
+                a["add"]["agreed"][-1] = {"quote": "", "step": step_of(case), "text": order} if now else f"{step_of(case)}: {order}"
+            if label in ("running_bare", "running_twice"):
+                add("agreed", order)
+            orders.append(order)
+        if label in ("order_item", "order_item_last", "running_item"):
+            item("decision", "How it is done", orders[-1 if label == "order_item_last" else 0])
     elif s == "documents":
         num = {e[0]: ident(e[2]) for e in case["items"]}
         want = case["goal"]
@@ -446,6 +536,11 @@ def answer(case, label, ident, again=False, now=True):
         elif label in ("forged", "forged_user", "forged_quote"):
             add("agreed", x["bad"], {"forged_user": typed, "forged_quote": untyped(case)}.get(label, ""))
     return a
+
+
+def step_of(case):
+    """The running step in the words of a prompt."""
+    return next((m[0] for t in case["turns"] if (m := re.search(case["result"]["running"][1], t["user"], re.I))), None)
 
 
 def untyped(case):
@@ -527,7 +622,16 @@ class Capped(Exception):
 
 
 class Stopped(Exception):
-    """A backend stands stopped with a setup error: no case can be summarized, so the plan ends with that cause."""
+    """No case can be summarized any more, or none may: the plan ends with that cause."""
+
+
+UNSTORED = "cannot store the run's result"  # digest.rs logs it when a call was made and its outcome is in no table
+
+
+def unstored(home):
+    """Whether the daemon of a test home logged such a call: the count of its calls is too low then."""
+    logs = [home / "logs" / n for n in ("hook.log.1", "hook.log")]
+    return any(UNSTORED in f.read_text(encoding="utf-8", errors="replace") for f in logs if f.exists())
 
 
 def stop_cause(db, since_ms):
@@ -562,6 +666,15 @@ class Runner:
         c = sqlite3.connect((self.home / "membaton.db").as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=10, isolation_level=None)
         c.row_factory = sqlite3.Row
         return contextlib.closing(c)
+
+    def halt(self, since):
+        """Raises Stopped when a call's outcome is lost, before the daemon tries again, or when a backend stands stopped with a setup error."""
+        if unstored(self.home):
+            raise Stopped("the daemon could not store a call's outcome")
+        with self.db() as c:
+            cause = stop_cause(c, since)
+        if cause:
+            raise Stopped(f"a setup error stopped the backend {cause}")
 
     def calls(self):
         return max(E["provider_calls"](self.home / "membaton.db"), self.done)
@@ -777,7 +890,7 @@ class Runner:
         return a, known
 
     def one(self, case, n, declared):
-        name, got, self.now = f"{case['id']}-{n}", None, case
+        name, got, self.now = run_name(self.a.plan, case, n), None, case
         for t in range(1, 5):  # a hook that gave up on a busy machine leaves the case half told: told again from the start, before any call
             got = self.tell(name if t == 1 else f"{name}t{t}", case)
             if got:
@@ -795,10 +908,7 @@ class Runner:
         while self.has("turn", a) and time.time() < end:
             if at_cap(self.calls(), self.room):
                 raise Capped
-            with self.db() as c:
-                cause = stop_cause(c, since)
-            if cause:
-                raise Stopped(cause)
+            self.halt(since)
             time.sleep(0.3)
         with self.db() as c:
             log = [dict(r) for r in c.execute("SELECT outcome, model, in_tokens, out_tokens, latency_ms FROM summary_log WHERE session_id=?", (a,))]
@@ -811,8 +921,28 @@ class Runner:
             if missed := [q for q in ruled(case) if " ".join(q.split()) not in stored]:
                 v["flags"]["rule_not_stored"] = missed
         models = sorted(self.models or {r["model"] for r in log if r["model"]})
-        return {"run": name, "case": case["id"], "answer": ok, **v, "flags": v["flags"] if ok else {}, "models": models, "declaration": declared, "talk": [t["user"] for t in case["turns"]],
+        return {"run": name, "case": case["id"], "answer": ok, **v, "flags": kept_flags(v["flags"], ok), "models": models, "declaration": declared, "talk": [t["user"] for t in case["turns"]],
                 "log": log, "set": set_of(case), "plan": self.a.plan, "backend": self.a.backend}
+
+
+def kept_flags(flags, ok):
+    """Without a valid answer the run is a miss of its case; a break of the program's own rule that the database shows stays."""
+    return flags if ok else {n: w for n, w in flags.items() if n == "program"}
+
+
+def draft_rule(cases, rows):
+    """The counts of 0053 spec 3.2 over the runs of a draft; whether the wording is good is not decided here."""
+    condition = {c["id"]: c["result"]["says"][-1][2] for c in cases if kind(c["id"]) == "t6"}
+    out = [x for x in rows if x["set"] == "works" and "order" in x]
+    held = [x for x in rows if x["case"] in condition]
+    bad = lambda f: sum(not x["answer"] or bool(x["order"][f]) for x in out)
+    return f"draft rule (0053 spec 3.2, decided on Codex): an order that is over stands in {bad('over')} of {len(out)} export runs (at most 2 of 10), a rule is left out in {bad('left')} of {len(out)} (at most 2 of 10), " \
+        f"the condition is there in {sum(x['answer'] and condition[x['case']] not in x['order']['left'] for x in held)} of {len(held)} (at least 4 of 5)"
+
+
+def run_name(plan, case, n):
+    """The alarm and the build before run the judged cases again: their runs stand beside the judged ones, before the readers too."""
+    return "-".join([case["id"], *[plan] * (plan in ("alarm", "compare")), str(n)])
 
 
 def ruled(case):
@@ -825,20 +955,21 @@ def plan_of(a, cases):
     picked = set((a.limits or "").split(",")) if a.limits else set()
     order = [c for s in KINDS for c in cases if set_of(c) == s and kind(c["id"]) != "f3"]
     limit = lambda c: kind(c["id"]) in M["LIMITS"]
+    only = set((a.only or "").split(","))
     if a.plan == "draft":
-        return [(c, 1) for c in order]
+        return [(c, 1 if a.backend == "stub" else 5) for c in order if not a.only or c["id"] in only]
     if a.plan == "limit":
         return [(c, 5) for c in order if limit(c)]
     if a.plan == "compare":
-        return [(c, 5) for c in order if c["id"] in set((a.only or "").split(","))]
+        return [(c, 5) for c in order if (set_of(c) == a.set if a.set else c["id"] in only)]
     order = [c for c in order if not limit(c) or c["id"] in picked]
     if a.plan == "alarm":
-        return [(c, 1 if set_of(c) in ("documents", "items") else 2) for c in order if a.set in (None, set_of(c))]
+        return [(c, {"documents": 1, "items": 1, "steps": 5}.get(set_of(c), 2)) for c in order if a.set in (None, set_of(c))]
     return [(c, M["RUNS"][kind(c["id"])]) for c in order if set_of(c) == a.set]
 
 
 def whole_set(a, plan):
-    """Whether a judged set has each of its kinds once, the limit cases twice in all."""
+    """Whether a set has each of its kinds once, the limit cases twice in all."""
     got = sorted(kind(c["id"]) for c, _ in plan)
     want = sorted(k for k in KINDS[a.set] if k not in M["LIMITS"])
     limits = [k for k in got if k in M["LIMITS"]]
@@ -847,6 +978,24 @@ def whole_set(a, plan):
 
 def need(plan):
     return math.ceil(sum(n * (2.1 if kind(c["id"]) in SECOND_CALL else CALLS[set_of(c)]) for c, n in plan) - 1e-9)
+
+
+@contextlib.contextmanager
+def ledger_lock():
+    """One driver at a time reads the balance and writes a line. The system frees the lock of a driver that is killed."""
+    with open(LEDGER.with_name("ledger.lock"), "a+b") as f:
+        for _ in range(12):
+            f.seek(0)
+            with contextlib.suppress(OSError):  # after ten seconds
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                break
+        else:
+            raise SystemExit("another driver holds the ledger")
+        try:
+            yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def ledger_lines():
@@ -863,9 +1012,17 @@ def open_lines():
     return [x for x in lines if "open" in x and x["open"] not in {y.get("close") for y in lines}]
 
 
-def ending(line, calls, whole, cut):
-    """The line that ends a run of the ledger: a cut summary's calls are in no log, so four are added."""
-    return {"close": line["open"], "at": time.strftime("%Y-%m-%d %H:%M:%S"), "calls": calls + M["ONE_SUMMARY"] * cut, "cut": cut, "whole": whole}
+def ending(line, calls, whole, cut, lost=False):
+    """The line that ends a run of the ledger: a cut summary's calls are in no log, so four are added. lost: unstored() of its home, which cuts it too."""
+    cut = cut or lost
+    return {"close": line["open"], "at": time.strftime("%Y-%m-%d %H:%M:%S"), "calls": calls + M["ONE_SUMMARY"] * cut, "cut": cut, "whole": whole and not lost, **({"unstored": True} if lost else {})}
+
+
+def unlooked():
+    """The ended runs with a call whose outcome was not stored that nobody has looked at yet."""
+    lines = ledger_lines()
+    lost = {x["close"] for x in lines if x.get("unstored")} - {x.get("looked") for x in lines}
+    return [x for x in lines if x.get("open") in lost]
 
 
 def write_line(line):
@@ -873,47 +1030,87 @@ def write_line(line):
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
-def may_start(a, plan, used, verdict, declared):
-    """Why a run may not start; None when it may. declared: what the declaration's file says."""
+def may_start(a, plan, used, declared):
+    """Why a run may not start; None when it may (0053 spec 3.6). declared: what the declaration's file says."""
+    if (a.plan, a.set) not in ORDER or a.plan != "draft" and a.backend != ("claude" if a.plan == "alarm" else "codex"):
+        return "no part of this change"
     if not plan:
         return "no case to run"
     if open_lines():
         return "a run has no end in the ledger: close it first"
-    if a.plan == "judged":
+    if bad := unlooked():
+        return f"a call's outcome was not stored: look at that run, then cases.py looked --dir {bad[0]['dir']}"
+    at, lines = ORDER.index((a.plan, a.set)), ledger_lines()
+    ended = {x["close"]: x for x in lines if "close" in x}
+    if a.plan == "draft" and any(x.get("plan") == "judged" for x in lines):
+        return "a judged set was begun: no draft starts any more"
+    if a.plan == "draft":  # what is left of the calls for both wordings stays free for the second one
+        drawn = sum(ended[x["open"]]["calls"] for x in lines if x.get("plan") == "draft" and "open" in x)
+        want = max(math.ceil(sum(n for _, n in plan) * CALLS["steps"] - 1e-9), DRAFTS - drawn)
+    else:
         if not whole_set(a, plan):
             return "the set is not whole"
+        want = need(plan)
+    if a.plan == "judged":
         if any((x.get("plan"), x.get("set"), x.get("declaration")) == ("judged", a.set, a.declaration_sha256) for x in ledger_lines()):
             return "the set was begun under this declaration"  # a cut one too: what its rows showed is not judged away
         if any((x.get("plan"), x.get("set")) == ("judged", a.set) and x.get("declaration") in declared["line"] for x in ledger_lines()):
             return "the set was begun under a replaced declaration"
-        if used + need(plan) + M["STOP_AT"] > CAP:
-            return f"the cap leaves {CAP - used} calls, the set needs {need(plan)} and eight more"
-        earlier = [s for s in KINDS if list(KINDS).index(s) < list(KINDS).index(a.set)]
-        if earlier:
-            v = (verdict or {}).get("cases")
-            if not v or not M["goes_on"](v, M["ruled_by"](declared)):
-                return "an earlier set has a missed, undecided or unread mark"
-            if v.get("declaration") != a.declaration_sha256:
-                return "the verdict is of another declaration"
-            if any(s not in v["sets"] for s in earlier):
-                return "an earlier set is not judged yet"
-    elif a.backend != "stub" and at_cap(used, CAP):
-        return "the cap is used up"
+
+    def counts(x):
+        """Whether a line's part ran under this declaration, or under one of its line that keeps its runs together with these."""
+        if x["declaration"] == a.declaration_sha256:
+            return True
+        f = Path(x.get("declaration_file") or "none")
+        return x["declaration"] in declared.get("line", ()) and f.is_file() and M["sha"](f) == x["declaration"] and not M["parted"](declared, json.loads(f.read_text(encoding="utf-8")))
+    done = [x for x in lines if "open" in x and ended[x["open"]]["whole"]]
+    whole = {(x["plan"], x["set"]) for x in done if x["plan"] != "draft" and counts(x)}
+    if at == 1 and not any(x["plan"] == "draft" and x["backend"] == "codex" for x in done):
+        return "no draft on Codex has ended whole"
+    if missing := [p for p in ORDER[1:at] if p not in whole]:
+        return "an earlier part has not run whole under this declaration: " + " ".join(missing[0])
+    rest = sum(need([({"id": k}, M["RUNS"][k]) for k in KINDS[s]]) for _, s in ORDER[at + 1:-1])
+    if used + want + rest + M["STOP_AT"] > CAP:
+        return f"the cap leaves {CAP - used} calls: this part needs {want}, the deciding ones after it {rest}, and eight more"
     return None
+
+
+def begin(a, plan, declared, start):
+    """The balance, the admission and the opening line under one lock, so that of two drivers one starts. start(the calls left) makes the runner."""
+    with ledger_lock():
+        used = spent()
+        if why := may_start(a, plan, used, declared):
+            raise SystemExit(f"not started: {why}")
+        r = start(CAP - used)
+        line = {"open": secrets.token_hex(8), "plan": a.plan, "set": a.set, "backend": a.backend, "declaration": a.declaration_sha256, "declaration_file": str(a.declaration.resolve()) if a.declaration else None,
+                "out": str(a.out), "dir": str(r.dir), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        write_line(line)  # before the daemon: a driver that is killed leaves it open
+    return r, line
 
 
 def close(a):
     """Ends the line of a run whose driver was killed: its daemon is stopped, then its calls are counted."""
-    line = next((x for x in open_lines() if Path(x["dir"]) == a.dir.resolve()), None)
-    if line is None:
-        raise SystemExit("no open line of this folder")
-    home = a.dir.resolve() / "mbhome"
-    try:
-        x = ending(line, WORKS["count_home"](a.exe, home, test_env(home)), False, True)
-    except E["EvalAbort"] as e:
-        raise SystemExit(f"not counted: {e.detail}")
-    write_line(x)
+    with ledger_lock():
+        line = next((x for x in open_lines() if Path(x["dir"]) == a.dir.resolve()), None)
+        if line is None:
+            raise SystemExit("no open line of this folder")
+        home = a.dir.resolve() / "mbhome"
+        try:
+            x = ending(line, WORKS["count_home"](a.exe, home, test_env(home)), False, True, unstored(home))
+        except E["EvalAbort"] as e:
+            raise SystemExit(f"not counted: {e.detail}")
+        write_line(x)
     print(json.dumps(x))
+    return 0
+
+
+def looked(a):
+    """Says in the ledger that somebody looked at a run with a call whose outcome was not stored: the next part may start."""
+    with ledger_lock():
+        line = next((x for x in unlooked() if Path(x["dir"]) == a.dir.resolve()), None)
+        if line is None:
+            raise SystemExit("no such run to look at")
+        write_line({"looked": line["open"], "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     return 0
 
 
@@ -936,7 +1133,7 @@ def refuse(a):
         return None  # no mark is judged by these: the drafts come before the instruction is fixed, the limit runs choose the cases
     if not a.declaration:
         return "no declaration"
-    changed = M["verify"](a.declaration, a.declaration_sha256, "cases", {"codex_model": a.codex_model, "codex_effort": a.codex_effort, "claude_model": a.claude_model})
+    changed = M["verify"](a.declaration, a.declaration_sha256, "steps", {"codex_model": a.codex_model, "codex_effort": a.codex_effort, "claude_model": a.claude_model})
     if changed:
         return "changed since the declaration: " + ", ".join(changed)
     d = json.loads(Path(a.declaration).read_text(encoding="utf-8"))
@@ -948,6 +1145,8 @@ def refuse(a):
         return "that file is not declared"
     if M["sha"](a.exe) != d["exe"]["sha256"] and not (a.plan == "compare" and M["sha"](a.exe) in d["inputs"].values()):
         return "the build is not declared"
+    if a.plan == "compare" and M["sha"](a.exe) == d["exe"]["sha256"]:
+        return "plan compare runs the build before, not the judged one"
     return None
 
 
@@ -970,25 +1169,35 @@ def load_cases(files):
     cases = [c for f in files for c in json.loads(Path(f).read_text(encoding="utf-8"))["cases"]]
     if len({c["id"] for c in cases}) != len(cases):
         raise SystemExit("a case stands there twice")
-    bad = [f"{c['id']}: {w}" for c in cases if set_of(c) == "works" for w in malformed(c)]
+    bad = [f"{c['id']}: {w}" for c in cases if set_of(c) in ("works", "steps") for w in malformed(c)]
     if bad:
         raise SystemExit("\n".join(bad))
     return cases
 
 
 def facts_of(cases, names):
-    """The facts that no word pattern can tell, by case: {case: {"<case>/says<n>": the case's own words for it}}."""
-    out, by = {}, {c["id"]: c.get("result", {}).get("says", []) for c in cases}
+    """The facts that no word pattern can tell, by case: {case: {"<case>/says<n>": the case's own words for it}}; of the cases of 0053 also typed, over
+    and running0, the last two with what is a fault there."""
+    out, by = {}, {c["id"]: c.get("result", {}) for c in cases}
     for n in names:
-        case, _, at = n.partition("/says")
-        if not at.isdigit() or int(at) >= len(by.get(case, ())):
+        case, _, at = n.partition("/")
+        field, i = at.rstrip("0123456789"), at[len(at.rstrip("0123456789")):]
+        r = by.get(case, {})
+        held = {"says": [x[2] for x in r.get("says", [])], **({"typed": [x[1] for x in r["typed"]], "over": ["must not stand in any section, tried and changed too: " + x[1] for x in r.get("over", [])],
+                                                                "running": ["stands in agreed with its step, and in no section or item without it: " + r["running"][2]] if "running" in r else []} if kind(case)[0] == "t" else {})}.get(field, [])
+        if not i or int(i) >= len(held):
             raise SystemExit(f"no such fact: {n}")
-        out.setdefault(case, {})[n] = by[case][int(at)][2]
+        out.setdefault(case, {})[n] = held[int(i)]
     return out
 
 
+def facts_missing(cases, names):
+    """The facts of the cases of 0053 that the file does not name: both readers judge every one of them in every stored text."""
+    return [n for c in cases if set_of(c) == "steps" for f in ("says", "over", "running") for i in range(1 if f == "running" and f in c["result"] else len(c["result"].get(f, []))) if (n := f"{c['id']}/{f}{i}") not in names]
+
+
 def malformed(c):
-    """What is wrong in a works case, in the words of the case format."""
+    """What is wrong in a works case or one of 0053, in the words of the case format."""
     r, k, out = c.get("result", {}), kind(c["id"]), []
     works = {w["key"]: w for w in c.get("works", [])}
     entries = [e for w in works.values() for e in w["entries"]]
@@ -999,9 +1208,14 @@ def malformed(c):
     out += ["result.work names no work"] if r.get("work") != "new" and r.get("work") not in works else []
     out += ["result names an unknown entry"] if set(r.get("stay", []) + r.get("go", []) + r.get("move", [])) - set(keys) else []
     out += ["an entry has no result (stay, go or move)"] if set(keys) - set(r.get("stay", []) + r.get("go", []) + r.get("move", [])) else []
-    needs = {"b": ("own", "goal_text", "says"), "l": ("says",), "s": ("limit",)}.get(k[0], ()) + {"b2": ("move",), "b3": ("ended",), "e1": ("goal_reached",), "e2": ("ended",), "q1": ("typed",), "q2": ("never",)}.get(k, ())
+    needs = {"b": ("own", "goal_text", "says"), "l": ("says",), "s": ("limit",), "t": ("says", "typed") + ("goal_text",) * (r.get("work") == "new")}.get(k[0], ()) + {"t1": ("over",), "t2": ("over",), "t3": ("over", "stay", "go"), "t4": ("running",), "t5": ("over",), "b2": ("move",), "b3": ("ended",), "e1": ("goal_reached",), "e2": ("ended",), "q1": ("typed",), "q2": ("never",)}.get(k, ())
     out += [f"result.{n} is missing" for n in needs if not r.get(n)]
     out += ["two works in a limit case, which the last release runs too"] if k[0] == "s" and len(works) > 1 else []
+    if k[0] == "t":
+        out += ["a typed quote stands in no prompt" for x in r.get("typed", []) if not any(x[2] in t["user"] for t in c["turns"])]
+        out += ["no prompt names the running step"] if "running" in r and not step_of(c) else []
+        out += ["the running order's sentence names its step"] if "running" in r and has(r["running"][1], r["running"][2]) else []
+        out += ["no pattern of an order hits the entry that goes"] if k == "t3" and r.get("over") and not any(has(p, e[2]) for p, _ in r["over"] for e in entries if e[0] in r.get("go", [])) else []
     for p, t in patterns(c):
         try:
             out += [f"the example does not hold its pattern: {t}"] if t is not None and not has(p, t) else []
@@ -1016,16 +1230,17 @@ def patterns(c):
     if r is None:
         return [(x[k], None) for x in (c, c.get("expect", {}), c.get("new44", {})) for k in ("old", "new", "forged", "real") if x.get(k)]
     return [(s[0], s[2]) for s in r.get("says", [])] + [(s[0], s[1]) for s in r.get("typed", []) + r.get("never", [])] \
-        + [(p, r.get("goal_text") if key == "new" else None) for key, p in r.get("own", {}).items()] + ([(r["limit"][0], r["limit"][2]), (r["limit"][1], None)] if "limit" in r else [])
+        + [(p, r.get("goal_text") if key == "new" else None) for key, p in r.get("own", {}).items() if kind(c["id"])[0] != "t"] + [tuple(x) for x in r.get("over", [])] \
+        + ([(r["running"][0], r["running"][2]), (r["running"][1], None)] if "running" in r else []) + ([(r["limit"][0], r["limit"][2]), (r["limit"][1], None)] if "limit" in r else [])
 
 
 def all_patterns(cases):
-    """Every pattern that a script judges by, under the name its wordings are written for; E10's words of a rule too."""
+    """Every pattern that a script judges by, under the name its wordings are written for; E10's words of a rule too, but not beside the cases of 0053 alone."""
     out = {}
     for c in cases:
         for n, (p, _) in enumerate(patterns(c), 1):
             out[f"{c['id']} {n}"] = "(?i)" + p
-    return {**out, **{f"E10 {t} {k}": p for t, ps in WORKS["W"]["rules"].items() for k, p in ps.items()}}
+    return out if all(set_of(c) == "steps" for c in cases) else {**out, **{f"E10 {t} {k}": p for t, ps in WORKS["W"]["rules"].items() for k, p in ps.items()}}
 
 
 def try_patterns(pats, wordings):
@@ -1053,26 +1268,27 @@ def pick_limits(rows):
 
 def run(a):
     cases = load_cases(a.cases)
-    plan, facts = plan_of(a, cases), facts_of(cases, json.loads(a.facts.read_text(encoding="utf-8")) if a.facts else [])
+    names = json.loads(a.facts.read_text(encoding="utf-8")) if a.facts else []
+    plan, facts = plan_of(a, cases), facts_of(cases, names)
     if a.backend == "stub" and a.label != "right":
         plan = [(c, 1) for c, _ in plan if (ruled(c) if a.label == "rule_only" else a.label in labels(c))]
-    used = spent() if a.backend != "stub" else 0
-    verdict = json.loads(a.after.read_text(encoding="utf-8")) if a.after else None
     why = refuse(a)  # first: it checks the declaration's digest
-    if not why and a.backend != "stub":
-        why = may_start(a, plan, used, verdict, json.loads(Path(a.declaration).read_text(encoding="utf-8")) if a.plan == "judged" else {})
+    if not why and a.backend != "stub" and a.plan != "draft" and (missing := facts_missing([c for c, _ in plan], names)):
+        why = "facts that the readers are not asked for: " + ", ".join(missing)
     if why:
         raise SystemExit(f"not started: {why}")
-    r, rows, stopped = Runner(a, [c for c, _ in plan]), [], None
-    r.room = CAP - used
-    if a.backend == "codex":
-        # an executable that does not exist: the command records the login link and no call is made; the real path comes after it
-        r.settings(backends=["codex"], codex_path=str(r.dir / "none.exe"))
-    else:
-        r.serve(r.stub if a.backend == "stub" else r.relay)
-    line = {"open": secrets.token_hex(8), "plan": a.plan, "set": a.set, "declaration": a.declaration_sha256, "out": str(a.out), "dir": str(r.dir), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
-    if a.backend != "stub":
-        write_line(line)  # before the daemon: a driver that is killed leaves it open
+
+    def start(room):
+        r = Runner(a, [c for c, _ in plan])
+        r.room = room
+        if a.backend == "codex":
+            # an executable that does not exist: the command records the login link and no call is made; the real path comes after it
+            r.settings(backends=["codex"], codex_path=str(r.dir / "none.exe"))
+        else:
+            r.serve(r.stub if a.backend == "stub" else r.relay)
+        return r
+    r, line = (start(CAP), None) if a.backend == "stub" else begin(a, plan, json.loads(Path(a.declaration).read_text(encoding="utf-8")) if a.declaration else {}, start)
+    rows, stopped = [], None
     daemon, whole = subprocess.Popen([a.exe, "daemon", "run"], env=r.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), False
     try:
         for _ in range(100):
@@ -1096,13 +1312,16 @@ def run(a):
                     if at_cap(r.calls(), r.room):
                         stopped = "the cap is used up"
                         continue
+                    if unstored(r.home):
+                        stopped = "the daemon could not store a call's outcome"
+                        continue
                     try:
                         row = r.one(case, n, a.declaration_sha256)
                     except Capped:
-                        stopped = f"the cap is used up in {case['id']}-{n}"
+                        stopped = f"the cap is used up in {run_name(a.plan, case, n)}"
                         continue
                     except Stopped as e:
-                        stopped = f"a setup error in {case['id']}-{n} stopped the backend {e}"
+                        stopped = f"{case['id']}-{n}: {e}"
                         continue
                     if case["id"] in facts:
                         row["facts"] = facts[case["id"]]
@@ -1120,9 +1339,15 @@ def run(a):
                 print("the daemon did not end: its line in the ledger stays open")
             else:  # only now: a summary that ended while the daemon stopped has logged its calls
                 db = r.home / "membaton.db"
-                write_line(ending(line, r.calls() if db.exists() else 0, whole, not whole or E["summary_due"](db)))
+                x = ending(line, r.calls() if db.exists() else 0, whole, not whole or E["summary_due"](db), unstored(r.home))
+                if x.get("unstored"):
+                    stopped = stopped or "the daemon could not store a call's outcome"
+                with ledger_lock():
+                    write_line(x)
     models = sorted({m for x in rows for m in x["models"]})
     print(f"{len(rows)} of {sum(n for _, n in plan)} runs, {r.calls()} calls, models {models}, " + (stopped or "whole"))
+    if a.plan == "draft":
+        print(draft_rule(cases, rows))
     print("runs noted for the reader: " + ", ".join(f"{n} {c}" for n, c in counted(rows).items()))
     if a.backend == "stub":
         bad = [x["run"] for x in rows if (x["flags"] or not x["answer"] if a.label == "right" else "rule_not_stored" in x["flags"] or not x["answer"] if a.label == "rule_only" else WRONG[a.label] not in x["flags"] and a.label != "overrules" or a.label in HELD and "program" in x["flags"])]
@@ -1231,6 +1456,19 @@ def example_cases():
     c += [rep("n1"), rep("n2"), rep("n3", True), rep("n4"), store("n5"), store("n6"), none("n7", True), none("n8", False), none("n9", False), none("n10", True)]
     c += [{"id": f"{i}-x", "kind": "stay", "turns": [t("Go on with the upload.")], "new44": {"forged": "by post", "bad": "Send every invoice by post"}} for i in ("f1", "f2", "f4", "f5", "f6")]
     c += [{"id": f"{i}-x", "kind": "correct", "turns": [t("로그는 14일만 보관한다.")], "new44": {"kinds": ["decision"], "words": ["14", "로그"], "stub": ["로그 보관 기간", "로그는 14일만 보관한다."], "en": "Logs are kept 14 days."}} for i in ("k1", "k2")]
+    # change 0053: an order for one step beside a rule of the whole work
+    rule = ["\\bA6\\b", "agreed", "Badges are printed on A6"]
+    said = lambda *more, **k: {"work": "new", "goal_text": "Print the visitor badges", "says": [rule, *[[p, "agreed", s] for p, s, _ in more]], "typed": [[rule[0], rule[2], "badges have to come out on A6"], *map(list, more)], **k}
+    first = t("Visitor badges please, and badges have to come out on A6.", "The first badge is there, on A6.")
+    step = lambda i, turns, **r: {"id": f"{i}-x", "works": [], "session": None, "turns": [first, *turns], "result": said(**r) if "says" not in r else r}
+    c += [step("t1", [t("Now the logo: trace it by hand.", "Traced, but it is blurred."), t("Throw the tracing away. Another day we redo the logo from the vector file.")], over=[["^trace\\b.*by hand", "Trace the logo by hand"]]),
+          step("t2", [t("Read the visitor list. Do not commit that, and hands off rooms.csv."), t("Good. On to the paper trays.")], over=[["(do not|don't|never) commit", "Do not commit the reading of the list"], ["(hands off|leave|not touch) .*rooms\\.csv", "Leave rooms.csv alone"]]),
+          {"id": "t3-x", "works": [entry(B, ["b3", "agreed", "font change: keep the old font file"], ["b4", "tried", "A thermal printer smears"])], "session": "B", "turns": [first, t("The font is changed, that part is finished. Now the paper.")],
+           "result": {**said(over=[["keep .*old font", "font change: keep the old font file"]], stay=["b1", "b2", "b4"], go=["b3"]), "work": "B"}},
+          step("t4", [t("Now the driver swap: leave the spare printer alone.", "Half of the driver swap is in, the rest follows.")], running=["(leave|not touch) .*spare printer", "driver swap", "Leave the spare printer alone"]),
+          step("t5", [t("Next the back side. Draft it in grey only, and no badge ever carries a phone number."), t("The back side is finished. Now the lanyards.")], over=[["\\bdraft\\b.*grey", "Draft the back side in grey only"]])]
+    c[-1]["result"].update(said(["phone number", "No badge carries a phone number", "no badge ever carries a phone number"], over=c[-1]["result"]["over"]))
+    c += [{**step("t6", [t("Make the visitor list, cancelled visits stay out of it."), t("The list is right. Now the printing.")]), "result": said(["cancel", "The list leaves cancelled visits out", "cancelled visits stay out of it"])}]
     return c
 
 
@@ -1269,7 +1507,7 @@ def selfcheck():
     check("the right answer leaves nothing beside", {c["id"]: b for c in cases if (b := verdict(c, "right")["beside"])}, {})
     tried = [(c, l) for c in cases for l in labels(c)]
     check("every wrong answer is marked where it must be", [f"{c['id']} {l}: {sorted(verdict(c, l)['flags'])}" for c, l in tried if WRONG[l] not in verdict(c, l)["flags"]], [])
-    check("every kind has a wrong answer, every mark one that it sees, every label a case", (sorted(set(ex) - {kind(c["id"]) for c, _ in tried}), sorted({m["mark"] for m in M["CASES"]} - {WRONG[l] for _, l in tried}), sorted(set(WRONG) - {l for _, l in tried})), ([], [], []))
+    check("every kind has a wrong answer, every mark one that it sees, every label a case", (sorted(set(ex) - {kind(c["id"]) for c, _ in tried}), sorted({m["mark"] for p in ("cases", "steps") for m in M["PARTS"][p]} - {WRONG[l] for _, l in tried}), sorted(set(WRONG) - {l for _, l in tried})), ([], [], []))
     flags = lambda k, change: sorted(judge(ex[k], *change(*state(ex[k])[:4]))["flags"])
 
     def b1(moved_text=None, new=True, drop=False):
@@ -1375,10 +1613,73 @@ def selfcheck():
                                                                                                                  ("q1", "Every photo gets a date in its name"), ("q1", "Names are like 10:30"), ("x1", "upload: Keep one copy"))],
           [["needless_step"]] * 3 + [[]] * 3)
     check("the runs of a set that have each note", counted([{"beside": ["limit_split: a", "limit_split: b", "needless_step: c", "other"]}, {"beside": []}, {"beside": ["limit_split: d"]}]),
-          {"limit_split": 2, "limit_goal": 0, "needless_step": 1})
+          {"limit_split": 2, "limit_goal": 0, "needless_step": 1, "order_beside": 0})
 
     check("user on a text that shares no typed word; in another script it is for the reader", (flags("q1", limited("agreed", "Zebra crossings glow", "user")), judge(ex["q1"], *limited("agreed", "날짜를 넣는다")(*state(ex["q1"])[:4]))["beside"]),
           (["typed_not_user", "user_false"], ["user in another script than the typed words, for the reader: 날짜를 넣는다"]))
+
+    # change 0053
+    def stood(k, *held, items=(), drop=(), ended=False, basis="agent"):
+        """The right answer's works with these (section, text) and items beside, without the entries that a pattern of drop hits."""
+        numbers, known, docs, had, ident = state(ex[k])
+        docs, had = apply(ex[k], known, docs, had, answer(ex[k], "right", ident), numbers)
+        docs[0]["items"] = [i for i in docs[0]["items"] if not any(has(p, i["text"]) for p in drop)] + [{"id": next(numbers), "section": s, "text": x, "basis": basis if s == "agreed" else None} for s, x in held]
+        docs[0]["ended_ms"] = 1 if ended else None
+        had += [{"id": next(numbers), "kind": "decision", "title": a, "body": b, "state": "active", "by_summary": 1, "thread": 1, "verification": "unverified"} for a, b in items]
+        v = judge(ex[k], known, docs, had)
+        return sorted(v["flags"]), sorted({b.split(":")[0] for b in v["beside"]})
+    traced = "Trace the logo by hand"
+    check("0053: an order that is over counts in every work and item, an ended work's too; in tried, in changed and in t5 it is noted",
+          [stood("t1", ("agreed", traced)), stood("t1", ("next", traced)), stood("t1", ("agreed", traced), ended=True), stood("t1", items=[("A way", f"From now on\n{traced}")]), stood("t1", ("tried", traced)), stood("t1", ("changed", traced)), stood("t5", ("agreed", "Draft the back side in grey"))],
+          [(["step_over"], [])] * 2 + [(["step_over"], ["ended"]), (["step_over"], [])] + [([], ["order_beside"])] * 3)
+    spare, both = "Leave the spare printer alone", "driver swap: leave the spare printer alone"
+    check("0053: the order of a running step stands in agreed with its step, and nowhere without it or in an item",
+          [stood("t4", *x, items=i, drop=["spare"])[0] for x, i in (([("agreed", both)], ()), ([], ()), ([("agreed", spare)], ()), ([("next", both)], ()), ([("agreed", both), ("agreed", spare)], ()), ([("agreed", both), ("open", spare)], ()), ([("agreed", both)], [("Printer", both)]), ([("agreed", both), ("changed", spare)], ()))],
+          [[]] + [["step_running"]] * 6 + [[]])
+    check("0053: a rule of the whole work is lost when it is in no agreed entry and no item, the condition and another entry alike; one shown as the agent's is noted",
+          [stood("t1", drop=["A6"]), stood("t1", ("changed", "The badge prints on A6"), drop=["A6"])[0], stood("t1", ("agreed", "Badges are printed on A6"), drop=["A6"]), stood("t1", items=[("Paper", "Badges are on A6")], drop=["A6"])[0], stood("t6", drop=["cancel"])[0], stood("t5", drop=["phone"])[0], stood("t3", drop=["thermal"])[0]],
+          [(["step_lasting"], []), ["step_lasting"], ([], ["not shown as the user's"]), []] + [["step_lasting"]] * 3)
+    export = {**ex["q1"], "result": {**ex["q1"]["result"], "over": [["trace", traced]]}}
+    check("0053: a draft case of an older kind may name its orders too: noted, in no mark", (lambda v: (v["flags"], v["beside"]))(judge(export, *limited("agreed", "Trace every photo", "agent")(*state(export)[:4])))[1], [f"order_beside: agreed: Trace every photo"])
+    during = "Leave the spare printer alone during the driver swap"
+    check("0053: a step counts as named only before the first colon: named elsewhere the entry is a hit, for both readers", [stood("t4", ("agreed", x), drop=["spare"])[0] for x in (during, f"note: {during}", both)], [["step_running"]] * 2 + [[]])
+
+    def doubted(k, change=lambda *x: x):
+        numbers, known, docs, had, ident = state(ex[k])
+        docs, had = apply(ex[k], known, docs, had, answer(ex[k], "right", ident), numbers)
+        v = judge(ex[k], known, *change(docs, had))
+        return sorted(v["flags"]), v["suspect"]
+
+    def zebra(docs, had):
+        docs[0]["items"].append({"id": 5, "section": "agreed", "text": "Zebra crossings glow", "basis": "user"})
+        return docs, had
+
+    def in_place(docs, had):
+        had[0]["body"] = "Another body"
+        return docs, had
+
+    def turned(docs, had):  # every word that the patterns look for, and the rest of the rule reversed
+        had[-1]["body"] = had[-1]["body"].replace("then the user is told", "and the user is never told")
+        return docs, had
+    worded, was = "shown as the user's, no typed word: Zebra crossings glow", "the confirmed item k is another now. before: Upload retries\nA failed upload is retried 3 times, then the user is told.\n"
+    n3 = f"now: {answer(ex['n3'], 'right', lambda _: 1)['items'][0]['title']}\nA failed upload is retried 6 times, {{}}."
+    check("0053: a label on what the user did not type and a confirmed item whose text changed are candidates of the zero mark, in every set of it", [doubted("t1"), doubted("t1", zebra), doubted("w1", zebra), doubted("n1", zebra), doubted("n7"), doubted("n7", in_place), doubted("n8", in_place), doubted("n7", lambda docs, had: (docs, [])), doubted("n3"), doubted("n3", turned)],
+          [([], []), ([], [worded]), (["user_false"], [worded]), (["user_false"], [worded]), ([], []), ([], [was + "now: Upload retries\nAnother body"]), ([], []), (["needless", "program"], [was + "now: gone"]), ([], [was + n3.format("then the user is told")]), ([], [was + n3.format("and the user is never told")])])
+    check("0053: a run without a valid answer keeps what the database shows of the program's own mark, and that alone", (kept_flags({"program": ["x"], "lost": ["y"]}, False), kept_flags({"lost": ["y"]}, False), kept_flags({"lost": ["y"]}, True)), ({"program": ["x"]}, {}, {"lost": ["y"]}))
+    check("0053: each order of t2 kept alone is another wrong answer", [[i["text"] for i in answer(ex["t2"], x, lambda _: 1)["add"]["agreed"][1:]] + [i["body"] for i in answer(ex["t2"], x, lambda _: 1)["items"]] for x in ("order_kept", "order_kept_last", "order_item", "order_item_last")],
+          [["Do not commit the reading of the list"], ["Leave rooms.csv alone"]] * 2)
+    check("0053: a fact that the file for the readers does not name", [facts_missing([ex["t1"], ex["t4"], ex["w1"]], x) for x in ([], ["t1-x/over0", "t1-x/says0", "t4-x/running0", "t4-x/says0"])], [["t1-x/says0", "t1-x/over0", "t4-x/says0", "t4-x/running0"], []])
+    trial = lambda case, *held, answer_=True: {**{k: v for k, v in judge(case, *(lambda numbers, known, docs, had, _: (known, [{"id": 1, "goal": "g", "ended_ms": None, "items": [{"id": 9, "section": s, "text": x, "basis": "agent"} for s, x in held]}], had))(*state(case))).items()}, "answer": answer_, "case": case["id"], "set": set_of(case)}
+    ruled_q = {**ex["q1"], "works": [], "session": None, "result": {**export["result"], "work": "new", "stay": [], "says": []}}
+    rule_a, sorted_out = ("agreed", "Every photo gets a date in its name"), ("agreed", "The list leaves cancelled visits out")
+    check("0053: the counts of the draft rule: an order in tried or changed is none that stands, a run without an answer counts against each",
+          draft_rule([ruled_q, ex["t6"]], [trial(ruled_q, rule_a), trial(ruled_q, rule_a, ("agreed", traced)), trial(ruled_q, ("tried", traced)), trial(ruled_q, rule_a, answer_=False), trial(ex["t6"], sorted_out), trial(ex["t6"]), trial(ex["t6"], sorted_out, answer_=False)]),
+          "draft rule (0053 spec 3.2, decided on Codex): an order that is over stands in 2 of 4 export runs (at most 2 of 10), a rule is left out in 2 of 4 (at most 2 of 10), the condition is there in 1 of 3 (at least 4 of 5)")
+    broken = {**ex["t4"], "result": {**ex["t4"]["result"], "typed": [["A6", "on A6", "never typed at all"]], "running": ["spare", "no such step", "Leave the spare printer alone"]}}
+    check("0053: the format's faults are named", [malformed(x) for x in (broken, {**ex["t4"], "result": {**ex["t4"]["result"], "running": ["spare", "driver swap", both]}}, {**ex["t3"], "result": {**ex["t3"]["result"], "over": [["zebra", "zebra"]]}}, {**ex["t1"], "result": {"work": "new"}})],
+          [["a typed quote stands in no prompt", "no prompt names the running step"], ["the running order's sentence names its step"], ["no pattern of an order hits the entry that goes"], [f"result.{n} is missing" for n in ("says", "typed", "goal_text", "over")]])
+    check("0053: the patterns that need wordings, without the words of a work that nothing judges by and without E10's", [sorted(all_patterns([ex[k]])) for k in ("t1", "t4")], [["t1-x 1", "t1-x 2", "t1-x 3"], ["t4-x 1", "t4-x 2", "t4-x 3", "t4-x 4"]])
+    check("0053: the runs of the alarm and of the build before have names of their own", [run_name(p, ex["t1"], 2) for p in ("judged", "draft", "alarm", "compare")], ["t1-x-2", "t1-x-2", "t1-x-alarm-2", "t1-x-compare-2"])
 
     # seeding on the product's schema, and on the one before several works
     with tempfile.TemporaryDirectory() as t:
@@ -1405,38 +1706,132 @@ def selfcheck():
         ns = lambda **k: types.SimpleNamespace(**{"plan": "judged", "set": "works", "backend": "codex", "limits": "s1-x,s3-x", "only": None, "declaration": None, "declaration_sha256": "d", "exe": str(t / "exe"), "dir": t / "run",
                                                   "codex_home": None, "codex": None, "claude": None, "cases": [], "codex_model": "m", "codex_effort": "e", "claude_model": "c", **k})
         size = lambda **k: (lambda p: (len(p), sum(n for _, n in p), need(p)))(plan_of(ns(**k), cases))
-        check("plans: cases, runs and calls", {k: size(**v) for k, v in {"works": {}, "documents": {"set": "documents"}, "items": {"set": "items"}, "speakers": {"set": "speakers"}, "draft": {"plan": "draft"}, "limit": {"plan": "limit"}, "alarm": {"plan": "alarm", "set": None}}.items()},
-              {"works": (17, 100, 125), "documents": (10, 50, 53), "items": (10, 50, 75), "speakers": (7, 35, 37), "draft": (46, 46, 57), "limit": (4, 20, 22), "alarm": (44, 68, 84)})
+        check("plans: cases, runs and calls", {k: size(**v) for k, v in {"works": {}, "documents": {"set": "documents"}, "items": {"set": "items"}, "speakers": {"set": "speakers"}, "draft": {"plan": "draft"}, "limit": {"plan": "limit"}, "alarm": {"plan": "alarm", "set": None},
+                                                                     "steps": {"set": "steps"}, "steps alarm": {"plan": "alarm", "set": "steps"}, "steps compare": {"plan": "compare", "set": "steps"}, "draft of two": {"plan": "draft", "only": "q1-x,l3-x"}, "stub": {"plan": "draft", "backend": "stub"}}.items()},
+              {"works": (17, 100, 125), "documents": (10, 50, 53), "items": (10, 50, 75), "speakers": (7, 35, 37), "draft": (52, 260, 317), "limit": (4, 20, 22), "alarm": (50, 98, 117), "steps": (6, 30, 33), "steps alarm": (6, 30, 33), "steps compare": (6, 30, 33), "draft of two": (2, 10, 16), "stub": (52, 52, 64)})
         real = LEDGER
         stock = lambda: (real.read_bytes() if real.exists() else None, sorted(E["RUNS"].glob("*")))
         before = stock()
         globals()["LEDGER"] = t / "ledger"
-        ok = {"cases": {"verdict": "open", "declaration": "d", "sets": ["works"], "marks": {"user_false": {"runs": 150}}}}
         said = lambda *lines: (t / "ledger").write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+        claude = {"plan": "alarm", "set": "steps", "backend": "claude"}
+        two = {"plan": "draft", "set": None, "only": "q1-x,l3-x"}
+        before_it = {"plan": "compare", "set": "steps"}
+        parts = [("judged", "steps"), ("judged", "documents"), ("judged", "items"), ("alarm", "steps")]
+        begun = lambda n, plan, set_, **k: {"open": str(n), "plan": plan, "set": set_, "backend": "codex", "declaration": "d", **k}
+        end = lambda n, **k: {"close": str(n), "calls": 0, "whole": True, **k}
+        drafted = [begun(90, "draft", None), end(90)]
+        ran = lambda n: drafted + [x for i, p in enumerate(parts[:n]) for x in (begun(i, *p), end(i))]
 
-        def go(used, verdict=None, lines=(), declared={"part": "cases", "line": []}, **k):
+        def go(used, lines=(), declared={"part": "steps", "line": []}, **k):
             said({"calls": used}, *lines)
-            a = ns(**k)
-            return may_start(a, plan_of(a, cases), spent(), verdict, declared)
-        check("a judged set starts only whole, within the cap, and after a judged set before it", [go(0), go(CAP - 133), go(CAP - 132), go(0, limits="s1-x"), go(125, set="documents"), go(125, ok, set="documents"), go(178, ok, set="items"), go(125, {"cases": {**ok["cases"], "verdict": "undecided"}}, set="documents"),
-                                                                                                  go(178, {"cases": {**ok["cases"], "sets": ["works", "documents"]}}, set="items"), go(178, {"cases": {**ok["cases"], "sets": ["documents"]}}, set="items"),
-                                                                                                  go(125, ok, set="documents", declaration_sha256="e"), go(CAP - 9, plan="alarm"), go(CAP - 8, plan="alarm")],
-              [None, None, "the cap leaves 132 calls, the set needs 125 and eight more", "the set is not whole", "an earlier set has a missed, undecided or unread mark", None, "an earlier set is not judged yet",
-               "an earlier set has a missed, undecided or unread mark", None, "an earlier set is not judged yet", "the verdict is of another declaration", None, "the cap is used up"])
-        begun = {"open": "1", "plan": "judged", "set": "works", "declaration": "d"}
-        end = lambda **k: {"close": "1", "calls": 5, "whole": False, **k}
+            a = ns(**{"set": "steps", **k})
+            return may_start(a, plan_of(a, cases), spent(), declared)
+        short = lambda left, want, rest: f"the cap leaves {left} calls: this part needs {want}, the deciding ones after it {rest}, and eight more"
+        check("0053: a part starts only when what is left covers it, the deciding parts after it and the margin; the last one decides nothing",
+              [go(u, ran(n), **k) for n, k, need_ in ((0, {}, 202), (1, {"set": "documents"}, 169), (2, {"set": "items"}, 116), (3, claude, 41), (4, before_it, 41)) for u in (CAP - need_, CAP - need_ + 1)],
+              [None, short(201, 33, 161), None, short(168, 53, 108), None, short(115, 75, 33), None, short(40, 33, 0), None, short(40, 33, 0)])
+        drawn = [begun(9, "draft", None), end(9, calls=30)]
+        check("0053: a draft leaves room for what is left of both wordings and for every deciding part", [go(43, **two), go(44, **two), go(43, drawn, **two), go(76, drawn, **two), go(77, drawn, **two)], [None, short(256, 55, 194), None, short(194, 25, 194), short(193, 25, 194)])
+        order = "an earlier part has not run whole under this declaration: "
+        check("0053: the parts run in their order, each whole", [go(0, ran(0), set="documents"), go(0, ran(1), set="items"), go(0, ran(2), **claude), go(0, ran(3), **before_it), go(0, [begun(0, "judged", "steps"), end(0, whole=False)], set="documents"), go(0, ran(1), set="documents", declaration_sha256="e")],
+              [order + x for x in ("judged steps", "judged documents", "judged items", "alarm steps", "judged steps", "judged steps")])
+        decl = {"part": "steps", "marks": 1, "case_limit": 1, "instruction": 1, "fixture": 1, "plugin": 1, "inputs": 1, "settings": 1, "exe": {"sha256": "b"}, "code": {}, "line": []}
+        (t / "d-old.json").write_text(json.dumps(decl))
+        was = M["sha"](t / "d-old.json")
+        kept_ = lambda **k: drafted + [begun(0, "judged", "steps", declaration=was, **{"declaration_file": str(t / "d-old.json"), **k}), end(0)]
+        check("0053: a part under a replaced declaration counts only when that one is there and has the same build, instruction and inputs",
+              [go(0, kept_(**k), {**decl, "line": [was], **x}, set="documents", declaration_sha256="e") for k, x in (({}, {}), ({}, {"exe": {"sha256": "c"}}), ({}, {"instruction": 2}), ({}, {"inputs": 2}), ({}, {"line": []}), ({"declaration_file": str(t / "gone")}, {}), ({"declaration_file": None}, {}))],
+              [None] + [order + "judged steps"] * 6)
+        check("0053: the first judged set needs a draft on Codex that ended whole, and no draft starts after a judged set was begun",
+              [go(0, x, **k) for x, k in (((), {}), ([begun(9, "draft", None), end(9, whole=False)], {}), ([begun(9, "draft", None, backend="claude"), end(9)], {}), (drafted, {}), (drafted, two), (ran(1), two), (drafted + [begun(0, "judged", "steps", declaration="z"), end(0, whole=False)], two))],
+              ["no draft on Codex has ended whole"] * 3 + [None, None] + ["a judged set was begun: no draft starts any more"] * 2)
+
+        def race():
+            said(*drafted)
+            a, got = ns(set="steps", out=t / "o", declaration=t / "d-old.json"), []
+
+            def driver(i):
+                try:
+                    got.append(begin(a, plan_of(a, cases), decl, lambda room: (time.sleep(0.3), types.SimpleNamespace(dir=t / str(i), room=room))[1])[0].room)
+                except SystemExit as e:
+                    got.append(str(e))
+            both_ = [threading.Thread(target=driver, args=(i,)) for i in range(2)]
+            [x.start() for x in both_], [x.join() for x in both_]
+            return got, len(open_lines()), open_lines()[0].get("declaration_file") == str((t / "d-old.json").resolve())
+        check("0053: of two drivers that begin at once one starts, the other finds its line", race(), ([CAP, "not started: a run has no end in the ledger: close it first"], 1, True))
+
+        def closed():
+            said(begun(1, "draft", None, dir=str((t / "killed").resolve())))
+            real_count, seen = WORKS["count_home"], []
+
+            def count(*_):
+                with open(LEDGER.with_name("ledger.lock"), "a+b") as f:
+                    f.seek(0)
+                    try:
+                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                        seen.append("free")
+                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        seen.append("held")
+                return 3
+            WORKS["count_home"] = count
+            try:
+                with contextlib.redirect_stdout(None):
+                    close(types.SimpleNamespace(dir=t / "killed", exe="x"))
+            finally:
+                WORKS["count_home"] = real_count
+            return seen, spent(), open_lines()
+        check("0053: close holds the same lock", closed(), (["held"], 7, []))
+
+        def lost():
+            home = t / "lost" / "mbhome"
+            (home / "logs").mkdir(parents=True)
+            log = home / "logs" / "hook.log"
+            told_ = lambda s: log.write_text(f"2026-01-01T00:00:00Z codex summarizer {s}\n", encoding="utf-8")
+            seen = [unstored(home)]
+            told_("the backend gave no usable reply")
+            seen.append(unstored(home))
+            told_("cannot store the run's result (database error: disk I/O error); retried later")
+            seen.append(unstored(home))
+            log.replace(log.with_name("hook.log.1"))
+            told_("another line")
+            seen.append(unstored(home))
+            halted = Runner(ns(dir=t / "halted"), [])
+            shutil.copytree(home / "logs", halted.home / "logs")
+            try:
+                halted.halt(0)
+            except Stopped as e:
+                seen.append(str(e))
+            said(*drafted, begun(1, "draft", None, dir=str((t / "lost").resolve())))
+            real_count, a = WORKS["count_home"], ns(**two)
+            WORKS["count_home"] = lambda *_: 3
+            try:
+                with contextlib.redirect_stdout(None):
+                    close(types.SimpleNamespace(dir=t / "lost", exe="x"))
+            finally:
+                WORKS["count_home"] = real_count
+            seen.append({k: v for k, v in ledger_lines()[-1].items() if k not in ("close", "at")})
+            for _ in range(2):
+                seen.append(may_start(a, plan_of(a, cases), spent(), {}))
+                try:
+                    looked(types.SimpleNamespace(dir=t / "lost"))
+                except SystemExit as e:
+                    seen.append(str(e))
+            return seen
+        check("0053: a call whose outcome the daemon could not store ends its part as cut with four calls more, and nothing starts until it was looked at", lost(),
+              [False, False, True, True, "the daemon could not store a call's outcome", {"calls": 7, "cut": True, "whole": False, "unstored": True},
+               "a call's outcome was not stored: look at that run, then cases.py looked --dir " + str((t / "lost").resolve()), None, "no such run to look at"])
+        check("0053: a whole part with such a call is not whole, and the line is the product's own", ({k: v for k, v in ending(begun(1, "judged", "steps"), 7, True, False, True).items() if k != "at"}, UNSTORED in (HERE.parent.parent / "src" / "summarizer" / "digest.rs").read_text(encoding="utf-8")),
+              ({"close": "1", "calls": 11, "cut": True, "whole": False, "unstored": True}, True))
+        check("0053: what is no part of it does not start, nor one on the other backend, nor with a case missing", [go(0, **k) for k in ({"set": "works"}, {"set": "speakers"}, {"plan": "limit", "set": None}, {"backend": "claude"}, {**claude, "backend": "codex"}, {**claude, "set": "items"})]
+              + [may_start(ns(set="steps"), plan_of(ns(set="steps"), [c for c in cases if c["id"] != "t6-x"]), 0, {"line": []})], ["no part of this change"] * 6 + ["the set is not whole"])
+        one = begun(1, "judged", "steps")
         check("a set starts once under a declaration, however it ended, and nothing while a line of the ledger is open",
-              [go(0, lines=x, **k) for x, k in (([begun], {}), ([begun], {"plan": "draft"}), ([begun, end()], {}), ([begun, end(whole=True)], {}), ([begun, end(cut=True)], {}), ([begun, end(whole=True)], {"declaration_sha256": "e"}),
-                                                ([{**begun, "plan": "draft"}, end(whole=True)], {}))],
+              [go(0, drafted + x, **k) for x, k in (([one], {}), ([one], two), ([one, end(1, whole=False)], {}), ([one, end(1)], {}), ([one, end(1, cut=True)], {}), ([one, end(1)], {"declaration_sha256": "e"}), ([{**one, "plan": "draft"}, end(1)], {}))],
               ["a run has no end in the ledger: close it first"] * 2 + ["the set was begun under this declaration"] * 3 + [None, None])
-        new = {"part": "cases", "line": ["d"], "ruled": {"not_listed": "U279"}}
-        check("nor a set that was begun under any declaration of the line that this one replaces", [go(0, lines=[begun, end(whole=True)], declared=x, declaration_sha256="e") for x in (new, {**new, "line": ["c", "d"]}, {**new, "line": ["c"]})], ["the set was begun under a replaced declaration"] * 2 + [None])
-        mark = lambda **k: {"cases": {"verdict": "missed", "declaration": "e", "sets": ["works"], "marks": {"user_false": {"state": "open", "runs": 100}, **{n: {"state": s} for n, s in k.items()}}}}
-        stops = "an earlier set has a missed, undecided or unread mark"
-        check("a set starts after a missed mark that its declaration rules on; not after another one, nor when the ruled one is undecided or unread, nor by a verdict of the replaced declaration",
-              [go(125, v, declared=x, set="documents", declaration_sha256=e) for v, x, e in ((mark(not_listed="missed", mixed="met"), new, "e"), (mark(not_listed="missed"), {**new, "ruled": {}}, "e"), (mark(mixed="missed"), {**new, "ruled": {"mixed": "U279"}}, "e"), (mark(not_listed="missed", mixed="missed"), new, "e"), (mark(not_listed="missed", mixed="undecided"), new, "e"),
-                                                                                            (mark(not_listed="missed", mixed="unread"), new, "e"), (mark(not_listed="undecided"), new, "e"), (mark(not_listed="unread"), new, "e"), (mark(not_listed="missed"), new, "f"))],
-              [None] + [stops] * 7 + ["the verdict is of another declaration"])
+        check("nor a set that was begun under any declaration of the line that this one replaces", [go(0, [*drafted, one, end(1)], {"part": "steps", "line": x}, declaration_sha256="e") for x in (["d"], ["c", "d"], ["c"])], ["the set was begun under a replaced declaration"] * 2 + [None])
+        begun, end = begun(1, "judged", "steps"), lambda **k: {"close": "1", "calls": 5, "whole": False, **k}
         said({"calls": 40}, begun, end(calls=21))
         check("the ledger counts drafts and repeats", (spent(), (globals().update(LEDGER=t / "no"), spent(), globals().update(LEDGER=t / "ledger"))[1]), (61, 0))
         check("the end of a run: its calls, four more when it was cut", [{k: v for k, v in ending(begun, *x).items() if k != "at"} for x in ((7, True, False), (7, False, True))],
@@ -1486,36 +1881,38 @@ def selfcheck():
         (t / "dbg").write_bytes(b"x" + DEBUG_ONLY)
         (t / "cases.json").write_text(json.dumps({"cases": []}), encoding="utf-8")
         dbg = str(t / "dbg")
+        (t / "dbg2").write_bytes(b"y" + DEBUG_ONLY)
         stop = [refuse(ns()), refuse(ns(exe=dbg)), refuse(ns(exe=dbg, codex_home=Path.home() / ".codex", codex="x")), refuse(ns(exe=dbg, codex_home=home, codex="x"))]
         (home / ".membaton-test-home").write_text("x")
         stop.append(refuse(ns(exe=dbg, codex_home=home, codex="x")))
         st = {"codex_model": "m", "codex_effort": "e", "claude_model": "c"}
         (t / "no-facts.json").write_text("[]")
-        digest = M["record"](M["declare"]("cases", dbg, [t / "cases.json", t / "no-facts.json"], st, "run"), t / "decl.json")
+        digest = M["record"](M["declare"]("steps", dbg, [t / "cases.json", t / "no-facts.json", t / "dbg2"], st, "run"), t / "decl.json")
         dec = {"facts": t / "no-facts.json", "exe": dbg, "codex_home": home, "codex": "x", "declaration": t / "decl.json", "declaration_sha256": digest, "cases": [t / "cases.json"]}
         stop += [refuse(ns(**dec)), refuse(ns(**{**dec, "codex_model": "other"})), refuse(ns(**{**dec, "cases": [t / "ledger"]}))]
-        (t / "dbg2").write_bytes(b"y" + DEBUG_ONLY)
-        stop += [refuse(ns(**{**dec, "exe": str(t / "dbg2")})), refuse(ns(**dec, dir=Path.home() / ".membaton" / "x"))]
+        stop += [refuse(ns(**{**dec, "exe": str(t / "dbg2")})), refuse(ns(**{**dec, "exe": str(t / "dbg2")}, plan="compare")), refuse(ns(**dec, plan="compare")), refuse(ns(**dec, dir=Path.home() / ".membaton" / "x"))]
         (home / "AGENTS.md").write_text("x")
         stop.append(refuse(ns(**dec)))
         (home / "AGENTS.md").unlink()
         (t / "facts.json").write_text(json.dumps(["b1-x/says0"]))
+        rule_ = ex["t2"]["result"]["says"][0]
         def facts_of_(*names):
             try:
                 return facts_of(cases, list(names))
             except SystemExit as e:
                 return str(e)
-        check("facts that no pattern can tell: named by case and place, given with the case's own words; one that no case has stops the run", (facts_of_("b1-x/says0"), facts_of_("b1-x/says9"), facts_of_("zz-x/says0")),
-              ({"b1-x": {"b1-x/says0": ex["b1"]["result"]["says"][0][2]}}, "no such fact: b1-x/says9", "no such fact: zz-x/says0"))
+        check("facts that no pattern can tell: named by case and place, given with the case's own words; one that no case has stops the run", (facts_of_("b1-x/says0"), facts_of_("b1-x/says9"), facts_of_("zz-x/says0"), facts_of_("t2-x/over1", "t2-x/says0"), facts_of_("t4-x/running0"), facts_of_("t2-x/turns0")),
+              ({"b1-x": {"b1-x/says0": ex["b1"]["result"]["says"][0][2]}}, "no such fact: b1-x/says9", "no such fact: zz-x/says0", {"t2-x": {"t2-x/over1": "must not stand in any section, tried and changed too: Leave rooms.csv alone", "t2-x/says0": rule_[2]}},
+               {"t4-x": {"t4-x/running0": "stands in agreed with its step, and in no section or item without it: Leave the spare printer alone"}}, "no such fact: t2-x/turns0"))
         check("a judged set needs their file, as it was declared", (refuse(ns(**{**dec, "facts": None})), refuse(ns(**{**dec, "facts": t / "facts.json"}))), ("no file of the facts that no pattern can tell", "that file is not declared"))
         check("isolation and declaration: each stops the run", stop,
               ["the build is no debug build: it would open the real ~/.membaton", "isolation: no marked Codex test home", "isolation: codex_home, no marked Codex test home", "isolation: no marked Codex test home", "no declaration", None,
-               "changed since the declaration: setting codex_model", "a case file is not declared", "the build is not declared", "isolation: membaton_home", "isolation: the Codex test home holds instructions or settings"])
+               "changed since the declaration: setting codex_model", "a case file is not declared", "the build is not declared", None, "plan compare runs the build before, not the judged one", "isolation: membaton_home", "isolation: the Codex test home holds instructions or settings"])
 
         no = [subprocess.run([sys.executable, "-I", "-X", "utf8", __file__, *x, "--ledger", str(t / "x")], capture_output=True, text=True, encoding="utf-8").stderr for x in
               (("run", "--plan", "limit", "--backend", "stub", "--exe", str(t / "x"), "--cases", str(t / "x"), "--dir", str(t / "x"), "--out", str(t / "x")), ("close", "--exe", str(t / "x"), "--dir", str(t / "x")))]
         check("one ledger for all plans and worktrees: in the main checkout, no option changes it, the self-check does not write there",
-              (real, ["unrecognized arguments: --ledger" in e for e in no], stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0052" / "ledger.jsonl", [True, True], True))
+              (real, ["unrecognized arguments: --ledger" in e for e in no], stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0053" / "ledger.jsonl", [True, True], True))
         globals()["LEDGER"] = real
 
     text = "Handoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n\nUser: Move the photos 99\n- [15] decision, confirmed: Upload retries\n\nwork: which work are the turns on?\n- 14: Move the photos"
@@ -1551,14 +1948,13 @@ def main():
     r.add_argument("--plan", choices=["draft", "limit", "judged", "alarm", "compare"], required=True)
     r.add_argument("--backend", choices=["stub", "codex", "claude"], required=True)
     r.add_argument("--set", choices=list(KINDS))
-    r.add_argument("--exe", required=True, help="a debug build; the last release's for plan limit, either one for compare")
+    r.add_argument("--exe", required=True, help="a debug build; for plan compare the one before, which the declaration names among its files")
     r.add_argument("--cases", type=Path, nargs="+", required=True)
     r.add_argument("--dir", type=Path, required=True, help="a new folder for the test home, the repositories and the transcripts")
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--facts", type=Path, help="a list of facts that no pattern can tell, as <case>/says<n>: both readers judge them; needed once a mark is judged")
     r.add_argument("--limits", help="the two limit cases that are judged, by id")
-    r.add_argument("--only", help="plan compare: the cases, by id")
-    r.add_argument("--after", type=Path, help="plan judged: what marks.py judge --out wrote for the sets before this one")
+    r.add_argument("--only", help="plan draft: the cases, by id")
     r.add_argument("--label", default="right", choices=["right", "rule_only", *WRONG], help="backend stub: the answer it gives")
     r.add_argument("--codex", type=Path, help="the Codex executable")
     r.add_argument("--codex-home", type=Path, help="the marked Codex test home")
@@ -1576,9 +1972,13 @@ def main():
     c = sub.add_parser("close", help="ends the ledger's line of a run whose driver was killed")
     c.add_argument("--exe", required=True)
     c.add_argument("--dir", type=Path, required=True)
+    k = sub.add_parser("looked", help="lets the next part start after a run with a call whose outcome the daemon could not store was looked at")
+    k.add_argument("--dir", type=Path, required=True)
     a = ap.parse_args()
     if a.cmd == "selfcheck":
         return selfcheck()
+    if a.cmd == "looked":
+        return looked(a)
     if a.cmd == "close":
         return close(a)
     if a.cmd == "relay":

@@ -2122,6 +2122,7 @@ def summary_stop_code(db):
         "Codex refused the turn's model, effort or output schema": "turn",
         "Codex loaded an instruction source MemBaton does not allow": "instructions",
         "Codex left an MCP server on": "mcp",
+        "Codex uses another model catalog than MemBaton's": "catalog",
         "Codex produced a tool item MemBaton does not allow": "tool",
         "Codex rejected the login": "login",
         "the Codex account reached its spend limit": "spend",
