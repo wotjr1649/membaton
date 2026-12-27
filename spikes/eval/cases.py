@@ -18,7 +18,7 @@ WORKS, M = E["WORKS"], runpy.run_path(str(HERE / "marks.py"))
 kind, KINDS = M["kind"], M["KINDS"]
 SECTIONS = ("changed", "agreed", "tried", "open", "next")
 DEBUG_ONLY = WORKS["DEBUG_ONLY"]
-LEDGER = E["MAIN"] / "artifacts" / "0053" / "ledger.jsonl"  # of every plan and worktree of change 0053, so that no option hides what has run
+LEDGER = E["MAIN"] / "artifacts" / "0055" / "ledger.jsonl"  # of every plan and worktree of change 0055, so that no option hides what has run
 ORDER = (("draft", None), ("judged", "steps"), ("judged", "documents"), ("judged", "items"), ("alarm", "steps"), ("compare", "steps"))  # 0053 spec 3.6; the last one decides nothing
 
 
@@ -619,8 +619,11 @@ class Stopped(Exception):
 
 
 def stop_cause(db, since_ms):
-    """The cause with which a backend stands stopped, or None. A stop from before the settings were written is lifted by them."""
-    rows = dict(db.execute("SELECT k, v FROM meta WHERE k LIKE 'summary_stop_%'").fetchall())
+    """The cause with which a backend stands stopped, or None. A stop from before the settings were written is lifted by them. A usage limit is one too:
+    a run that waits for it says nothing of the summarizer."""
+    rows = dict(db.execute("SELECT k, v FROM meta WHERE k LIKE 'summary_stop_%' OR k LIKE 'summary_limit_until_%'").fetchall())
+    if limit := next((k.rsplit("_", 1)[1] for k, v in rows.items() if k.startswith("summary_limit_until_") and int(v) > time.time() * 1000), None):
+        return f"{limit}: a usage limit of the account"
     return next((f"{k.rsplit('_', 1)[1]}: {v}" for k, v in rows.items() if k.startswith("summary_stop_cause_") and int(rows.get(k.replace("cause", "ms"), 0)) >= since_ms), None)
 
 
@@ -1535,6 +1538,10 @@ def selfcheck():
     meta.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
     meta.executemany("INSERT INTO meta VALUES (?, ?)", [("summary_stop_cause_codex", "Codex rejected the login"), ("summary_stop_ms_codex", "2000")])
     check("a setup error ends the plan with its cause; a stop from before the settings does not", (stop_cause(meta, 1000), stop_cause(meta, 3000)), ("codex: Codex rejected the login", None))
+    meta.execute("INSERT INTO meta VALUES ('summary_limit_until_codex', '1000')")
+    past = stop_cause(meta, 3000)
+    meta.execute("UPDATE meta SET v='99999999999999' WHERE k='summary_limit_until_codex'")
+    check("a usage limit that still holds ends the plan too", (past, stop_cause(meta, 3000)), (None, "codex: a usage limit of the account"))
     meta.close()
 
     def limited(section, text, basis="user"):
@@ -1844,7 +1851,7 @@ def selfcheck():
         no = subprocess.run([sys.executable, "-I", "-X", "utf8", __file__, "run", "--plan", "limit", "--backend", "stub", "--exe", str(t / "x"), "--cases", str(t / "x"), "--dir", str(t / "x"), "--out", str(t / "x"), "--ledger", str(t / "x")],
                             capture_output=True, text=True, encoding="utf-8").stderr
         check("one ledger for all plans and worktrees: in the main checkout, no option changes it, the self-check does not write there",
-              (real, "unrecognized arguments: --ledger" in no, stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0053" / "ledger.jsonl", True, True))
+              (real, "unrecognized arguments: --ledger" in no, stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0055" / "ledger.jsonl", True, True))
         globals()["LEDGER"] = real
 
     text = "Handoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n\nUser: Move the photos 99\n- [15] decision, confirmed: Upload retries\n\nwork: which work are the turns on?\n- 14: Move the photos"
