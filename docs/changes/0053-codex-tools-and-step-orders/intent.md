@@ -1,0 +1,7 @@
+# 0053 Codex tools and orders for one step: Intent
+
+- **Why.** Two faults come before the release of 0050 to 0052 ([U290](../../specs/decisions.md#u290)).
+  - The Codex summarizer stops again and again with "Codex produced a tool item MemBaton does not allow", also after `summarizer test` has started it again, and handoffs wait until a person does so. [0042](../0042-unexpected-codex-item/spec.md) made one such item harmless; why the items come was not known. It is now: Codex offers the summarizer's model tools that MemBaton takes to be off (spec 1.1).
+  - An order that the user gave for one step ("open the file without a newline argument", "do not commit") stays in the handoff as a lasting rule of the user, and a later session follows it. It is the only fault that failed a run of E10 and of E11 with Claude as the summarizer ([0052 status](../0052-works-evaluation/status.md)).
+- **What.** The Codex summarizer is offered no tool at all, and Codex confirms it. An order for one step is stored with its step while the step is still to be done and not at all once it is over. The limit of three items in 24 hours stays: with the cause gone, an item means that something is wrong.
+- **Not in it.** A higher limit or a rate instead of the count, which would only hide the cause. New kinds of allowed items. The release and the update of the owner's PC, each confirmed by the owner. The other known limits of 0052.
