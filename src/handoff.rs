@@ -1657,7 +1657,6 @@ pub(crate) fn call((core, w): (&Core, i64), conn: &mut Connection, ses: &Session
     // beside the open turn of a live session that was there before, another session's entry goes only for a call that names the work (0057 spec
     // 3.3). The sessions are looked at inside the transaction: only here is it known whether that decides anything, and the connection is held anyway
     if let (None, Target::Work(id)) = (named_work, target)
-        && live.iter().any(|h| h.id == id)
         && let Some(entry) = anothers(&tx, id, (host, sid), &p.remove, now)?
     {
         let open = turn::Stretch { work: id, since: i64::MAX, until: i64::MAX, stood: true };

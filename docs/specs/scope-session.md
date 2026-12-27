@@ -36,13 +36,13 @@ The contract for how a project and worktree scope is derived from a path, how a 
 
 ### Which work
 
-<a id="which-work"></a>[U273](decisions.md#u273), [0051 spec](../changes/0051-several-works/spec.md). A session is on at most one [work](storage.md#handoff-documents) of its worktree (`session.work_id`). A work is **live** when it is not ended, not expired and holds a live goal or entry. A session without a work, or whose work the user ended, is **unbound**; its row keeps the id of an ended work, so a restore binds it again.
+<a id="which-work"></a>[U273](decisions.md#u273), [U301](decisions.md#u301), [0051 spec](../changes/0051-several-works/spec.md). A session is on at most one [work](storage.md#handoff-documents) of its worktree (`session.work_id`). A work is **live** when it is not ended, not expired and holds a live goal or entry. A session without a work, or whose work the user ended, is **unbound**; its row keeps the id of an ended work, so a restore binds it again.
 
 - It is decided at registration, at every session start, at a move to another worktree, which first takes the work from the session, and at a prompt of an unbound session, before the turn is captured. The first that fits:
   1. the session's own work, unless the user ended it;
-  2. at a start in Claude after `/clear`: the work of the newest other session with the same process id and creation time in the same worktree, when that is live; no older session takes its place;
-  3. the one live work of the worktree, when there is exactly one. The session's open and waiting turns of this worktree without a work get it too.
-  A prompt decides by 3 alone.
+  2. at a start in Claude after `/clear`: the work of the newest other session with the same process id and creation time in the same worktree, when that is live, one [said to be done](storage.md#end-and-restore) included; no older session takes its place;
+  3. the one live work of the worktree that is not said to be done, when there is exactly one. The session's open and waiting turns of this worktree without a work get it too.
+  A prompt decides by 3 alone. One of a session whose work a summary ended [brings that work back](storage.md#end-and-restore) instead.
 - [`handoff_edit`](mcp-tools.md) also binds, as its `work` argument says.
 - Sessions from before works are bound once, in one transaction, before a daemon first serves (the `meta` key `work_bound`): a session gets the work of its present worktree when that work has the revision the session has seen, or one that names the session; its open and waiting turns of each worktree get that worktree's work by the same test. The document marks stay.
 - A session whose memory is off or cannot be read gets no work, no list and gives no work.

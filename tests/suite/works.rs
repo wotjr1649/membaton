@@ -4476,7 +4476,7 @@ fn an_agent_removes_anothers_entry_beside_its_turn_only_by_naming_the_work() {
         ("an entry that has expired", false),
         ("an entry that has expired and one that has not", true),
         ("the work has expired", false),
-        ("the work has ended", false),
+        ("the work has ended", true),
     ] {
         let (lab, t, a, b) = two_on_a();
         call(&lab, codex, "C", json!({"add": {"tried": ["of C"], "next": ["old"]}})).unwrap();
