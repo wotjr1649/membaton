@@ -1826,7 +1826,7 @@ fn the_instruction_is_sent_the_input_shows_the_document_and_the_sample_is_unchan
         "To change a value, copy the whole text of the old item, change only the value in the copy, add the copy and remove the old id",
         "An agreed item outlives the goal and its commits",
         "goal names the work the turns are on",
-        "A limit that the user set for one step (\"for now\", \"in this fix\") is never an item; once that step is over it is not added, and a shown one is removed.",
+        "A limit or an order that the user set for one step (\"for now\", \"in this fix\", \"do not commit yet\") is never an item. While that step is still to be done, its entry names it in step; once the step is over it is not added, and a shown entry of it is removed by its id",
         "goal_done is true only when",
         "Only the words of a User: entry are the user's.",
         "goal 120 characters; changed up to 5 items, 400 characters in all; agreed up to 6 items, 600 characters in all;",
@@ -2048,6 +2048,7 @@ fn a_rule_that_holds_and_no_entry_covers_is_added_as_the_users_agreed_entry() {
         (secret, "holds"),
         (other_script, "holds"),
         ("Build the report now", "turn"),
+        ("Build the report", "step"),
         ("Keep the old logs", "replaced"),
         ("each log after its host", "listed"),
     ];
@@ -6538,6 +6539,29 @@ fn p6_every_backend_gets_one_schema_that_is_the_common_subset() {
     // the limits are told in words
     let i = summarizer::instructions(&Language::english());
     assert!(i.contains("conflicts (at most 3)") && i.contains("8 to 300 characters") && !i.contains("decisions (at most"), "{i}");
+}
+
+/// An order for one step goes when a later answer names its entry's id, also without a word of it in the turns; the rule of the work stays (0053).
+#[test]
+fn an_order_for_one_step_leaves_by_its_id_and_the_rule_of_the_work_stays() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pend(&lab, "A", "Name each log after its host. Write the parser now and do not commit it.", t);
+    let mut first: Value = serde_json::from_str(&rules_answer(&[("Name each log after its host", "holds"), ("do not commit it", "step")], false, &[])).unwrap();
+    first["goal"] = json!("the logs");
+    first["add"]["agreed"] = json!([{"quote": "do not commit it", "step": "the parser", "text": "Do not commit it"}]);
+    lab.fake.push(Step::Answer(first.to_string()));
+    lab.check(t + 6 * MIN);
+    let mut texts = lab.texts(Section::Agreed);
+    texts.sort();
+    assert_eq!(texts, ["Name each log after its host", "the parser: Do not commit it"], "{}", hook_log(&lab));
+    let id = lab.document().unwrap().section(Section::Agreed).find(|i| i.text.starts_with("the parser")).unwrap().id;
+    pend(&lab, "A", "The parser is done. Go on with the report.", t + 10 * MIN);
+    let mut second: Value = serde_json::from_str(&rules_answer(&[], false, &[])).unwrap();
+    second["remove"] = json!([id]);
+    lab.fake.push(Step::Answer(second.to_string()));
+    lab.check(t + 16 * MIN);
+    assert_eq!(lab.texts(Section::Agreed), ["Name each log after its host"], "{}", hook_log(&lab));
 }
 
 /// The step of a user's limit stands in front of its entry; a lasting rule, whose step is empty, is stored word for word.

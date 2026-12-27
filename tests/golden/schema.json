@@ -11,7 +11,7 @@
             "type": "string"
           },
           "state": {
-            "description": "holds; replaced: a later User: entry changed it; turn: it bound only that turn, or a step that is over; listed: an entry shown in the document says it.",
+            "description": "holds: for the whole work or its result; step: only for how one step is done that is still to be done; replaced: a later User: entry changed it; turn: it bound only that turn, or a step that is over; listed: an entry shown in the document says it.",
             "type": "string"
           }
         },
@@ -36,7 +36,7 @@
                 "type": "string"
               },
               "step": {
-                "description": "The one step that the user's limit is for, in a few words; empty when it holds for the whole work or the user set no such bound.",
+                "description": "The one step that the user's limit or order is for, in a few words; empty when it holds for the whole work or the user set no such bound.",
                 "type": "string"
               },
               "text": {

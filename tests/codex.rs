@@ -30,6 +30,9 @@ fn instr() -> String {
 }
 
 const MIN: i64 = 60_000;
+/// The app-server's answer to an isolated `thread/start` where managed hooks exist (0053 spec 1.3).
+const MANAGED_HOOKS: &str = "error creating thread: Fatal error: explicit isolation cannot disable managed hooks";
+const OTHER_CATALOG: &str = r"C:\admin\models.json";
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
 const ANSWER: &str = r#"{"work":-1,"_rules":[],"skip":false,"goal":"fake goal","goal_done":false,"add":{"changed":["c"],"agreed":[{"quote":"","step":"","text":"w"}],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"items":[],"conflicts":[]}"#;
 
@@ -160,6 +163,18 @@ impl Rig {
         self.received().into_iter().find(|m| m["method"] == method).unwrap_or_else(|| panic!("no {method} received"))
     }
 
+    fn all_sent(&self, method: &str) -> Vec<Value> {
+        self.received().into_iter().filter(|m| m["method"] == method).collect()
+    }
+
+    fn forget_log(&self) {
+        std::fs::remove_file(self.bin.join("fake_codex.log")).unwrap();
+    }
+
+    fn turns(&self) -> usize {
+        self.all_sent("turn/start").len()
+    }
+
     fn catalog(&self) -> PathBuf {
         codex::codex_home(&self.home).join("models.json")
     }
@@ -178,8 +193,11 @@ impl Rig {
         codex::prepare(&self.core, &s).call(&req)
     }
 
+    /// The call ends with this setup error and without a turn: none of the causes tested with it comes after step 5.
     fn setup_error(&self, cause: &'static str, reached: bool) {
+        let turns = self.turns();
         assert_eq!(self.call(Duration::from_secs(30)), Reply { result: Err(Failure::Setup(cause)), reached });
+        assert_eq!(self.turns(), turns, "a turn was started: {cause}");
     }
 
     fn req(&self, ev: &str, sid: &str, tp: &Path) -> HookRequest {
@@ -381,6 +399,7 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
     for k in ["features.shell_tool", "features.unified_exec", "features.view_image", "features.plugins", "features.apps", "features.memories", "features.multi_agent", "features.hooks", "agents.enabled", "include_environment_context"] {
         assert_eq!(cfg[k], json!(false), "{k}");
     }
+    assert_eq!((&th["isolatedDynamicTools"], &cfg["features.sleep_tool"]), (&json!(true), &json!(false)));
     assert_eq!((&cfg["project_doc_max_bytes"], &cfg["web_search"], &cfg["notify"]), (&json!(0), &json!("disabled"), &json!([])));
     assert_eq!(rig.sent("mcpServerStatus/list")["params"]["threadId"], json!("thread-1"));
     let turn = &rig.sent("turn/start")["params"];
@@ -402,21 +421,125 @@ fn instruction_sources_mcp_servers_and_refusals_are_setup_errors() {
     let failed = |info: &str| json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "m", "codexErrorInfo": info}}}}]});
     for (script, cause) in [
         (json!({"instruction_sources": [notes]}), codex::INSTRUCTIONS),
-        (json!({"mcp_servers": {"srv": {}}, "mcp_status": [{"name": "srv", "tools": {"t": {}}, "serverInfo": null}]}), codex::MCP),
-        (json!({"mcp_servers": {"srv": {}}, "mcp_status": [{"name": "srv", "tools": {}, "serverInfo": {"name": "s"}}]}), codex::MCP),
-        (json!({"mcp_servers": {"srv": {}}, "mcp_status": []}), codex::MCP),
+        (json!({"isolated": false, "mcp_servers": {"srv": {}}, "mcp_status": [{"name": "srv", "tools": {"t": {}}, "serverInfo": null}]}), codex::MCP),
+        (json!({"isolated": false, "mcp_servers": {"srv": {}}, "mcp_status": [{"name": "srv", "tools": {}, "serverInfo": {"name": "s"}}]}), codex::MCP),
+        (json!({"isolated": false, "mcp_servers": {"srv": {}}, "mcp_status": []}), codex::MCP),
         (json!({"store": "keyring"}), codex::STORE),
         (json!({"error": {"method": "thread/start"}}), codex::REFUSED),
         (json!({"error": {"method": "turn/start"}}), codex::TURN_REFUSED),
         (failed("unauthorized"), codex::LOGIN),
     ] {
         rig.script(script.clone());
+        let before = rig.turns();
         assert_eq!(rig.call(Duration::from_secs(30)).result, Err(Failure::Setup(cause)), "{script}");
+        // only the turn's own refusal and failure come after `turn/start`
+        let sent = usize::from(cause == codex::TURN_REFUSED || cause == codex::LOGIN);
+        assert_eq!(rig.turns() - before, sent, "{script}");
     }
     rig.script(failed("other"));
     assert!(matches!(rig.call(Duration::from_secs(30)).result, Err(Failure::Transient(_))));
     rig.script(json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "items": [{"type": "fileChange", "id": "f"}]}}}]}));
     assert_eq!(rig.call(Duration::from_secs(30)).result, Err(Failure::InputFault), "items listed in the completed turn are checked too");
+}
+
+/// 0053 spec 1.2: an isolated thread loads no instruction file and lists no server, in fallback too, and the catalog in
+/// force does not matter to it.
+#[test]
+fn an_isolated_thread_allows_no_instruction_source_and_no_server() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let srv = json!({"srv": {}});
+    rig.script(json!({"mcp_servers": srv, "model_catalog_json": OTHER_CATALOG}));
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    rig.script(json!({"mcp_servers": srv, "mcp_status": [{"name": "srv", "tools": {}, "serverInfo": null}]}));
+    rig.setup_error(codex::MCP, true);
+    rig.script(json!({"instruction_sources": [rig.user.join("AGENTS.md").to_string_lossy()]}));
+    rig.setup_error(codex::INSTRUCTIONS, true);
+}
+
+/// 0053 spec 1.3 and 1.5: without the confirmation the thread goes on as before, unless another catalog is in force.
+#[test]
+fn another_catalog_ends_a_thread_that_is_not_isolated_before_the_input_is_sent() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    for catalog in [Value::Null, json!(rig.catalog().to_string_lossy().to_uppercase())] {
+        rig.script(json!({"isolated": false, "mcp_servers": {"srv": {}}, "model_catalog_json": catalog}));
+        assert!(rig.call(Duration::from_secs(30)).result.is_ok(), "{catalog}");
+    }
+    rig.forget_log();
+    rig.script(json!({"isolated": false, "model_catalog_json": OTHER_CATALOG}));
+    rig.setup_error(codex::CATALOG, true);
+    assert_eq!(rig.all_sent("thread/start").len(), 1);
+}
+
+/// 0053 spec 1.3: only the refusal over managed hooks starts the thread once more, without the field.
+#[test]
+fn only_the_refusal_over_managed_hooks_starts_the_thread_again_without_the_field() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let refused = json!({"message": MANAGED_HOOKS});
+    rig.script(json!({"first_start_error": refused, "mcp_servers": {"srv": {}}}));
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    let starts = rig.all_sent("thread/start");
+    assert_eq!(starts.len(), 2);
+    let mut without = starts[0]["params"].clone();
+    assert_eq!(without.as_object_mut().unwrap().remove("isolatedDynamicTools"), Some(json!(true)));
+    assert_eq!(starts[1]["params"], without);
+    // the second thread is not isolated, so another catalog is its error
+    rig.script(json!({"first_start_error": refused, "model_catalog_json": OTHER_CATALOG}));
+    rig.setup_error(codex::CATALOG, true);
+    for (script, sent) in [
+        (json!({"first_start_error": refused, "error": {"method": "thread/start", "message": MANAGED_HOOKS}}), 2),
+        (json!({"first_start_error": {"message": "explicit isolation is not supported here"}}), 1),
+    ] {
+        rig.forget_log();
+        rig.script(script.clone());
+        rig.setup_error(codex::REFUSED, true);
+        assert_eq!(rig.all_sent("thread/start").len(), sent, "{script}");
+    }
+}
+
+#[test]
+fn one_time_limit_holds_over_both_thread_starts() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    // the second answer comes 8 s after the call began at the earliest: inside a deadline of its own, outside the call's
+    rig.script(json!({"first_start_error": {"message": MANAGED_HOOKS, "delay_ms": 3000}, "second_start_delay_ms": 5000}));
+    let t0 = Instant::now();
+    let r = rig.call(Duration::from_secs(6));
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert!(t0.elapsed() < Duration::from_millis(7500), "{:?}", t0.elapsed());
+    assert_eq!((rig.all_sent("thread/start").len(), rig.turns()), (2, 0));
+}
+
+/// 0053 spec 1.2 and 1.3: only the request that asked for isolation can be confirmed; a normal start cannot, whatever it says.
+#[test]
+fn a_confirmation_nobody_asked_for_does_not_pass_another_catalog() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"first_start_error": {"message": MANAGED_HOOKS}, "isolated": true, "model_catalog_json": OTHER_CATALOG}));
+    rig.setup_error(codex::CATALOG, true);
+}
+
+#[test]
+fn a_thread_start_without_a_thread_id_is_refused() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    for id in [Value::Null, json!(""), json!(5)] {
+        rig.script(json!({"thread_id": id}));
+        rig.setup_error(codex::REFUSED, true);
+    }
+}
+
+/// Without a limit Codex returns the whole list, so a further page is a list MemBaton has not seen.
+#[test]
+fn a_server_list_with_a_further_page_is_a_setup_error() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    for script in [json!({"next_cursor": "2"}), json!({"isolated": false, "mcp_servers": {"srv": {}}, "next_cursor": "2"})] {
+        rig.script(script);
+        rig.setup_error(codex::MCP, true);
+    }
 }
 
 /// 0042: such an item ends the call as a failure of its own that names the item's kind and nothing else of it, wherever the item stands.
@@ -679,17 +802,42 @@ fn fallback_runs_in_the_recorded_home_with_models_json_under_membaton() {
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
     // the user's default home may load only its own user instruction file
-    rig.script(json!({"instruction_sources": [rig.user.join("AGENTS.md").to_string_lossy()]}));
+    rig.script(json!({"isolated": false, "instruction_sources": [rig.user.join("AGENTS.md").to_string_lossy()]}));
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
     let start = &rig.starts()[0];
     assert_eq!(start["codex_home"], json!(rig.user.to_string_lossy()));
     assert_eq!(start["sqlite_home"], json!(codex::codex_home(&rig.home).to_string_lossy()), "forced fallback: the databases still go to MemBaton's home (U230)");
     assert!(start["argv"][9].as_str().unwrap().contains("membaton\\\\state\\\\codex-home\\\\models.json"), "{}", start["argv"][9]);
     assert!(rig.catalog().is_file());
-    rig.script(json!({"instruction_sources": [rig.user.join("AGENTS.override.md").to_string_lossy()]}));
+    rig.script(json!({"isolated": false, "instruction_sources": [rig.user.join("AGENTS.override.md").to_string_lossy()]}));
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
-    rig.script(json!({"instruction_sources": [rig.user.join("notes.md").to_string_lossy()]}));
+    rig.script(json!({"isolated": false, "instruction_sources": [rig.user.join("notes.md").to_string_lossy()]}));
     rig.setup_error(codex::INSTRUCTIONS, true);
+}
+
+#[test]
+fn a_catalog_written_for_an_earlier_version_is_written_anew_once() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    let now = rig.meta("summary_catalog_src").unwrap();
+    // the six parts of the earlier source, then the mark
+    assert_eq!(now.split('|').count(), 7, "{now}");
+    let old = now.rsplit_once('|').unwrap().0.to_string();
+    rig.core.conn().execute("UPDATE meta SET v=?1 WHERE k='summary_catalog_src'", [&old]).unwrap();
+    std::fs::write(rig.catalog(), "{}").unwrap();
+    // a write that fails: a folder stands where the temporary file goes
+    let tmp = rig.catalog().with_extension("json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(matches!(rig.call(Duration::from_secs(30)).result, Err(Failure::Transient(_))));
+    assert_eq!(rig.meta("summary_catalog_src"), Some(old));
+    std::fs::remove_dir(&tmp).unwrap();
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    assert_ne!(std::fs::read_to_string(rig.catalog()).unwrap(), "{}");
+    assert_eq!(rig.meta("summary_catalog_src"), Some(now));
+    std::fs::write(rig.catalog(), "{}").unwrap();
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    assert_eq!(std::fs::read_to_string(rig.catalog()).unwrap(), "{}", "written once");
 }
 
 #[test]
@@ -698,7 +846,9 @@ fn models_json_is_written_from_the_cache_and_rewritten_when_cache_model_or_execu
     rig.record(&Login::Fallback(rig.user.clone()));
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
     let cat: Value = serde_json::from_slice(&std::fs::read(rig.catalog()).unwrap()).unwrap();
-    assert_eq!(cat, json!({"models": [{"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": null, "priority": 3}]}));
+    let entry = json!({"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": null, "priority": 3,
+        "tool_mode": "direct", "experimental_supported_tools": []});
+    assert_eq!(cat, json!({"models": [entry]}));
     let mark = || std::fs::write(rig.catalog(), "{}").unwrap();
     let rewritten = || std::fs::read_to_string(rig.catalog()).unwrap() != "{}";
     mark();
@@ -1108,7 +1258,7 @@ fn both_fallback_messages_name_the_home_instructions_and_the_link_message_does_n
     let home = PathBuf::from(r"C:\user-codex");
     let fb = Login::Fallback(home.clone());
     for out in [setup::describe(&fb, Some(codex::NO_PRIVILEGE)), setup::describe(&fb, Some(codex::NO_AUTH))] {
-        assert!(out.contains("That folder's AGENTS.md, if it exists, then loads as the summarizer's instructions; the link avoids that."), "{out}");
+        assert!(out.contains("That folder's AGENTS.md, if it exists, may then load as the summarizer's instructions; the link avoids that."), "{out}");
     }
     assert!(!setup::describe(&Login::Link(home), None).contains("AGENTS.md"));
 }

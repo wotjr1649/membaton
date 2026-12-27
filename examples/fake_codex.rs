@@ -5,8 +5,14 @@
 //! - `mcp_servers`: the effective `mcp_servers` object `config/read` reports; `store`: its
 //!   `cli_auth_credentials_store` (default `file`);
 //! - `instruction_sources`: what `thread/start` reports; `mcp_status`: the `mcpServerStatus/list` data (default: each
-//!   configured server, with no tools and no server info);
-//! - `error`: a method answered with a JSON-RPC error; `exit_at_start`: exit with this code before reading anything;
+//!   configured server, with no tools and no server info, and none for an isolated thread);
+//! - `isolated`: `false` leaves `isolatedDynamicTools` unconfirmed, as an older Codex does, `true` confirms it also
+//!   unasked (default: confirmed when sent); `model_catalog_json`: the catalog path `config/read` names (default: none);
+//! - `thread_id`: the id `thread/start` answers (default `thread-1`); `next_cursor`: the `nextCursor` of
+//!   `mcpServerStatus/list` (default null);
+//! - `first_start_error`: `{"message", "delay_ms"}`, a JSON-RPC error for the first `thread/start` only;
+//!   `second_start_delay_ms`: the answer of the second one waits this long;
+//! - `error`: a method answered with a JSON-RPC error (`message` optional); `exit_at_start`: exit with this code before reading anything;
 //!   `hang_after`: stop reading stdin (while alive) after answering this method; `long_line`: write a line of this many
 //!   bytes before answering `initialize`; `grandchild`: at start, start a copy of itself that inherits stdout and
 //!   sleeps 120 s (its pid recorded); `flood`: after the `turn/start` answer, write notification lines of this many bytes
@@ -63,12 +69,26 @@ fn main() {
         writeln!(out, "{v}").unwrap();
         out.flush().unwrap();
     };
+    let (mut thread_starts, mut isolated) = (0, false);
     while let Some(Ok(line)) = lines.next() {
         let m: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         writeln!(log, "{}", json!({"recv": m})).unwrap();
         let (Some(method), Some(id)) = (m["method"].as_str(), m.get("id")) else { continue };
+        if method == "thread/start" {
+            thread_starts += 1;
+            if let (1, Some(e)) = (thread_starts, script.get("first_start_error")) {
+                std::thread::sleep(std::time::Duration::from_millis(e["delay_ms"].as_u64().unwrap_or(0)));
+                send(&json!({"id": id, "error": {"code": -32603, "message": e["message"]}}));
+                continue;
+            }
+            if thread_starts == 2 {
+                std::thread::sleep(std::time::Duration::from_millis(script["second_start_delay_ms"].as_u64().unwrap_or(0)));
+            }
+            isolated = script["isolated"].as_bool().unwrap_or(m["params"]["isolatedDynamicTools"] == true);
+        }
         if script["error"]["method"] == method {
-            send(&json!({"id": id, "error": {"code": -32600, "message": "scripted error"}}));
+            let message = script["error"]["message"].as_str().unwrap_or("scripted error");
+            send(&json!({"id": id, "error": {"code": -32600, "message": message}}));
             continue;
         }
         let servers = script["mcp_servers"].as_object().cloned().unwrap_or_default();
@@ -77,11 +97,24 @@ fn main() {
         }
         let result = match method {
             "initialize" => json!({"userAgent": "fake_codex/0"}),
-            "config/read" => json!({"config": {"mcp_servers": servers, "cli_auth_credentials_store": script.get("store").cloned().unwrap_or(json!("file"))}}),
-            "thread/start" => json!({"thread": {"id": "thread-1"}, "instructionSources": script.get("instruction_sources").cloned().unwrap_or(json!([]))}),
+            "config/read" => {
+                let mut config = json!({"mcp_servers": servers, "cli_auth_credentials_store": script.get("store").cloned().unwrap_or(json!("file"))});
+                if let Some(c) = script.get("model_catalog_json") {
+                    config["model_catalog_json"] = c.clone();
+                }
+                json!({"config": config})
+            }
+            "thread/start" => {
+                let id = script.get("thread_id").cloned().unwrap_or(json!("thread-1"));
+                let mut r = json!({"thread": {"id": id}, "instructionSources": script.get("instruction_sources").cloned().unwrap_or(json!([]))});
+                if isolated {
+                    r["isolatedDynamicTools"] = json!(true);
+                }
+                r
+            }
             "mcpServerStatus/list" => {
-                let derived: Vec<Value> = servers.keys().map(|n| json!({"name": n, "tools": {}, "serverInfo": null})).collect();
-                json!({"data": script.get("mcp_status").cloned().unwrap_or(json!(derived)), "nextCursor": null})
+                let derived: Vec<Value> = servers.keys().filter(|_| !isolated).map(|n| json!({"name": n, "tools": {}, "serverInfo": null})).collect();
+                json!({"data": script.get("mcp_status").cloned().unwrap_or(json!(derived)), "nextCursor": script["next_cursor"]})
             }
             "turn/start" => json!({"turn": {"id": "turn-1", "status": "inProgress", "items": []}}),
             // `rate_limits_read`: the result of the optional rate-limit read; without it the method is unsupported

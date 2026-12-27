@@ -54,7 +54,7 @@ Widen the checks when the change touches:
 
 ## Real-host checks and evaluation
 
-- `spikes/host-check/` holds the host-contract checks; they are rerun after a host update, and one-off probes are deleted once recorded ([U9](decisions.md#u9)). A real-host check's result goes to the change's private evidence and its summary to `status.md`. The user starts the hosts only from Windows Terminal and herdr panes, so launch checks cover those two ([U20](decisions.md#u20)).
+- `spikes/host-check/` holds the host-contract checks; they are rerun after a host update, and one-off probes are deleted once recorded ([U9](decisions.md#u9)). `codex_tools.py` among them shows, without a login or a paid call, that the installed Codex gives the summarizer's model no tool. A real-host check's result goes to the change's private evidence and its summary to `status.md`. The user starts the hosts only from Windows Terminal and herdr panes, so launch checks cover those two ([U20](decisions.md#u20)).
 - The handoff evaluation between the hosts follows [U86](decisions.md#u86) and [U87](decisions.md#u87) with the harness `spikes/eval/`; criteria are declared before measuring, and a run is a paid evaluation run (Gates).
 
 ## Evidence and records

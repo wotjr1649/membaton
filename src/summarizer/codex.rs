@@ -27,9 +27,16 @@ pub const REFUSED: &str = "Codex refused the summarizer's settings or model cata
 pub const TURN_REFUSED: &str = "Codex refused the turn's model, effort or output schema";
 pub const INSTRUCTIONS: &str = "Codex loaded an instruction source MemBaton does not allow";
 pub const MCP: &str = "Codex left an MCP server on";
+pub const CATALOG: &str = "Codex uses another model catalog than MemBaton's";
 pub const TOOL: &str = "Codex produced a tool item MemBaton does not allow";
 pub const LOGIN: &str = "Codex rejected the login";
 pub const SPEND: &str = "the Codex account reached its spend limit";
+
+/// The reason inside Codex's refusal of an isolated `thread/start` where managed hooks exist (0053 spec 1.3).
+const MANAGED_HOOKS: &str = "explicit isolation cannot disable managed hooks";
+
+/// Ends `summary_catalog_src`; to be changed with what `write_catalog` sets, so that an earlier file is written anew.
+const CATALOG_FORM: &str = "direct";
 
 // The two causes that lead to `fallback`.
 pub const NO_AUTH: &str = "there is no auth.json in the Codex home (a keyring login?)";
@@ -37,12 +44,13 @@ pub const NO_PRIVILEGE: &str = "this terminal may not create symbolic links";
 
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 
-/// The `features.*` keys turned off: the list S1a ran (0001 evidence, S1a).
-const FEATURES: [&str; 29] = [
+/// The `features.*` keys turned off: the list S1a ran (0001 evidence, S1a), and `sleep_tool`, which a fallback home can
+/// turn on.
+const FEATURES: [&str; 30] = [
     "apps", "artifact", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "chronicle", "code_mode",
     "code_mode_only", "computer_use", "current_time_reminder", "default_mode_request_user_input", "deferred_executor", "goals",
     "hooks", "image_generation", "memories", "multi_agent", "multi_agent_v2", "plugins", "request_permissions_tool",
-    "skill_search", "shell_tool", "standalone_web_search", "token_budget", "unified_exec", "view_image", "web_search_cached",
+    "skill_search", "shell_tool", "sleep_tool", "standalone_web_search", "token_budget", "unified_exec", "view_image", "web_search_cached",
     "web_search_request", "workspace_dependencies",
 ];
 const HOOK_EVENTS: [&str; 10] =
@@ -223,8 +231,9 @@ pub fn args(catalog: &Path) -> Vec<String> {
     ["app-server", "-c", "features.hooks=false", "-c", "features.plugins=false", "-c", "cli_auth_credentials_store=\"file\"", "-c", &catalog].map(String::from).to_vec()
 }
 
-/// Writes `{"models": [<entry>]}` from the `model` entry of `cache`, with `apply_patch_tool_type` null so Codex
-/// registers no patch tool. A cache that cannot be read or lacks the model is a setup error, and so is an `effort` the entry does
+/// Writes `{"models": [<entry>]}` from the `model` entry of `cache`, changed so that Codex registers no tool for it: no
+/// patch tool, no experimental tool, and the direct tool mode, since an entry's mode overrules the `features.code_mode*`
+/// keys and in code mode Codex adds tools of its own. A cache that cannot be read or lacks the model is a setup error, and so is an `effort` the entry does
 /// not advertise in `supported_reasoning_levels` (an entry without that list, a legacy one, allows only `low`); nothing is written then.
 pub fn write_catalog(cache: &Path, model: &str, effort: &str, out: &Path) -> Result<(), Failure> {
     let v: Value = std::fs::read(cache).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(Failure::Setup(NO_MODEL))?;
@@ -241,6 +250,8 @@ pub fn write_catalog(cache: &Path, model: &str, effort: &str, out: &Path) -> Res
         return Err(Failure::Setup(NO_EFFORT));
     }
     entry["apply_patch_tool_type"] = Value::Null;
+    entry["tool_mode"] = json!("direct");
+    entry["experimental_supported_tools"] = json!([]);
     let tmp = out.with_extension("json.tmp");
     std::fs::write(&tmp, json!({"models": [entry]}).to_string())
         .and_then(|()| std::fs::rename(&tmp, out))
@@ -249,8 +260,8 @@ pub fn write_catalog(cache: &Path, model: &str, effort: &str, out: &Path) -> Res
 
 /// The backend for one run, after the checks made before each run: the executable, the recorded
 /// login (the link still pointing at the recorded target, read without opening it), and the catalog,
-/// rewritten when its cache, the model, the effort or the executable changed (`summary_catalog_src`). A failure here
-/// reaches no backend.
+/// rewritten when its cache, the model, the effort, the executable or MemBaton's changes to the entry
+/// (`CATALOG_FORM`) changed (`summary_catalog_src`). A failure here reaches no backend.
 pub fn prepare(core: &Core, s: &SummarizerSettings) -> Arc<dyn Backend> {
     match prepared(core, s) {
         Ok(c) => Arc::new(c),
@@ -277,7 +288,7 @@ fn prepared(core: &Core, s: &SummarizerSettings) -> Result<Codex, Failure> {
     let catalog = mine.join("models.json");
     let t = |p: &Path| super::mtime_ms(p).map_or("-".into(), |m| m.to_string());
     let (model, effort) = (s.model("codex"), s.effort("codex"));
-    let src = format!("{}|{}|{}|{}|{}|{}", cache.display(), t(&cache), model, effort, exe.display(), t(&exe));
+    let src = format!("{}|{}|{}|{}|{}|{}|{CATALOG_FORM}", cache.display(), t(&cache), model, effort, exe.display(), t(&exe));
     if crate::db::meta_get(&core.conn(), "summary_catalog_src").map_err(db)?.as_deref() != Some(src.as_str()) || !catalog.is_file() {
         write_catalog(&cache, model, effort, &catalog)?;
         super::meta_put(&core.conn(), "summary_catalog_src", &src).map_err(db)?;
@@ -556,12 +567,17 @@ impl Session {
         }
     }
 
-    /// One request; an error answer is the setup error `refused`.
-    fn request(&mut self, method: &str, params: Value, refused: &'static str) -> Result<Value, Failure> {
+    /// One request and the message that answers it, a result or an error.
+    fn ask(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         self.id += 1;
         let id = self.id;
         self.send(&json!({"id": id, "method": method, "params": params}))?;
-        let m = self.pump(&|m| m.get("method").is_none() && m["id"] == id)?;
+        self.pump(&|m| m.get("method").is_none() && m["id"] == id)
+    }
+
+    /// One request; an error answer is the setup error `refused`.
+    fn request(&mut self, method: &str, params: Value, refused: &'static str) -> Result<Value, Failure> {
+        let m = self.ask(method, params)?;
         if m.get("error").is_some() {
             return Err(Failure::Setup(refused));
         }
@@ -626,25 +642,54 @@ impl Session {
         let mut servers: Vec<String> = cfg["config"]["mcp_servers"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
         servers.sort();
         // step 3
-        let th = self.request("thread/start", thread_params(req, &work, &servers), REFUSED)?;
+        let mut params = thread_params(req, &work, &servers);
+        let mut started = self.ask("thread/start", params.clone())?;
+        // that refusal comes before a thread exists, and Codex permits the normal start there with hooks off
+        if started["error"]["message"].as_str().is_some_and(|m| m.contains(MANAGED_HOOKS)) {
+            if let Some(p) = params.as_object_mut() {
+                p.remove("isolatedDynamicTools");
+            }
+            started = self.ask("thread/start", params.clone())?;
+        }
+        if started.get("error").is_some() {
+            return Err(Failure::Setup(REFUSED));
+        }
+        let th = &started["result"];
         let tid = th["thread"]["id"].clone();
-        // step 4: no instruction source, except in fallback that home's user instruction file
+        if !tid.as_str().is_some_and(|t| !t.is_empty()) {
+            return Err(Failure::Setup(REFUSED));
+        }
+        // only the answer to a request that asked counts; an older Codex ignores the field and does not say it back
+        let isolated = params["isolatedDynamicTools"] == true && th["isolatedDynamicTools"] == true;
+        // step 4: no instruction source; a thread that is not isolated may load, in fallback, that home's user instruction file
+        let fallback = c.fallback.as_deref().filter(|_| !isolated);
         let user_file = |s: &Value| {
-            let (Some(h), Some(s)) = (c.fallback.as_deref(), s.as_str()) else { return false };
+            let (Some(h), Some(s)) = (fallback, s.as_str()) else { return false };
             ["AGENTS.md", "AGENTS.override.md"].iter().any(|f| same_path(Path::new(s), &h.join(f)))
         };
         if !th["instructionSources"].as_array().is_some_and(|a| a.iter().all(user_file)) {
             return Err(Failure::Setup(INSTRUCTIONS));
         }
-        // step 5: exactly the servers of step 2, each without tools or server info
-        // shortcut: reads the first page only (nextCursor ignored); page through if a user ever has more servers than one page.
+        // step 5: exactly the servers of step 2, each without tools or server info; an isolated thread does not load them
+        if isolated {
+            servers.clear();
+        }
         let st = self.request("mcpServerStatus/list", json!({"threadId": tid, "detail": "toolsAndAuthOnly"}), REFUSED)?;
+        // without a limit Codex returns the whole list, so a further page is a list that was not seen
+        if !st["nextCursor"].is_null() {
+            return Err(Failure::Setup(MCP));
+        }
         let empty = |v: &Value| v.is_null() || v.as_object().is_some_and(|m| m.is_empty()) || v.as_array().is_some_and(|a| a.is_empty());
         let bare = |s: &Value| s["name"].as_str().filter(|_| empty(&s["tools"]) && s["serverInfo"].is_null()).map(String::from);
         let mut listed: Vec<String> = st["data"].as_array().and_then(|d| d.iter().map(bare).collect()).ok_or(Failure::Setup(MCP))?;
         listed.sort();
         if listed != servers {
             return Err(Failure::Setup(MCP));
+        }
+        // another catalog brings its own tool mode; an isolated thread has no tool whatever the catalog says
+        let catalog = cfg["config"]["model_catalog_json"].as_str();
+        if !isolated && catalog.is_some_and(|p| !same_path(Path::new(p), &c.catalog)) {
+            return Err(Failure::Setup(CATALOG));
         }
         // step 6
         let input = json!([{"type": "text", "text": req.input}]);
@@ -764,7 +809,9 @@ fn thread_params(req: &Request, work: &str, servers: &[String]) -> Value {
     json!({
         "model": req.model, "cwd": work, "runtimeWorkspaceRoots": [work], "approvalPolicy": "on-request", "sandbox": "read-only",
         "serviceName": "membaton", "baseInstructions": "", "developerInstructions": req.instructions, "config": cfg,
-        "environments": [], "dynamicTools": [], "ephemeral": true
+        "environments": [], "dynamicTools": [], "ephemeral": true,
+        // Codex then adds no tool, server, instruction file or permissions text of its own
+        "isolatedDynamicTools": true
     })
 }
 

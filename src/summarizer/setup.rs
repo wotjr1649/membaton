@@ -50,7 +50,7 @@ pub fn is_elevated() -> bool {
 }
 
 /// Said in both fallback messages, without checking for the file (0011 spec section 9).
-const FALLBACK_NOTE: &str = "That folder's AGENTS.md, if it exists, then loads as the summarizer's instructions; the link avoids that.";
+const FALLBACK_NOTE: &str = "That folder's AGENTS.md, if it exists, may then load as the summarizer's instructions; the link avoids that.";
 
 /// The test output's line about the login.
 pub fn describe(login: &Login, cause: Option<&str>) -> String {
