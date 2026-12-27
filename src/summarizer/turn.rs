@@ -140,10 +140,24 @@ pub fn digest(core: &Core, raw: &str) -> Digest {
     Digest { text: Some(text), spans }
 }
 
-/// Forgets a session's turns and identity marks (an exclusion that became final).
+/// Leaves in `work_turn` when a turn that an outcome consumes, or that ages out, was on its work (0057 spec 1.2), before its row goes. `put`: the
+/// work that only the outcome puts it on, on which it is at its close and not before; one moved earlier is on it from then on (`work_ms`).
+pub(super) fn leave(tx: &Connection, host: &str, sid: &str, turn: i64, put: Option<i64>) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO work_turn(work_id, host, session_id, turn, captured_ms, closed_ms)
+         SELECT h.id, t.host, t.session_id, t.turn, CASE WHEN ?4 IS NULL THEN min(coalesce(t.work_ms, t.captured_ms), t.closed_ms) ELSE t.closed_ms END, t.closed_ms
+           FROM turn t JOIN handoff h ON h.id = coalesce(?4, t.work_id) AND h.worktree_id = coalesce(t.stop_worktree, t.worktree_id)
+          WHERE t.host=?1 AND t.session_id=?2 AND t.turn=?3 AND t.closed_ms IS NOT NULL",
+        params![host, sid, turn, put],
+    )?;
+    Ok(())
+}
+
+/// Forgets a session's turns, identity marks and place in the works (an exclusion that became final).
 pub(crate) fn forget(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2", params![host, session_id])?;
     conn.execute("DELETE FROM turn_mark WHERE host=?1 AND session_id=?2", params![host, session_id])?;
+    conn.execute("DELETE FROM work_turn WHERE host=?1 AND session_id=?2", params![host, session_id])?;
     super::forget_labels(conn, host, session_id)?;
     Ok(())
 }
@@ -221,6 +235,7 @@ pub fn drop_old(core: &Core, w: i64) -> rusqlite::Result<usize> {
             if unit.is_some() {
                 dissolve(&tx, &host, &sid, turn)?;
             }
+            leave(&tx, &host, &sid, turn, None)?;
             let gone = tx.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn])?;
             if let (1, Some(rid)) = (gone, rid) {
                 tx.execute("INSERT OR REPLACE INTO turn_mark(host, session_id, rid, expires_ms) VALUES (?1, ?2, ?3, ?4)", params![host, sid, rid, closed + keep])?;
@@ -263,6 +278,7 @@ pub(crate) fn consume_reached(tx: &Connection, items: &[i64], keep: i64) -> rusq
     consume(tx, &cond, "", keep)
 }
 
+// no outcome of a run takes these turns, so none leaves a row in `work_turn` (0057 spec 1.2)
 fn consume(tx: &Connection, cond: &str, arg: &str, keep: i64) -> rusqlite::Result<usize> {
     type Row = (String, String, i64, Option<String>, i64, Option<i64>);
     let rows: Vec<Row> = tx
@@ -574,6 +590,58 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
     tx.commit()
 }
 
+/// A start after `/clear` proves that the session it replaces is over (0057 spec, "gone"): its open turn closes now, whether or not its transcript
+/// is there or grew, and the session is left as a stand-in close leaves it. The turn has no answer until its own Stop, which can still come. The
+/// caller has the branch read afterwards. `ses` is the new session as its first registration stored it: a later or repeated start proves nothing,
+/// and a session with a hook or a turn after that registration is not the one it replaced.
+pub fn on_clear(core: &Core, ses: &Session, w: i64) -> rusqlite::Result<()> {
+    // the replaced session, its hook generation and its open turn, while the new session has had no other hook
+    let read = |conn: &Connection| -> rusqlite::Result<Option<(String, i64, i64)>> {
+        let Some((sid, _)) = crate::handoff::before_clear(conn, ses)? else { return Ok(None) };
+        conn.query_row(
+            "SELECT s.session_id, s.hook_seq, t.turn FROM session s JOIN turn t ON t.host=s.host AND t.session_id=s.session_id AND t.closed_ms IS NULL
+              WHERE s.host=?1 AND s.session_id=?2 AND s.hook_seq < ?4 AND t.turn < ?4
+                AND EXISTS(SELECT 1 FROM session n WHERE n.host=?1 AND n.session_id=?3 AND n.hook_seq=?4)",
+            params![ses.host.as_str(), sid, ses.session_id, ses.hook_seq],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+        )
+        .optional()
+    };
+    let replaced = read(&core.conn())?;
+    let Some((sid, _, turn)) = replaced.clone() else { return Ok(()) };
+    // judged before its file is looked at
+    if exclusion::gate(core, ses.host, &sid)? {
+        return Ok(());
+    }
+    let end = transcript_end(core, ses.host, &sid, &HookRequest::default()).map(|e| e.1);
+    core.summarizer.probe("replaced");
+    let host = ses.host.as_str();
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if exclusion::is_off(&tx, &core.summarizer.home, host, &sid)? || read(&tx)? != replaced {
+        return Ok(());
+    }
+    let (now, cg) = (policy::clock(&tx, w)?.now, policy::next_seq(&tx)?);
+    let n = tx.execute(
+        "UPDATE turn SET closed_ms=max(?3, captured_ms), close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?6 AND closed_ms IS NULL",
+        params![host, sid, now, cg, end, turn],
+    )?;
+    if n > 0 {
+        end_open(&tx, host, &sid, cg, w)?;
+    }
+    tx.commit()
+}
+
+/// A close without a Stop is one for the session: its closed work waits, and a turn it still shows as open ends with the close's own sequence
+/// `cg`. True when it did.
+fn end_open(tx: &Connection, host: &str, sid: &str, cg: i64, w: i64) -> rusqlite::Result<bool> {
+    tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![host, sid, w])?;
+    Ok(tx.execute(
+        "UPDATE session SET turn_open=0, stop_seq=?3, stop_worktree=NULL, stop_branch=NULL, stop_head=NULL WHERE host=?1 AND session_id=?2 AND turn_open=1",
+        params![host, sid, cg],
+    )? > 0)
+}
+
 /// The branch and HEAD read for each closed turn that has none (spec section 2, Stop attribution): the worktree bound at its prompt, read
 /// without the connection held and stored only while the row and its close generation are as they were read; a failed read stores the
 /// unknown branch and no HEAD. A turn is read once, whatever closed after it; a later answer replacing its own keeps the first attribution.
@@ -687,11 +755,11 @@ pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Resul
         // the file as scanned: a host that wrote since has not been looked at
         let same = std::fs::metadata(p).is_ok_and(|m| (m.len(), m.modified().ok()) == scanned);
         // the close keeps the time of the last activity, never after the clock rule's time (read without recording a jump; while it gives none, the
-        // machine's clock bounds it) and never before the capture, also where the capture is later than that bound
+        // machine's clock bounds it) and never before the capture or the move to its work, also where that is later than that bound
         let bound = policy::peek_now(&tx, w)?.unwrap_or(w).max(captured);
         let n = if same {
             tx.execute(
-                "UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1
+                "UPDATE turn SET closed_ms=max(?4, coalesce(work_ms, 0)), close_gen=?5, close_end=?6, version=version+1
                   WHERE host=?1 AND session_id=?2 AND turn=?3 AND closed_ms IS NULL
                     AND EXISTS (SELECT 1 FROM session WHERE host=?1 AND session_id=?2 AND hook_seq=?7 AND transcript_path IS ?8
                                 AND (transcript_path IS NOT NULL OR worktree_id=?9))",
@@ -702,13 +770,9 @@ pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Resul
         };
         if n > 0 {
             // the close is a Stop for the session (its hook generation is the one scanned, so no newer prompt or Stop is overwritten here)
-            tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![h, sid, w])?;
-            let stop = tx.execute(
-                "UPDATE session SET turn_open=0, stop_seq=?3, stop_worktree=NULL, stop_branch=NULL, stop_head=NULL WHERE host=?1 AND session_id=?2 AND turn_open=1",
-                params![h, sid, cg],
-            )?;
+            let stop = end_open(&tx, &h, &sid, cg, w)?;
             tx.commit()?;
-            closed.push((host, sid, stop > 0));
+            closed.push((host, sid, stop));
         }
     }
     Ok(closed)

@@ -8319,7 +8319,8 @@ fn p3_a_round_ends_when_nothing_unexamined_is_left_so_a_session_that_ran_is_not_
     let ty = lab.transcript("y");
     append(&ty, &[xu("work-y")]);
     lab.pending(Host::Codex, "Y", &ty, t + 12 * MIN);
-    lab.sql("UPDATE session SET handoff=0");
+    // on no work: on the one that X's first summary began, the older group would go first (0057 spec 2)
+    lab.sql("UPDATE session SET handoff=0; UPDATE turn SET work_id=NULL");
     lab.check(t + 20 * MIN);
     assert_eq!(calls_of(&lab), ["X", "Y", "X"], "both run in the new round, the newer Stop first");
     // an arrival before every check never keeps X out
@@ -8329,7 +8330,7 @@ fn p3_a_round_ends_when_nothing_unexamined_is_left_so_a_session_that_ran_is_not_
         let tz = lab.transcript(&format!("z{k}"));
         append(&tz, &[xu("work-z")]);
         lab.pending(Host::Codex, &format!("Z{k}"), &tz, t + (31 + 10 * k) * MIN);
-        lab.sql("UPDATE session SET handoff=0");
+        lab.sql("UPDATE session SET handoff=0; UPDATE turn SET work_id=NULL");
         let before = calls_of(&lab).len();
         lab.check(t + (38 + 10 * k) * MIN);
         assert_eq!(calls_of(&lab)[before..], [format!("Z{k}"), "X".to_string()], "round {k}");

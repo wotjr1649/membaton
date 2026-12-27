@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "16";
+pub const SCHEMA_VERSION: &str = "17";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -392,6 +392,51 @@ pub fn migrate_16(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
     let after = rows("")?;
     if after != before || dangling != 0 {
         return Err(refused(&format!("schema 16 would lose or orphan rows: {before} became {after}, {dangling} dangling keys")));
+    }
+    Ok(())
+}
+
+/// Schema 16 to 17 (0057 works in order, spec 1): when what an edit says happened, as (time, number), and which turns were on a work. No text.
+///
+/// - `handoff`: the position of the goal (kept when the goal is cleared), of the last summary applied (`applied`), of "done" with the session
+///   that said it, and of the end of a work that a summary ended. `handoff_item`: the position of the entry. A goal or entry without one counts
+///   by its `goal_ms` or `written_ms` and its revision or id.
+/// - `work_turn`: the consumed and aged-out turns of a work. The session has no reference: its row can go before.
+/// - `turn.work_ms`: since when the turn is on its work, when it was moved there; NULL: since its capture. The index finds the sessions
+///   with closed turns that wait on a work, each with its first.
+/// - An end that a summary made stands at its time and the work's present revision. Nothing else is made up.
+#[doc(hidden)]
+pub const MIGRATE_17: [&str; 19] = [
+    "ALTER TABLE handoff ADD COLUMN goal_pos_ms INTEGER",
+    "ALTER TABLE handoff ADD COLUMN goal_pos INTEGER",
+    "ALTER TABLE handoff ADD COLUMN applied_ms INTEGER",
+    "ALTER TABLE handoff ADD COLUMN applied INTEGER",
+    "ALTER TABLE handoff ADD COLUMN done_ms INTEGER",
+    "ALTER TABLE handoff ADD COLUMN done_pos INTEGER",
+    "ALTER TABLE handoff ADD COLUMN done_host TEXT",
+    "ALTER TABLE handoff ADD COLUMN done_session TEXT",
+    "ALTER TABLE handoff ADD COLUMN end_pos_ms INTEGER",
+    "ALTER TABLE handoff ADD COLUMN end_pos INTEGER",
+    "ALTER TABLE handoff_item ADD COLUMN pos_ms INTEGER",
+    "ALTER TABLE handoff_item ADD COLUMN pos INTEGER",
+    "CREATE TABLE work_turn(work_id INTEGER NOT NULL REFERENCES handoff(id) ON DELETE CASCADE, host TEXT NOT NULL, session_id TEXT NOT NULL,
+       turn INTEGER NOT NULL, captured_ms INTEGER NOT NULL, closed_ms INTEGER NOT NULL, PRIMARY KEY(host, session_id, turn)) WITHOUT ROWID",
+    "CREATE INDEX work_turn_work ON work_turn(work_id, closed_ms)",
+    "CREATE INDEX work_turn_closed ON work_turn(closed_ms)",
+    "ALTER TABLE turn ADD COLUMN work_ms INTEGER",
+    "CREATE INDEX turn_waiting ON turn(work_id, host, session_id, closed_ms, turn) WHERE closed_ms IS NOT NULL",
+    "UPDATE handoff SET end_pos_ms = ended_ms, end_pos = revision WHERE ended_by = 'summarizer'",
+    "UPDATE meta SET v='17' WHERE k='schema_version'",
+];
+
+/// Schema 16 to 17 inside the caller's transaction; `stop` as for [`migrate_16`].
+#[doc(hidden)]
+pub fn migrate_17(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
+    for (i, sql) in MIGRATE_17.iter().enumerate() {
+        if i == stop {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some("schema 17 stopped".into())));
+        }
+        tx.execute_batch(sql)?;
     }
     Ok(())
 }
@@ -814,6 +859,7 @@ fn create(conn: &mut Connection) -> rusqlite::Result<()> {
     if !has_meta(&tx)? {
         steps_to_15(&tx)?;
         migrate_16(&tx, usize::MAX)?;
+        migrate_17(&tx, usize::MAX)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -854,7 +900,7 @@ pub fn steps_to_15(tx: &Connection) -> rusqlite::Result<()> {
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -898,7 +944,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 16, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 17, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -1033,6 +1079,10 @@ fn migration_steps(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("15") {
         migrate_16(&tx, usize::MAX)?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("16") {
+        migrate_17(&tx, usize::MAX)?;
         indexed = true;
     }
     tx.commit()?;
@@ -1202,11 +1252,11 @@ mod guard_tests {
     fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
         let d = Dir::new();
         let c = open(&d.db()).unwrap();
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"] {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
-        for v in BAD.into_iter().chain([Some("0"), Some("17")]) {
+        for v in BAD.into_iter().chain([Some("0"), Some("18")]) {
             set_version(&d.db(), v);
             assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
         }
@@ -1229,7 +1279,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);

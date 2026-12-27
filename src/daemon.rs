@@ -570,6 +570,7 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
         return bad_request("ack needs seq, shown or doc");
     }
     let core = app.core.clone();
+    let replaces = event == "session-start" && req.source.as_deref() == Some("clear");
     match tokio::task::spawn_blocking(move || {
         let resp = core.hook(host, &req);
         // the scheduler checks after every hook; after a Stop the branch is read off the hook's path
@@ -581,6 +582,16 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
                 if let Err(e) = summarizer::turn::attribute(&c) {
                     crate::hooklog::append(&c.summarizer.home, host.as_str(), "summarizer", &format!("branch read for a turn failed: database error: {e}"));
                 }
+            });
+        }
+        // the session that a start after `/clear` replaced may have been given its Stop: both of its reads
+        if replaces {
+            let c = core.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = summarizer::restart_reads(&c) {
+                    crate::hooklog::append(&c.summarizer.home, host.as_str(), "summarizer", &format!("branch read after /clear failed: database error: {e}"));
+                }
+                c.summarizer.wake();
             });
         }
         if event == "stop" {

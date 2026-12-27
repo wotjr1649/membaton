@@ -41,7 +41,7 @@ use transcript::{Class, Part, Scanned};
 /// The scheduler checks this often, and after every hook.
 pub const CHECK_EVERY: Duration = Duration::from_secs(30);
 const MINUTE: i64 = 60_000;
-/// Runs per check at most; the next check continues the round (0018 spec 4).
+/// Runs per check at most, those that a group was held back before not counted; the next check continues the round (0018 spec 4).
 // shortcut: a bound against a run that never clears its session; raise if a backlog ever needs more.
 const RUNS_PER_CHECK: usize = 100;
 
@@ -1287,7 +1287,7 @@ pub fn stop_read(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<
     Ok(())
 }
 
-/// At daemon start: the branch read again for pending sessions that have none stored; a database error is logged per
+/// At daemon start, and after a start that replaced a session: the branch read again for pending sessions that have none stored; a database error is logged per
 /// session and the others go on.
 pub fn restart_reads(core: &Core) -> rusqlite::Result<()> {
     let rows: Vec<(String, String)> = {
@@ -1484,7 +1484,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     // the sessions this check did not look at itself are judged for the recent turns now (the ones it did were scanned by its own look)
     let judged = judge_pass(core, &s);
     // the round ends when no pending session is left that it has not examined, whatever ended the check (spec 3)
-    if calls_open(core, list, now()).and_then(|c| digest::next_key(core, &round, c)).is_ok_and(|k| k.is_none()) {
+    if calls_open(core, list, now()).and_then(|c| digest::next_key(core, |k| round.contains(k), c)).is_ok_and(|k| k.is_none()) {
         round.clear();
     }
     *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()) = round;
@@ -1652,16 +1652,19 @@ fn gate_held(core: &Core) -> rusqlite::Result<()> {
 
 /// The runs of one check, one piece per session: handoffs first, then the most recent Stop first, then the open
 /// turns without a Stop. The order is that of the sessions the round has not examined yet, taken afresh at each look, so a new
-/// handoff or newer work goes ahead of the old tail (spec 3).
+/// handoff or newer work goes ahead of the old tail (spec 3), but not of an older group of its own work that can run (0057 spec 2).
 fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() -> i64, round: &mut HashSet<Key>) -> rusqlite::Result<()> {
     // the delivery check above, again between runs once 30 s have passed (0016 P0 row 5)
     let mut delivered = now();
     // the round ends when no session is left that it has not examined; the next check then starts a new one
-    if digest::next_key(core, round, calls_open(core, list, delivered)?)?.is_none() {
+    if digest::next_key(core, |k| round.contains(k), calls_open(core, list, delivered)?)?.is_none() {
         round.clear();
     }
-    let mut looks = core.summarizer.examine_limit();
-    for _ in 0..core.summarizer.pass_limit() {
+    let mut check = digest::Check::new(core);
+    // a group held back or changed before its call is no run: a backlog of them would end every check before the work behind it (0057 spec 2).
+    // Each such pass takes a look at least, so the limit of looks bounds them
+    let mut runs = 0;
+    while runs < core.summarizer.pass_limit() {
         // before each run: the daemon's shutdown or a waiting `summarizer test` ends this check (the test wakes the next one)
         if core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return Ok(());
@@ -1690,18 +1693,18 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
         }
         // a call needs an available backend; the flagged work of before 0022 does not (it is no call)
         let calls = kept && calls_open(core, list, w)?;
-        let Some(work) = digest::next_due(core, s, w, round, &mut looks, calls)? else { return Ok(()) };
+        let Some(work) = digest::next_due(core, s, w, round, &mut check, calls)? else { return Ok(()) };
         let key: Key = match &work {
             digest::Work::Legacy(host, sid) => (host.as_str(), sid.clone()),
             digest::Work::Call(c) => (c.p.host.as_str(), c.p.session_id.clone()),
         };
         core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).push(key.clone());
         let r = match &work {
-            digest::Work::Legacy(host, sid) => digest::legacy(core, *host, sid, w),
-            digest::Work::Call(c) => digest::run(core, s, list, c, now),
+            digest::Work::Legacy(host, sid) => digest::legacy(core, *host, sid, w).map(|()| true),
+            digest::Work::Call(c) => digest::run(core, s, list, c, now).map(|ran| check.ran(c, ran)),
         };
         core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != key);
-        r?;
+        runs += usize::from(r?);
     }
     Ok(())
 }

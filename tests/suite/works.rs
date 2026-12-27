@@ -2780,3 +2780,1201 @@ fn a_late_summary_of_earlier_turns_leaves_the_work_the_agent_began_after_them() 
     assert_eq!((outcomes(&lab), works(&lab)), (vec!["written".to_string()], 2));
     assert_eq!((work_of(&lab, "S"), turns_of(&lab, "S"), texts(&lab, w)), (Some(w), vec![Some(w)], vec!["open of goal W".to_string()]));
 }
+
+// ---- 0057 P1: positions, the turns of a work, the start after /clear, the order of runs ----
+
+type Pos = (Option<i64>, Option<i64>);
+
+/// A stored position of a work: `goal_pos`, `end_pos` or `applied`.
+fn pos_of(lab: &Lab, work: i64, c: &str) -> Pos {
+    lab.core.conn().query_row(&format!("SELECT {c}_ms, {c} FROM handoff WHERE id=?1"), [work], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+fn pos_in(lab: &Lab, text: &str) -> Pos {
+    lab.core.conn().query_row("SELECT pos_ms, pos FROM handoff_item WHERE text=?1", [text], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+/// The position of a summary of the turns that `sid` has waiting now: the close time and number of the last one.
+fn last_of(lab: &Lab, sid: &str) -> Pos {
+    lab.core.conn().query_row("SELECT closed_ms, turn FROM turn WHERE session_id=?1 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+/// The time of the work's last revision and its number: the position of the edit that wrote it.
+fn edit_of(lab: &Lab, work: i64) -> Pos {
+    lab.core.conn().query_row("SELECT r.at_ms, r.revision FROM handoff h JOIN handoff_rev r ON r.work_id = h.id AND r.revision = h.revision WHERE h.id=?1", [work], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+/// Every row of `work_turn`: the work, the session and the times it was on it.
+fn on_works(lab: &Lab) -> Vec<(i64, String, i64, i64)> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT work_id, session_id, captured_ms, closed_ms FROM work_turn ORDER BY turn").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// The capture and close of the one waiting turn of `sid`.
+fn times_of(lab: &Lab, sid: &str) -> (i64, i64) {
+    lab.core.conn().query_row("SELECT captured_ms, closed_ms FROM turn WHERE session_id=?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+/// 1.1: what an agent wrote stands at its edit, what a summary wrote at the close of the group's last turn, however late it is applied.
+#[test]
+fn an_edit_stands_at_its_revision_and_a_summary_at_the_close_of_its_last_turn() {
+    let (lab, t, a, _) = works_ab();
+    let made = edit_of(&lab, a);
+    assert_eq!((pos_in(&lab, "open of goal A"), pos_of(&lab, a, "goal_pos"), pos_of(&lab, a, "applied")), (made, made, (None, None)));
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    turn(&lab, Host::Claude, "A", "p2", t + 5000);
+    let at = last_of(&lab, "A");
+    lab.fake.push(reply(json!({"goal": "goal A, by a summary", "add": {"changed": ["by a summary"]}})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((pos_in(&lab, "by a summary"), pos_of(&lab, a, "goal_pos"), pos_of(&lab, a, "applied")), (at, at, at));
+    assert!(lab.n("SELECT written_ms > pos_ms FROM handoff_item WHERE text='by a summary'") == 1, "the row still says when it was written");
+    assert_eq!(pos_in(&lab, "open of goal A"), made, "what the summary did not say stays where it was");
+    // the end of the goal alone is a statement about the goal: its position outlives it
+    turn(&lab, Host::Claude, "A", "p3", t + 30 * MIN);
+    let at = last_of(&lab, "A");
+    lab.fake.push(finished(&[]));
+    lab.check(t + 50 * MIN);
+    assert_eq!((state_of(&lab, a), pos_of(&lab, a, "goal_pos"), pos_of(&lab, a, "applied"), pos_of(&lab, a, "end_pos")), ((None, String::new()), at, at, (None, None)));
+    // and so does that of a clear by the user
+    call(&lab, Host::Claude, "A", json!({"goal": "goal A again"})).unwrap();
+    assert_eq!(pos_of(&lab, a, "goal_pos"), edit_of(&lab, a));
+    cli(&lab, "clear", Some(a), t + 60 * MIN).unwrap();
+    assert_eq!((goal(&lab, a), pos_of(&lab, a, "goal_pos")), (String::new(), edit_of(&lab, a)));
+}
+
+/// 1.1: the same words again raise the position of what is there, by an agent and by a summary, and change nothing else.
+#[test]
+fn a_repetition_raises_the_position_and_is_no_change() {
+    let (lab, t, a, _) = works_ab();
+    let rows = |lab: &Lab| {
+        let c = lab.core.conn();
+        let q = |sql: &str| c.query_row(sql, [a], |r| r.get::<_, String>(0)).unwrap();
+        (q("SELECT json_array(goal, goal_host, goal_session, goal_ms, goal_expires_ms, revision, base_rev, updated_ms, expires_ms, host) FROM handoff WHERE id=?1"),
+         q("SELECT json_group_array(json_array(id, section, text, host, session_id, written_ms, expires_ms, basis)) FROM handoff_item WHERE work_id=?1"),
+         q("SELECT json_array(count(*), max(revision)) FROM handoff_rev WHERE work_id=?1"))
+    };
+    let (before, made) = (rows(&lab), edit_of(&lab, a));
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    let again = json!({"goal": "goal A", "add": {"open": ["open of goal A"]}});
+    assert_eq!(call(&lab, Host::Claude, "A", again).unwrap()["applied"].as_bool(), Some(false));
+    let (of_entry, of_goal) = (pos_in(&lab, "open of goal A"), pos_of(&lab, a, "goal_pos"));
+    assert!(of_entry > last_of(&lab, "A") && of_entry == of_goal && of_entry.1 > made.1, "after the turn that closed before it: {of_entry:?} {of_goal:?}");
+    assert_eq!(rows(&lab), before);
+    // by a summary, whose edit changes nothing either
+    turn(&lab, Host::Claude, "A", "p2", t + 5000);
+    let at = last_of(&lab, "A");
+    lab.fake.push(reply(json!({"goal": "goal A", "add": {"open": ["open of goal A"]}})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((pos_in(&lab, "open of goal A"), pos_of(&lab, a, "goal_pos"), pos_of(&lab, a, "applied"), rows(&lab)), (at, at, at, before.clone()));
+    // removed and said again in one answer it was meant to stay; beside it another entry is new
+    turn(&lab, Host::Claude, "A", "p3", t + 30 * MIN);
+    let at = last_of(&lab, "A");
+    let id = entry(&lab, "open of goal A");
+    lab.fake.push(reply(json!({"goal": "goal A", "remove": [id], "add": {"open": ["open of goal A", "one more"]}})));
+    lab.check(t + 50 * MIN);
+    assert_eq!((pos_in(&lab, "open of goal A"), pos_in(&lab, "one more"), pos_of(&lab, a, "goal_pos"), entry(&lab, "open of goal A")), (at, at, at, id));
+    // an agent's edit that repeats one and adds another
+    call(&lab, Host::Claude, "A", json!({"add": {"open": ["open of goal A", "two more"]}})).unwrap();
+    assert_eq!((pos_in(&lab, "open of goal A"), pos_in(&lab, "two more"), pos_of(&lab, a, "goal_pos")), (edit_of(&lab, a), edit_of(&lab, a), at));
+}
+
+/// 1.1 and 1.3: a repetition from before lowers nothing; what has no position counts by its time and id or revision.
+#[test]
+fn a_repetition_from_before_lowers_no_position() {
+    for migrated in [false, true] {
+        let (lab, t, a, _) = works_ab();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        call(&lab, Host::Codex, "B", json!({"work": a, "goal": "goal A, later", "add": {"open": ["said later"]}})).unwrap();
+        if migrated {
+            lab.sql("UPDATE handoff SET goal_pos_ms=NULL, goal_pos=NULL; UPDATE handoff_item SET pos_ms=NULL, pos=NULL");
+        }
+        // the group of the turn ended before both were written
+        lab.sql(&format!("UPDATE turn SET captured_ms={0}, closed_ms={0}", t - 1000));
+        let before = (pos_in(&lab, "said later"), pos_of(&lab, a, "goal_pos"));
+        lab.fake.push(reply(json!({"goal": "goal A, later", "add": {"open": ["said later"]}})));
+        lab.check(t + 20 * MIN);
+        assert_eq!((outcomes(&lab), pos_in(&lab, "said later"), pos_of(&lab, a, "goal_pos")), (vec!["written".to_string()], before.0, before.1), "migrated {migrated}");
+        assert_eq!(pos_of(&lab, a, "applied").0, Some(t - 1000));
+        // a later one raises both
+        turn(&lab, Host::Claude, "A", "p2", t + 30 * MIN);
+        let at = last_of(&lab, "A");
+        lab.fake.push(reply(json!({"goal": "goal A, later", "add": {"open": ["said later"]}})));
+        lab.check(t + 50 * MIN);
+        assert_eq!((pos_in(&lab, "said later"), pos_of(&lab, a, "goal_pos"), pos_of(&lab, a, "applied")), (at, at, at), "migrated {migrated}");
+        // and the last summary applied stays the latest one
+        turn(&lab, Host::Claude, "A", "p3", t + 60 * MIN);
+        lab.sql(&format!("UPDATE turn SET captured_ms={0}, closed_ms={0}", t + 1000));
+        lab.fake.push(reply(json!({"add": {"next": ["of an earlier turn"]}})));
+        lab.check(t + 80 * MIN);
+        assert_eq!((pos_in(&lab, "of an earlier turn").0, pos_of(&lab, a, "applied")), (Some(t + 1000), at), "migrated {migrated}");
+    }
+}
+
+/// 1.1: an entry that goes along to another work keeps its position, unless the answer says it again.
+#[test]
+fn a_moved_entry_keeps_its_position() {
+    let (lab, t, a, _) = works_ab();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["not said again"], "open": ["said again"]}})).unwrap();
+    let made = edit_of(&lab, a);
+    turn(&lab, Host::Claude, "A", "p2", t + 5000);
+    let at = last_of(&lab, "A");
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"open": ["said again"]}})));
+    lab.check(t + 20 * MIN);
+    let n = work_of(&lab, "A").unwrap();
+    assert!(n != a && texts(&lab, n).len() == 2, "{:?}", texts(&lab, n));
+    assert_eq!((pos_in(&lab, "not said again"), pos_in(&lab, "said again")), (made, at));
+    // the summary was applied to the work its edit went into and to the one it took entries from
+    assert_eq!((pos_of(&lab, n, "goal_pos"), pos_of(&lab, n, "applied"), pos_of(&lab, a, "applied")), (at, at, at));
+}
+
+/// 1.1: the end that a summary made has its position as long as the work is ended by it.
+#[test]
+fn the_end_a_summary_made_has_its_position_until_the_work_is_live_or_ended_by_the_user() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "A", t);
+    let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"tried": ["step"]}})).unwrap()["work"].as_i64().unwrap();
+    let end = |id: &str, w: i64| {
+        turn(&lab, Host::Claude, "A", id, w);
+        let at = last_of(&lab, "A");
+        lab.fake.push(finished(&[]));
+        lab.check(w + 20 * MIN);
+        assert_eq!((state_of(&lab, a).0.as_deref(), pos_of(&lab, a, "end_pos")), (Some("summarizer"), at), "{id}");
+        assert!(lab.n("SELECT ended_ms > end_pos_ms FROM handoff") == 1, "{id}: the time of the ending stays apart");
+        at
+    };
+    end("p1", t + 1000);
+    // an edit that brings it back
+    call(&lab, Host::Claude, "A", json!({"work": a, "add": {"tried": ["back"]}})).unwrap();
+    assert_eq!((state_of(&lab, a).0, pos_of(&lab, a, "end_pos")), (None, (None, None)));
+    end("p2", t + 30 * MIN);
+    // a restore
+    cli(&lab, "end", Some(a), t + 60 * MIN).unwrap();
+    assert_eq!((state_of(&lab, a).0.as_deref(), pos_of(&lab, a, "end_pos")), (Some("user"), (None, None)), "the user's end stands above it");
+    cli(&lab, "restore", Some(a), t + 61 * MIN).unwrap();
+    let at = end("p3", t + 70 * MIN);
+    // no deletion of text brings one back or moves its end
+    cli(&lab, "clear", Some(a), t + 100 * MIN).unwrap();
+    assert_eq!((state_of(&lab, a).0.as_deref(), pos_of(&lab, a, "end_pos")), (Some("summarizer"), at));
+    lab.sql("UPDATE handoff SET ended_ms=NULL, ended_by=NULL, end_pos_ms=NULL, end_pos=NULL");
+    call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"tried": ["anew"]}})).unwrap();
+    let at = end("p4", t + 110 * MIN);
+    handoff::exclude(&lab.core.conn(), "claude", "A").unwrap();
+    assert_eq!((texts(&lab, a).len(), state_of(&lab, a).0.as_deref(), pos_of(&lab, a, "end_pos")), (0, Some("summarizer"), at));
+    cli(&lab, "restore", Some(a), t + 140 * MIN).unwrap_err();
+    // a work left that ends
+    let lab = Lab::new(json!({}));
+    start(&lab, Host::Claude, "A", t);
+    let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"changed": ["uncommitted"]}})).unwrap()["work"].as_i64().unwrap();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    let at = last_of(&lab, "A");
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "remove": [entry(&lab, "uncommitted")], "add": {"open": ["of N"]}})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((state_of(&lab, a).0.as_deref(), pos_of(&lab, a, "end_pos"), pos_of(&lab, a, "applied")), (Some("summarizer"), at, at));
+    // one that loses only what the session's agent wrote during the turns, and one that loses nothing
+    for (own, want) in [(true, "edited"), (false, "not edited")] {
+        let (lab, t, a, _) = works_ab();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        if own {
+            call(&lab, Host::Claude, "A", json!({"add": {"tried": ["during the turn"]}})).unwrap();
+            turn(&lab, Host::Claude, "A", "p2", t + 5000);
+        }
+        let at = last_of(&lab, "A");
+        let remove: Vec<i64> = if own { vec![entry(&lab, "during the turn")] } else { vec![] };
+        lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "remove": remove, "add": {"open": ["of N"]}})));
+        lab.check(t + 20 * MIN);
+        assert_ne!(work_of(&lab, "A"), Some(a), "{want}");
+        assert_eq!(pos_of(&lab, a, "applied"), if own { at } else { (None, None) }, "{want}: {:?}", texts(&lab, a));
+    }
+}
+
+/// 1.2: every outcome that consumes a turn of a work leaves its row; one that keeps it leaves none.
+#[test]
+fn a_consumed_turn_of_a_work_leaves_when_it_was_on_it() {
+    let mut bad = Vec::new();
+    for case in ["written", "skip", "malformed twice", "failed", "no work"] {
+        let (lab, t, a, _) = works_ab();
+        if case == "no work" {
+            lab.sql("UPDATE session SET work_id=NULL WHERE session_id='A'");
+        }
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        let (from, to) = times_of(&lab, "A");
+        assert!(from < to, "{case}");
+        let steps = match case {
+            "written" => vec![reply(json!({"add": {"next": ["more"]}}))],
+            "malformed twice" => vec![Step::BadSchema, Step::BadSchema],
+            "failed" => vec![Step::Other],
+            _ => vec![reply(json!({"skip": true}))],
+        };
+        steps.into_iter().for_each(|s| lab.fake.push(s));
+        lab.check(t + 20 * MIN);
+        if case == "malformed twice" {
+            assert!(on_works(&lab).is_empty(), "the turn still waits");
+            lab.check(t + 40 * MIN);
+        }
+        let want = if matches!(case, "failed" | "no work") { vec![] } else { vec![(a, "A".to_string(), from, to)] };
+        if on_works(&lab) != want || turns_of(&lab, "A").len() != usize::from(case == "failed") {
+            bad.push(format!("{case}: {:?}, not {want:?}; {:?}", on_works(&lab), outcomes(&lab)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 1.2: a turn that only the outcome puts on a work is on it at its close and not before.
+#[test]
+fn a_turn_that_only_the_outcome_puts_on_a_work_is_on_it_at_its_close() {
+    let mut bad = Vec::new();
+    for case in ["listed", "same goal", "new", "without one before", "chosen since"] {
+        let (lab, t, a, b) = works_ab();
+        if case == "without one before" {
+            lab.sql("UPDATE session SET work_id=NULL WHERE session_id='A'");
+        }
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        let (_, to) = times_of(&lab, "A");
+        if case == "chosen since" {
+            // the agent begins a work after the group's last turn, which gives that work the turn; the session stays on it (0051 spec 5.4)
+            lab.sql("UPDATE turn SET work_id=NULL; UPDATE session SET work_id=NULL WHERE session_id='A'");
+            let w = begin(&lab, Host::Claude, "A", "goal W");
+            lab.sql(&format!("UPDATE turn SET work_id={w} WHERE session_id='A'"));
+        }
+        match case {
+            "listed" => {
+                lab.fake.push(reply(json!({"work": b})));
+                lab.fake.push(reply(json!({"work": b, "add": {"next": ["for B"]}})));
+            }
+            "same goal" => lab.fake.push(reply(json!({"work": 0, "goal": "goal B", "add": {"next": ["for B"]}}))),
+            _ => lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"next": ["of N"]}}))),
+        }
+        lab.check(t + 20 * MIN);
+        let on = if matches!(case, "listed" | "same goal") { b } else { lab.n("SELECT id FROM handoff WHERE goal='goal N'") };
+        if on_works(&lab) != [(on, "A".to_string(), to, to)] || on == a {
+            bad.push(format!("{case}: {:?}, not work {on} at {to}", on_works(&lab)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 1.2: a turn of a work that ages out unsent leaves its row too, and the row goes `retention.checkpoint` after the close, at the next prune.
+#[test]
+fn a_turn_that_ages_out_leaves_its_row_until_the_next_prune() {
+    let (lab, t, a, _) = works_ab();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    let (from, to) = times_of(&lab, "A");
+    let keep = lab.core.settings.retention_checkpoint.as_millis() as i64;
+    // the clock goes on by steps it takes as normal
+    lab.sql(&format!("UPDATE meta SET v='{}' WHERE k='high_water_ms'; UPDATE handoff SET expires_ms={1}, goal_expires_ms={1}; UPDATE handoff_item SET expires_ms={1}", to + keep, t + 90 * DAY));
+    assert_eq!(summarizer::turn::drop_old(&lab.core, to + keep).unwrap(), 0);
+    assert_eq!((turns_of(&lab, "A").len(), on_works(&lab)), (1, vec![]));
+    assert_eq!(summarizer::turn::drop_old(&lab.core, to + keep + 1).unwrap(), 1);
+    assert_eq!((turns_of(&lab, "A").len(), on_works(&lab)), (0, vec![(a, "A".to_string(), from, to)]));
+    handoff::prune(&lab.core.conn(), to + keep - 1, 7 * DAY, keep).unwrap();
+    assert_eq!(on_works(&lab).len(), 1, "a prune by an earlier time");
+    handoff::prune(&lab.core.conn(), to + keep, 7 * DAY, keep).unwrap();
+    assert_eq!((on_works(&lab), works(&lab)), (vec![], 2), "the work itself stays");
+}
+
+/// 1.2: a row goes with its work, with a clear of it and with the exclusion of its session, and not with the session's row.
+#[test]
+fn the_rows_of_a_work_go_with_it_with_a_clear_and_with_an_exclusion_but_not_with_the_sessions_row() {
+    let mut bad = Vec::new();
+    // the case and what is left of the rows of A on work a, B on work a and B on work b
+    for (case, left) in [
+        ("clear --work", vec!["B b"]),
+        ("clear --work of an emptied one", vec!["B b"]),
+        ("clear", vec![]),
+        ("purge", vec![]),
+        ("exclusion", vec!["B a", "B b"]),
+        ("prune", vec!["B b"]),
+        ("the session's row", vec!["A a", "B a", "B b"]),
+        ("a prune of the project's items", vec!["A a", "B a", "B b"]),
+    ] {
+        let (lab, t, a, b) = works_ab();
+        let cwd = lab.repo.to_string_lossy().into_owned();
+        let item = lab.core.admin_memory("decision-add", &json!({"cwd": cwd, "topic": "t", "title": "Use X", "body": "b"}), t + 500).unwrap()["id"].clone();
+        let mut w = t + 1000;
+        for (host, sid, id, work) in [(Host::Claude, "A", "a1", a), (Host::Codex, "B", "b1", a), (Host::Codex, "B", "b2", b)] {
+            lab.sql(&format!("UPDATE session SET work_id={work} WHERE session_id='{sid}'"));
+            turn(&lab, host, sid, id, w);
+            lab.fake.push(reply(json!({"skip": true})));
+            lab.check(w + 20 * MIN);
+            w += 30 * MIN;
+        }
+        assert_eq!(on_works(&lab).len(), 3, "{case}");
+        match case {
+            "clear --work" => drop(cli(&lab, "clear", Some(a), w).unwrap()),
+            "clear --work of an emptied one" => {
+                lab.sql(&format!("DELETE FROM handoff_item WHERE work_id={a}; UPDATE handoff SET goal='' WHERE id={a}"));
+                cli(&lab, "clear", Some(a), w).unwrap();
+            }
+            "clear" => drop(lab.core.admin_memory("handoff-clear", &json!({"cwd": cwd}), w).unwrap()),
+            "purge" => {
+                let plan = lab.core.admin_memory("purge-plan", &json!({"cwd": cwd, "topic": "t"}), w).unwrap();
+                lab.core.admin_memory("purge", &json!({"cwd": cwd, "topic": "t", "planned": [item], "planned_documents": plan["documents"]}), w).unwrap();
+            }
+            "exclusion" => exclusion::turn_off(&lab.core, "claude", "A").unwrap(),
+            "prune" => {
+                lab.sql(&format!("UPDATE handoff SET expires_ms=1, goal_expires_ms=1 WHERE id={a}"));
+                handoff::prune(&lab.core.conn(), w, 0, 30 * DAY).unwrap();
+            }
+            "the session's row" => lab.sql("DELETE FROM session"),
+            _ => drop(handoff::prune(&lab.core.conn(), w, 7 * DAY, 30 * DAY).unwrap()),
+        }
+        let got: Vec<String> = on_works(&lab).iter().map(|r| format!("{} {}", r.1, if r.0 == a { "a" } else { "b" })).collect();
+        if got != left {
+            bad.push(format!("{case}: {got:?}, not {left:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A forget takes the waiting turns of the sessions it reaches without an outcome: they leave no row, and the rows of before, which hold no
+/// text, stay.
+#[test]
+fn a_forget_leaves_the_rows_and_makes_none() {
+    let (lab, t, a, _) = works_ab();
+    let cwd = lab.repo.to_string_lossy().into_owned();
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    lab.fake.push(reply(json!({"skip": true})));
+    lab.check(t + 20 * MIN);
+    turn(&lab, Host::Claude, "A", "a2", t + 30 * MIN);
+    let item = lab.core.admin_memory("decision-add", &json!({"cwd": cwd, "topic": "t", "title": "Use X", "body": "b"}), t + 31 * MIN).unwrap()["id"].as_i64().unwrap();
+    lab.sql(&format!("UPDATE memory SET host='claude', session_id='A' WHERE id={item}"));
+    lab.core.admin_memory("forget", &json!({"cwd": cwd, "id": item}), t + 32 * MIN).unwrap();
+    assert_eq!((turns_of(&lab, "A").len(), on_works(&lab).iter().map(|r| r.0).collect::<Vec<_>>()), (0, vec![a]));
+}
+
+/// A hook of a Claude session of host process `pid`; a start says where it comes from.
+fn of_process(lab: &Lab, ev: &str, sid: &str, pid: i64, source: Option<&str>, w: i64, f: impl FnOnce(&mut HookRequest)) {
+    send(lab, Host::Claude, ev, sid, w, |r| {
+        (r.host_pid, r.host_ctime, r.source) = (Some(pid), Some(7), source.map(Into::into));
+        f(r);
+    });
+}
+
+/// The words of 0057 on "gone": a start after `/clear` proves that the session before it in its process is over. Its open turn closes then,
+/// whatever its transcript shows, as the stand-in would close it, and is summarized with the prompt alone.
+#[test]
+fn a_start_after_clear_closes_the_open_turn_of_the_session_it_replaces() {
+    let mut bad = Vec::new();
+    for transcript in ["grown", "not grown", "gone", "never there"] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        let never = lab.home().join("no such transcript.jsonl").to_string_lossy().into_owned();
+        let path = |r: &mut HookRequest| {
+            if transcript == "never there" {
+                r.transcript_path = Some(never.clone());
+            }
+        };
+        of_process(&lab, "session-start", "A1", 100, Some("startup"), t, path);
+        let a = begin(&lab, Host::Claude, "A1", "goal A");
+        of_process(&lab, "prompt", "A1", 100, None, t + 1000, |r| {
+            path(r);
+            (r.rid, r.prompt) = (hookcli::request_digest(Host::Claude, &json!({"prompt_id": "a1"})), Some("WORDS-BEFORE-CLEAR".into()));
+        });
+        let tp = lab.transcript("A1");
+        match transcript {
+            "grown" => crate::digest::append(&tp, &[json!({"type": "user", "message": {"role": "user", "content": "x"}})]),
+            "gone" => std::fs::remove_file(&tp).unwrap(),
+            _ => {}
+        }
+        of_process(&lab, "session-start", "A2", 100, Some("clear"), t + 5000, |_| {});
+        let row = || {
+            lab.core.conn().query_row(
+                "SELECT t.closed_ms, t.close_gen = s.stop_seq, t.answer IS NULL, t.version, s.turn_open, s.pending_ms, s.handoff, t.work_id
+                   FROM turn t JOIN session s ON s.host=t.host AND s.session_id=t.session_id WHERE t.session_id='A1'",
+                [],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<bool>>(1)?, r.get::<_, bool>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, i64>(6)?, r.get::<_, Option<i64>>(7)?)),
+            )
+            .unwrap()
+        };
+        let want = (Some(t + 5000), Some(true), true, 1, 0, Some(t + 5000), 1, Some(a));
+        if row() != want {
+            bad.push(format!("{transcript}: {:?}, not {want:?}", row()));
+            continue;
+        }
+        assert_eq!(work_of(&lab, "A2"), Some(a));
+        // the branch reads that follow the start, as the daemon makes them
+        summarizer::restart_reads(&lab.core).unwrap();
+        lab.fake.push(reply(json!({"add": {"next": ["go on"]}})));
+        // handed off by the start: no idle time is waited for
+        lab.check(t + 6000);
+        let inputs = lab.fake.inputs();
+        if inputs.len() != 1 || !inputs[0].contains("User: WORDS-BEFORE-CLEAR") || inputs[0].contains("Assistant:") || on_works(&lab) != [(a, "A1".to_string(), t + 1000, t + 5000)] {
+            bad.push(format!("{transcript}: {inputs:?} {:?}", on_works(&lab)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Its Stop can still come before the turn is consumed and then sets the answer; it closes nothing again.
+#[test]
+fn a_late_stop_after_clear_sets_the_answer_of_the_closed_turn() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    of_process(&lab, "session-start", "A1", 100, Some("startup"), t, |_| {});
+    begin(&lab, Host::Claude, "A1", "goal A");
+    prompt(&lab, Host::Claude, "A1", "a1", t + 1000);
+    of_process(&lab, "session-start", "A2", 100, Some("clear"), t + 5000, |_| {});
+    lab.stop(Host::Claude, "A1", &lab.transcript("A1"), "a1", Some("LATE-ANSWER"), t + 5500);
+    assert_eq!(lab.n("SELECT closed_ms FROM turn"), t + 5000, "the time of the start stays");
+    summarizer::restart_reads(&lab.core).unwrap();
+    lab.sql("UPDATE session SET handoff=1");
+    lab.check(t + 6000);
+    let inputs = lab.fake.inputs();
+    assert!(inputs.len() == 1 && inputs[0].contains("User: words of a1\nAssistant: LATE-ANSWER"), "{inputs:?}");
+}
+
+/// Only the newest other session of the same process and worktree is replaced, only by `/clear`, and one that is switched off is left alone.
+#[test]
+fn a_start_closes_no_open_turn_of_a_session_it_does_not_replace() {
+    let mut bad = Vec::new();
+    for case in ["replaced", "startup", "resume", "compact", "another process", "no process", "a newer one between", "another worktree", "switched off", "off on the disk"] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        let other = lab.home().parent().unwrap().join("other");
+        if case == "another worktree" {
+            git(&lab.repo, &["worktree", "add", "-q", other.to_str().unwrap(), "-b", "other"]);
+        }
+        of_process(&lab, "session-start", "A1", 100, Some("startup"), t, |_| {});
+        prompt(&lab, Host::Claude, "A1", "a1", t + 1000);
+        match case {
+            "a newer one between" => of_process(&lab, "session-start", "A3", 100, Some("startup"), t + 2000, |_| {}),
+            "switched off" => exclusion::turn_off(&lab.core, "claude", "A1").unwrap(),
+            "off on the disk" => mark_off(&lab, Host::Claude, "A1", false),
+            _ => {}
+        }
+        let source = if matches!(case, "startup" | "resume" | "compact") { case } else { "clear" };
+        of_process(&lab, "session-start", "A2", if case == "another process" { 200 } else { 100 }, Some(source), t + 5000, |r| {
+            if case == "no process" {
+                (r.host_pid, r.host_ctime) = (None, None);
+            }
+            if case == "another worktree" {
+                in_dir(r, &other);
+            }
+        });
+        let got = (lab.n("SELECT count(*) FROM turn WHERE closed_ms IS NULL"), lab.n("SELECT count(*) FROM turn WHERE closed_ms IS NOT NULL"));
+        let want = match case {
+            "replaced" => (0, 1),
+            "switched off" | "off on the disk" => (0, 0),
+            _ => (1, 0),
+        };
+        if got != want {
+            bad.push(format!("{case}: (open, closed) {got:?}, not {want:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Two sessions on work A of [`works_ab`]: the Claude session A and the Codex session C.
+fn two_on_a() -> (Lab, i64, i64, i64) {
+    let (lab, t, a, b) = works_ab();
+    start(&lab, Host::Codex, "C", t + 10);
+    call(&lab, Host::Codex, "C", json!({"work": a})).unwrap();
+    (lab, t, a, b)
+}
+
+/// Which prompts each call was sent, by their ids, in the order of the calls.
+fn sent(lab: &Lab, ids: &[&str]) -> Vec<String> {
+    lab.fake.inputs().iter().map(|i| ids.iter().filter(|id| i.contains(&format!("words of {id}"))).copied().collect::<Vec<_>>().join("+")).collect()
+}
+
+/// Spec 2: of two sessions that wait on one work the group that ended first is sent first, whichever the round comes to first.
+#[test]
+fn groups_waiting_on_one_work_are_sent_oldest_first() {
+    let mut bad = Vec::new();
+    for case in ["the newer Stop first", "a handoff of the newer one", "a handoff of the older one", "a stand-in close long after"] {
+        let (lab, t, a, _) = two_on_a();
+        // the turn that the stand-in closes began first, so its number is the lower one, but it lasted beyond C's
+        let stands_in = case == "a stand-in close long after";
+        if stands_in {
+            prompt(&lab, Host::Claude, "A", "a1", t + 1000);
+            let tp = lab.transcript("A");
+            crate::digest::append(&tp, &[json!({"type": "user", "message": {"role": "user", "content": "x"}})]);
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis((t + 9000) as u64);
+            std::fs::File::options().write(true).open(&tp).unwrap().set_modified(at).unwrap();
+        } else {
+            turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        }
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        let want = if stands_in { ["c1", "a1"] } else { ["a1", "c1"] };
+        match case {
+            "a handoff of the newer one" => lab.sql("UPDATE session SET handoff=(session_id='C')"),
+            "a handoff of the older one" => lab.sql("UPDATE session SET handoff=(session_id='A')"),
+            _ => lab.sql("UPDATE session SET handoff=0"),
+        }
+        lab.fake.push(reply(json!({"add": {"next": ["of the first"]}})));
+        lab.fake.push(reply(json!({"add": {"next": ["of the second"]}})));
+        lab.check(t + 180 * MIN);
+        if sent(&lab, &["a1", "c1"]) != want || texts(&lab, a) != ["open of goal A", "of the first", "of the second"] {
+            bad.push(format!("{case}: {:?}, not {want:?}; {:?}", sent(&lab, &["a1", "c1"]), texts(&lab, a)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Spec 2: a retry unit is a group: it is sent as it is, before a later group of another session.
+#[test]
+fn a_retry_unit_goes_before_a_later_group_of_its_work() {
+    let (lab, t, _, _) = two_on_a();
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    lab.fake.push(Step::BadSchema);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.n("SELECT count(*) FROM turn WHERE retry_unit IS NOT NULL"), 1);
+    turn(&lab, Host::Claude, "A", "a2", t + 21 * MIN);
+    turn(&lab, Host::Codex, "C", "c1", t + 22 * MIN);
+    turn(&lab, Host::Claude, "A", "a3", t + 23 * MIN);
+    lab.sql("UPDATE session SET handoff=(session_id='C')");
+    for _ in 0..3 {
+        lab.fake.push(reply(json!({"skip": true})));
+    }
+    lab.check(t + 40 * MIN);
+    // C's turn came before the last of the group that is left of A
+    assert_eq!(sent(&lab, &["a1", "a2", "a3", "c1"]), ["a1", "a1", "c1", "a2+a3"]);
+}
+
+/// Spec 2: an older group that may not run now, or stands behind a group of another work, is not waited for.
+#[test]
+fn an_older_group_that_may_not_run_now_is_passed_over() {
+    let mut bad = Vec::new();
+    for case in ["able", "held", "in backoff", "in use", "not attributed", "expired", "behind another work", "of another work"] {
+        let (lab, t, a, b) = two_on_a();
+        if case == "behind another work" {
+            lab.sql(&format!("UPDATE session SET work_id={b} WHERE session_id='A'"));
+            turn(&lab, Host::Claude, "A", "a0", t + 100);
+            lab.sql(&format!("UPDATE session SET work_id={a} WHERE session_id='A'"));
+        }
+        if case == "of another work" {
+            lab.sql(&format!("UPDATE session SET work_id={b} WHERE session_id='A'"));
+        }
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql("UPDATE session SET handoff=0");
+        match case {
+            "held" => lab.sql("UPDATE session SET hold_reason='policy', hold_record_sha=(SELECT json_array(json_array(turn, captured_ms)) FROM turn WHERE session_id='A') WHERE session_id='A'"),
+            "in backoff" => lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient' WHERE session_id='A'", t + DAY)),
+            "in use" => drop(prompt(&lab, Host::Claude, "A", "a2", t + 6000)),
+            "not attributed" => lab.sql("UPDATE turn SET stop_worktree=NULL WHERE session_id='A'"),
+            // a physical deletion hold keeps the row past its time
+            "expired" => lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('prune_hold_until_ms', '{}'); UPDATE turn SET closed_ms=2, captured_ms=1 WHERE session_id='A'", t + DAY)),
+            _ => {}
+        }
+        lab.sql("UPDATE session SET handoff=1 WHERE session_id='C'");
+        for _ in 0..3 {
+            lab.fake.push(reply(json!({"skip": true})));
+        }
+        lab.check(t + 20 * MIN);
+        let got = sent(&lab, &["a0", "a1", "a2", "c1"]);
+        let want: &[&str] = match case {
+            "able" => &["a1", "c1"],
+            "behind another work" => &["c1", "a0"],
+            "of another work" => &["c1", "a1"],
+            _ => &["c1"],
+        };
+        if got != want {
+            bad.push(format!("{case}: {got:?}, not {want:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Spec 2: a session that has run in the round goes again when its next group is the older one on the work.
+#[test]
+fn the_second_group_of_a_session_that_has_run_goes_before_a_later_one_of_its_work() {
+    let (lab, t, a, b) = two_on_a();
+    lab.sql(&format!("UPDATE session SET work_id={b} WHERE session_id='A'"));
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    lab.sql(&format!("UPDATE session SET work_id={a} WHERE session_id='A'"));
+    turn(&lab, Host::Claude, "A", "a2", t + 3000);
+    turn(&lab, Host::Codex, "C", "c1", t + 5000);
+    lab.sql("UPDATE session SET handoff=(session_id='A')");
+    for _ in 0..3 {
+        lab.fake.push(reply(json!({"skip": true})));
+    }
+    lab.check(t + 20 * MIN);
+    assert_eq!(sent(&lab, &["a1", "a2", "c1"]), ["a1", "a2", "c1"]);
+}
+
+/// Spec 2: the limits of a check count every look and every call; what they cut off goes on at the next one, in the same order. A check that one
+/// search used up without a call lets the session the order had come to run, so a limit of one look knows no older groups.
+#[test]
+fn an_order_that_the_limits_of_a_check_cut_off_goes_on_at_the_next() {
+    for (looks, runs, want) in [(300, 1, ["a1", "d1", "c1"]), (2, 25, ["a1", "d1", "c1"]), (2, 1, ["a1", "d1", "c1"]), (1, 25, ["c1", "d1", "a1"])] {
+        let (lab, t, a, _) = two_on_a();
+        start(&lab, Host::Codex, "D", t + 20);
+        call(&lab, Host::Codex, "D", json!({"work": a})).unwrap();
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        turn(&lab, Host::Codex, "D", "d1", t + 3000);
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql("UPDATE session SET handoff=0");
+        lab.core.summarizer.set_examine_limit(looks);
+        lab.core.summarizer.set_pass_limit(runs);
+        let n = looks_of(&lab);
+        for check in 0..3 {
+            lab.fake.push(reply(json!({"skip": true})));
+            let calls = lab.fake.inputs().len();
+            lab.check(t + 20 * MIN + check);
+            let seen = n.swap(0, std::sync::atomic::Ordering::SeqCst);
+            assert!(seen <= looks && lab.fake.inputs().len() - calls <= runs, "check {check}: {seen} looks of {looks}");
+        }
+        assert_eq!(sent(&lab, &["a1", "c1", "d1"]), want, "looks {looks}, runs {runs}");
+    }
+}
+
+/// Spec 2: a group whose result did not hold (stale) is not sent again at once, and the later ones of its work wait with it for the next check,
+/// whether it went ahead or the order came to it first, and whatever became of its session meanwhile. Other works go on.
+#[test]
+fn the_later_groups_of_a_work_wait_with_one_whose_result_did_not_hold() {
+    let mut bad = Vec::new();
+    for (first, meanwhile, then) in [
+        ("C", "", &["a1", "c1"][..]),
+        ("A", "", &["a1", "c1"]),
+        ("C", "in use", &["c1"]),
+        ("C", "its next turn closes after C's", &["c1", "a1+a2"]),
+        // the order had come to A in this round already, so its group is not the one that goes on
+        ("A", "its next turn closes after C's", &["c1"]),
+        ("C", "its turn is forgotten", &["c1"]),
+    ] {
+        let (lab, t, a, _) = two_on_a();
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        turn(&lab, Host::Codex, "B", "b1", t + 2000);
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql(&format!("UPDATE session SET handoff=(session_id='{first}')"));
+        let (core, s, id) = (lab.core.clone(), ses(&lab, Host::Codex, "B"), entry(&lab, "open of goal A"));
+        // another agent takes an entry out while the older group is being summarized
+        lab.tap(move || {
+            handoff_edit_call(&core, &s, serde_json::from_value(json!({"work": a, "remove": [id], "add": {"open": ["in its place"]}})).unwrap()).unwrap();
+            let sql = match meanwhile {
+                "in use" => "INSERT INTO turn(host, session_id, turn, captured_ms, worktree_id, work_id) SELECT host, session_id, turn+1000, captured_ms+1, worktree_id, work_id FROM turn WHERE session_id='A'",
+                "its next turn closes after C's" => {
+                    "INSERT INTO turn(host, session_id, turn, prompt, captured_ms, closed_ms, worktree_id, work_id, stop_worktree, stop_branch, stop_head)
+                     SELECT host, session_id, turn+1000, 'words of a2', captured_ms+1, closed_ms+9000, worktree_id, work_id, stop_worktree, stop_branch, stop_head FROM turn WHERE session_id='A'"
+                }
+                "its turn is forgotten" => "DELETE FROM turn WHERE session_id='A'",
+                _ => "",
+            };
+            core.conn().execute_batch(sql).unwrap();
+        });
+        for _ in 0..5 {
+            lab.fake.push(reply(json!({"skip": false, "add": {"next": ["x"]}})));
+        }
+        let ids = ["a1", "a2", "b1", "c1"];
+        lab.check(t + 20 * MIN);
+        let (one, stale) = (sent(&lab, &ids), outcomes(&lab)[0].clone());
+        lab.check(t + 21 * MIN);
+        let two = sent(&lab, &ids).split_off(one.len());
+        if one != ["a1", "b1"] || stale != "stale" || two != then {
+            bad.push(format!("{first} first, {meanwhile}: {one:?} ({stale}), then {two:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Spec 2: a group that is held back before its call has no result that could not hold. Here the state of the author of the work's document
+/// cannot be read, which keeps every input that shows it from being sent; a group without text needs none and is not kept waiting.
+#[test]
+fn a_group_held_back_before_its_call_keeps_no_later_one_waiting() {
+    for first in ["A", "C"] {
+        let (lab, t, _, _) = two_on_a();
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql(&format!("UPDATE session SET handoff=(session_id='{first}'); UPDATE turn SET prompt='', answer='' WHERE session_id='C'"));
+        lab.sql("UPDATE handoff SET goal_host='codex', goal_session='B'; UPDATE handoff_item SET host='codex', session_id='B'");
+        mark_off(&lab, Host::Codex, "B", true);
+        let n = steps_of(&lab, "snapshot");
+        lab.check(t + 20 * MIN);
+        let left = (turns_of(&lab, "A").len(), turns_of(&lab, "C").len());
+        assert_eq!((left, lab.fake.inputs().len()), ((1, 0), 0), "{first} first");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2, "{first} first: each once");
+        std::fs::remove_file(exclusion::marker_path(&lab.home(), Host::Codex, "B")).unwrap();
+        lab.fake.push(reply(json!({"skip": true})));
+        lab.check(t + 21 * MIN);
+        assert_eq!(sent(&lab, &["a1", "c1"]), ["a1"], "{first} first");
+    }
+}
+
+/// Spec 2: whether an older group may run is judged at each look: one whose backoff ended while another ran is waited for again.
+#[test]
+fn an_older_group_whose_backoff_ends_during_the_round_goes_before_the_later_one() {
+    let (lab, t, a, _) = two_on_a();
+    start(&lab, Host::Codex, "D", t + 20);
+    call(&lab, Host::Codex, "D", json!({"work": a})).unwrap();
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    turn(&lab, Host::Codex, "D", "d1", t + 3000);
+    turn(&lab, Host::Codex, "C", "c1", t + 5000);
+    lab.sql(&format!("UPDATE session SET handoff=0; UPDATE session SET retry_ms={}, retry_reason='transient' WHERE session_id='A'", t + DAY));
+    let core = lab.core.clone();
+    lab.tap(move || core.conn().execute_batch("UPDATE session SET retry_ms=NULL, retry_reason=NULL").unwrap());
+    for _ in 0..3 {
+        lab.fake.push(reply(json!({"skip": true})));
+    }
+    lab.check(t + 20 * MIN);
+    assert_eq!(sent(&lab, &["a1", "c1", "d1"]), ["d1", "a1", "c1"]);
+}
+
+/// Spec 2: a check begins anew where the limit cut the one before off: a backoff that ended between them counts, and a session that is in use
+/// since then puts nothing ahead of another work.
+#[test]
+fn what_changed_between_two_checks_counts_in_the_order() {
+    for (case, looks, want) in [("a backoff ended", 3, ["a1", "d1", "c1", "b1"]), ("the later session is in use", 2, ["b1", "a1", "d1", ""])] {
+        let (lab, t, a, b) = two_on_a();
+        for (sid, work) in [("D", a), ("E", b)] {
+            start(&lab, Host::Codex, sid, t + 20);
+            call(&lab, Host::Codex, sid, json!({"work": work})).unwrap();
+        }
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        // the sessions as the order comes to them, the last first: E is in use, so the look at it leaves less of the limit for the search
+        if case == "a backoff ended" {
+            turn(&lab, Host::Codex, "B", "b1", t + 2000);
+        }
+        turn(&lab, Host::Codex, "D", "d1", t + 3000);
+        if case != "a backoff ended" {
+            turn(&lab, Host::Codex, "B", "b1", t + 4000);
+        }
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        turn(&lab, Host::Codex, "E", "e1", t + 6000);
+        prompt(&lab, Host::Codex, "E", "e2", t + 7000);
+        lab.sql("UPDATE session SET handoff=0");
+        if case == "a backoff ended" {
+            lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient' WHERE session_id='A'", t + 20 * MIN + 1));
+        }
+        lab.core.summarizer.set_examine_limit(looks);
+        lab.check(t + 20 * MIN);
+        assert!(lab.fake.inputs().is_empty(), "{case}: {:?}", sent(&lab, &["a1", "b1", "c1", "d1"]));
+        if case != "a backoff ended" {
+            prompt(&lab, Host::Codex, "C", "c2", t + 20 * MIN);
+        }
+        for n in 1..=4 {
+            lab.fake.push(reply(json!({"skip": true})));
+            lab.check(t + 20 * MIN + n);
+        }
+        assert_eq!(sent(&lab, &["a1", "b1", "c1", "d1"]), want.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>(), "{case}");
+    }
+}
+
+/// How often a check came to a step.
+fn steps_of(lab: &Lab, step: &'static str) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = n.clone();
+    lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |what| {
+        if what == step {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    n
+}
+
+fn looks_of(lab: &Lab) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    steps_of(lab, "examine")
+}
+
+/// Spec 2: each session the search for an older group comes to is one look of the check. One search that needs more than the whole limit does not
+/// keep the work from its calls: the session the order had come to runs.
+#[test]
+fn the_search_for_an_older_group_counts_against_the_limit_of_the_check() {
+    for (looks, other_first, calls) in [(300, false, [(1, 11), (0, 0)]), (11, false, [(1, 11), (0, 0)]), (4, false, [(1, 4), (0, 0)]), (4, true, [(0, 4), (1, 4)])] {
+        let (lab, t, a, b) = two_on_a();
+        for i in 0..10 {
+            let sid = format!("X{i}");
+            start(&lab, Host::Codex, &sid, t + 20 + i);
+            // its group on work A stands behind one of work B
+            for (work, id) in [(b, "x"), (a, "y")] {
+                lab.sql(&format!("UPDATE session SET work_id={work} WHERE session_id='{sid}'"));
+                turn(&lab, Host::Codex, &sid, &format!("{id}{i}"), t + 1000 + i);
+            }
+        }
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql("UPDATE session SET handoff=(session_id='C')");
+        if other_first {
+            // in backoff: it costs a look
+            turn(&lab, Host::Codex, "B", "b1", t + 6000);
+            lab.sql(&format!("UPDATE session SET handoff=1, retry_ms={}, retry_reason='transient' WHERE session_id='B'", t + DAY));
+        }
+        lab.core.summarizer.set_examine_limit(looks);
+        lab.core.summarizer.set_pass_limit(1);
+        let n = looks_of(&lab);
+        lab.fake.push(reply(json!({"skip": true})));
+        for (check, (called, looked)) in calls.into_iter().enumerate() {
+            if (called, looked) == (0, 0) {
+                break;
+            }
+            lab.check(t + 20 * MIN + check as i64);
+            assert_eq!((lab.fake.inputs().len(), n.swap(0, std::sync::atomic::Ordering::SeqCst)), (called, looked), "looks {looks}, another first: {other_first}, check {check}");
+        }
+        assert_eq!(sent(&lab, &["c1"]), ["c1"]);
+    }
+}
+
+/// The document of the work is by a session whose state cannot be read: every group on it with a text is held back before its call.
+fn withheld(lab: &Lab, work: i64) {
+    lab.sql(&format!("UPDATE handoff SET goal_host='codex', goal_session='Z' WHERE id={work}; UPDATE handoff_item SET host='codex', session_id='Z' WHERE work_id={work}"));
+    mark_off(lab, Host::Codex, "Z", true);
+}
+
+/// Spec 2: groups held back before their calls take looks of the limit too, and do not end every check before the work gets to a run.
+#[test]
+fn held_back_groups_and_a_small_limit_do_not_keep_a_work_from_its_runs() {
+    for looks in [3, 4, 5] {
+        let (lab, t, a, _) = two_on_a();
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        for (i, sid) in ["D", "E"].into_iter().enumerate() {
+            start(&lab, Host::Codex, sid, t + 20);
+            call(&lab, Host::Codex, sid, json!({"work": a})).unwrap();
+            turn(&lab, Host::Codex, sid, "d1", t + 2000 + i as i64);
+        }
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql("UPDATE session SET handoff=(session_id='C'); UPDATE turn SET prompt='', answer='' WHERE session_id='C'");
+        withheld(&lab, a);
+        lab.core.summarizer.set_examine_limit(looks);
+        let n = looks_of(&lab);
+        lab.check(t + 20 * MIN);
+        assert_eq!(turns_of(&lab, "C").len(), 0, "looks {looks}");
+        assert!(n.load(std::sync::atomic::Ordering::SeqCst) <= looks, "looks {looks}");
+    }
+}
+
+/// Spec 2: groups held back before their calls are no runs of the check, so more of them than its runs keep neither their work nor another one
+/// from getting on.
+#[test]
+fn held_back_groups_use_up_no_runs_of_the_check() {
+    let (lab, t, a, b) = two_on_a();
+    for i in 0..6 {
+        let sid = format!("H{i}");
+        start(&lab, Host::Codex, &sid, t + 40 + i);
+        call(&lab, Host::Codex, &sid, json!({"work": a})).unwrap();
+        turn(&lab, Host::Codex, &sid, &format!("h{i}"), t + 2000 + i);
+    }
+    start(&lab, Host::Codex, "D", t + 60);
+    lab.sql(&format!("UPDATE session SET work_id={b} WHERE session_id='D'"));
+    turn(&lab, Host::Codex, "D", "d1", t + 3000);
+    turn(&lab, Host::Codex, "C", "c1", t + 5000);
+    lab.sql("UPDATE session SET handoff=(session_id='C'); UPDATE turn SET prompt='', answer='' WHERE session_id='C'");
+    withheld(&lab, a);
+    lab.core.summarizer.set_pass_limit(3);
+    lab.fake.push(reply(json!({"skip": true})));
+    lab.check(t + 20 * MIN);
+    assert_eq!(turns_of(&lab, "C").len(), 0, "the later group of the work");
+    assert_eq!(sent(&lab, &["d1", "h0", "h5"])[0], "d1", "the other work");
+}
+
+/// Spec 2: while no run gets on, a search costs each session one look, however often it begins again: the sessions that cannot go ahead do not
+/// take the limit from the one the order came to and from the other works.
+#[test]
+fn searches_that_get_nowhere_look_at_a_session_once() {
+    for case in ["behind another work", "ends later"] {
+        let (lab, t, a, b) = two_on_a();
+        for i in 0..6 {
+            let sid = format!("X{i}");
+            start(&lab, Host::Codex, &sid, t + 20 + i);
+            let turns = if case == "ends later" { [(a, "y", 1000), (a, "z", 6000)] } else { [(b, "x", 1000), (a, "y", 1500)] };
+            for (work, id, at) in turns {
+                lab.sql(&format!("UPDATE session SET work_id={work} WHERE session_id='{sid}'"));
+                turn(&lab, Host::Codex, &sid, &format!("{id}{i}"), t + at + i);
+            }
+        }
+        for i in 0..3 {
+            let sid = format!("H{i}");
+            start(&lab, Host::Codex, &sid, t + 40 + i);
+            call(&lab, Host::Codex, &sid, json!({"work": a})).unwrap();
+            turn(&lab, Host::Codex, &sid, &format!("h{i}"), t + 2000 + i);
+        }
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql("UPDATE session SET handoff=(session_id='C'); UPDATE turn SET prompt='', answer='' WHERE session_id='C'");
+        withheld(&lab, a);
+        // two searches that look at everybody
+        lab.core.summarizer.set_examine_limit(16);
+        lab.fake.push(reply(json!({"skip": true})));
+        lab.check(t + 20 * MIN);
+        assert_eq!(turns_of(&lab, "C").len(), 0, "{case}");
+        if case == "behind another work" {
+            assert_eq!(sent(&lab, &["x0", "x1", "x5"])[0], "x0", "another work gets on in the same check");
+        }
+    }
+}
+
+/// Spec 2: a group that changed between its look and its call, as by a late Stop, is not held back: the next look reads it anew, and it still goes
+/// before the later one.
+#[test]
+fn an_older_group_that_changed_before_its_call_still_goes_first() {
+    // before the snapshot is judged, or after that while the input is built
+    for step in ["snapshot", "listed"] {
+        let (lab, t, _, _) = two_on_a();
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql("UPDATE session SET handoff=1");
+        let (core, once) = (lab.core.clone(), std::sync::atomic::AtomicBool::new(false));
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |what| {
+            if what == step && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                core.conn().execute_batch("UPDATE turn SET answer='late', version=version+1 WHERE session_id='A'").unwrap();
+            }
+        }));
+        for _ in 0..2 {
+            lab.fake.push(reply(json!({"skip": true})));
+        }
+        lab.check(t + 20 * MIN);
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(|_| {}));
+        assert_eq!(sent(&lab, &["a1", "c1"]), ["a1", "c1"], "{step}");
+    }
+}
+
+/// Spec 2: a group counts by its end, so of two older ones the one that began first can be the later.
+#[test]
+fn a_group_that_began_first_and_ended_later_goes_after_a_shorter_one() {
+    let (lab, t, a, _) = two_on_a();
+    start(&lab, Host::Codex, "D", t + 20);
+    call(&lab, Host::Codex, "D", json!({"work": a})).unwrap();
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    turn(&lab, Host::Codex, "D", "d1", t + 2000);
+    turn(&lab, Host::Claude, "A", "a2", t + 4000);
+    turn(&lab, Host::Codex, "C", "c1", t + 5000);
+    lab.sql("UPDATE session SET handoff=(session_id='C')");
+    for _ in 0..3 {
+        lab.fake.push(reply(json!({"skip": true})));
+    }
+    lab.check(t + 20 * MIN);
+    assert_eq!(sent(&lab, &["a1", "a2", "c1", "d1"]), ["d1", "a1+a2", "c1"]);
+}
+
+/// Spec 2: the search reads nothing of a session whose exclusion is not known to be absent, a Codex copy of an excluded one included, and ends
+/// with the daemon.
+#[test]
+fn the_search_for_an_older_group_judges_exclusion_first_and_ends_with_the_daemon() {
+    for copy in [false, true] {
+        let (lab, t, a, _) = two_on_a();
+        let (host, sid) = if copy { (Host::Codex, "D") } else { (Host::Claude, "A") };
+        if copy {
+            start(&lab, host, sid, t + 20);
+            call(&lab, host, sid, json!({"work": a})).unwrap();
+        }
+        turn(&lab, host, sid, "one", t + 1000);
+        turn(&lab, Host::Codex, "C", "c1", t + 5000);
+        lab.sql("UPDATE session SET handoff=(session_id='C')");
+        // the document of the work holds nothing of it, whose state would keep it from the input
+        lab.sql("UPDATE handoff SET goal_host='codex', goal_session='B'; UPDATE handoff_item SET host='codex', session_id='B'");
+        if copy {
+            mark_off(&lab, host, "OFF", false);
+            let head = json!({"type": "session_meta", "payload": {"id": sid, "originator": "codex-tui", "forked_from_id": "OFF"}});
+            std::fs::write(lab.transcript(sid), format!("{head}\n")).unwrap();
+        } else {
+            mark_off(&lab, host, sid, true);
+        }
+        let n = steps_of(&lab, "row-read");
+        lab.fake.push(reply(json!({"skip": true})));
+        lab.check(t + 20 * MIN);
+        assert_eq!((sent(&lab, &["one", "c1"]), n.load(std::sync::atomic::Ordering::SeqCst)), (vec!["c1".to_string()], 1), "copy: {copy}");
+    }
+
+    let (lab, t, a, _) = two_on_a();
+    start(&lab, Host::Codex, "D", t + 20);
+    call(&lab, Host::Codex, "D", json!({"work": a})).unwrap();
+    // in use, so neither may run
+    for (host, sid) in [(Host::Claude, "A"), (Host::Codex, "D")] {
+        turn(&lab, host, sid, "one", t + 1000);
+        prompt(&lab, host, sid, "two", t + 2000);
+    }
+    turn(&lab, Host::Codex, "C", "c1", t + 5000);
+    lab.sql("UPDATE session SET handoff=(session_id='C')");
+    let (core, looks) = (lab.core.clone(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let n = looks.clone();
+    lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |what| {
+        // the look at the first of the two
+        if what == "examine" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            core.summarizer.stop();
+        }
+    }));
+    lab.check(t + 20 * MIN);
+    // the probe holds the core that holds it
+    lab.core.summarizer.set_test_probe(std::sync::Arc::new(|_| {}));
+    assert_eq!((lab.fake.inputs().len(), looks.load(std::sync::atomic::Ordering::SeqCst)), (0, 2));
+}
+
+/// 1.2: a stand-in close is never before the time its turn came to its work, which can be later than the last activity.
+#[test]
+fn a_stand_in_closes_a_moved_turn_no_earlier_than_its_move() {
+    let (lab, t, _, b) = works_ab();
+    prompt(&lab, Host::Claude, "A", "a1", t + 1000);
+    call(&lab, Host::Claude, "A", json!({"work": b})).unwrap();
+    lab.sql(&format!("UPDATE turn SET work_ms={}", t + 30 * MIN));
+    let tp = lab.transcript("A");
+    crate::digest::append(&tp, &[json!({"type": "user", "message": {"role": "user", "content": "x"}})]);
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis((t + 9000) as u64);
+    std::fs::File::options().write(true).open(&tp).unwrap().set_modified(at).unwrap();
+    lab.fake.push(reply(json!({"skip": true})));
+    lab.check(t + 180 * MIN);
+    let got = on_works(&lab).pop().unwrap();
+    assert_eq!((got.0, got.2, got.3), (b, t + 30 * MIN, t + 30 * MIN), "t {t}");
+}
+
+/// 1.2: a turn that loses its work loses with it since when it was on it, and counts from its capture on the next one.
+#[test]
+fn a_turn_that_loses_its_work_keeps_no_time_on_it() {
+    for case in ["left by the agent", "the work is pruned"] {
+        let (lab, t, a, b) = works_ab();
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        lab.sql("UPDATE turn SET work_ms=closed_ms");
+        if case == "left by the agent" {
+            // another session began the work after the turn's capture
+            lab.sql(&format!("UPDATE handoff_rev SET host='codex', session_id='B' WHERE work_id={a}; UPDATE handoff SET base_rev=base_rev+1000 WHERE id={a}; UPDATE handoff_rev SET revision=revision+1000 WHERE work_id={a}"));
+            call(&lab, Host::Claude, "A", json!({"work": b})).unwrap();
+        } else {
+            lab.sql(&format!("UPDATE handoff SET expires_ms=1 WHERE id={a}"));
+            handoff::prune(&lab.core.conn(), t + DAY, 0, 30 * DAY).unwrap();
+        }
+        assert_eq!((turns_of(&lab, "A"), lab.n("SELECT count(*) FROM turn WHERE work_ms IS NULL")), (vec![None], 1), "{case}");
+    }
+}
+
+/// 1.2: a turn that is moved to another work is on it from the move, a waiting one that a result moves along at its close and not before.
+#[test]
+fn a_moved_turn_is_on_the_other_work_from_the_move_on() {
+    let mut bad = Vec::new();
+    for case in ["waiting", "open", "by the agent", "open, back by the agent"] {
+        let (lab, t, a, b) = works_ab();
+        if case == "by the agent" {
+            prompt(&lab, Host::Claude, "A", "a2", t + 1000);
+            lab.sql(&format!("UPDATE turn SET captured_ms={}", t - DAY));
+            call(&lab, Host::Claude, "A", json!({"work": b})).unwrap();
+            stop(&lab, Host::Claude, "A", "a2", t + 40 * MIN);
+        } else {
+            // the retry unit is a call of its own, so its result finds the next turn of the session on work A
+            turn(&lab, Host::Claude, "A", "a1", t + 1000);
+            lab.fake.push(Step::BadSchema);
+            lab.check(t + 20 * MIN);
+            prompt(&lab, Host::Claude, "A", "a2", t + 21 * MIN);
+            if case == "waiting" {
+                stop(&lab, Host::Claude, "A", "a2", t + 22 * MIN);
+            }
+            lab.sql("UPDATE session SET handoff=1 WHERE session_id='A'");
+            lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"next": ["of N"]}})));
+            lab.check(t + 30 * MIN);
+            if case == "open, back by the agent" {
+                call(&lab, Host::Claude, "A", json!({"work": a})).unwrap();
+                // a call that leaves the work as it is moves nothing
+                lab.sql(&format!("UPDATE turn SET captured_ms={}", t - DAY));
+                call(&lab, Host::Claude, "A", json!({"work": a})).unwrap();
+            }
+            if case != "waiting" {
+                stop(&lab, Host::Claude, "A", "a2", t + 40 * MIN);
+            }
+        }
+        lab.fake.push(reply(json!({"skip": true})));
+        lab.check(t + 70 * MIN);
+        let got = on_works(&lab).pop().unwrap();
+        let on = match case {
+            "by the agent" => b,
+            "open, back by the agent" => a,
+            _ => lab.n("SELECT id FROM handoff WHERE goal='goal N'"),
+        };
+        let from = match case {
+            "waiting" => got.2 == got.3 && got.3 >= t + 22 * MIN,
+            "open" => got.2 == t + 30 * MIN && got.3 == t + 40 * MIN,
+            _ => got.2 > t - DAY && got.2 <= got.3,
+        };
+        if got.0 != on || !from {
+            bad.push(format!("{case}: {got:?}, not on {on} from the move, t {t}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 1.3: the goal of a work from schema 16 counts by its time and the work's revision also after it was deleted, by whatever deletes it.
+#[test]
+fn a_goal_without_a_position_leaves_the_one_it_counted_by() {
+    let mut bad = Vec::new();
+    for case in ["exclusion", "exclusion, expired", "prune", "an edit that starts an expired one again"] {
+        let (lab, t, a, _) = works_ab();
+        call(&lab, Host::Codex, "B", json!({"work": a, "add": {"open": ["by B"]}})).unwrap();
+        lab.sql(&format!("UPDATE handoff SET goal_ms=100, goal_pos_ms=NULL, goal_pos=NULL WHERE id={a}"));
+        let want = (Some(100), Some(lab.n(&format!("SELECT revision FROM handoff WHERE id={a}"))));
+        match case {
+            "exclusion" => handoff::exclude(&lab.core.conn(), "claude", "A").unwrap(),
+            "exclusion, expired" => {
+                lab.sql(&format!("UPDATE handoff SET expires_ms=1 WHERE id={a}"));
+                handoff::exclude(&lab.core.conn(), "claude", "A").unwrap();
+            }
+            "prune" => {
+                lab.sql(&format!("UPDATE handoff SET goal_expires_ms=1 WHERE id={a}"));
+                handoff::prune(&lab.core.conn(), t, 0, 30 * DAY).unwrap();
+            }
+            _ => {
+                lab.sql(&format!("UPDATE handoff SET expires_ms=1 WHERE id={a}"));
+                call(&lab, Host::Codex, "B", json!({"add": {"open": ["anew"]}})).unwrap();
+            }
+        }
+        if (goal(&lab, a), pos_of(&lab, a, "goal_pos")) != (String::new(), want) {
+            bad.push(format!("{case}: {:?} {:?}, not {want:?}", goal(&lab, a), pos_of(&lab, a, "goal_pos")));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The words of 0057 on "gone": only the first registration of a session proves what it replaced, and only what was open before it.
+#[test]
+fn a_start_after_clear_that_comes_again_late_or_beside_a_newer_hook_closes_nothing() {
+    let mut bad = Vec::new();
+    for case in ["again", "after its own prompt", "beside a newer session", "beside a late hook of an older session", "beside a hook of the replaced one", "beside another turn of it", "beside its own next hook"] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        of_process(&lab, "session-start", "A1", 100, Some("startup"), t, |_| {});
+        let ask = |sid: &str, id: &str, w: i64| {
+            of_process(&lab, "prompt", sid, 100, None, w, |r| {
+                (r.rid, r.prompt) = (hookcli::request_digest(Host::Claude, &json!({"prompt_id": id})), Some("words".into()));
+            })
+        };
+        let clear = |sid: &str, w: i64| of_process(&lab, "session-start", sid, 100, Some("clear"), w, |_| {});
+        let at = |what: &'static str, sql: &'static str| {
+            let core = lab.core.clone();
+            lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |now| {
+                if now == what {
+                    core.conn().execute_batch(sql).unwrap();
+                }
+            }));
+        };
+        match case {
+            "again" => {
+                clear("A2", t + 1000);
+                clear("A3", t + 2000);
+                ask("A3", "a3", t + 3000);
+                clear("A2", t + 4000);
+            }
+            "after its own prompt" => {
+                ask("A1", "a1", t + 1000);
+                ask("A2", "a2", t + 2000);
+                lab.sql("DELETE FROM turn WHERE session_id='A2'");
+                clear("A2", t + 3000);
+            }
+            "beside a newer session" => {
+                clear("A2", t + 1000);
+                let before = ses(&lab, Host::Claude, "A2");
+                clear("A3", t + 2000);
+                ask("A3", "a3", t + 3000);
+                summarizer::turn::on_clear(&lab.core, &before, t + 4000).unwrap();
+            }
+            "beside a late hook of an older session" => {
+                ask("A1", "a1", t + 1000);
+                of_process(&lab, "session-start", "A2", 100, Some("startup"), t + 2000, |_| {});
+                clear("A3", t + 3000);
+                let before = ses(&lab, Host::Claude, "A3");
+                // it comes between the registration of the new session and the first read of what that one replaced
+                of_process(&lab, "session-start", "A1", 100, Some("compact"), t + 4000, |_| {});
+                assert!(ses(&lab, Host::Claude, "A1").hook_seq > before.hook_seq);
+                summarizer::turn::on_clear(&lab.core, &before, t + 3000).unwrap();
+            }
+            _ => {
+                ask("A1", "a1", t + 1000);
+                at("replaced", match case {
+                    "beside a hook of the replaced one" => "UPDATE session SET hook_seq=hook_seq+1000 WHERE session_id='A1'",
+                    "beside another turn of it" => "UPDATE turn SET turn=turn+1",
+                    _ => "UPDATE session SET hook_seq=hook_seq+1000 WHERE session_id='A2'",
+                });
+                clear("A2", t + 2000);
+            }
+        }
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(|_| {}));
+        if lab.n("SELECT count(*) FROM turn WHERE closed_ms IS NULL") != 1 || lab.n("SELECT count(*) FROM turn") != 1 {
+            bad.push(case);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

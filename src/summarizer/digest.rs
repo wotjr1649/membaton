@@ -24,7 +24,7 @@ pub(super) enum Work {
 /// The first session, in the order of a round, that the round has not examined: the flagged legacy sessions first (the flag alone selects them),
 /// then, when `calls` (a call may be made now), the sessions with closed rows, handoffs first, each group newest Stop first. Only the name is
 /// taken; it is judged at its turn.
-pub(super) fn next_key(core: &Core, seen: &HashSet<Key>, calls: bool) -> rusqlite::Result<Option<Key>> {
+pub(super) fn next_key(core: &Core, seen: impl Fn(&Key) -> bool, calls: bool) -> rusqlite::Result<Option<Key>> {
     let conn = core.conn();
     let queries = [
         "SELECT host, session_id FROM session WHERE legacy=1 ORDER BY stop_seq DESC",
@@ -39,12 +39,101 @@ pub(super) fn next_key(core: &Core, seen: &HashSet<Key>, calls: bool) -> rusqlit
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
             let key: Key = (Host::parse(&r.get::<_, String>(0)?).unwrap_or(Host::Claude).as_str(), r.get(1)?);
-            if !seen.contains(&key) {
+            if !seen(&key) {
                 return Ok(Some(key));
             }
         }
     }
     Ok(None)
+}
+
+/// What one check knows of the order beside the round (0057 spec 2): nothing of it outlasts the check.
+pub(super) struct Check {
+    /// The looks left to it.
+    looks: usize,
+    /// It got on: a session was examined for the round, or a run got on.
+    got_on: bool,
+    /// The works with a result that did not hold: no group on them is sent until the next check.
+    stale: HashSet<i64>,
+    /// The sessions not looked at again: their group was held back before its call, or is on a stale work.
+    passed: HashSet<Key>,
+    /// What the searches since a run last got on found: by work and session, where the session's next group stands on the work, at the end of time when
+    /// none can go ahead there. A search that begins again looks at nobody twice for nothing.
+    known: HashMap<(i64, Key), handoff::Position>,
+}
+
+impl Check {
+    pub(super) fn new(core: &Core) -> Check {
+        Check { looks: core.summarizer.examine_limit(), got_on: false, stale: HashSet::new(), passed: HashSet::new(), known: HashMap::new() }
+    }
+
+    fn examined(&mut self, round: &mut HashSet<Key>, key: Key) {
+        round.insert(key);
+        self.got_on = true;
+    }
+
+    /// Takes in how a run ended. True when it counts as one: a call was made or a group consumed.
+    pub(super) fn ran(&mut self, c: &Call, ran: Ran) -> bool {
+        let key: Key = (c.p.host.as_str(), c.p.session_id.clone());
+        match ran {
+            Ran::Held => {
+                self.passed.insert(key);
+                return false;
+            }
+            Ran::Changed => {
+                self.known.retain(|k, _| k.1 != key);
+                return false;
+            }
+            Ran::Stale => self.stale.extend(c.p.stop_work),
+            Ran::Done => {}
+        }
+        self.got_on = true;
+        self.known.clear();
+        true
+    }
+}
+
+/// How a run ended for its group.
+pub(super) enum Ran {
+    /// The outcome of a call was applied, or the group was consumed without one.
+    Done,
+    /// The group was held back before its call: nothing of it was sent or consumed.
+    Held,
+    /// The group is no longer as the look read it: no call, and the next look reads it anew.
+    Changed,
+    /// A call was made and its result did not hold.
+    Stale,
+}
+
+impl Ran {
+    fn without_call(applied: bool) -> Ran {
+        if applied { Ran::Done } else { Ran::Changed }
+    }
+}
+
+/// The other sessions with closed turns that wait on a work, each with the first of them, or where its group is `known` to stand when that is later,
+/// oldest first. One step of the index per session, however many turns it has there.
+fn waiting_on(core: &Core, work: i64, but: &Key, known: &HashMap<(i64, Key), handoff::Position>) -> rusqlite::Result<Vec<(handoff::Position, Key)>> {
+    let conn = core.conn();
+    let mut st = conn.prepare_cached(
+        "SELECT host, session_id, closed_ms, turn FROM turn INDEXED BY turn_waiting
+          WHERE work_id=?1 AND closed_ms IS NOT NULL AND (host, session_id) > (?2, ?3) ORDER BY host, session_id, closed_ms, turn LIMIT 1",
+    )?;
+    let (mut found, mut last) = (Vec::new(), (String::new(), String::new()));
+    while let Some((next, at)) = st.query_row(params![work, last.0, last.1], |r| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?)))).optional()? {
+        last = next;
+        let on = (work, (Host::parse(&last.0).unwrap_or(Host::Claude).as_str(), last.1.clone()));
+        if on.1 != *but {
+            found.push((known.get(&on).copied().unwrap_or(at).max(at), on.1));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The daemon stops or a `summarizer test` waits: read between candidates.
+fn interrupted(core: &Core) -> bool {
+    core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 /// A look that may end in a run of the session, marked as running: taken back when the look ends any other way.
@@ -69,55 +158,97 @@ impl Drop for Mark<'_> {
     }
 }
 
-/// The next session of the round that is due, with its turn taken: each one looked at is marked examined for the round, due or not. The check
-/// looks at `looks` candidates in all; it ends, the examined set kept, when they are used up, when the daemon stops or when a `summarizer test`
-/// waits, which is read between candidates.
-pub(super) fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut HashSet<Key>, looks: &mut usize, calls: bool) -> rusqlite::Result<Option<Work>> {
-    while *looks > 0 {
-        if core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            return Ok(None);
-        }
-        let Some((host, sid)) = next_key(core, round, calls)? else { break };
-        round.insert((host, sid.clone()));
-        *looks -= 1;
-        core.summarizer.probe("examine");
-        let host = Host::parse(host).unwrap_or(Host::Claude);
-        // U120: the marker, then a Codex copy's own first header, before any row or file of the session is looked at
-        if exclusion::gate(core, host, &sid)? {
+/// The next session of the round that is due, with its turn taken: each one the order comes to is marked examined for the round, due or not. When
+/// its next group is on a work, the oldest group there that may run now goes in its place, and the session stays unexamined (0057 spec 2). Every
+/// look counts against those of the check, which ends, the examined set kept, when they are used up, when the daemon stops or when a
+/// `summarizer test` waits, which is read between candidates.
+pub(super) fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut HashSet<Key>, check: &mut Check, calls: bool) -> rusqlite::Result<Option<Work>> {
+    while check.looks > 0 && !interrupted(core) {
+        let Some(key) = next_key(core, |k| round.contains(k) || check.passed.contains(k), calls)? else { break };
+        check.looks -= 1;
+        let Some((mut work, mut mark)) = look(core, s, w, &key, calls)? else {
+            check.examined(round, key);
             continue;
+        };
+        if let Work::Call(c) = &work
+            && let Some(on) = c.p.stop_work
+        {
+            if check.stale.contains(&on) {
+                check.passed.insert(key);
+                continue;
+            }
+            let mut at = c.at();
+            for (from, other) in waiting_on(core, on, &key, &check.known)? {
+                // a group ends no earlier than its first turn, or than it did at the last look: nothing older is left
+                if from >= at {
+                    break;
+                }
+                if check.passed.contains(&other) {
+                    continue;
+                }
+                if interrupted(core) {
+                    return Ok(None);
+                }
+                // the last look of a check that only held groups back is not for one more of them, but for the run below
+                if check.looks == 0 || check.looks == 1 && !check.got_on && !check.passed.is_empty() {
+                    // the next check begins the search anew. Where this one's whole limit went into it, every next one would be cut at the same place and
+                    // a work with more waiting sessions than that would never get to a call: the oldest group found by now runs, the session's own if none
+                    if !check.got_on {
+                        break;
+                    }
+                    return Ok(None);
+                }
+                check.looks -= 1;
+                let found = look(core, s, w, &other, calls)?.filter(|(x, _)| matches!(x, Work::Call(o) if o.p.stop_work == Some(on)));
+                let stands = if let Some((Work::Call(o), _)) = &found { o.at() } else { (i64::MAX, i64::MAX) };
+                check.known.insert((on, other), stands);
+                if let Some(older) = found.filter(|_| stands < at) {
+                    at = stands;
+                    (work, mark) = older;
+                }
+            }
         }
-        // no call is dispatched for a flagged session before its completion (its path and position may be NULL)
-        let legacy: Option<bool> = core.conn().query_row("SELECT legacy=1 FROM session WHERE host=?1 AND session_id=?2", params![host.as_str(), sid], |r| r.get(0)).optional()?;
-        match legacy {
-            None => continue,
-            Some(true) => return Ok(Some(Work::Legacy(host, sid))),
-            Some(false) if !calls => continue,
-            Some(false) => {}
-        }
-        // from the row the run stands on: its scan moves the position, and the catch-up of a start must move it no more
-        let mut mark = Mark::set(core, (host.as_str(), sid.clone()));
-        let row = core
-            .conn()
-            .query_row(&format!("SELECT {PENDING_COLUMNS} FROM session WHERE host=?1 AND session_id=?2"), params![host.as_str(), sid], pending_of)
-            .optional()?;
-        core.summarizer.probe("row-read");
-        let Some(mut p) = row else { continue };
-        // a shorter source restarts its position first, whatever else decides whether the session is called now
-        if !rebase_seen(core, &mut p)? {
-            continue;
-        }
-        if held(core, &mut p, w)? || p.retry.is_some_and(|r| r > w) {
-            continue;
-        }
-        p.bind = bind_of(&core.conn(), host.as_str(), &sid)?;
-        let Some(mut call) = pick(core, s, &mut p, w)? else { continue };
-        if !scanned(core, &mut call)? {
-            continue;
+        if mark.key == key {
+            check.examined(round, key);
         }
         mark.run = true;
-        return Ok(Some(Work::Call(Box::new(call))));
+        return Ok(Some(work));
     }
     Ok(None)
+}
+
+/// One look at a session: what it has to do now, with the mark that it may run.
+fn look<'a>(core: &'a Core, s: &SummarizerSettings, w: i64, key: &Key, calls: bool) -> rusqlite::Result<Option<(Work, Mark<'a>)>> {
+    core.summarizer.probe("examine");
+    let (host, sid) = (Host::parse(key.0).unwrap_or(Host::Claude), key.1.as_str());
+    // U120: the marker, then a Codex copy's own first header, before any row or file of the session is looked at
+    if exclusion::gate(core, host, sid)? {
+        return Ok(None);
+    }
+    // no call is dispatched for a flagged session before its completion (its path and position may be NULL)
+    let legacy: Option<bool> = core.conn().query_row("SELECT legacy=1 FROM session WHERE host=?1 AND session_id=?2", params![host.as_str(), sid], |r| r.get(0)).optional()?;
+    // from the row the run stands on: its scan moves the position, and the catch-up of a start must move it no more
+    let mark = match legacy {
+        Some(true) => return Ok(Some((Work::Legacy(host, sid.into()), Mark::set(core, key.clone())))),
+        Some(false) if calls => Mark::set(core, key.clone()),
+        _ => return Ok(None),
+    };
+    let row = core
+        .conn()
+        .query_row(&format!("SELECT {PENDING_COLUMNS} FROM session WHERE host=?1 AND session_id=?2"), params![host.as_str(), sid], pending_of)
+        .optional()?;
+    core.summarizer.probe("row-read");
+    let Some(mut p) = row else { return Ok(None) };
+    // a shorter source restarts its position first, whatever else decides whether the session is called now
+    if !rebase_seen(core, &mut p)? {
+        return Ok(None);
+    }
+    if held(core, &mut p, w)? || p.retry.is_some_and(|r| r > w) {
+        return Ok(None);
+    }
+    p.bind = bind_of(&core.conn(), host.as_str(), sid)?;
+    let Some(mut call) = pick(core, s, &mut p, w)? else { return Ok(None) };
+    Ok(if scanned(core, &mut call)? { Some((Work::Call(Box::new(call)), mark)) } else { None })
 }
 
 /// A closed turn as a look reads it: its identity and version, its group keys, its attribution and the lengths of its texts (never the texts).
@@ -133,6 +264,12 @@ struct Row {
     unit: Option<i64>,
     prompt: Option<usize>,
     answer: Option<usize>,
+}
+
+impl Row {
+    fn at(&self) -> handoff::Position {
+        (self.closed_ms, self.turn)
+    }
 }
 
 fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec<Row>> {
@@ -174,6 +311,13 @@ pub(super) struct Call {
     forget_gen: i64,
     /// What the scan judged and the call stands on until an attempt uses it (`scanned` sets it).
     src: std::cell::RefCell<Src>,
+}
+
+impl Call {
+    /// When what the call's answer says happened (0057 spec 1.1): the close of the group's last turn.
+    fn at(&self) -> handoff::Position {
+        self.rows.last().map_or((0, 0), Row::at)
+    }
 }
 
 /// The first attribution group of a session, as a call: closed rows cut at a change of worktree or work, oldest group first; the
@@ -1244,35 +1388,45 @@ enum Rev {
 /// What is logged when the source could not be judged again after a call was made (a fixed text: no data).
 const RECHECK_FAILED: &str = "the source could not be judged again after the call; its result is not applied";
 
-pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
+/// Whether every row of the call still has the version it had and no forget or purge ran in its project.
+fn unchanged(core: &Core, c: &Call) -> rusqlite::Result<bool> {
+    let conn = core.conn();
+    Ok(snapshot_ok(&conn, c.p.host.as_str(), &c.p.session_id, &c.rows)? && forget_gen(&conn, &c.p.project_id)? == c.forget_gen)
+}
+
+/// How a run ended that a judgment stopped before its call: a source or a document counts as not to be judged also where the group itself
+/// or what its session is bound to changed.
+fn before_call(core: &Core, c: &Call) -> rusqlite::Result<Ran> {
+    let same = unchanged(core, c)? && bound_ok(core, &core.conn(), &c.p)?;
+    Ok(if same { Ran::Held } else { Ran::Changed })
+}
+
+pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now: &dyn Fn() -> i64) -> rusqlite::Result<Ran> {
     let (w, p) = (now(), &c.p);
     let host = p.host.as_str();
     if exclusion::gate(core, p.host, &p.session_id)? {
-        return Ok(());
+        return Ok(Ran::Held);
     }
     let first = first_available(&core.conn(), list, w)?.unwrap_or(&list[0]).to_string();
     core.summarizer.probe("snapshot");
     // before dispatch every row must exist with the version it had, and no forget or purge may have run in the project (its text is not sent to
     // a model): otherwise this is no call and nothing is written
-    {
-        let conn = core.conn();
-        if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || forget_gen(&conn, &p.project_id)? != c.forget_gen {
-            return Ok(());
-        }
+    if !unchanged(core, c)? {
+        return Ok(Ran::Changed);
     }
     // a group with no prompt and no answer to send: consumed with its marks, no call, edit or metrics
     if c.rows.iter().all(|r| r.prompt.unwrap_or(0) == 0 && r.answer.unwrap_or(0) == 0) {
         if !source_holds(core, c)? {
-            return Ok(());
+            return before_call(core, c);
         }
-        return finish(core, s, &first, c, Fin { take: Take::Consume, ..Fin::new(vec![], Fails::Keep) }, w);
+        return finish(core, s, &first, c, Fin { take: Take::Consume, ..Fin::new(vec![], Fails::Keep) }, w).map(Ran::without_call);
     }
-    let Some(turns) = render(core, c)? else { return Ok(()) };
+    let Some(turns) = render(core, c)? else { return before_call(core, c) };
     // the document the input shows (0028 spec 3), read under the author-state gate once; an author whose state cannot be read waits like an
     // unjudged source: no call, nothing charged, the next look reads it again
     // the newest sequence before anything the input shows is read: a work with a later `base_rev` began since (0051 spec 5.7)
     let since = policy::max_seq(&core.conn())?;
-    let Some((doc_text, first_shown)) = document_input(core, p, p.stop_work, w)? else { return Ok(()) };
+    let Some((doc_text, first_shown)) = document_input(core, p, p.stop_work, w)? else { return before_call(core, c) };
     let others = listed_works(core, p, p.stop_work, w)?;
     let (listed, listing) = standing_listing(core, p, w)?;
     core.summarizer.probe("listed");
@@ -1295,7 +1449,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
     let metrics: Vec<MetricRow> = if core.settings.metrics_enabled { vec![rule_row(failed, now(), t0)] } else { vec![] };
     let consumed = |rows: Vec<LogRow>| Fin { take: Take::Consume, metrics: metrics.clone(), ..Fin::new(rows, Fails::Reset) };
     if rule_skip(core.summarizer.rule_on(), failed) {
-        return finish(core, s, &first, c, consumed(vec![LogRow::none("skipped_clean")]), w);
+        return finish(core, s, &first, c, consumed(vec![LogRow::none("skipped_clean")]), w).map(Ran::without_call);
     }
     let keys = backend::read_env(&core.summarizer.home);
     // right before every attempt (after the backend's preparation, before a fallback and a correction): the rows and the authors of the
@@ -1330,21 +1484,21 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         let (mut shown, mut list, mut input) = (first_shown.clone(), others.lines.as_slice(), first_input.clone());
         let (mut head, mut asked) = (doc_text.clone(), first_asked.clone());
         if !matches!(revalidate(&shown, list)?, Rev::Ok) {
-            return Ok(());
+            return before_call(core, c);
         }
         match recheck(core, s, b, p, now())? {
             Gate::Go => {}
             Gate::Wait(until, why) => {
                 // the switch of the session's lineage may land between the gate's decision and its record: the record judges it again
                 core.summarizer.probe("defer");
-                return finish(core, s, b, c, Fin { defer: Some((until, why)), ..Fin::new(vec![], Fails::Keep) }, now());
+                return finish(core, s, b, c, Fin { defer: Some((until, why)), ..Fin::new(vec![], Fails::Keep) }, now()).map(|deferred| if deferred { Ran::Held } else { Ran::Changed });
             }
             Gate::No => {
                 if !core.summarizer.stopping() && core.summarizer.settings() != *s {
                     log(core, host, "the settings changed during the run; it ends before its next call");
                     core.summarizer.wake();
                 }
-                return Ok(());
+                return Ok(Ran::Held);
             }
         }
         let after = std::cell::Cell::new(None);
@@ -1366,9 +1520,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             seen.borrow_mut().extend(saw(&r));
             Ok(Some((r, latency, at)))
         };
-        let Some((mut reply, mut latency, mut at1)) = call(&input)? else { return Ok(()) };
+        let Some((mut reply, mut latency, mut at1)) = call(&input)? else { return Ok(Ran::Held) };
         if core.summarizer.stopping() {
-            return Ok(());
+            return Ok(Ran::Held);
         }
         // an answer about a listed work: nothing of it is applied yet; the run calls once more, with that document and without the list (0051
         // spec 5.2, 5.3). `early` ends the run without that call's answer
@@ -1404,7 +1558,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 early = Some(void());
             }
             if core.summarizer.stopping() {
-                return Ok(());
+                return Ok(Ran::Held);
             }
             first = Some(a);
         }
@@ -1603,7 +1757,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
         let after = after.get().filter(|_| fin.stop.is_none());
         if core.summarizer.stopping() {
-            return Ok(());
+            return Ok(Ran::Held);
         }
         let (rows, seen_all, hint_all) = (fin.rows.clone(), fin.seen.clone(), fin.hint);
         // the provider's deadline, which an unstored wait or pause would lose
@@ -1630,12 +1784,16 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         if let Some(c) = after {
             set_stop(core, &core.conn(), host, b, c, now())?;
         }
-        if !next {
-            return r;
+        let applied = r?;
+        // no other backend is asked at once about a group whose result did not hold
+        if reached && !applied {
+            return Ok(Ran::Stale);
         }
-        r?;
+        if !next {
+            return Ok(if applied { Ran::Done } else { Ran::Held });
+        }
     }
-    Ok(())
+    Ok(Ran::Held)
 }
 
 /// Proposed changes, each with its new words, the ledger row of the call that gave them and the text of its transient failure.
@@ -1707,11 +1865,13 @@ impl Fin {
     }
 }
 
-/// Deletes exactly the snapshot's (row, version) pairs and keeps each identity as a mark until the retention of its turn ends.
-fn consume(core: &Core, tx: &Connection, c: &Call) -> rusqlite::Result<()> {
+/// Deletes exactly the snapshot's (row, version) pairs and keeps each identity as a mark until the retention of its turn ends, and when each
+/// was on its work (`put`: the one that only this outcome puts them on).
+fn consume(core: &Core, tx: &Connection, c: &Call, put: Option<i64>) -> rusqlite::Result<()> {
     let (h, sid) = (c.p.host.as_str(), c.p.session_id.as_str());
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     for r in &c.rows {
+        turn::leave(tx, h, sid, r.turn, put)?;
         tx.execute(
             "INSERT OR REPLACE INTO turn_mark(host, session_id, rid, expires_ms) SELECT host, session_id, rid, closed_ms + ?5 FROM turn
               WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND rid IS NOT NULL",
@@ -1724,8 +1884,8 @@ fn consume(core: &Core, tx: &Connection, c: &Call) -> rusqlite::Result<()> {
 
 /// Applies the outcome of a call to backend `b` in one transaction: the edit, the rows' fate, `fails` and `retry_ms`, `handoff`, the
 /// backend's stop or pause, the vendor episode and the `summary_log` rows. A snapshot that is no longer as it was, or a session that moved on,
-/// changes nothing of the session and the rows: only the call's ledger and the backend's own state are recorded, its rows marked `stale`.
-pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: Fin, w: i64) -> rusqlite::Result<()> {
+/// changes nothing of the session and the rows: only the call's ledger and the backend's own state are recorded, its rows marked `stale`. True when the outcome was applied.
+pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: Fin, w: i64) -> rusqlite::Result<bool> {
     let p = &c.p;
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     core.summarizer.probe("apply");
@@ -1790,7 +1950,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
             rows[f.fin_row].outcome = "rejected";
         }
         // the items apply only with an edit that applied or changed nothing (0041 spec 5)
-        if let Some((wr, Edited::Applied)) = edited
+        if let Some((wr, Edited::Applied { .. })) = edited
             && let Some(all) = &wr.items
         {
             rows[f.fin_row].items = Some(items::apply(core, &tx, p, all, &wr.event_id, w)?).filter(|n| *n != [0; 4]);
@@ -1822,7 +1982,11 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
             Take::Keep => {}
         }
         if progress {
-            consume(core, &tx, c)?;
+            let put = match edited {
+                Some((_, Edited::Applied { put })) => put,
+                _ => None,
+            };
+            consume(core, &tx, c, put)?;
             // progress is a recovery: a later wait is a new episode
             tx.execute(&format!("UPDATE session SET {} WHERE host=?1 AND session_id=?2", wait::END), params![h, sid])?;
             if matches!(take, Take::Consume) {
@@ -1884,7 +2048,8 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                     r.items.map(|i| i[0]), r.items.map(|i| i[1]), r.items.map(|i| i[2]), r.items.map(|i| i[3])],
         )?;
     }
-    tx.commit()
+    tx.commit()?;
+    Ok(cur.is_some())
 }
 
 // ---- the document ----
@@ -2034,7 +2199,8 @@ fn document_holds(core: &Core, tx: &Connection, p: &Pending, shown: &Shown, w: i
 /// What the edit path did with a summary's edit.
 #[derive(Clone, Copy)]
 enum Edited {
-    Applied,
+    /// `put`: the work it went into, when the turns were not on it before.
+    Applied { put: Option<i64> },
     /// The same event: nothing applies again.
     Replayed,
     Refused,
@@ -2079,6 +2245,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     let tok = Some(core.token.as_str());
     let a = &wr.answer;
     let last_turn = c.rows.iter().map(|r| r.turn).max().unwrap_or(0);
+    let at = c.at();
     let had = turns_work(tx, c)?;
     let into = target_of(core, tx, p, wr, now)?;
     // whether the call showed the document the edit goes into; `closed`: it goes into a work that stood before and was not shown (5.5)
@@ -2182,6 +2349,8 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     // the items and characters that left each section for space
     let mut dropped = [(0i64, 0i64); Section::ALL.len()];
     let mut duplicates = 0i64;
+    // the entries that the answer says again in the same words: their position rises
+    let mut again: Vec<i64> = Vec::new();
     let mut add: Vec<(Section, String)> = Vec::new();
     // "done" beside an added step contradicts itself: it ends nothing. A last uncommitted change beside it does not
     let done = a.goal_done && [Section::Open, Section::Next].iter().all(|s| a.add.of(*s).is_empty() && !wr.lost.contains(s));
@@ -2208,11 +2377,16 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             .collect();
         for t in a.add.of(s) {
             let st = handoff::stored(t, tok);
-            if st.trim().is_empty() || named.iter().any(|m| m.1 == s && m.2 == st) {
+            if st.trim().is_empty() {
                 continue;
             }
-            if list.iter().any(|(_, _, x, _)| *x == st) {
+            if let Some(m) = named.iter().find(|m| m.1 == s && m.2 == st) {
+                again.push(doc.iter().flat_map(|d| d.section(s)).find(|i| i.text == st).map_or(m.0, |i| i.id));
+                continue;
+            }
+            if let Some(x) = list.iter().find(|x| x.2 == st) {
                 duplicates += 1;
+                again.extend(x.0);
             } else {
                 list.push((None, None, st, t.clone()));
             }
@@ -2299,7 +2473,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     let ctx = handoff::Ctx { token: Some(&core.token), language: None, retention_ms: keep };
     let said = [wr.refs.said.as_slice(), &ruled].concat();
-    let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, into, &who, &e, &said, &ctx, w)?;
+    let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, into, &who, &e, &said, Some(at), &ctx, w)?;
     match out.outcome {
         handoff::Outcome::Replayed => return Ok(Edited::Replayed),
         handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged => {}
@@ -2309,12 +2483,23 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
     if let (Some(old), Some(target)) = (old, target) {
         handoff::move_items(tx, &moving.iter().map(|m| m.id).collect::<Vec<_>>(), (old, target), &who, now, keep)?;
     }
+    if let Some(target) = target {
+        let goal_again = doc.as_ref().is_some_and(|d| !d.goal.is_empty() && handoff::stored(&a.goal, tok) == d.goal);
+        handoff::raise(tx, target, &again, goal_again, at)?;
+        handoff::note_applied(tx, target, at)?;
+    }
+    // the works left that this summary takes something out of
+    if let Some(old) = old.filter(|_| !moving.is_empty() && target.is_some()) {
+        handoff::note_applied(tx, old, at)?;
+    }
     // what the answer takes out of the turns' own entries of the work left
     if let Some(id) = old.filter(|_| !taken.is_empty()) {
         let e = handoff::Edit { goal: None, add: vec![], remove: taken, event_id: None };
-        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], &ctx, w)?;
-        if !matches!(out.outcome, handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged) {
-            return Ok(Edited::Refused);
+        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], Some(at), &ctx, w)?;
+        match out.outcome {
+            handoff::Outcome::Applied { .. } => handoff::note_applied(tx, id, at)?,
+            handoff::Outcome::Unchanged => {}
+            _ => return Ok(Edited::Refused),
         }
     }
     // what the call showed of a work the edit does not go into: its removals, and its end when a `changed` entry was taken out, nothing
@@ -2328,9 +2513,11 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
         );
         let ends = committed && !carried && !lapsed && unfinished.iter().all(|i| remove.contains(i));
         let e = handoff::Edit { goal: ends.then_some(""), add: vec![], remove, event_id: None };
-        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], &ctx, w)?;
-        if !matches!(out.outcome, handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged) {
-            return Ok(Edited::Refused);
+        let out = handoff::edit_at(tx, &p.project_id, &p.stop_worktree, Target::Work(id), &who, &e, &[], Some(at), &ctx, w)?;
+        match out.outcome {
+            handoff::Outcome::Applied { .. } => handoff::note_applied(tx, id, at)?,
+            handoff::Outcome::Unchanged => {}
+            _ => return Ok(Edited::Refused),
         }
     }
     if let Some(target) = target {
@@ -2354,9 +2541,10 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
                     AND (work_id IS ?5 OR ?5 IS NULL AND work_id IN (SELECT id FROM handoff WHERE ended_by = 'user'))",
                 params![h, sid, p.stop_worktree, target, had, new],
             )?;
+            // only this outcome puts them there: a waiting one is on that work at its close, an open one from now on (0057 spec 1.2)
             tx.execute(
-                "UPDATE turn SET work_id=?4 WHERE host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?5",
-                params![h, sid, p.stop_worktree, target, had],
+                "UPDATE turn SET work_id=?4, work_ms=coalesce(closed_ms, ?6) WHERE host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?5",
+                params![h, sid, p.stop_worktree, target, had, now],
             )?;
         }
     }
@@ -2390,7 +2578,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, w: i64) -> rus
             }
         }
     }
-    Ok(Edited::Applied)
+    Ok(Edited::Applied { put: target.filter(|t| had != Some(*t)) })
 }
 
 #[cfg(test)]

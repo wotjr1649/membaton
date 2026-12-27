@@ -282,6 +282,30 @@ fn registration_refreshes_pid_and_ctime_on_every_hook_and_the_cursor_never_moves
     assert_eq!(session_row(&env.db(), "claude", "S").5, 100000);
 }
 
+/// 0057: the start after `/clear` closes the open turn of the session it replaces, and the daemon then reads that turn's branch off the hook's path.
+#[test]
+fn a_start_after_clear_has_the_branch_of_the_turn_it_closed_read() {
+    let env = Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}}));
+    let (_t, r) = repo("h7c");
+    let p = Fake::start();
+    env.hook_ok("session-start", &claude_start("A1", &r, &p));
+    let mut b = claude_start("A1", &r, &p);
+    (b["event"], b["prompt"]) = (json!("prompt"), json!("words before the clear"));
+    env.hook_ok("prompt", &b);
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM turn WHERE closed_ms IS NULL"), 1);
+    // no summary is to follow: the closed turn stays for the test to read
+    std::fs::write(env.dir.path().join("settings.json"), json!({"summarizer": {"backends": []}, "daemon": {"port": env.port}}).to_string()).unwrap();
+    let mut b = claude_start("A2", &r, &p);
+    b["source"] = json!("clear");
+    env.hook_ok("session-start", &b);
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM turn WHERE closed_ms IS NOT NULL"), 1);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while count(&env.db(), "SELECT count(*) FROM turn t JOIN session s ON s.session_id=t.session_id WHERE t.stop_worktree=t.worktree_id AND s.stop_worktree=t.worktree_id") == 0 {
+        assert!(std::time::Instant::now() < until, "the branch of the closed turn was not read");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn worktree_follows_cwd_only_within_the_project() {
     let env = Env::start();

@@ -258,9 +258,26 @@ pub const DROPPED_12: [(&str, &str); 13] = [
     ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
 ];
 
+/// Takes back what schema 17 added (0057 P1), for migration fixtures.
+pub fn to_schema_16(conn: &Connection) {
+    if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("17") {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TABLE work_turn; DROP INDEX turn_waiting; ALTER TABLE turn DROP COLUMN work_ms;
+         ALTER TABLE handoff DROP COLUMN goal_pos_ms; ALTER TABLE handoff DROP COLUMN goal_pos; ALTER TABLE handoff DROP COLUMN applied_ms;
+         ALTER TABLE handoff DROP COLUMN applied; ALTER TABLE handoff DROP COLUMN done_ms; ALTER TABLE handoff DROP COLUMN done_pos;
+         ALTER TABLE handoff DROP COLUMN done_host; ALTER TABLE handoff DROP COLUMN done_session; ALTER TABLE handoff DROP COLUMN end_pos_ms;
+         ALTER TABLE handoff DROP COLUMN end_pos; ALTER TABLE handoff_item DROP COLUMN pos_ms; ALTER TABLE handoff_item DROP COLUMN pos;
+         UPDATE meta SET v='16' WHERE k='schema_version';",
+    )
+    .unwrap();
+}
+
 /// Turns a database holding one work per worktree back into schema 15 (0050 P1): the handoff tables keyed by the worktree again, and what
 /// schema 16 added or dropped, for migration fixtures.
 pub fn to_schema_15(conn: &Connection) {
+    to_schema_16(conn);
     if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("16") {
         return;
     }

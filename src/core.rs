@@ -243,6 +243,10 @@ impl Core {
         if r.off {
             switch_off()?;
         }
+        // before the mark that hands the waiting work of the worktree over, which then takes the replaced session along
+        if reg.new && r.event == "session-start" && r.source.as_deref() == Some("clear") {
+            summarizer::turn::on_clear(self, ses, w)?;
+        }
         summarizer::on_hook(self, ses, reg.new, r, w)?;
         // U120: a Codex copy of a session that is switched off is excluded by its own first header before anything is served
         if let Some(held) = self.held_back(host, &r.session_id, &log)? {
