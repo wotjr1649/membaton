@@ -42,7 +42,7 @@ Contracts it changes: [hosts](../../specs/hosts.md) and [scope-session](../../sp
       - B met: `low` is proposed to the owner as the default of `codex`, who decides; D is not run.
       - B out and D met: `medium` stays the default.
       - D clearly worse than A: the owner is asked whether today's wording goes back, and nothing is split before the answer.
-      - D missed otherwise: the split into two calls is written as a further step of this spec and audited before its code.
+      - D missed otherwise: the split into two calls is written as a further step of this spec and audited before its code. This came true, and the owner ends 0065 without the split ([U320](../../specs/decisions.md#u320)).
       - C met: Haiku at `medium` is not run. C out: the owner is asked for 100 runs of it, which are not in the calls above; asked after stage 1, the owner wants none ([U319](../../specs/decisions.md#u319)).
    7. Told beside it: tokens, time and list price of a run in each arm, and the default output limit of 4.3 against what each arm used.
 
