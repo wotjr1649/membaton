@@ -42,16 +42,15 @@ pub struct Record<'a> {
     /// The branch and HEAD of the receiving worktree now, read before the connection is taken and only when the document's last writer has a
     /// known position to compare it with (0044 spec 3). None: not read, or the read failed.
     pub here: Option<&'a crate::scope::GitState>,
-    /// For a session that this hook made new to its worktree: the sessions there whose open turn is over because they are gone, looked at before the
-    /// connection is taken. It is then asked for the work that counts (0061 spec 1.6). None: another hook.
-    pub new_here: Option<&'a [crate::handoff::Gone]>,
+    /// Where the session's visit to its worktree stands, by which its work is chosen (0061 spec 1.6). None: a caller with no daemon.
+    pub visit: Option<&'a crate::handoff::Visit<'a>>,
 }
 
 impl<'a> Record<'a> {
     /// Read before the connection is taken: an absolute path and its length (0 when the file is absent).
     pub fn of(path: Option<&'a str>) -> Record<'a> {
         let path = path.and_then(crate::summarizer::transcript::path_form);
-        Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64), recent: None, drifted: None, here: None, new_here: None }
+        Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64), recent: None, drifted: None, here: None, visit: None }
     }
 
     /// The daemon's home, where the exclusion markers are looked at; a caller with no daemon (no evidence) has none, and a home that does not exist

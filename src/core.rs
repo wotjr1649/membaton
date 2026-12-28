@@ -219,12 +219,18 @@ impl Core {
         // reading (U25): every hook git runs without the connection held, as for MCP writes
         self.summarizer.probe("lookup");
         let mut pre = scope::prepare(&self.scoper, &call, !known);
-        let reg = loop {
-            // the guard ends with this statement: a session gone since the check is prepared again without it
-            let r = scope::register_prepared(&mut self.conn(), &call, pre, w);
+        let (reg, own) = loop {
+            // the guard ends with this block: a session gone since the check is prepared again without it
+            let (r, own) = {
+                let mut conn = self.conn();
+                let r = scope::register_prepared(&mut conn, &call, pre, w);
+                // known before another hook can see the row
+                let own = r.as_ref().is_ok_and(|r| r.new || r.moved).then(|| self.summarizer.arrivals.begin(host, call.session_id));
+                (r, own)
+            };
             match r {
                 Err(RegisterError::Unprepared) => pre = scope::prepare(&self.scoper, &call, true),
-                r => break r,
+                r => break (r, own),
             }
         };
         let reg = match reg {
@@ -253,16 +259,17 @@ impl Core {
             return Ok(held);
         }
         self.summarizer.probe("choose");
-        // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer. With the hook that makes it new
-        // here it is asked for the work that counts (0061 spec 1.6)
-        let new_here = if reg.new || reg.moved { Some(summarizer::gone_in_turn(self, &ses.worktree_id, w)?) } else { None };
+        // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer. The first answer since it came
+        // here asks for the work that counts (0061 spec 1.6)
+        let gone = if self.summarizer.arrivals.waits(host, &ses.session_id) { summarizer::gone_in_turn(self, &ses.worktree_id, w)? } else { Vec::new() };
+        let visit = handoff::Visit { arrivals: &self.summarizer.arrivals, own, gone };
         self.summarizer.probe("gone");
-        if r.event == "session-start" || (r.event != "prompt" && new_here.is_some()) {
+        if r.event == "session-start" || (r.event != "prompt" && own.is_some()) {
             let after_clear = r.event == "session-start" && r.source.as_deref() == Some("clear");
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = policy::rule_now(&tx, w)?;
-            handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, new_here.as_deref(), now)?;
+            handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, Some(&visit), now)?;
             // reading: compaction is not a trigger (U29), so a compaction session-start marks no handoff
             if r.event == "session-start" && r.source.as_deref() != Some("compact") {
                 summarizer::hand_over(self, &tx, ses)?;
@@ -281,7 +288,7 @@ impl Core {
             })
         };
         // the serving hook's record, read without the connection held (0004 section 2)
-        let rec = Record { recent: Some(&self.summarizer.judged), new_here: new_here.as_deref(), ..Record::of(r.transcript_path.as_deref()) };
+        let rec = Record { recent: Some(&self.summarizer.judged), visit: Some(&visit), ..Record::of(r.transcript_path.as_deref()) };
         let (output, seq, doc, lost) = match r.event.as_str() {
             "session-start" => {
                 let git = branch()?;

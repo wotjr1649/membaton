@@ -221,6 +221,36 @@ fn the_reduction_takes_decisions_first_then_changed_and_tried_from_the_last_and_
     assert!(seen_changed_cut && seen_tried_cut, "the sweep reaches both cuts");
 }
 
+/// 0061 spec 3: the lines of the other works go before anything else, from the last; their count stays.
+#[test]
+fn the_lines_of_the_other_works_leave_before_anything_else_and_their_count_stays() {
+    let mut d = db();
+    full_document(&mut d.conn);
+    let doc = handoff::get(&d.conn, "p", "w", T0).unwrap().unwrap();
+    let others = handoff::Listing { lines: (1..=5).map(|i| format!("- {i}: goal of another work (codex, {i}m ago)")).collect(), more: 2, ..Default::default() };
+    let base = Assembly { document: Some(DocView { doc, mark: None }), others, ..with_previews(base_decisions()) };
+    // the block without the part on the other works and the lines that hold its nonce
+    let rest = |a: &Assembly| {
+        let out = Assembly { others: Default::default(), ..a.clone() }.render();
+        out.lines().filter(|l| !l.contains("membaton-data")).map(str::to_string).collect::<Vec<_>>()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for max in (1..=est_tokens(&base.render()) + 5).rev() {
+        let mut a = base.clone();
+        a.fit(&Budget { host: Host::Codex, max_tokens: max });
+        let (out, kept) = (a.render(), a.others.lines.len());
+        assert_eq!(a.others.lines[..], base.others.lines[..kept], "from the last at {max}");
+        if kept > 0 {
+            assert_eq!(rest(&a), rest(&base), "nothing else before them at {max}");
+            assert!(out.contains(handoff::OTHERS_HEAD) && out.contains(&format!("\n{} more: `membaton handoff list` shows all.\n", 7 - kept)), "{out}");
+        } else {
+            assert!(out.contains("\nOther live works here: 7. handoff_edit without arguments lists them.\n"), "{out}");
+        }
+        seen.insert(kept);
+    }
+    assert_eq!(seen.len(), 6, "the sweep reaches every number of lines");
+}
+
 #[test]
 fn the_always_kept_parts_full_of_hangul_fit_both_host_limits_in_their_printed_forms() {
     let hangul_at = |seed: usize, n: usize| "가나다라마바사아자차카타파하".chars().cycle().skip(seed).take(n).collect::<String>();
@@ -244,7 +274,7 @@ fn the_always_kept_parts_full_of_hangul_fit_both_host_limits_in_their_printed_fo
     let notice = hangul(400);
     for host in [Host::Claude, Host::Codex] {
         // with the line of the other live works (0051 spec 2.1), which nothing takes
-        let mut a = Assembly { document: Some(DocView { doc: doc.clone(), mark: Some(mark.into()) }), others: 999, ..Default::default() };
+        let mut a = Assembly { document: Some(DocView { doc: doc.clone(), mark: Some(mark.into()) }), others: handoff::Listing { more: 999, ..Default::default() }, ..Default::default() };
         // the always-kept parts alone: everything the reduction can take is gone
         while a.document.as_mut().unwrap().reduce() {}
         let text = a.render();

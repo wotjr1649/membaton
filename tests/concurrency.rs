@@ -3095,12 +3095,18 @@ fn memory_off_of_a_thousand_summary_items_ends_within_a_second_beside_hook_clien
     done("memory off", t0);
 }
 
-/// 0061: what the choice for a new session reads, in a worktree of 200 live works with five entries each, 10,000 turns, a fifth of them waiting, and
-/// 2,000 edits of agents. One work was last touched before all others, so that the moments of the worktree are read to the limit.
+/// 0061: what the choice for a new session reads, in a worktree of 200 live works with five entries each, 10,000 turns, a fifth of them or all
+/// waiting, and 2,000 edits of agents. One work was last touched before all others, so that the moments of the worktree are read to the limit.
 #[test]
 #[ignore = "0061 load test: cargo test --release --test concurrency the_work_that_counts -- --ignored --nocapture"]
 fn the_work_that_counts_is_found_among_two_hundred_within_50_ms() {
     let _g = serial();
+    for waiting in ["i % 5 = 0", "1"] {
+        choice_among_two_hundred(waiting);
+    }
+}
+
+fn choice_among_two_hundred(waiting: &str) {
     let home = TempDir::new("counts");
     let c = membaton::db::open(&home.path().join("m.db")).unwrap();
     let now = 1_800_000_000_000i64;
@@ -3113,8 +3119,8 @@ fn the_work_that_counts_is_found_among_two_hundred_within_50_ms() {
          INSERT INTO handoff_item(id, work_id, section, text, host, written_ms) SELECT i + 1, i / 5 + 1, 'next', 'entry ' || i, 'codex', 1 FROM n;
          CREATE TEMP TABLE m AS WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 9999)
            SELECT i, CASE WHEN i = 0 THEN 1 WHEN i >= 9870 THEN 200 ELSE 2 + i % 198 END AS work, {now} - (10000 - i) * 60000 AS at FROM n;
-         INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) SELECT work, 'codex', 'S', i, at, at FROM m WHERE i % 5 > 0 OR i = 0;
-         INSERT INTO turn(host, session_id, turn, captured_ms, closed_ms, worktree_id, work_id) SELECT 'codex', 'S', i, at, at, 'w', work FROM m WHERE i % 5 = 0 AND i > 0;
+         INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) SELECT work, 'codex', 'S', i, at, at FROM m WHERE NOT ({waiting}) OR i = 0;
+         INSERT INTO turn(host, session_id, turn, captured_ms, closed_ms, worktree_id, work_id) SELECT 'codex', 'S', i, at, at, 'w', work FROM m WHERE {waiting} AND i > 0;
          INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, at_ms) SELECT work, 1000 + i, 'agent', 'codex', 'S', at FROM m WHERE i % 5 = 1;
          COMMIT;"
     ))
@@ -3126,6 +3132,6 @@ fn the_work_that_counts_is_found_among_two_hundred_within_50_ms() {
         assert_eq!(membaton::handoff::counting_work(&c, "p", "w", now).unwrap(), Some(200));
         took.push(t.elapsed());
     }
-    eprintln!("0061 load: the choice among 200 works and 10,000 turns took {:?} first and {:?} at most", took[0], took.iter().max().unwrap());
+    eprintln!("0061 load: the choice among 200 works and 10,000 turns, waiting where {waiting}, took {:?} first and {:?} at most", took[0], took.iter().max().unwrap());
     assert!(cfg!(debug_assertions) || took.iter().all(|t| *t <= Duration::from_millis(50)), "{took:?}");
 }

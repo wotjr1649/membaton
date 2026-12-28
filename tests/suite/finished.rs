@@ -476,6 +476,66 @@ fn a_hook_that_was_overtaken_by_a_move_chooses_nothing() {
     }
 }
 
+/// The first answer of a visit makes its choice, whichever hook gives it, and no hook of that visit or of an earlier one makes another.
+#[test]
+fn a_visit_has_one_choice() {
+    let request = |lab: &Lab, event: &str, wt: Option<&PathBuf>| {
+        let mut r = lab.req(C, event, "S", &lab.transcript("S"));
+        (r.host_pid, r.host_ctime) = (Some(100), Some(7));
+        if event == "prompt" {
+            (r.rid, r.prompt) = (Some("s1".into()), Some("on".into()));
+        }
+        wt.iter().for_each(|wt| in_dir(&mut r, wt));
+        r
+    };
+    let leave = |core: &Arc<Core>, work: i64, at: i64| assert_eq!(core.conn().execute("UPDATE handoff SET left_ms=?2 WHERE id=?1", [work, at]).unwrap(), 1);
+
+    // both works count for the start; a prompt gets the list, and A is left before the start answers
+    let (lab, t, a, _) = works_ab();
+    let on = request(&lab, "prompt", None);
+    once_at(&lab, "serve", move |core| {
+        core.hook_at(C, &on, t + 2 * MIN);
+        leave(core, a, t + 3 * MIN);
+    });
+    lab.core.hook_at(C, &request(&lab, "session-start", None), t + MIN);
+    assert_eq!((work_of(&lab, "S"), turns_of(&lab, "S")), (None, vec![None]), "chosen by the start");
+
+    // the prompt answers while the start waits before its choice: with the one that counts, or with the list although A is left then
+    for early in [true, false] {
+        let (lab, t, a, b) = works_ab();
+        let on = request(&lab, "prompt", None);
+        if early {
+            leave(&lab.core, a, t + MIN);
+        }
+        once_at(&lab, "gone", move |core| {
+            core.hook_at(C, &on, t + 2 * MIN);
+            leave(core, a, t + 3 * MIN);
+        });
+        lab.core.hook_at(C, &request(&lab, "session-start", None), t + MIN);
+        let want = early.then_some(b);
+        assert_eq!((work_of(&lab, "S"), turns_of(&lab, "S")), (want, vec![want]), "chosen by the prompt, {early}");
+    }
+
+    // a start after /clear, which follows its process to A, waits while the session goes to another worktree and comes back to the list
+    for overtaken in [false, true] {
+        let (lab, t, a, _) = works_ab();
+        let wt = second(&lab);
+        send(&lab, C, "session-start", "P", t, |r| (r.host_pid, r.host_ctime) = (Some(100), Some(7)));
+        call(&lab, C, "P", json!({"work": a})).unwrap();
+        let (away, back) = (request(&lab, "session-start", Some(&wt)), request(&lab, "session-start", None));
+        if overtaken {
+            once_at(&lab, "gone", move |core| {
+                core.hook_at(C, &away, t + 2 * MIN);
+                core.hook_at(C, &back, t + 3 * MIN);
+            });
+        }
+        let mut cleared = request(&lab, "session-start", None);
+        cleared.source = Some("clear".into());
+        lab.core.hook_at(C, &cleared, t + MIN);
+        assert_eq!(work_of(&lab, "S"), (!overtaken).then_some(a), "{overtaken}");
+    }
+}
+
 /// 1.6: turns without a work from before a session went to another worktree get none when it comes back to the work that counts.
 #[test]
 fn a_session_that_comes_back_brings_no_earlier_turn_to_the_work_that_counts() {
@@ -555,5 +615,80 @@ fn the_reads_of_the_choice_go_by_their_indexes() {
         let plan = plan.join("\n");
         assert!(["work_turn_work", "turn_work", "handoff_rev"].iter().all(|i| plan.contains(i)), "{plan}");
         assert!(!["SCAN h", "SCAN t", "SCAN r", "SCAN work_turn", "SCAN turn", "SCAN handoff"].iter().any(|s| plan.contains(s)), "{plan}");
+    }
+}
+
+// ---- 7.4: the other works beside a document ----
+
+/// What a start says of the other works: the sentence and its lines.
+fn beside(out: &str) -> Vec<&str> {
+    let mut lines = out.lines().skip_while(|l| !l.starts_with("Other live works here"));
+    let head = lines.next();
+    head.into_iter().chain(lines.take_while(|l| l.starts_with("- ") || l.contains(" more: "))).collect()
+}
+
+const COUNTED: &str = "handoff_edit without arguments lists them.";
+
+#[test]
+fn a_start_with_a_document_names_the_other_live_works_under_it() {
+    let head = "Other live works here. If the user means one of these, call handoff_edit with its id as `work`.";
+    let (lab, t, a, b) = worked(&[('A', 0), ('B', 30), ('B', 60), ('B', 90), ('B', 120)]);
+    let w = t + 121 * MIN;
+    let behind = format!("- {a}: goal A (claude, 2h ago)");
+    // at a start, and at the prompt of a session whose start never came
+    let out = start(&lab, X, "N", w);
+    assert!(out.contains("Goal: goal B\n") && beside(&out) == [head, &behind], "{out}");
+    let late = prompt(&lab, C, "P", "p1", w);
+    assert!(late.contains("Goal: goal B\n") && beside(&late) == [head, &behind], "{late}");
+
+    // six others: the greatest revision first, and the one that is behind is the sixth
+    let more: Vec<i64> = (0..5).map(|i| call(&lab, X, "B", json!({"work": 0, "goal": format!("goal {i}")})).unwrap()["work"].as_i64().unwrap()).collect();
+    lab.sql(&format!("UPDATE handoff SET updated_ms={w} WHERE id > {b}"));
+    let out = start(&lab, X, "N", w);
+    let mut want = vec![head.to_string()];
+    want.extend((0..5).rev().map(|i| format!("- {}: goal {i} (codex, 0m ago)", more[i])));
+    want.push("1 more: `membaton handoff list` shows all.".into());
+    assert!(work_of(&lab, "N") == Some(b) && beside(&out) == want, "{out}");
+
+    // after compaction the count, also in the copy that a prompt sends again; the copy of another start has the lines
+    let counted = format!("Other live works here: 6. {COUNTED}");
+    let compact = send(&lab, X, "session-start", "N", w, |r| r.source = Some("compact".into())).output;
+    assert!(compact.contains("Goal: goal B\n") && beside(&compact) == [&counted], "{compact}");
+    for (i, (source, want)) in [("compact", vec![counted.clone()]), ("resume", want.clone())].into_iter().enumerate() {
+        lab.sql(&format!("DELETE FROM delivery WHERE session_id='N' AND source IS NOT 'compact'; UPDATE delivery SET state='missed', source='{source}' WHERE session_id='N'"));
+        let again = prompt(&lab, X, "N", &format!("n{i}"), w + i as i64);
+        assert!(again.contains("Goal: goal B\n") && beside(&again) == want, "{source}: {again}");
+        lab.sql("UPDATE delivery SET source='compact' WHERE session_id='N' AND kind='start'");
+    }
+
+    // both copies in one answer: the one after compaction comes first and has the document alone
+    for source in ["compact", "resume"] {
+        send(&lab, X, "session-start", "N", w + 5, |r| r.source = Some(source.into()));
+    }
+    lab.sql("UPDATE delivery SET state='missed' WHERE session_id='N' AND rowid IN (SELECT rowid FROM delivery WHERE session_id='N' AND kind='start' ORDER BY rowid DESC LIMIT 2)");
+    let both = prompt(&lab, X, "N", "n5", w + 6);
+    assert!(both.matches("Goal: goal B\n").count() == 1 && beside(&both) == [&counted], "{both}");
+
+    // the document that a prompt carries because another session changed it has neither
+    call(&lab, C, "P", json!({"add": {"next": ["of P"]}})).unwrap();
+    let changed = prompt(&lab, X, "N", "n9", w + 9);
+    assert!(changed.contains("of P") && beside(&changed).is_empty(), "{changed}");
+}
+
+/// The line's text passes the looks of the list, its item is recorded as shown, and none of it without the line.
+#[test]
+fn a_line_beside_a_document_is_of_no_author_that_is_off_and_its_item_is_recorded() {
+    for unreadable in [false, true] {
+        let (lab, t, _, _) = works_ab();
+        mark_off(&lab, C, "A", unreadable);
+        let out = start(&lab, X, "B", t + 1000);
+        assert!(out.contains("Goal: goal B\n") && !out.contains("goal A"), "{out}");
+        assert!(beside(&out).iter().all(|l| *l == format!("Other live works here: 1. {COUNTED}")), "{out}");
+    }
+    let (lab, t, a, _) = works_ab();
+    let item = item_on_the_line_of(&lab, a);
+    for (source, shown) in [("compact", 0), ("startup", 1)] {
+        let out = send(&lab, X, "session-start", "B", t + 1000, |r| r.source = Some(source.into())).output;
+        assert_eq!((out.contains("open of goal A"), lab.n(&format!("SELECT count(*) FROM item_shown WHERE session_id='B' AND memory_id={item}"))), (shown == 1, shown), "{source}: {out}");
     }
 }

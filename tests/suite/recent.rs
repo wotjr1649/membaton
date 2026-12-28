@@ -566,6 +566,42 @@ fn a_turn_closed_before_the_documents_last_edit_is_shown_without_an_age_label_an
     assert_eq!(marks(&head(&mut fx, &me)).as_deref(), Some("3"));
 }
 
+/// 0061 spec 3: over the budget the lines of the other works go before the recent turns, which lose nothing to them; what the turns' own limit takes
+/// costs no line.
+#[test]
+fn the_lines_of_the_other_works_give_way_before_the_recent_turns() {
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.document("w");
+    let c = &fx.d.conn;
+    c.execute_batch("UPDATE session SET work_id = (SELECT id FROM handoff) WHERE session_id = 'me'").unwrap();
+    c.execute(
+        "INSERT INTO handoff(id, worktree_id, project_id, goal, goal_ms, revision, base_rev, updated_ms, expires_ms, host) VALUES (900, 'w', 'p', 'the other goal', 1, 900, 900, ?1, ?2, 'codex')",
+        params![NOW, NOW + 30 * D],
+    )
+    .unwrap();
+    fx.session(Host::Claude, "other", "w", NOW - MIN, true);
+    for i in 1..=3 {
+        fx.turn_at(Host::Claude, "other", "w", i * MIN, Some(&"p".repeat(300)), Some(&"a".repeat(600)));
+    }
+    fx.d.conn.execute_batch("UPDATE turn SET work_id = (SELECT work_id FROM session WHERE session_id = 'me')").unwrap();
+    const LINE: &str = "\n- 900: the other goal (codex, 0m ago)\n";
+    let section = |out: &str| out.find(recent::HEADING).map(|i| out[i..out.rfind("</membaton-data").unwrap()].to_string());
+    fx.s.session_start_max_tokens = 100_000;
+    let whole = fx.start(&me);
+    let turns = section(&whole).unwrap();
+    assert!(whole.contains(LINE) && shown(&whole) == 2, "their own limit took the oldest turn, and no line: {whole}");
+    let mut seen = std::collections::BTreeSet::new();
+    for max in (1..=inject::est_tokens(&whole)).rev() {
+        fx.s.session_start_max_tokens = max as u32;
+        let out = fx.start(&me);
+        let (line, all) = (out.contains(LINE), section(&out).as_ref() == Some(&turns));
+        assert!(all || !line, "the line stays and the turns go at {max}: {out}");
+        seen.insert((line, all));
+    }
+    assert_eq!(seen.len(), 3, "both stay, the turns alone, neither whole: {seen:?}");
+}
+
 // ---- rendering ----
 
 #[test]

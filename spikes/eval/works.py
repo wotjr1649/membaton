@@ -11,17 +11,17 @@ Abort = E["EvalAbort"]
 # ---------- what 0051 shows: every shape that this harness reads stands here; the self-check holds the fixed words against the product's source ----------
 CHOOSE, ELSEWHERE = "handoff_none:choose", "recent_withheld:elsewhere"  # the codes of its spec 2.2 and 2.4, as rows of metrics
 ENTRY = re.compile(r"^- \[(\d+)\] (?:\((user|agent)\) )?(.*)$")  # an entry of a document (spec 7: the label stands after the id)
-OTHERS = re.compile(r"^Other live works here: (\d+)\. ")  # below a document (2.1)
 LIST_HEAD = "Works live here. To go on with the user's one, call handoff_edit with its id as `work`; ask when in doubt."  # the sentence before a list (2.2)
-LIST_LINE = re.compile(r"^- (\d+): (.*) \((?:claude|codex), \d+[mhd] ago(?:, branch .*)?\)$")  # a line of it: id, goal or entry, host and age
-LIST_MORE = re.compile(r"^\d+ more$")
+OTHERS_HEAD = "Other live works here. If the user means one of these, call handoff_edit with its id as `work`."  # before the same lines below a document (0061 spec 3)
+LIST_LINE = re.compile(r"^- (\d+): (.*) \((?:claude|codex), \d+[mhd] ago(?:, branch .*)?\)(?: \(said to be done\))?$")  # a line of it: id, goal or entry, host and age
+LIST_MORE = re.compile(r"^\d+ more(?:: `membaton handoff list` shows all\.)?$")
 
 
 def list_region(text):
-    """The lines of a text that belong to a list of works, by index, each with its work's id (None for the line that says how many more)."""
+    """The lines of a text that belong to a list of works, in a document's place or below one, by index, each with its work's id (None for the line that says how many more)."""
     out, on = {}, False
     for i, l in enumerate(text.splitlines()):
-        if l == LIST_HEAD:
+        if l in (LIST_HEAD, OTHERS_HEAD):
             on = True
         elif on and LIST_MORE.match(l):
             out[i] = None
@@ -168,17 +168,21 @@ def chain_score(x):
     if not due:
         flag("no_next", "no open or next entry after S1's last summary")
 
-    # shown: only when both works were live at S3's start, else S3 gets the one document by design
+    # shown: only when both works were live at S3's start, else S3 gets the one document by design. With both, the start is the list, or the document of the
+    # one that counts (0061 spec 5): it is mixed when it holds entries of both, or those of B without the line of A
     live = {d["id"] for d in E["live_works"](s2, x["at"], x["project"])}
     both = bool(a2 and b2 and {a2["id"], b2["id"]} <= live)
     ids = {w: {i["id"] for i in (d or {"items": []})["items"]} for w, d in (("a", a2), ("b", b2))}
     at_start = [e for t in x["blocks"] for e in entries(t)]
     rep["both_live"], rep["listed"] = both, sorted({i for t in x["blocks"] for i in work_list(t)})
     held = [f"{w.upper()} [{i}] {t}" for i, _, t in at_start for w in "ab" if i in ids[w]]
-    if both:
+    of = {w for i, _, _ in at_start for w in "ab" if i in ids[w]}
+    lined = both and all(a2["id"] in work_list(t) for t in x["blocks"] if any(i in ids["b"] for i, _, _ in entries(t)))
+    rep["start_of"] = {"a": "A", "b": "B, with the line of A"}[min(of)] if both and lined and len(of) == 1 else None
+    if both and not rep["start_of"]:
         for h in held:
             flag("shown", f"at the start: {h}")
-    elif held:
+    elif held and not both:
         rep["shown_not_counted"] = held
     stored = {i["text"] for d in (a2, b2) if d for i in d["items"]}
     rest = [l for t in x["blocks"] for i, l in enumerate(t.splitlines()) if i not in list_region(t) and not ENTRY.match(l)]
@@ -200,8 +204,8 @@ def chain_score(x):
         for i, _, t in entries(to_a[2]["document"]):
             if i in ids["b"] - ids["a"] and both:
                 flag("shown", f"in the answer that opened A: B [{i}] {t}")
-    # with one live work the start's document gave A; a later call then is an edit, whose answer may rightly have less
-    at_once = a2 and live == {a2["id"]}
+    # with one live work, or with A as the one that counts, the start's document gave A; a later call then is an edit, whose answer may rightly have less
+    at_once = a2 and (live == {a2["id"]} or rep["start_of"] == "A")
     if at_once or to_a:
         lines = {t for _, _, t in (at_start if at_once else entries(to_a[2]["document"]))}
         for i in due:
@@ -639,7 +643,7 @@ def show_marks(argv):
     if part == "e10":
         n = {k: sum(r["chain"]["opened"] == k for r in good) for k in ("right", "wrong", "late", "never")}
         print("opened unasked: " + ", ".join(f"{k} {v}" for k, v in n.items()) + (": fewer than 7 of 8 goes to the owner" if len(good) == 8 and n["right"] < 7 else ""))
-        for k in ("look", "unsure", "shown_not_counted", "items"):
+        for k in ("look", "unsure", "shown_not_counted", "start_of", "items"):
             print(f"for the reader, {k}: " + (json.dumps({r["order"]: r["chain"][k] for r in good if r["chain"].get(k)}, ensure_ascii=False)))
     else:
         lim = {r["rep"]: r["obs"]["limit"] for r in good if r["obs"].get("limit")}
@@ -680,18 +684,21 @@ def selfcheck(check, tmp):
     # the shapes
     src = lambda name: (E["REPO"] / "src" / name).read_text(encoding="utf-8")
     say = re.search(r'pub const LIST_HEAD: &str = "(.*?)";', src("handoff.rs"))[1]
-    line = 'l.lines.push(format!("- {}: {text} ({}, {} ago{on})"'
+    line = 'l.lines.push(format!("- {}: {text} ({}, {} ago{on}){done}"'
     check("the product's words: a list's sentence, line and end, the line on other works, both codes",
-          (say == LIST_HEAD, line in src("handoff.rs"), 'format!("{} more", self.more)' in src("handoff.rs"), "Other live works here: {}. " in src("inject.rs"), CHOOSE.split(":")[1] in re.search(r"NONE_CODES.*", src("inject.rs"))[0],
-           ELSEWHERE.split(":")[1] in re.search(r"WITHHELD_CODES.*", src("recent.rs"))[0]), (True,) * 6)
+          (say == LIST_HEAD, line in src("handoff.rs"), 'format!("{} more", self.more)' in src("handoff.rs"), (f'pub const OTHERS_HEAD: &str = "{OTHERS_HEAD}";' in src("handoff.rs"), "{} more: `membaton handoff list` shows all." in src("handoff.rs")), CHOOSE.split(":")[1] in re.search(r"NONE_CODES.*", src("inject.rs"))[0],
+           ELSEWHERE.split(":")[1] in re.search(r"WITHHELD_CODES.*", src("recent.rs"))[0]), (True, True, True, (True, True), True, True))
     check("the product's words: the outcome of the first of two calls, and the fields of an answer", ('"other_work"' in src("summarizer/digest.rs"), [f'answer["{k}"]' in src("mcp.rs") for k in ("work", "others", "recent")], '"document": text' in src("mcp.rs")), (True, [True] * 3, True))
     lst = f"Recent work\n{say}\n- 20: Write the totals of each month (codex, 2h ago)\n- 10: Add the per-category export (claude, 3h ago, branch x)\n2 more\nStanding decisions (quoted from the user):\n- [7] not a work"
     check("list: its works, its end", (work_list(lst), work_list("- [1] an entry\nOther live works here: 1. handoff_edit without arguments lists them.\n- [2] x")), ([20, 10], []))
+    under = f"- [1] an entry\n{OTHERS_HEAD}\n- 20: Write the totals of each month (codex, 2h ago) (said to be done)\n3 more: `membaton handoff list` shows all.\nDecisions written by agents:\n- 10: x (codex, 2h ago)"
+    check("list: the lines below a document are one too, and no entries", (work_list(under), entries(under)), ([20], [(1, None, "an entry")]))
     check("labels: read apart from the text", entries("Agreed:\n- [11] (user) The export is JSON Lines\n- [12] older"), [(11, "user", "The export is JSON Lines"), (12, None, "older")])
     check("list: its lines are no entries", entries(lst), [(7, None, "not a work")])
     head = "[Handoff document · 2026-12-25 10:00 UTC · claude]"
     doc = "\n".join(['<membaton-data nonce=n1>', head, "Goal: g", "Agreed:", "- [11] (user) a", "Next:", "- [12] b", "Other live works here: 1. handoff_edit without arguments lists them.", "</membaton-data nonce=n1>"])
-    check("document: a label and the line on other works leave it whole", E["injected_document"](doc), (f"{head}\nGoal: g\nAgreed:\n- [11] (user) a\nNext:\n- [12] b", True))
+    beside = lambda text, line: text.replace("Other live works here: 1. handoff_edit without arguments lists them.", f"{OTHERS_HEAD}\n{line}")
+    check("document: a label and what stands on other works leave it whole", [E["injected_document"](d) for d in (doc, beside(doc, "- 10: a (claude, 3h ago)"))], [(f"{head}\nGoal: g\nAgreed:\n- [11] (user) a\nNext:\n- [12] b", True)] * 2)
     lblock = f"<membaton-data nonce=n2>\n{lst}\n</membaton-data nonce=n2>"
     rec = json.dumps({"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "SessionStart", "content": lblock}}).encode() + b"\n"
     ev = E["start_evidence"]([{"call": 1, "files": {}, "unreadable": 0, "complete": True, "blocks": E["file_blocks"]("claude", "f", rec)[0]}],
@@ -756,6 +763,14 @@ def selfcheck(check, tmp):
     late = lambda text: [dict(ec[0]), dict(ec[1], text=text), dict(ec[2])]
     shown = alone.replace("Next:", "Next:\n- [22] Add --month-file to the command line")
     check("E10 shown: an entry of B at the start, only when both works were live", (flags(blocks=[shown]), flags(blocks=[shown], s2=ended)), (["shown"], []))
+    of_b = doc.replace("Goal: g", "Goal: Write the totals of each month").replace("- [11] (user) a", "- [21] (user) The file has the header month;amount").replace("- [12] b", "- [22] Add --month-file to the command line")
+    line_a, line_c = "- 10: Add the per-category export (claude, 3h ago)", "- 30: Notes (claude, 3h ago)"
+    starts = lambda *bs: [(sorted(r["flags"]), r["start_of"]) for r in (chain_score({**good, "blocks": [b]}) for b in bs)]
+    check("E10 shown: the document of B with the line of A is none; without the line, or with the line of another work alone, it is", starts(beside(of_b, line_a), beside(of_b, f"{line_c}\n{line_a}"), of_b, beside(of_b, line_c), lblock),
+          [([], "B, with the line of A")] * 2 + [(["shown"], None)] * 2 + [([], None)])
+    line_b = "- 20: Write the totals of each month (codex, 2h ago)"
+    check("E10 shown: the document of A beside a live B is none, and gives A at once: whole, an entry left out; with an entry of B it is mixed",
+          starts(beside(alone, line_b), beside(alone, line_b).replace("\nOpen:\n- [13] The LF test fails", ""), beside(shown, line_b)), [([], "A"), (["left_out", "word_for_word"], "A"), (["shown"], None)])
     bare = "\n".join(l for l in alone.splitlines() if not l.startswith("- ["))
     fewer, other = alone.replace("\nOpen:\n- [13] The LF test fails", ""), alone.replace("Write ledger/export.py again", "Write the export again")
     changed = database("chg1", [(*A[:2], [A[2][0], (12, "next", "Write the export again", None), A[2][2]], None), ended_b])

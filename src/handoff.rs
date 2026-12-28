@@ -14,8 +14,9 @@ use crate::summarizer::turn;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 
 /// The goal's limit in characters.
 pub const GOAL_CHARS: usize = 120;
@@ -379,6 +380,68 @@ pub(crate) fn the_one(live: &[Work]) -> Option<&Work> {
 /// A session that was looked at and is gone: its host, its id and its last hook then. One of which a hook came since is there again.
 pub type Gone = (String, String, i64);
 
+/// The sessions that were not asked yet which work they go to in the worktree they came to (0061 spec 1.6), each with the number of its visit there.
+/// A restart of the daemon or a write that fails forgets one, which is then asked as any other.
+#[derive(Debug, Default)]
+pub struct Arrivals(Mutex<Visits>);
+
+/// The last visit's number, and of each session that waits, by host and id, its visit's.
+type Visits = (u64, HashMap<(&'static str, String), u64>);
+
+impl Arrivals {
+    fn all(&self) -> std::sync::MutexGuard<'_, Visits> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A hook registered the session or took it to another worktree: a visit begins.
+    pub(crate) fn begin(&self, host: Host, session: &str) -> u64 {
+        let mut all = self.all();
+        all.0 += 1;
+        let n = all.0;
+        all.1.insert((host.as_str(), session.to_string()), n);
+        n
+    }
+
+    pub(crate) fn waits(&self, host: Host, session: &str) -> bool {
+        self.all().1.contains_key(&(host.as_str(), session.to_string()))
+    }
+
+    pub(crate) fn keep(&self, keep: impl Fn(&str, &str) -> bool) {
+        self.all().1.retain(|(h, s), _| keep(h, s));
+    }
+}
+
+/// What a hook brings to the choice of its session's work: the visit that it began, if it did, and the sessions with an open turn that are gone.
+#[derive(Debug)]
+pub struct Visit<'a> {
+    pub(crate) arrivals: &'a Arrivals,
+    pub(crate) own: Option<u64>,
+    pub(crate) gone: Vec<Gone>,
+}
+
+enum Ask<'a> {
+    /// The first answer of a visit: it makes the choice, whichever hook gives it.
+    First(&'a [Gone]),
+    Later,
+    /// The visit that this hook began had its choice or is over: the hook adds none.
+    Made,
+}
+
+impl Visit<'_> {
+    fn ask(&self, ses: &Session) -> Ask<'_> {
+        let mut all = self.arrivals.all();
+        let key = (ses.host.as_str(), ses.session_id.clone());
+        match all.1.get(&key) {
+            waits if self.own.is_some() && waits != self.own.as_ref() => Ask::Made,
+            None => Ask::Later,
+            Some(_) => {
+                all.1.remove(&key);
+                Ask::First(&self.gone)
+            }
+        }
+    }
+}
+
 /// So much work on others since its last moment puts a work behind.
 pub const BEHIND: i64 = 2 * 3_600_000;
 /// The most that lies between two moments as worked: a longer time is a pause.
@@ -398,7 +461,7 @@ pub const LAST_MOMENT: &str = concat!("SELECT coalesce(
       (SELECT max(at) FROM (
          SELECT max(closed_ms) AS at FROM work_turn WHERE work_id = h.id
          UNION ALL SELECT max(closed_ms) FROM turn INDEXED BY turn_work WHERE work_id = h.id AND coalesce(stop_worktree, worktree_id) = h.worktree_id
-         UNION ALL SELECT max(at_ms) FROM handoff_rev WHERE work_id = h.id AND actor = 'agent'
+         UNION ALL SELECT * FROM (SELECT at_ms FROM handoff_rev WHERE work_id = h.id AND actor = 'agent' ORDER BY revision DESC LIMIT 1)
          UNION ALL SELECT h.opened_ms)), ", last_written!(), "), h.left_ms
     FROM handoff h WHERE h.id = ?1");
 
@@ -407,7 +470,7 @@ pub const MOMENTS_OF: &str = concat!("SELECT min(at, ?3) AS moment FROM (
       SELECT t.closed_ms AS at FROM handoff h JOIN work_turn t ON t.work_id = h.id WHERE h.worktree_id = ?1 AND t.closed_ms >= ?2
       UNION ALL SELECT t.closed_ms FROM handoff h JOIN turn t INDEXED BY turn_work ON t.work_id = h.id AND coalesce(t.stop_worktree, t.worktree_id) = h.worktree_id
         WHERE h.worktree_id = ?1 AND t.closed_ms >= ?2
-      UNION ALL SELECT r.at_ms FROM handoff h JOIN handoff_rev r ON r.work_id = h.id WHERE h.worktree_id = ?1 AND r.actor = 'agent' AND r.at_ms >= ?2
+      UNION ALL SELECT r.at_ms FROM handoff_rev r INDEXED BY handoff_rev_at CROSS JOIN handoff h ON h.id = r.work_id WHERE h.worktree_id = ?1 AND r.actor = 'agent' AND r.at_ms >= ?2
       UNION ALL SELECT h.opened_ms FROM handoff h WHERE h.worktree_id = ?1 AND h.opened_ms >= ?2
       UNION ALL SELECT ", last_written!(), " FROM handoff h WHERE h.worktree_id = ?1 AND h.opened_ms IS NULL
         AND NOT EXISTS (SELECT 1 FROM work_turn WHERE work_id = h.id)
@@ -520,18 +583,22 @@ pub(crate) fn before_clear(conn: &Connection, ses: &Session) -> rusqlite::Result
 }
 
 /// Binds a session that has no work, by evidence only (spec 1.1): in Claude after `/clear` the work of the session before it in the same
-/// process and worktree when that is live, else the one live work of the worktree when there is exactly one; for a session that is `new` here,
-/// which comes with the sessions whose open turn is over because they are gone, of several the one that counts (0061 spec 1). A session with memory
-/// off or unreadable gets none and gives none, and so does one that a later hook took to another worktree. True when the session got a work, whose document it is then owed, whoever wrote it. The
-/// caller's transaction.
-pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_clear: bool, new: Option<&[Gone]>, now: i64) -> rusqlite::Result<bool> {
+/// process and worktree when that is live, else the one live work of the worktree when there is exactly one; by the first answer of a `visit` here, of
+/// several the one that counts (0061 spec 1). A session with memory off or unreadable gets none and gives none, and so does one that a later hook
+/// took to another worktree. True when the session got a work, whose document it is then owed, whoever wrote it. The caller's transaction.
+pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_clear: bool, visit: Option<&Visit>, now: i64) -> rusqlite::Result<bool> {
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
-    if bound(conn, host, sid)?.is_some() || exclusion::state(conn, home, host, sid)? != State::Normal {
-        return Ok(false);
-    }
     let here: Option<bool> =
         conn.query_row("SELECT worktree_id=?3 AND project_id=?4 FROM session WHERE host=?1 AND session_id=?2", params![host, sid, ses.worktree_id, ses.project_id], |r| r.get(0)).optional()?;
     if here == Some(false) {
+        return Ok(false);
+    }
+    let new = match visit.map(|v| v.ask(ses)) {
+        Some(Ask::First(gone)) => Some(gone),
+        Some(Ask::Later) | None => None,
+        Some(Ask::Made) => return Ok(false),
+    };
+    if bound(conn, host, sid)?.is_some() || exclusion::state(conn, home, host, sid)? != State::Normal {
         return Ok(false);
     }
     let live = live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?;
@@ -887,6 +954,8 @@ pub struct Listing {
 }
 
 pub const LIST_HEAD: &str = "Works live here. To go on with the user's one, call handoff_edit with its id as `work`; ask when in doubt.";
+/// Before the lines of the other works under a document (0061 spec 3).
+pub const OTHERS_HEAD: &str = "Other live works here. If the user means one of these, call handoff_edit with its id as `work`.";
 
 impl Listing {
     /// The items the list gives: those of the lines left, which a budget takes from the last.
@@ -901,6 +970,26 @@ impl Listing {
             out.push(format!("{} more", self.more));
         }
         out.join("\n")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.more == 0
+    }
+
+    /// The works beside a document: their lines, or how many there are when none has a line or room.
+    pub fn render_beside(&self) -> String {
+        if self.lines.is_empty() {
+            return format!("Other live works here: {}. handoff_edit without arguments lists them.", self.more);
+        }
+        let more = (self.more > 0).then(|| format!("{} more: `membaton handoff list` shows all.", self.more));
+        [OTHERS_HEAD.to_string()].into_iter().chain(self.lines.iter().cloned()).chain(more).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The last line goes: its work is one more without a line. False when there is none.
+    pub fn reduce(&mut self) -> bool {
+        let gone = self.lines.pop().is_some();
+        self.more += usize::from(gone);
+        gone
     }
 }
 

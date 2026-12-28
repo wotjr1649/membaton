@@ -241,8 +241,8 @@ impl DocView {
 pub struct Assembly {
     /// Block 2: the worktree's handoff document.
     pub document: Option<DocView>,
-    /// The other works that are live beside the document (0051 spec 2.1).
-    pub others: usize,
+    /// The other works that are live beside the document (0061 spec 3): the first thing the reduction takes, down to their count.
+    pub others: handoff::Listing,
     /// In the document's place: the line of a work the summarizer ended and the list of the live works (spec 2.2, 2.3).
     pub ended: Option<String>,
     pub list: Option<handoff::Listing>,
@@ -293,8 +293,8 @@ impl Assembly {
         }
         if let Some(d) = &self.document {
             line(&d.render());
-            if self.others > 0 {
-                line(&format!("Other live works here: {}. handoff_edit without arguments lists them.", self.others));
+            if !self.others.is_empty() {
+                line(&self.others.render_beside());
             }
         }
         if let Some(l) = &self.ended {
@@ -329,7 +329,7 @@ impl Assembly {
         sanitize::data_block(&b)
     }
 
-    /// Truncation order: (1) the recent turns, (2) previews, agent, CLI then standing, oldest first, (3) agent decisions oldest first, (4) CLI
+    /// Truncation order: (0) the lines of the other works from the last, (1) the recent turns, (2) previews, agent, CLI then standing, oldest first, (3) agent decisions oldest first, (4) CLI
     /// decisions oldest first, (4b) standing decisions oldest first, (5) the document's `changed` items from the last, then its `tried` items
     /// from the last. The goal, `agreed`, `open` and `next` stay: when they alone exceed the budget the result stays over it (the caller
     /// judges the host limit).
@@ -337,15 +337,23 @@ impl Assembly {
         self.fit_to(&|t| b.fits(t));
     }
 
+    /// The oldest of the recent turns goes, then the answers get shorter, then the section goes.
+    fn cut_recent(&mut self) {
+        if !self.recent.as_mut().is_some_and(|r| r.reduce()) {
+            self.recent = None;
+        }
+    }
+
     /// `fit` against any test of the rendered text that is monotone in its length.
     pub fn fit_to(&mut self, fits: &dyn Fn(&str) -> bool) {
         let ok = |a: &Assembly| fits(&a.render());
-        // (0) the recent turns go first: the oldest turn, then the answers cut shorter, then the section; and it is held to its own 2,700
-        // characters whatever the budget leaves
-        while self.recent.as_ref().is_some_and(|r| !r.fits_own_limit() || !ok(self)) {
-            if !self.recent.as_mut().is_some_and(|r| r.reduce()) {
-                self.recent = None;
-            }
+        // the recent turns are held to their own 2,700 characters whatever the budget leaves
+        while self.recent.as_ref().is_some_and(|r| !r.fits_own_limit()) {
+            self.cut_recent();
+        }
+        while !ok(self) && self.others.reduce() {}
+        while self.recent.is_some() && !ok(self) {
+            self.cut_recent();
         }
         while !ok(self) && self.agent_previews.pop().is_some() {}
         while !ok(self) && self.cli_previews.pop().is_some() {}
@@ -544,7 +552,8 @@ pub struct Judged {
     pub recent: crate::recent::Start,
     pub mark: Option<String>,
     pub doc: Doc,
-    pub others: usize,
+    /// The other works beside a live document: with their lines for a start that is not one after compaction, else how many.
+    pub others: handoff::Listing,
     /// The line of an end and the item its text records.
     pub ended: Option<(String, Option<i64>)>,
     pub list: Option<handoff::Listing>,
@@ -576,9 +585,13 @@ fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, n
         {
             doc = Doc::Absent;
         }
-        let (mut others, mut ended, mut list) = (0, None, None);
+        let (mut others, mut ended, mut list) = (handoff::Listing::default(), None, None);
         match &doc {
-            Doc::Live(d) => others = handoff::live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?.iter().filter(|h| h.id != d.work).count(),
+            Doc::Live(d) if with_recent => {
+                others = handoff::listing(conn, home, &ses.project_id, &ses.worktree_id, Some(d.work), branch, rec.drifted, w)?;
+                named.extend(others.authors.iter().cloned());
+            }
+            Doc::Live(d) => others.more = handoff::live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?.iter().filter(|h| h.id != d.work).count(),
             Doc::Withheld => {}
             _ => {
                 if let Some(h) = own.as_ref().filter(|h| h.ended_by_summarizer())
@@ -588,7 +601,7 @@ fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, n
                     named.push(by);
                 }
                 let l = handoff::listing(conn, home, &ses.project_id, &ses.worktree_id, own.as_ref().map(|h| h.id), branch, rec.drifted, w)?;
-                if !l.lines.is_empty() || l.more > 0 {
+                if !l.is_empty() {
                     named.extend(l.authors.iter().cloned());
                     list = Some(l);
                 }
@@ -643,7 +656,8 @@ fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, drifted: 
     let mut none = match &j.doc {
         Doc::Live(d) if with_doc => {
             a.document = Some(DocView { doc: (**d).clone(), mark: j.mark.clone() });
-            a.others = j.others;
+            a.others = j.others.clone();
+            while compact && a.others.reduce() {}
             None
         }
         Doc::Live(_) => None,
@@ -688,7 +702,7 @@ fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, drifted: 
     let mut shown: Vec<i64> =
         a.standing_ids.iter().take(a.standing.len()).chain(a.cli_ids.iter().take(a.cli.len())).chain(a.agent_ids.iter().take(a.agent.len())).copied().collect();
     if let Some(d) = &a.document {
-        shown.extend(handoff::sources(&d.doc));
+        shown.extend(handoff::sources(&d.doc).chain(a.others.sources()));
     }
     if a.ended.is_some() {
         shown.extend(j.ended.as_ref().and_then(|(_, source)| *source));
@@ -772,7 +786,7 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
     }
     let now = policy::clock(&tx, w)?.now;
     // every start decides which work the session belongs to (0051 spec 1.1)
-    handoff::bind_session(&tx, rec.home(), cx.session, source == Some("clear"), rec.new_here, now)?;
+    handoff::bind_session(&tx, rec.home(), cx.session, source == Some("clear"), rec.visit, now)?;
     if resume_skips(&tx, cx.session, rec, source, skip_on)? {
         record(&tx, cx.settings, cx.session, now, "session_resume_skip", (0, ""), t0)?;
         tx.commit()?;
@@ -1089,7 +1103,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         Some(h) if seen > 0 && h.revision > seen => !own_edit(&tx, ses, h.id, h.revision)?,
         _ => false,
     };
-    let newly = handoff::bind_session(&tx, cx.record.home(), ses, false, cx.record.new_here, now)?;
+    let newly = handoff::bind_session(&tx, cx.record.home(), ses, false, cx.record.visit, now)?;
     let owed = owed || newly || back;
     let seen_then = seen;
     let seen = if newly { 0 } else { seen };

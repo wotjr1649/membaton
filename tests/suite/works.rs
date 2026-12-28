@@ -321,7 +321,7 @@ fn after_clear_a_claude_session_takes_the_work_of_its_own_process_only() {
     let b = begin(&lab, Host::Claude, "B1", "goal B");
     let out = on("A2", 100, "clear", t + 1000);
     assert_eq!(work_of(&lab, "A2"), Some(a), "{out}");
-    assert!(out.contains("Goal: goal A") && out.contains("Other live works here: 1."), "{out}");
+    assert!(out.contains("Goal: goal A") && out.contains(&format!("{}\n- {b}: goal B (", handoff::OTHERS_HEAD)), "{out}");
     on("C1", 300, "clear", t + 2000);
     assert_eq!(work_of(&lab, "C1"), None, "no session before it in its process");
     on("B2", 200, "startup", t + 3000);
@@ -702,7 +702,7 @@ fn the_largest_list_and_document_in_korean_fit_both_hosts() {
         assert!(out.contains(&format!(", branch {branch})")), "{out}");
         assert!(inject::host_fits(host, &hookcli::session_start_output(None, &out)), "{host:?}");
     }
-    // bound: the document with the line of the others
+    // bound: the document, which is over the budget alone, with the count of the others
     for (host, sid) in [(Host::Claude, "d"), (Host::Codex, "y")] {
         start(&lab, host, sid, t + 2000);
         call(&lab, host, sid, json!({"work": lab.n("SELECT work_id FROM session WHERE session_id='S'")})).unwrap();
@@ -814,7 +814,7 @@ fn a_session_back_on_a_work_it_alone_wrote_is_sent_its_document() {
 // ---- fix round 1: review A, findings 1 to 6 ----
 
 /// Writes the marker the daemon has not seen, or one that cannot be read.
-fn mark_off(lab: &Lab, host: Host, sid: &str, unreadable: bool) {
+pub(crate) fn mark_off(lab: &Lab, host: Host, sid: &str, unreadable: bool) {
     let p = exclusion::marker_path(&lab.home(), host, sid);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, if unreadable { &b"x"[..] } else { b"" }).unwrap();
@@ -860,7 +860,7 @@ fn a_handoff_answer_of_another_work_judges_its_authors() {
 }
 
 /// An item no start names by itself (a fact), recorded by the first `next` entry of work `a`, which then has no goal: the entry is its line.
-fn item_on_the_line_of(lab: &Lab, a: i64) -> i64 {
+pub(crate) fn item_on_the_line_of(lab: &Lab, a: i64) -> i64 {
     let item = {
         let c = lab.core.conn();
         let project: String = c.query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
@@ -2341,9 +2341,9 @@ fn about_zero_takes_a_live_namesake_with_a_goal_and_the_shown_work_without_one()
 // ---- P4: spec 15.2, 15.3 and 15.6 ----
 
 /// E10 by script (15.2): work on A, then B, then A, then B, by each host and across both. From the second work on, a start of B holds
-/// nothing of A but its line, also after turns without a work, and opening A gives its `open` and `next` word for word and its unread
+/// nothing of A but its line under the document, also after turns without a work, and opening A gives its `open` and `next` word for word and its unread
 /// turns, and nothing of B. The first session of the second work sees the first one once (U273), and one that goes back to a work gets the
-/// document of the one that was left for it (U307, 0061 spec 5).
+/// document of the one that was left for it, with the line of its own (U307, 0061 spec 5).
 #[test]
 fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
     let (c, x) = (Host::Claude, Host::Codex);
@@ -2354,6 +2354,11 @@ fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
         let holds = |out: &str, marks: &[&str]| marks.iter().filter(|m| out.contains(**m)).map(|m| m.to_string()).collect::<Vec<_>>();
         const OF_A: [&str; 6] = ["GOAL-A", "RULE-A", "OPEN-A", "NEXT-A", "words of a-read", "words of a-unread"];
         const OF_B: [&str; 5] = ["GOAL-B", "RULE-B", "OPEN-B", "NEXT-B", "words of b-unread"];
+        // the start without the line of the one other work, which must stand under the document
+        let without = |out: &str, id: i64, goal: &str| {
+            let (before, after) = out.split_once(&format!("{}\n- {id}: {goal} (", handoff::OTHERS_HEAD)).unwrap_or_else(|| panic!("{hosts:?}: no line of {goal}: {out}"));
+            format!("{before}{}", after.split_once('\n').unwrap().1)
+        };
         let work = |w: &str| json!({"agreed": [format!("RULE-{w} never reorder")], "open": [format!("OPEN-{w} wire the flag")], "next": [format!("NEXT-{w} run the export")]});
         // A: a turn that a summary takes and one that none has taken
         start(&lab, a1, "a1", t);
@@ -2373,13 +2378,14 @@ fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
             summarizer::judge_session(&lab.core, host, sid).unwrap();
         }
         let again = start(&lab, b1, "b1", t + 26 * MIN);
-        assert!(again.contains("Other live works here: 1.") && holds(&again, &OF_A).is_empty() && again.contains("OPEN-B"), "{hosts:?}: {again}");
+        assert!(holds(&without(&again, a, "GOAL-A"), &OF_A).is_empty() && again.contains("OPEN-B"), "{hosts:?}: {again}");
         // back on A, then back on B
         for (host, sid, other_host, work, own, other) in [(a2, "a2", a1, a, &OF_A[..], &OF_B[..]), (b2, "b2", b1, b, &OF_B[..], &OF_A[..])] {
             let at = t + if sid == "a2" { 30 * MIN } else { 40 * MIN };
             let first = start(&lab, host, sid, at);
-            let left = if work == a { "GOAL-B" } else { "GOAL-A" };
-            assert!(!first.contains(LIST) && first.contains(&format!("Goal: {left}\n")) && first.contains("Other live works here: 1."), "{hosts:?} {sid}: {first}");
+            let ((goal, left), left_id) = if work == a { (("GOAL-A", "GOAL-B"), b) } else { (("GOAL-B", "GOAL-A"), a) };
+            assert!(!first.contains(LIST) && first.contains(&format!("Goal: {left}\n")), "{hosts:?} {sid}: {first}");
+            assert!(holds(&without(&first, work, goal), &own[..4]).is_empty(), "{hosts:?} {sid}: the document is of the work left alone: {first}");
             let opened = call(&lab, host, sid, json!({"work": work})).unwrap();
             let (document, recent) = (opened["document"].as_str().unwrap(), opened["recent"].as_str().unwrap_or_default());
             let w = if work == a { "A" } else { "B" };
@@ -2390,7 +2396,7 @@ fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
             assert!(holds(document, other).is_empty() && holds(recent, other).is_empty(), "{hosts:?} {sid}: {document}{recent}");
             turn(&lab, host, sid, &format!("{sid}-more"), at + MIN);
             let next = start(&lab, host, sid, at + 2 * MIN);
-            assert!(next.contains("Other live works here: 1.") && holds(&next, other).is_empty() && !holds(&next, own).is_empty(), "{hosts:?} {sid}: {next}");
+            assert!(holds(&without(&next, left_id, left), other).is_empty() && !holds(&next, own).is_empty(), "{hosts:?} {sid}: {next}");
         }
     }
 }

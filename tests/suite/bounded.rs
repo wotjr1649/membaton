@@ -1313,9 +1313,9 @@ fn the_delta_count_is_the_decision_count_and_stays_a_covering_scan() {
 
 // ---- 0061: the work that counts for a new session ----
 
-/// The choice stops where it is settled: turns from before the last hours cost it nothing, though a work that nobody touched since stays live.
+/// The choice stops where it is settled: turns and edits from before the last hours cost it nothing, though a work that nobody touched since stays live.
 #[test]
-fn the_choice_of_a_work_does_the_same_steps_beside_any_number_of_older_turns() {
+fn the_choice_of_a_work_does_the_same_steps_beside_any_number_of_older_turns_and_edits() {
     let measure = |older: usize| {
         let d = db();
         let at = |minutes: usize| T0 - minutes as i64 * 60_000;
@@ -1333,6 +1333,9 @@ fn the_choice_of_a_work_does_the_same_steps_beside_any_number_of_older_turns() {
             n += 1;
             tx.execute("INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) VALUES (?1, 'codex', 's', ?2, ?3, ?3)", params![work, n, at(minutes)]).unwrap();
         };
+        for i in 0..older {
+            tx.execute("INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, at_ms) VALUES (1, ?1, 'agent', 'codex', 's', ?2)", params![i as i64 + 10, at(500 + older - i)]).unwrap();
+        }
         turn(1, 500 + older);
         (0..older).for_each(|i| turn(4, 499 + older - i));
         (0..200).for_each(|i| turn(2, 499 - i));
@@ -1345,7 +1348,7 @@ fn the_choice_of_a_work_does_the_same_steps_beside_any_number_of_older_turns() {
         k.read()
     };
     let (few, many) = (measure(100), measure(20_000));
-    println!("steps of the choice: {few} beside 100 older turns, {many} beside 20000");
+    println!("steps of the choice: {few} beside 100 older turns and edits, {many} beside 20000");
     assert!(few > 0 && few == many, "{few}, {many}");
 }
 

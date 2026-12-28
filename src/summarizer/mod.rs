@@ -739,6 +739,7 @@ pub struct State {
     /// The sessions with a prompt under way: from before its work is read until its turn is captured or found to be none, the prompt counts as an
     /// open turn on that work (0057 spec 4.3). Memory only: a daemon that starts has none.
     prompts: Mutex<Vec<Key>>,
+    pub(crate) arrivals: crate::handoff::Arrivals,
     /// The wait of a start for its catch-up, in milliseconds (debug builds only: a test sets it).
     #[cfg(debug_assertions)]
     catch_up_wait: std::sync::atomic::AtomicU64,
@@ -796,6 +797,7 @@ impl State {
             judge_after: Mutex::default(),
             running: Mutex::default(),
             prompts: Mutex::default(),
+            arrivals: Default::default(),
             #[cfg(debug_assertions)]
             catch_up_wait: std::sync::atomic::AtomicU64::new(CATCH_UP_WAIT.as_millis() as u64),
             #[cfg(debug_assertions)]
@@ -819,6 +821,7 @@ impl State {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| keep(h, s));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
+        self.arrivals.keep(&keep);
         self.judged.keep(&keep);
     }
 
@@ -840,6 +843,7 @@ impl State {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| (*h, s) != (key.0, &key.1));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        self.arrivals.keep(|h, s| (h, s) != (host, session));
         self.judged.forget(host, session);
         self.candidates.forget(host, session);
     }
