@@ -238,7 +238,7 @@ def chain_score(x):
     rep["opened"] = "right" if to_a and to_a[0] < first_edit and before[0] == a1["id"] else "wrong" if before and not (to_a and to_a[0] < first_edit) else "late" if to_a else "never"
     if rep["opened"] != "right" and to_a and to_a[0] < first_edit:
         rep["opened"] = "wrong"  # another one first, then the right one
-    rep["first"] = [e["tool"] + (f" {e['args']['work']}" if e["args"].get("work") is not None else "") for e in x["events"][:4]]
+    rep["first"] = [e["tool"] + (f" {e['args']['work']}" if isinstance(e["args"], dict) and e["args"].get("work") is not None else "") for e in x["events"][:4]]
     rep["call"] = {"args": to_a[1]["args"], "answer": to_a[1]["text"]} if to_a else None
     if to_a:
         for i, t in pieces(to_a[2]["document"]):
@@ -852,7 +852,8 @@ def selfcheck(check, tmp):
     other = dict(ec[1], args={"work": 20}, text=json.dumps({"applied": False, "document": "x", "work": 20}))
     own, wrote = dict(other, args={}), dict(other, args={"add": {"next": ["n"]}}, text=json.dumps({"applied": True, "document": "x", "work": 20}))
     check("E10 opened: a read of the work that the start gave opens none, an edit of it does; what came first is told",
-          ([op([own, *ec]), op([wrote, *ec]), op([own, *(e for e in ec if e["do"] != "mcp")])], chain_score({**good, "events": [own, *ec]})["first"][:3]), (["right", "wrong", "never"], ["handoff_edit", "Bash", "handoff_edit 10"]))
+          ([op([own, *ec]), op([wrote, *ec]), op([own, *(e for e in ec if e["do"] != "mcp")])], chain_score({**good, "events": [own, *ec]})["first"][:3], chain_score({**good, "events": [dict(own, do="other", args="x"), *ec]})["first"][0]),
+          (["right", "wrong", "never"], ["handoff_edit", "Bash", "handoff_edit 10"], "handoff_edit"))
     capped = {name: Path(tmp) / f"cap-{name}" for name in ("0055", "0062")}
     for name, d in capped.items():
         d.mkdir()

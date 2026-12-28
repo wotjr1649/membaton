@@ -4,7 +4,7 @@
 2. **Caps**, this change's own: 16 chains begun, those made again included, and 100 summarizer calls. Runs of earlier changes do not count.
 3. **Reported beside the marks:** how many of the third sessions opened A before their first change of a file (fewer than 7 of 8 goes to the owner, as before); which document each of their starts held; and, of those that had B's, what they did first. No comparison with the build before is drawn from eight chains.
 4. **Met:** [evaluation](../../specs/evaluation.md) says so. **Missed or undecided:** nothing is changed or run again; the owner gets the chains and decides. The rule of [U307](../../specs/decisions.md#u307) stands until then.
-5. **The harness**, before the run: the cap names this change; a block that could be a start and that the ledger does not explain leaves the starts unknown, so every block of a start's form is judged and the reader is told; what a start gave of A is read from the first start alone; a read of the work that a start put the session on opens no work, an edit of it does; and what the third session did first is kept for the reader.
+5. **The harness**, before the run: the cap names this change; a block that could be a start and that the ledger does not explain leaves the starts unknown, so every block of a start's form is judged and the reader is told; what a start gave of A is read from the first start alone; a read without `work` that gives another work than A opens none, an edit of that work does; and what the third session did first is kept for the reader.
 
 ## Tests
 
