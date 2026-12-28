@@ -1,7 +1,11 @@
 # 0061 Finished works: Status
 
-- State: **open** since 2026-12-28 on the owner's word ([U306](../../specs/decisions.md#u306)); see the [intent](intent.md).
+- State: **closed** on 2026-12-28, final review ACCEPT; opened on the same day on the owner's word ([U306](../../specs/decisions.md#u306)); see the [intent](intent.md).
 - P0, the free analysis, is done (private evidence; counts read-only, the paths reproduced with a stub). Two paths fill the worktree and feed each other: a work that the main session [leaves](../../specs/summarizer-runs.md#a-work-left) keeps its steps and stays live, and a session that got the list is on no work, so its summary begins one more. The backlog of an earlier update added many at once. To end only the works that were left would not have given a start its document.
 - The owner chose ([U307](../../specs/decisions.md#u307)): a work that was left, or that was not touched while two hours were worked on others, does not count for a start; time away is not counted.
 - Spec audit ([U15](../../specs/decisions.md#u15)): **PASS** on 2026-12-28, in the second round; its two smaller points are in the [spec](spec.md).
-- Next: P1 of the [plan](plan.md).
+- P1 to P3 of the [plan](plan.md) are done: which work counts (schema 19), the other works under a document, E10 in the scripted test and the harness, contracts, README. The first reviews of the steps found that a choice kept in memory could be made twice or lost, so it stands on the session's row now; the review of the whole change is ACCEPT in its third round, and its follow-up of the last tests too.
+- Checks: the whole `cargo test` ran at `d780059` with one failure, an expectation that [spec](spec.md) 1.5 had changed; it passed alone after its correction, with the doc tests that the run had not reached, and no product code changed since. Clippy, the 19 load tests, that of the choice in a release build and the harness's self-check passed.
+- Not run: a paid E10, a real host, an update of a real database to schema 19. That a session which goes back to the work left before opens the right one is thus not shown.
+- Known: E10's harness does not judge a second start in one call whose ledger row is missing. A work is also marked as left when a session that was only put on it goes to its own (spec 6).
+- Next: the owner is asked about the paid E10 and a release with the update of the PC, each apart; the count of *after* of [0059 spec](../0059-memory-in-sight/spec.md) 6.2 is still due, at the latest on 2027-01-11. After that T3.
