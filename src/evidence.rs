@@ -38,11 +38,11 @@ const CODEX_INTERACTIVE: [&str; 2] = ["codex-tui", "Codex Desktop"];
 /// Tags of the host and of MemBaton's own injection: a block that holds one (a closed injected block aside) is no evidence,
 /// even when it is incomplete. The third line is what an editor or a browser has open or selected, the fourth what another session, an agent or a
 /// channel wrote, the last those of Codex, an answer beside the question that the agent worded among them.
-pub const HOST_TAGS: [&str; 27] = [
+pub const HOST_TAGS: [&str; 31] = [
     "system-reminder", "command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr", "local-command-caveat",
     "bash-input", "bash-stdout", "bash-stderr", "bash-exit-code", "task-notification", "user-prompt-submit-hook", "membaton-data",
-    "ide_opened_file", "ide_selection", "terminal", "browser",
-    "cross-session-message", "teammate-message", "agent-message", "coordinator-task", "channel",
+    "ide_opened_file", "ide_selection", "terminal", "browser", "browser_instruction",
+    "cross-session-message", "teammate-message", "agent-message", "coordinator-task", "channel", "wake", "relay", "system-note",
     "send_user_message_question_reply", "codex_delegation", "subagent_notification", "agent_message_board_notification",
 ];
 /// What Codex sets before the user's words: the editor's open files and selected text under the first heading, then the second one.
@@ -129,8 +129,13 @@ fn redacts(s: &str, token: Option<&str>) -> bool {
     redact::redact(s, &Opts { entropy: true, daemon_token: token }) != s
 }
 
+/// Where `t` holds `tag` (`<name` or `</name`) with the whole name: a user can type `<channel-list>`.
+fn whole_tags<'a>(t: &'a str, tag: &'a str) -> impl Iterator<Item = usize> + 'a {
+    t.match_indices(tag).map(|(i, _)| i).filter(move |i| t[i + tag.len()..].chars().next().is_none_or(|c| c == '>' || c == '/' || c.is_whitespace()))
+}
+
 fn marked(t: &str) -> bool {
-    HOST_TAGS.iter().any(|g| t.contains(&format!("<{g}")) || t.contains(&format!("</{g}")))
+    HOST_TAGS.iter().any(|g| whole_tags(t, &format!("<{g}")).chain(whole_tags(t, &format!("</{g}"))).next().is_some())
 }
 
 fn marked_membaton(t: &str) -> bool {
@@ -321,8 +326,8 @@ enum Block {
 fn balanced(t: &str) -> bool {
     HOST_TAGS.iter().all(|g| {
         let (open, close) = (format!("<{g}"), format!("</{g}"));
-        let (o, c) = (t.matches(&open).count(), t.matches(&close).count());
-        o == c && o <= 1 && (o == 0 || t.find(&open) < t.find(&close))
+        let (o, c): (Vec<_>, Vec<_>) = (whole_tags(t, &open).collect(), whole_tags(t, &close).collect());
+        o.len() == c.len() && o.len() <= 1 && o.first() <= c.first()
     })
 }
 
@@ -1289,12 +1294,33 @@ pub fn prompt_pieces(host: Host, prompt: &str, max_input: usize, token: Option<&
     input(0, true, vec![own.to_string()], &|| true).map_or_else(Vec::new, |i| typed_pieces(&i, max_input, token))
 }
 
-/// The pieces of an input's typed spans, none when the spans are longer together than `max_input` characters.
+/// What stands outside every element that `s` opens and closes, from `<x` to the last `</x>`, whatever x is. Hosts wrap the words of others so: a tag
+/// that they add later is then no typing of the user's either.
+fn outside_elements(s: &str) -> Vec<&str> {
+    let (mut out, mut from, mut at) = (Vec::new(), 0, 0);
+    while let Some(i) = s[at..].find('<').map(|i| at + i) {
+        at = i + 1;
+        let name = &s[at..];
+        let name = &name[..name.find(|c: char| !(c.is_ascii_alphanumeric() || "-_:.".contains(c))).unwrap_or(name.len())];
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let (close, inside) = (format!("</{name}"), at + name.len());
+        let Some(end) = whole_tags(&s[inside..], &close).last().map(|e| inside + e + close.len()) else { continue };
+        out.push(&s[from..i]);
+        from = s[end..].find('>').map_or(s.len(), |e| end + e + 1);
+        at = from;
+    }
+    out.push(&s[from..]);
+    out
+}
+
+/// The pieces of an input's typed spans outside every element, none when the spans are longer together than `max_input` characters.
 fn typed_pieces(i: &Input, max_input: usize, token: Option<&str>) -> Vec<String> {
     if i.spans.iter().map(|s| s.text.chars().count()).sum::<usize>() > max_input {
         return Vec::new();
     }
-    i.spans.iter().flat_map(|s| pieces(&s.text, token)).collect()
+    i.spans.iter().flat_map(|s| outside_elements(&s.text)).flat_map(|t| pieces(t, token)).collect()
 }
 
 /// Reads the transcript at `b.path` whole, forward on one handle, and hands every input of the bound session to `each`. Ok says whether the origin

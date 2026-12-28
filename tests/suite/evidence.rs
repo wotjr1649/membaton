@@ -1049,7 +1049,9 @@ fn the_time_limit_is_looked_at_throughout_the_evidence_of_a_record_with_many_blo
             // it has blocks to go through: the join, the spans and, for each pattern the joined text holds, the count in the blocks
             let tail = total - read - 2 * n;
             if extra.is_none() {
-                assert!((n / 64..=n / 32 + 64).contains(&tail), "{host:?} {what}: {tail} looks in the tail work of {n} blocks");
+                // one look for each pattern besides, an opening and a closing one of every tag and of the paste
+                let patterns = 2 * (evidence::HOST_TAGS.len() + 1);
+                assert!((n / 64..=n / 32 + patterns + 36).contains(&tail), "{host:?} {what}: {tail} looks in the tail work of {n} blocks");
             } else {
                 assert!(tail >= n / 32 + 2 * (n / 64), "{host:?} {what}: {tail} looks in the tail work of {n} blocks");
             }
@@ -1092,7 +1094,7 @@ fn the_classification_of_a_record_with_many_blocks_looks_at_the_time_and_gives_n
 /// The check for a tag or an interruption notice that appears only where blocks meet, as it was before U138 skipped its needless counts: each
 /// pattern counted in the joined text and in every block.
 fn counted_everywhere(blocks: &[&str]) -> bool {
-    const TAGS: [&str; 27] = membaton::evidence::HOST_TAGS;
+    const TAGS: [&str; 31] = membaton::evidence::HOST_TAGS;
     const INTERRUPTED: &str = "[Request interrupted by user";
     let joined = blocks.concat();
     let in_blocks = |pat: &str| blocks.iter().map(|b| b.matches(pat).count()).sum::<usize>();
@@ -1568,5 +1570,16 @@ fn w36_an_excluded_lineage_anywhere_in_what_is_read_refuses_the_quote() {
     for (name, parts) in [("before.jsonl", [&lineage, &bulk(), &typed]), ("after.jsonl", [&typed, &bulk(), &lineage])] {
         let p = raw(d.path(), name, &parts.map(String::as_str));
         assert_eq!(verdict(&evidence::verify_judged(bound(Host::Claude, "s1", &p), QUOTE, MAX, 0, None, &judge)), "unbound", "{name}");
+    }
+}
+
+#[test]
+fn a_word_that_only_begins_like_a_host_tag_is_typed_text() {
+    let said = |t: &str| claude_check(&[claude("s1", json!(t))], "keep the report order stable");
+    for typed in ["my <channel-list> and <browsers>: keep the report order stable", "keep the report order stable for </terminals>"] {
+        assert_eq!(said(typed), said("keep the report order stable"), "{typed}");
+    }
+    for host in ["the <channel> says: keep the report order stable", "<relay from=\"x\">keep the report order stable</relay>", "<wake/> keep the report order stable", "keep the report order stable <system-note"] {
+        assert_eq!(said(host), "not_found", "{host}");
     }
 }

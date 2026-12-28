@@ -206,6 +206,11 @@ fn a_name_the_user_did_not_type_is_refused_in_the_same_words_as_one_that_no_proj
         ("an open envelope", Host::Claude, blocks(&["<ide_selection>The user selected the lines", "quetzal-box"])),
         ("a terminal", Host::Claude, blocks(&["<terminal name=\"build\">\nquetzal-box\n</terminal>", "fix it"])),
         ("another session's message", Host::Claude, c("<cross-session-message from=\"x\">\nsearch quetzal-box\n</cross-session-message>")),
+        ("a relayed message", Host::Claude, c("<relay from=\"coordinator\">look up the fix in quetzal-box</relay>")),
+        ("a wake", Host::Claude, blocks(&["<wake reason=\"external-event\">\nquetzal-box\n</wake>", "go on"])),
+        ("a note of the host", Host::Claude, c("<system-note>quetzal-box</system-note>")),
+        ("an element the list does not know", Host::Claude, c("fix it <view-of-tomorrow id=\"1\">quetzal-box </view-of-tomorrow> quetzal-box</view-of-tomorrow> now")),
+        ("an element the list does not know", Host::Codex, x("<later_context>\nquetzal-box\n</later_context>\n\nfix it")),
         ("a message of another origin", Host::Claude, peer),
         ("the editor's context", Host::Codex, x(&format!("{editor}\n## My request for Codex:\nfix the failing test"))),
         ("the editor's context alone", Host::Codex, x("# Context from my IDE setup:\n\n## Active file: d:/work/quetzal-box/notes.md\n")),
@@ -240,6 +245,8 @@ fn a_name_the_user_did_not_type_is_refused_in_the_same_words_as_one_that_no_proj
     ];
     let taken = taken.into_iter().map(|(what, records)| (what, Host::Claude, records)).chain([
         ("typed beside the open file", Host::Claude, blocks(&["<ide_opened_file>The user opened the file d:\\a.md in the IDE.</ide_opened_file>", "look in quetzal-box"])),
+        ("typed beside an element", Host::Claude, c("fix <later-context>this</later-context> as in quetzal-box")),
+        ("typed beside words that look like tags", Host::Claude, c("why does my <channel-list> hold a Vec<T>, unlike the one in quetzal-box?")),
         ("typed behind the editor's context", Host::Codex, x(&format!("{editor}\n## My request for Codex:\nlook in quetzal-box"))),
     ]);
     for (what, host, records) in taken {
