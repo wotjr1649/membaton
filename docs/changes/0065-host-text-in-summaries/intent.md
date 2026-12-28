@@ -1,0 +1,15 @@
+# 0065 Host text in summaries: Intent
+
+A summary is made in one way for both hosts: the same instruction, output schema, times and limits, with the backend, model and effort of the settings and not of the session's host. What goes in is not the same. A host can put text of its own into a prompt, and the capture keeps it as the user's words.
+
+- Codex, connected to an editor, sets the open files and the selected text before the user's request. The capture cuts a prompt to its [field limit](../../specs/summarizer-runs.md#input) from the front and the end, so a long selection can also push the user's own words out.
+- The [filter of host records](../../specs/summarizer-runs.md#harness-records) knows fewer tags than the [reader of typed text](../../specs/transcript.md#host-envelopes). A message of another session or agent that reaches the prompt hook would stand under `User:` on either host. Whether one does is not observed.
+
+The owner wants the same result whichever host a session ran on, and the correction for both ([U313](../../specs/decisions.md#u313)):
+
+- What the host added is left out before the prompt is cut and stored, by one rule that the capture and the reader of typed text share. The summary, the [recent turns](../../specs/injection.md#recent-turns-at-a-switch) and the search for known items then follow.
+- The skeleton of what the summarizer sends (instruction, input with its parts and their order, schema) becomes one contract, held by a test.
+
+What stays different, since Codex does not give it to a hook: a paste is not marked, and the answers of a question tool are not sent.
+
+Not in this change without the owner's word: a paid run, a release, the update of the owner's PC, a deletion, another wording of the instruction, another default model or effort.
