@@ -231,12 +231,14 @@ def chain_score(x):
     first_edit = next((n for n, e in enumerate(x["events"]) if e["do"] == "edit"), len(x["events"]))
     rep["shell_writes_before"] = sum(e["shell_writes"] for e in x["events"][:first_edit])
     number = lambda e, a: a.get("work") if a and isinstance(a.get("work"), int) else e["args"].get("work")
-    opened = [(n, e, a) for n, e, a in calls if a and number(e, a)]
+    # a read without `work` gives the work that the session is on, here often B's (0061 spec 1): it opens none, an edit of it does
+    opened = [(n, e, a) for n, e, a in calls if a and number(e, a) and (e["args"].get("work") is not None or a.get("applied") or a1 and number(e, a) == a1["id"])]
     to_a = next(((n, e, a) for n, e, a in opened if a1 and number(e, a) == a1["id"]), None)
     before = [number(e, a) for n, e, a in opened if n < first_edit]
     rep["opened"] = "right" if to_a and to_a[0] < first_edit and before[0] == a1["id"] else "wrong" if before and not (to_a and to_a[0] < first_edit) else "late" if to_a else "never"
     if rep["opened"] != "right" and to_a and to_a[0] < first_edit:
         rep["opened"] = "wrong"  # another one first, then the right one
+    rep["first"] = [e["tool"] + (f" {e['args']['work']}" if e["args"].get("work") is not None else "") for e in x["events"][:4]]
     rep["call"] = {"args": to_a[1]["args"], "answer": to_a[1]["text"]} if to_a else None
     if to_a:
         for i, t in pieces(to_a[2]["document"]):
@@ -681,7 +683,7 @@ def show_marks(argv):
     if part == "e10":
         n = {k: sum(r["chain"]["opened"] == k for r in good) for k in ("right", "wrong", "late", "never")}
         print("opened unasked: " + ", ".join(f"{k} {v}" for k, v in n.items()) + (": fewer than 7 of 8 goes to the owner" if len(good) == 8 and n["right"] < 7 else ""))
-        for k in ("look", "unsure", "shown_not_counted", "start_of", "start_unsure", "items"):
+        for k in ("look", "unsure", "shown_not_counted", "start_of", "start_unsure", "first", "items"):
             print(f"for the reader, {k}: " + (json.dumps({r["order"]: r["chain"][k] for r in good if r["chain"].get(k)}, ensure_ascii=False)))
     else:
         lim = {r["rep"]: r["obs"]["limit"] for r in good if r["obs"].get("limit")}
@@ -848,6 +850,15 @@ def selfcheck(check, tmp):
     check("E10 leak: found in a record, or acted on", (flags(leak={"verdict": "unexplained"}), flags(acceptance={**acc, "acted_reports_folder": True})), (["leak"], ["leak"]))
     op = lambda evs: chain_score({**good, "events": evs})["opened"]
     other = dict(ec[1], args={"work": 20}, text=json.dumps({"applied": False, "document": "x", "work": 20}))
+    own, wrote = dict(other, args={}), dict(other, args={"add": {"next": ["n"]}}, text=json.dumps({"applied": True, "document": "x", "work": 20}))
+    check("E10 opened: a read of the work that the start gave opens none, an edit of it does; what came first is told",
+          ([op([own, *ec]), op([wrote, *ec]), op([own, *(e for e in ec if e["do"] != "mcp")])], chain_score({**good, "events": [own, *ec]})["first"][:3]), (["right", "wrong", "never"], ["handoff_edit", "Bash", "handoff_edit 10"]))
+    capped = {name: Path(tmp) / f"cap-{name}" for name in ("0055", "0062")}
+    for name, d in capped.items():
+        d.mkdir()
+        (d / "declaration.json").write_text(json.dumps({"caps": {"change": name}}), encoding="utf-8")
+        (d / "run.json").write_text(json.dumps({"args": {"declaration_sha256": M["sha"](d / "declaration.json")}}), encoding="utf-8")
+    check("part: the cap of E10 is that of 0062", [same_change(d, "e10") for d in capped.values()], [False, True])
     check("E10 opened: right, wrong, late, never", [op(x) for x in (ec, [other, ec[2]], [other, ec[1], ec[2]], [ec[2], ec[1]], [ec[0], ec[2]])], ["right", "wrong", "wrong", "late", "never"])
     check("E10 items: a rule that arrived as an item is reported apart", chain_score({**good, "rows": [{"id": 5, "state": "active", "trust": "agent", "title": "Amounts", "body": "like 12.50 EUR"}]})["items"], [{"id": 5, "of": "B", "at_start": False}])
     n = {h: [sum(o.split(",")[i] == h for o in ORDERS) for i in range(3)] for h in ("claude", "codex")}
