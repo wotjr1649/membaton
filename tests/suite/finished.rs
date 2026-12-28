@@ -10,8 +10,8 @@ use membaton::scope::Host;
 use membaton::{exclusion, handoff};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 
 const C: Host = Host::Claude;
 const X: Host = Host::Codex;
@@ -184,6 +184,41 @@ fn a_work_without_a_moment_counts_by_what_was_written_in_it() {
         }
         assert_eq!(new_session_gets(&lab, "N", t + 122 * MIN, (a, b)), want, "written at {written}, {forgets}");
     }
+}
+
+/// 1.1 and 1.7: of the edits of an agent those are moments that write something, the latest by its time, which counts as now when it is later.
+#[test]
+fn a_work_that_was_left_counts_again_by_an_edit_that_writes_and_by_no_deletion() {
+    let mut bad = Vec::new();
+    for (case, want) in [("nothing", 'B'), ("removes", 'B'), ("removes and adds", '-'), ("an item is retired", 'B'), ("a clock that was ahead", '-')] {
+        let (lab, t, a, b) = worked(&[('A', 0), ('B', 20)]);
+        lab.sql(&format!("UPDATE handoff SET left_ms={} WHERE id={a}", t + 30 * MIN));
+        start(&lab, X, "E", t + 40 * MIN);
+        let entry = lab.n(&format!("SELECT id FROM handoff_item WHERE work_id={a}"));
+        match case {
+            "nothing" => {}
+            "removes" => drop(call(&lab, C, "A", json!({"remove": [entry]})).unwrap()),
+            "removes and adds" => drop(call(&lab, C, "A", json!({"remove": [entry], "add": {"tried": ["of A"]}})).unwrap()),
+            "an item is retired" => {
+                lab.sql(&format!("UPDATE handoff_item SET source_memory_id=77 WHERE id={entry}"));
+                let c = lab.core.conn();
+                let who = handoff::Who { actor: handoff::Actor::Agent, host: "codex", session: Some("E") };
+                assert_eq!(handoff::cut(&c, &handoff::Within::Work(a), &handoff::Cut::Sources(&[77]), &who, 1_000_000_000, t + 40 * MIN).unwrap().len(), 1);
+            }
+            // two edits: at 100 minutes, and at 10 minutes once the clock was right
+            _ => lab.sql(&format!(
+                "INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, at_ms) VALUES ({a}, 900001, 'agent', 'claude', 'A', {}), ({a}, 900002, 'agent', 'claude', 'A', {})",
+                t + 100 * MIN,
+                t + 10 * MIN
+            )),
+        }
+        assert_eq!(texts(&lab, a).is_empty(), matches!(case, "removes" | "an item is retired"), "{case}");
+        let got = new_session_gets(&lab, "N", t + 41 * MIN, (a, b));
+        if got != want {
+            bad.push(format!("{case}: {got}, not {want}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 /// The entries of an ended work without a moment of its own stand between those of others.
@@ -536,6 +571,92 @@ fn a_visit_has_one_choice() {
     }
 }
 
+/// A hook of a visit that is over, which comes to its answer while the next one waits for its choice, leaves it that; nor does the hook that made a
+/// choice add another one.
+#[test]
+fn a_hook_chooses_in_its_own_visit_only_and_once() {
+    // the session of A, which was left, has a turn open and is gone: a hook that chooses without having looked finds two works that count
+    let (lab, t, _, b, wt) = a_left();
+    prompt(&lab, C, "A", "a1", t + 6 * MIN);
+    lab.sql("DELETE FROM turn");
+    gone(&lab, "A");
+    start(&lab, C, "S", t + 10 * MIN);
+    assert_eq!(work_of(&lab, "S"), Some(b), "the first visit");
+    let mut old = lab.req(C, "prompt", "S", &lab.transcript("S"));
+    (old.rid, old.prompt) = (Some("s1".into()), Some("on".into()));
+    let (mut away, back) = (lab.req(C, "session-start", "S", &lab.transcript("S")), lab.req(C, "session-start", "S", &lab.transcript("S")));
+    in_dir(&mut away, &wt);
+    let (came, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let waits: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let (core, looks) = (Arc::downgrade(&lab.core), AtomicUsize::new(0));
+    let (came_in, go_in, waits_in) = (came.clone(), go.clone(), waits.clone());
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        // the old prompt, the start elsewhere, the start back here
+        match (what == "gone").then(|| looks.fetch_add(1, Ordering::SeqCst)) {
+            Some(0) => {
+                let core = core.upgrade().unwrap();
+                core.hook_at(C, &away, t + 12 * MIN);
+                let back = back.clone();
+                *waits_in.lock().unwrap() = Some(std::thread::spawn(move || drop(core.hook_at(C, &back, t + 13 * MIN))));
+                came_in.wait();
+            }
+            Some(2) => {
+                came_in.wait();
+                go_in.wait();
+            }
+            _ => {}
+        }
+    }));
+    lab.core.hook_at(C, &old, t + 11 * MIN);
+    go.wait();
+    waits.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(work_of(&lab, "S"), Some(b), "chosen by the start that came back");
+
+    // the second start of a visit chooses for the first, which waits, and one of the two works ends before its answer
+    let (lab, t, a, b) = works_ab();
+    let (first, second) = (lab.req(C, "session-start", "S", &lab.transcript("S")), lab.req(C, "session-start", "S", &lab.transcript("S")));
+    let (core, steps) = (Arc::downgrade(&lab.core), [const { AtomicBool::new(false) }; 2]);
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        let core = core.upgrade().unwrap();
+        if what == "gone" && !steps[0].swap(true, Ordering::SeqCst) {
+            core.hook_at(C, &second, t + 2 * MIN);
+        } else if what == "serve" && !steps[1].swap(true, Ordering::SeqCst) {
+            assert_eq!(core.conn().execute("UPDATE handoff SET ended_ms=?2, ended_by='user' WHERE id=?1", [a, t + 2 * MIN]).unwrap(), 1);
+        }
+    }));
+    lab.core.hook_at(C, &first, t + MIN);
+    assert_eq!(work_of(&lab, "S"), None, "neither start chooses again");
+    prompt(&lab, C, "S", "s1", t + 3 * MIN);
+    assert_eq!(work_of(&lab, "S"), Some(b), "the only live one, at the next prompt");
+}
+
+/// The tick keeps the visits of live sessions, and also one that began after it looked who lives.
+#[test]
+fn a_tick_leaves_the_choice_to_a_session_that_comes_during_it() {
+    let (lab, t, _, b, _) = a_left();
+    let start = lab.req(C, "session-start", "N", &lab.transcript("N"));
+    let (came, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let waits: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let core = Arc::downgrade(&lab.core);
+    let (came_in, go_in, waits_in) = (came.clone(), go.clone(), waits.clone());
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| match what {
+        "live" => {
+            let (core, start) = (core.upgrade().unwrap(), start.clone());
+            *waits_in.lock().unwrap() = Some(std::thread::spawn(move || drop(core.hook_at(C, &start, t + 10 * MIN))));
+            came_in.wait();
+        }
+        "gone" => {
+            came_in.wait();
+            go_in.wait();
+        }
+        _ => {}
+    }));
+    lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, t + 10 * MIN);
+    go.wait();
+    waits.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(work_of(&lab, "N"), Some(b));
+}
+
 /// 1.6: turns without a work from before a session went to another worktree get none when it comes back to the work that counts.
 #[test]
 fn a_session_that_comes_back_brings_no_earlier_turn_to_the_work_that_counts() {
@@ -613,7 +734,7 @@ fn the_reads_of_the_choice_go_by_their_indexes() {
         let args: Vec<i64> = (0..n).collect();
         let plan: Vec<String> = st.query_map(rusqlite::params_from_iter(args), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
         let plan = plan.join("\n");
-        assert!(["work_turn_work", "turn_work", "handoff_rev"].iter().all(|i| plan.contains(i)), "{plan}");
+        assert!(["work_turn_work", "turn_closed", "handoff_rev_edit"].iter().all(|i| plan.contains(i)), "{plan}");
         assert!(!["SCAN h", "SCAN t", "SCAN r", "SCAN work_turn", "SCAN turn", "SCAN handoff"].iter().any(|s| plan.contains(s)), "{plan}");
     }
 }
@@ -683,12 +804,15 @@ fn a_line_beside_a_document_is_of_no_author_that_is_off_and_its_item_is_recorded
         mark_off(&lab, C, "A", unreadable);
         let out = start(&lab, X, "B", t + 1000);
         assert!(out.contains("Goal: goal B\n") && !out.contains("goal A"), "{out}");
-        assert!(beside(&out).iter().all(|l| *l == format!("Other live works here: 1. {COUNTED}")), "{out}");
+        assert_eq!(beside(&out), [format!("Other live works here: 1. {COUNTED}")], "it is counted, {unreadable}: {out}");
     }
-    let (lab, t, a, _) = works_ab();
+    let (mut lab, t, a, _) = works_ab();
     let item = item_on_the_line_of(&lab, a);
-    for (source, shown) in [("compact", 0), ("startup", 1)] {
+    for (source, tokens, shown) in [("compact", 1200, 0), ("startup", 100, 0), ("startup", 1200, 1)] {
+        std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "inject": {"session_start": {"max_tokens": tokens}}}).to_string()).unwrap();
+        lab.reopen();
         let out = send(&lab, X, "session-start", "B", t + 1000, |r| r.source = Some(source.into())).output;
-        assert_eq!((out.contains("open of goal A"), lab.n(&format!("SELECT count(*) FROM item_shown WHERE session_id='B' AND memory_id={item}"))), (shown == 1, shown), "{source}: {out}");
+        assert_eq!((out.contains("open of goal A"), lab.n(&format!("SELECT count(*) FROM item_shown WHERE session_id='B' AND memory_id={item}"))), (shown == 1, shown), "{source}, {tokens}: {out}");
+        assert_eq!(beside(&out)[0].ends_with(COUNTED), shown == 0, "{source}, {tokens}: {out}");
     }
 }

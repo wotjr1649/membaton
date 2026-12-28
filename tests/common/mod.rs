@@ -306,7 +306,7 @@ pub fn to_schema_18(conn: &Connection) {
     if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("19") {
         return;
     }
-    conn.execute_batch("ALTER TABLE handoff DROP COLUMN opened_ms; ALTER TABLE handoff DROP COLUMN left_ms; UPDATE meta SET v='18' WHERE k='schema_version';").unwrap();
+    conn.execute_batch("DROP INDEX turn_closed; DROP INDEX handoff_rev_edit; ALTER TABLE handoff_rev DROP COLUMN wrote; ALTER TABLE handoff DROP COLUMN opened_ms; ALTER TABLE handoff DROP COLUMN left_ms; UPDATE meta SET v='18' WHERE k='schema_version';").unwrap();
 }
 
 /// Takes back what schema 18 added (0059 P1), for migration fixtures.

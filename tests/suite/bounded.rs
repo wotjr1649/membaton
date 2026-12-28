@@ -1313,7 +1313,8 @@ fn the_delta_count_is_the_decision_count_and_stays_a_covering_scan() {
 
 // ---- 0061: the work that counts for a new session ----
 
-/// The choice stops where it is settled: turns and edits from before the last hours cost it nothing, though a work that nobody touched since stays live.
+/// The choice stops where it is settled: turns, waiting ones too, and edits from before the last hours cost it nothing, though a work that nobody
+/// touched since stays live, and neither do the edits of another worktree.
 #[test]
 fn the_choice_of_a_work_does_the_same_steps_beside_any_number_of_older_turns_and_edits() {
     let measure = |older: usize| {
@@ -1328,6 +1329,11 @@ fn the_choice_of_a_work_does_the_same_steps_beside_any_number_of_older_turns_and
             .unwrap();
         }
         tx.execute("UPDATE handoff SET ended_ms=1, ended_by='user' WHERE id=4", []).unwrap();
+        tx.execute(
+            "INSERT OR IGNORE INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex', 's', 'w', 'p', 'c', 1, 1, 0, 1)",
+            [],
+        )
+        .unwrap();
         let mut n = 0;
         let mut turn = |work: i64, minutes: usize| {
             n += 1;
@@ -1335,6 +1341,20 @@ fn the_choice_of_a_work_does_the_same_steps_beside_any_number_of_older_turns_and
         };
         for i in 0..older {
             tx.execute("INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, at_ms) VALUES (1, ?1, 'agent', 'codex', 's', ?2)", params![i as i64 + 10, at(500 + older - i)]).unwrap();
+        }
+        tx.execute(
+            "INSERT INTO handoff(id, worktree_id, project_id, goal, goal_ms, revision, base_rev, updated_ms, expires_ms, host) VALUES (5, 'elsewhere', 'p', 'goal 5', 1, 5, 5, 1, ?1, 'codex')",
+            [FAR],
+        )
+        .unwrap();
+        for i in 0..older {
+            let i = i as i64;
+            tx.execute("INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, at_ms) VALUES (5, ?1, 'agent', 'codex', 's', ?2)", params![i + 100_000, at(300) + i * 100]).unwrap();
+            tx.execute(
+                "INSERT INTO turn(host, session_id, turn, captured_ms, closed_ms, worktree_id, work_id) VALUES ('codex', 's', ?1, ?2, ?2, 'w', ?3)",
+                params![i + 1, at(500 + older - i as usize), [1, 4][i as usize % 2]],
+            )
+            .unwrap();
         }
         turn(1, 500 + older);
         (0..older).for_each(|i| turn(4, 499 + older - i));

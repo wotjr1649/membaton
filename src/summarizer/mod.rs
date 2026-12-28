@@ -816,12 +816,13 @@ impl State {
         }
     }
 
-    /// Keeps the label, head and lineage-scan entries of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7).
-    pub(crate) fn keep_sessions(&self, keep: impl Fn(&str, &str) -> bool) {
+    /// Keeps the label, head and lineage-scan entries of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7), and the visits
+    /// that began after `cutoff`.
+    pub(crate) fn keep_sessions(&self, cutoff: i64, keep: impl Fn(&str, &str) -> bool) {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| keep(h, s));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
-        self.arrivals.keep(&keep);
+        self.arrivals.keep(cutoff, &keep);
         self.judged.keep(&keep);
     }
 
@@ -843,7 +844,7 @@ impl State {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| (*h, s) != (key.0, &key.1));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        self.arrivals.keep(|h, s| (h, s) != (host, session));
+        self.arrivals.keep(i64::MAX, |h, s| (h, s) != (host, session));
         self.judged.forget(host, session);
         self.candidates.forget(host, session);
     }

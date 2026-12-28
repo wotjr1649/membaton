@@ -14,6 +14,7 @@ use crate::summarizer::turn;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -380,65 +381,65 @@ pub(crate) fn the_one(live: &[Work]) -> Option<&Work> {
 /// A session that was looked at and is gone: its host, its id and its last hook then. One of which a hook came since is there again.
 pub type Gone = (String, String, i64);
 
-/// The sessions that were not asked yet which work they go to in the worktree they came to (0061 spec 1.6), each with the number of its visit there.
-/// A restart of the daemon or a write that fails forgets one, which is then asked as any other.
+/// Since when each session is in its worktree, and whether it was asked there which work it goes to (0061 spec 1.6). A hook with a lower number is
+/// from before that. A restart of the daemon forgets it and a write that fails uses the choice up: such a session is then asked as any other.
 #[derive(Debug, Default)]
 pub struct Arrivals(Mutex<Visits>);
 
-/// The last visit's number, and of each session that waits, by host and id, its visit's.
-type Visits = (u64, HashMap<(&'static str, String), u64>);
+/// By host and id of the session: the `hook_seq` of the hook that began its visit, and whether the choice is still to be made.
+type Visits = HashMap<(&'static str, String), (i64, bool)>;
 
 impl Arrivals {
     fn all(&self) -> std::sync::MutexGuard<'_, Visits> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A hook registered the session or took it to another worktree: a visit begins.
-    pub(crate) fn begin(&self, host: Host, session: &str) -> u64 {
-        let mut all = self.all();
-        all.0 += 1;
-        let n = all.0;
-        all.1.insert((host.as_str(), session.to_string()), n);
-        n
+    /// The hook with number `seq` registered the session or took it to another worktree: a visit begins.
+    pub(crate) fn begin(&self, host: Host, session: &str, seq: i64) {
+        self.all().insert((host.as_str(), session.to_string()), (seq, true));
     }
 
     pub(crate) fn waits(&self, host: Host, session: &str) -> bool {
-        self.all().1.contains_key(&(host.as_str(), session.to_string()))
+        self.all().get(&(host.as_str(), session.to_string())).is_some_and(|v| v.1)
     }
 
-    pub(crate) fn keep(&self, keep: impl Fn(&str, &str) -> bool) {
-        self.all().1.retain(|(h, s), _| keep(h, s));
+    /// Of the visits that began up to `upto` those of the sessions that `keep` names stay.
+    pub(crate) fn keep(&self, upto: i64, keep: impl Fn(&str, &str) -> bool) {
+        self.all().retain(|(h, s), (began, _)| *began > upto || keep(h, s));
     }
 }
 
-/// What a hook brings to the choice of its session's work: the visit that it began, if it did, and the sessions with an open turn that are gone.
+/// What a hook brings to the choice of its session's work: its own number (`hook_seq`), the sessions with an open turn that are gone, and whether it
+/// made the choice already.
 #[derive(Debug)]
 pub struct Visit<'a> {
     pub(crate) arrivals: &'a Arrivals,
-    pub(crate) own: Option<u64>,
+    pub(crate) seq: i64,
     pub(crate) gone: Vec<Gone>,
+    pub(crate) chose: Cell<bool>,
 }
 
 enum Ask<'a> {
     /// The first answer of a visit: it makes the choice, whichever hook gives it.
     First(&'a [Gone]),
     Later,
-    /// The visit that this hook began had its choice or is over: the hook adds none.
+    /// The choice was made by this hook, or before it by another one of the visit that it began, or its visit is over: it adds none.
     Made,
 }
 
 impl Visit<'_> {
     fn ask(&self, ses: &Session) -> Ask<'_> {
         let mut all = self.arrivals.all();
-        let key = (ses.host.as_str(), ses.session_id.clone());
-        match all.1.get(&key) {
-            waits if self.own.is_some() && waits != self.own.as_ref() => Ask::Made,
-            None => Ask::Later,
-            Some(_) => {
-                all.1.remove(&key);
-                Ask::First(&self.gone)
-            }
+        // none on record: the daemon began after the visit did
+        let Some((began, waits)) = all.get_mut(&(ses.host.as_str(), ses.session_id.clone())) else { return Ask::Later };
+        if self.seq < *began || self.chose.get() {
+            return Ask::Made;
         }
+        if std::mem::take(waits) {
+            self.chose.set(true);
+            return Ask::First(&self.gone);
+        }
+        if self.seq == *began { Ask::Made } else { Ask::Later }
     }
 }
 
@@ -460,22 +461,22 @@ macro_rules! last_written {
 pub const LAST_MOMENT: &str = concat!("SELECT coalesce(
       (SELECT max(at) FROM (
          SELECT max(closed_ms) AS at FROM work_turn WHERE work_id = h.id
-         UNION ALL SELECT max(closed_ms) FROM turn INDEXED BY turn_work WHERE work_id = h.id AND coalesce(stop_worktree, worktree_id) = h.worktree_id
-         UNION ALL SELECT * FROM (SELECT at_ms FROM handoff_rev WHERE work_id = h.id AND actor = 'agent' ORDER BY revision DESC LIMIT 1)
+         UNION ALL SELECT max(closed_ms) FROM turn INDEXED BY turn_closed WHERE work_id = h.id AND closed_ms IS NOT NULL AND coalesce(stop_worktree, worktree_id) = h.worktree_id
+         UNION ALL SELECT max(at_ms) FROM handoff_rev INDEXED BY handoff_rev_edit WHERE work_id = h.id AND actor = 'agent' AND wrote = 1
          UNION ALL SELECT h.opened_ms)), ", last_written!(), "), h.left_ms
     FROM handoff h WHERE h.id = ?1");
 
 /// The moments of the works of worktree ?1, ended ones too, from ?2 on, newest first, at most ?4; one after ?3 (`:now`) is at ?3. Pinned as above.
 pub const MOMENTS_OF: &str = concat!("SELECT min(at, ?3) AS moment FROM (
       SELECT t.closed_ms AS at FROM handoff h JOIN work_turn t ON t.work_id = h.id WHERE h.worktree_id = ?1 AND t.closed_ms >= ?2
-      UNION ALL SELECT t.closed_ms FROM handoff h JOIN turn t INDEXED BY turn_work ON t.work_id = h.id AND coalesce(t.stop_worktree, t.worktree_id) = h.worktree_id
+      UNION ALL SELECT t.closed_ms FROM handoff h JOIN turn t INDEXED BY turn_closed ON t.work_id = h.id AND coalesce(t.stop_worktree, t.worktree_id) = h.worktree_id
         WHERE h.worktree_id = ?1 AND t.closed_ms >= ?2
-      UNION ALL SELECT r.at_ms FROM handoff_rev r INDEXED BY handoff_rev_at CROSS JOIN handoff h ON h.id = r.work_id WHERE h.worktree_id = ?1 AND r.actor = 'agent' AND r.at_ms >= ?2
+      UNION ALL SELECT r.at_ms FROM handoff h JOIN handoff_rev r INDEXED BY handoff_rev_edit ON r.work_id = h.id WHERE h.worktree_id = ?1 AND r.actor = 'agent' AND r.wrote = 1 AND r.at_ms >= ?2
       UNION ALL SELECT h.opened_ms FROM handoff h WHERE h.worktree_id = ?1 AND h.opened_ms >= ?2
       UNION ALL SELECT ", last_written!(), " FROM handoff h WHERE h.worktree_id = ?1 AND h.opened_ms IS NULL
         AND NOT EXISTS (SELECT 1 FROM work_turn WHERE work_id = h.id)
-        AND NOT EXISTS (SELECT 1 FROM turn INDEXED BY turn_work WHERE work_id = h.id AND closed_ms IS NOT NULL AND coalesce(stop_worktree, worktree_id) = h.worktree_id)
-        AND NOT EXISTS (SELECT 1 FROM handoff_rev WHERE work_id = h.id AND actor = 'agent'))
+        AND NOT EXISTS (SELECT 1 FROM turn INDEXED BY turn_closed WHERE work_id = h.id AND closed_ms IS NOT NULL AND coalesce(stop_worktree, worktree_id) = h.worktree_id)
+        AND NOT EXISTS (SELECT 1 FROM handoff_rev INDEXED BY handoff_rev_edit WHERE work_id = h.id AND actor = 'agent' AND wrote = 1))
     WHERE at >= ?2 ORDER BY moment DESC LIMIT ?4");
 
 /// Whether [`BEHIND`] was worked since `last`, by the `moments` of the worktree, newest first. One older than as many as are read is behind.
@@ -1177,13 +1178,15 @@ struct Flags {
     removed: bool,
     goal_changed: bool,
     cleared: bool,
+    /// It put something in: without that a revision is no moment of the work (0061 spec 1.1).
+    wrote: bool,
 }
 
 fn record(conn: &Connection, work: i64, who: &Who, rev: i64, f: &Flags, now: i64) -> rusqlite::Result<()> {
     let by = matches!(who.actor, Actor::Agent | Actor::Summarizer);
     conn.execute(
-        "INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, removed, goal_changed, cleared, at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![work, rev, who.actor.name(), by.then_some(who.host), if by { who.session } else { None }, f.removed, f.goal_changed, f.cleared, now],
+        "INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, removed, goal_changed, cleared, at_ms, wrote) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![work, rev, who.actor.name(), by.then_some(who.host), if by { who.session } else { None }, f.removed, f.goal_changed, f.cleared, now, f.wrote],
     )?;
     Ok(())
 }
@@ -1262,7 +1265,7 @@ fn apply(conn: &Connection, (project, worktree, work): (&str, &str, Option<&Work
         }
     };
     let at = ch.at.unwrap_or((now, rev));
-    let mut f = Flags::default();
+    let mut f = Flags { wrote: ch.goal.is_some() || !ch.add.is_empty(), ..Flags::default() };
     if ch.restart {
         f.removed = conn.execute("DELETE FROM handoff_item WHERE work_id=?1", [id])? > 0;
         f.goal_changed = work.is_some_and(|h| !h.goal.is_empty());
@@ -2086,7 +2089,7 @@ pub fn cut(conn: &Connection, within: &Within, what: &Cut, who: &Who, retention_
         hold(conn, work, retention_ms)?;
         // no deletion of text lengthens an ended work's time (0051 spec 9.1)
         conn.execute("UPDATE handoff SET expires_ms = min(expires_ms, ?2) WHERE id=?1 AND ended_ms IS NOT NULL", [work, expires])?;
-        record(conn, work, who, rev, &Flags { removed: items > 0, goal_changed: goal_gone, cleared: all || (restart && (items > 0 || goal_gone)) }, now)?;
+        record(conn, work, who, rev, &Flags { removed: items > 0, goal_changed: goal_gone, cleared: all || (restart && (items > 0 || goal_gone)), wrote: false }, now)?;
         changed.push(worktree);
     }
     Ok(changed)

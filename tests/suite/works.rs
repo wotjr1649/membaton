@@ -2385,7 +2385,7 @@ fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
             let first = start(&lab, host, sid, at);
             let ((goal, left), left_id) = if work == a { (("GOAL-A", "GOAL-B"), b) } else { (("GOAL-B", "GOAL-A"), a) };
             assert!(!first.contains(LIST) && first.contains(&format!("Goal: {left}\n")), "{hosts:?} {sid}: {first}");
-            assert!(holds(&without(&first, work, goal), &own[..4]).is_empty(), "{hosts:?} {sid}: the document is of the work left alone: {first}");
+            assert!(holds(&without(&first, work, goal), own).is_empty(), "{hosts:?} {sid}: the start is of the work left alone: {first}");
             let opened = call(&lab, host, sid, json!({"work": work})).unwrap();
             let (document, recent) = (opened["document"].as_str().unwrap(), opened["recent"].as_str().unwrap_or_default());
             let w = if work == a { "A" } else { "B" };

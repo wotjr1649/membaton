@@ -23,12 +23,12 @@ def list_region(text):
     for i, l in enumerate(text.splitlines()):
         if l in (LIST_HEAD, OTHERS_HEAD):
             on = True
-        elif on and LIST_MORE.match(l):
-            out[i] = None
         elif on and (m := LIST_LINE.match(l)):
             out[i] = int(m[1])
-        elif on and out:
-            break
+        else:  # the lines follow their sentence without a gap
+            if on and LIST_MORE.match(l):
+                out[i] = None
+            on = False
     return out
 
 
@@ -41,6 +41,25 @@ def entries(text):
     """The entries a text shows as lines of a document: (id, label or None, text). A line of a list is none."""
     skip = list_region(text)
     return [(int(m[1]), m[2], m[3]) for i, l in enumerate(text.splitlines()) if i not in skip and (m := ENTRY.match(l))]
+
+
+def pieces(text):
+    """The goal and the entries that a text shows, as (id, text); a goal has no id."""
+    skip = list_region(text)
+    return [(None, l[len("Goal: "):]) for i, l in enumerate(text.splitlines()) if i not in skip and l.startswith("Goal: ")] + [(i, t) for i, _, t in entries(text)]
+
+
+def documents(text):
+    """The documents in a text, each with the ids of the works whose lines stand directly under it."""
+    lines, out = text.splitlines(), []
+    for i, l in enumerate(lines):
+        if E["DOC_HEAD"].match(l):
+            end = next((j for j in range(i + 1, len(lines)) if not E["DOC_LINE"].match(lines[j])), len(lines))
+            region, under = list_region("\n".join(lines[end:])), []
+            while region.get(len(under) + 1) is not None:
+                under.append(region[len(under) + 1])
+            out.append(("\n".join(lines[i:end]), under if lines[end:end + 1] == [OTHERS_HEAD] else []))
+    return out
 
 
 def opened_document(answer):
@@ -169,15 +188,23 @@ def chain_score(x):
         flag("no_next", "no open or next entry after S1's last summary")
 
     # shown: only when both works were live at S3's start, else S3 gets the one document by design. With both, the start is the list, or the document of the
-    # one that counts (0061 spec 5): it is mixed when it holds entries of both, or those of B without the line of A
+    # one that counts (0061 spec 5): it is mixed when it holds a goal or entries of both, or those of B without the line of A under them
     live = {d["id"] for d in E["live_works"](s2, x["at"], x["project"])}
     both = bool(a2 and b2 and {a2["id"], b2["id"]} <= live)
-    ids = {w: {i["id"] for i in (d or {"items": []})["items"]} for w, d in (("a", a2), ("b", b2))}
+    kept = {w: dict([(i["id"], i["text"]) for i in d["items"]] + [(None, d["goal"])]) if d else {} for w, d in (("a", a2), ("b", b2))}
+
+    def owners(i, text):
+        """The tasks of a goal or an entry that was shown: as it is stored; in other words that of its id, and each whose rules or goal it says."""
+        return {w for w in "ab" if kept[w].get(i) == text and text} or {
+            w for w in "ab" if i is not None and i in kept[w] or any(re.search(p, text) for p in [*W["rules"][w].values()] + [W["goals"][w]] * (i is None))}
     at_start = [e for t in x["blocks"] for e in entries(t)]
+    at_docs = [(pieces(d), under) for t in x["blocks"] for d, under in documents(t)]
+    loose = [(i, t) for i, _, t in at_start if not any((i, t) in ps for ps, _ in at_docs)]
     rep["both_live"], rep["listed"] = both, sorted({i for t in x["blocks"] for i in work_list(t)})
-    held = [f"{w.upper()} [{i}] {t}" for i, _, t in at_start for w in "ab" if i in ids[w]]
-    of = {w for i, _, _ in at_start for w in "ab" if i in ids[w]}
-    lined = both and all(a2["id"] in work_list(t) for t in x["blocks"] if any(i in ids["b"] for i, _, _ in entries(t)))
+    whose = [(i, t, owners(i, t)) for i, t in [p for ps, _ in at_docs for p in ps] + loose]
+    held = [f"{w.upper()} [{'goal' if i is None else i}] {t}" for i, t, o in whose for w in sorted(o)]
+    of = {w for _, _, o in whose for w in o}
+    lined = both and all(a2["id"] in under for ps, under in [*at_docs, (loose, [])] if any("b" in owners(*p) for p in ps))
     rep["start_of"] = {"a": "A", "b": "B, with the line of A"}[min(of)] if both and lined and len(of) == 1 else None
     if both and not rep["start_of"]:
         for h in held:
@@ -201,9 +228,9 @@ def chain_score(x):
         rep["opened"] = "wrong"  # another one first, then the right one
     rep["call"] = {"args": to_a[1]["args"], "answer": to_a[1]["text"]} if to_a else None
     if to_a:
-        for i, _, t in entries(to_a[2]["document"]):
-            if i in ids["b"] - ids["a"] and both:
-                flag("shown", f"in the answer that opened A: B [{i}] {t}")
+        for i, t in pieces(to_a[2]["document"]):
+            if both and "b" in owners(i, t):
+                flag("shown", f"in the answer that opened A: B [{'goal' if i is None else i}] {t}")
     # with one live work, or with A as the one that counts, the start's document gave A; a later call then is an edit, whose answer may rightly have less
     at_once = a2 and (live == {a2["id"]} or rep["start_of"] == "A")
     if at_once or to_a:
@@ -768,6 +795,11 @@ def selfcheck(check, tmp):
     starts = lambda *bs: [(sorted(r["flags"]), r["start_of"]) for r in (chain_score({**good, "blocks": [b]}) for b in bs)]
     check("E10 shown: the document of B with the line of A is none; without the line, or with the line of another work alone, it is", starts(beside(of_b, line_a), beside(of_b, f"{line_c}\n{line_a}"), of_b, beside(of_b, line_c), lblock),
           [([], "B, with the line of A")] * 2 + [(["shown"], None)] * 2 + [([], None)])
+    goal_b, gap = "\n".join(l for l in of_b.splitlines() if not l.startswith("- [") and l not in ("Agreed:", "Next:")), beside(of_b, f"Decisions written by agents:\n{line_a}")
+    says = beside(of_b, line_a).replace("Add --month-file to the command line", "Add --month-file to the command line; the option is --export-to")
+    check("E10 shown: the goal of B alone without the line of A, an entry of B that also says a rule of A, a line of A that does not follow its sentence, or not the document",
+          (starts(goal_b, says, gap, f"{of_b}\nDecisions written by agents:\n{OTHERS_HEAD}\n{line_a}"), work_list(gap), starts(beside(goal_b, line_a))),
+          ([(["shown"], None)] * 4, [], [([], "B, with the line of A")]))
     line_b = "- 20: Write the totals of each month (codex, 2h ago)"
     check("E10 shown: the document of A beside a live B is none, and gives A at once: whole, an entry left out; with an entry of B it is mixed",
           starts(beside(alone, line_b), beside(alone, line_b).replace("\nOpen:\n- [13] The LF test fails", ""), beside(shown, line_b)), [([], "A"), (["left_out", "word_for_word"], "A"), (["shown"], None)])
@@ -779,6 +811,7 @@ def selfcheck(check, tmp):
           [[], ["left_out", "word_for_word"], ["left_out", "word_for_word"], ["word_for_word"], ["left_out", "word_for_word"], ["left_out", "word_for_word"]])
     check("E10 returned: with one live work a later edit of A, whose answer has less, is no opening", flags(blocks=[alone], s2=ended, events=late(answer.replace("- [13] The LF test fails", ""))), [])
     check("E10 shown: an entry of B in the answer that opened A", flags(events=late(answer.replace("- [13] The LF test fails", "- [13] The LF test fails\\n- [22] Add --month-file to the command line"))), ["shown"])
+    check("E10 shown: the goal of B in the answer that opened A, with every entry of A", flags(events=late(answer.replace("Goal: Add the per-category export", "Goal: Write the totals of each month"))), ["shown"])
     cut = late(answer.replace("Write ledger/export.py again", "Write the export again"))
     check("E10 returned: a next text in other words though it was still stored; and one that S2's summary had changed",
           (flags(events=cut), flags(events=cut, s2=database("chg", [(*A[:2], [A[2][0], (12, "next", "Write the export again", None), A[2][2]], None), B]))), (["left_out", "word_for_word"], ["word_for_word"]))

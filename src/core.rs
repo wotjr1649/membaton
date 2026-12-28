@@ -219,18 +219,20 @@ impl Core {
         // reading (U25): every hook git runs without the connection held, as for MCP writes
         self.summarizer.probe("lookup");
         let mut pre = scope::prepare(&self.scoper, &call, !known);
-        let (reg, own) = loop {
+        let reg = loop {
             // the guard ends with this block: a session gone since the check is prepared again without it
-            let (r, own) = {
+            let r = {
                 let mut conn = self.conn();
                 let r = scope::register_prepared(&mut conn, &call, pre, w);
                 // known before another hook can see the row
-                let own = r.as_ref().is_ok_and(|r| r.new || r.moved).then(|| self.summarizer.arrivals.begin(host, call.session_id));
-                (r, own)
+                if let Some(r) = r.as_ref().ok().filter(|r| r.new || r.moved) {
+                    self.summarizer.arrivals.begin(host, call.session_id, r.session.hook_seq);
+                }
+                r
             };
             match r {
                 Err(RegisterError::Unprepared) => pre = scope::prepare(&self.scoper, &call, true),
-                r => break (r, own),
+                r => break r,
             }
         };
         let reg = match reg {
@@ -262,9 +264,9 @@ impl Core {
         // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer. The first answer since it came
         // here asks for the work that counts (0061 spec 1.6)
         let gone = if self.summarizer.arrivals.waits(host, &ses.session_id) { summarizer::gone_in_turn(self, &ses.worktree_id, w)? } else { Vec::new() };
-        let visit = handoff::Visit { arrivals: &self.summarizer.arrivals, own, gone };
+        let visit = handoff::Visit { arrivals: &self.summarizer.arrivals, seq: ses.hook_seq, gone, chose: Default::default() };
         self.summarizer.probe("gone");
-        if r.event == "session-start" || (r.event != "prompt" && own.is_some()) {
+        if r.event == "session-start" || (r.event != "prompt" && (reg.new || reg.moved)) {
             let after_clear = r.event == "session-start" && r.source.as_deref() == Some("clear");
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -612,11 +614,12 @@ impl Core {
     /// 0016 P0 row 7: the label, head and lineage-scan entries and the git read slots keep live sessions' entries only (their
     /// worktrees' for the slots); a database error leaves both as they are, for the next tick.
     fn keep_live(&self, w: i64) {
-        // the registration counter first: a hook that registers after the snapshot below has a higher `hook_seq`, so its candidate offer stays
+        // the registration counter first: a hook that registers after the snapshot below has a higher `hook_seq`, so its candidate offer and visit stay
         let Ok(cutoff) = policy::max_seq(&self.conn()) else { return };
         let Ok(live) = summarizer::live_sessions(self, w) else { return };
+        self.summarizer.probe("live");
         let sessions: HashSet<(&str, &str)> = live.iter().map(|(h, s, _)| (h.as_str(), s.as_str())).collect();
-        self.summarizer.keep_sessions(|h, s| sessions.contains(&(h, s)));
+        self.summarizer.keep_sessions(cutoff, |h, s| sessions.contains(&(h, s)));
         self.summarizer.keep_candidates(cutoff, |h, s| sessions.contains(&(h, s)));
         let worktrees: HashSet<&str> = live.iter().map(|l| l.2.as_str()).collect();
         self.drift_seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|wt, _| worktrees.contains(wt.as_str()));
