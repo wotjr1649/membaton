@@ -520,6 +520,8 @@ fn text_of_the_host_beside_the_users_words_is_not_stored() {
         (Codex, ide("## My request for Codex:\nkeep this\n## My request for Codex:\nand this"), Some("keep this\n## My request for Codex:\nand this".into())),
         (Codex, ide("## My request for Codex:\n"), None),
         (Codex, ide("no heading of a request"), Some(ide("no heading of a request"))),
+        (Codex, format!(" \n{}", ide("## My request for Codex:\nfix the parser")), Some("fix the parser".into())),
+        (Codex, ide("a note on `## My request for Codex:` in a file"), Some(ide("a note on `## My request for Codex:` in a file"))),
         // it is Codex's alone
         (Claude, ide("## My request for Codex:\nfix the parser"), Some(ide("## My request for Codex:\nfix the parser"))),
         // an envelope alone leaves nothing
@@ -544,6 +546,13 @@ fn text_of_the_host_beside_the_users_words_is_not_stored() {
     cases.extend(kept("see\n<system-note>\n<system-note>\nx\n</system-note>\n</system-note>"));
     cases.extend(kept("see\n<system-note>\nx\n</system-note> is a tag"));
     cases.extend(kept("see\n<system-notes>\nx\n</system-notes>"));
+    cases.extend(kept("see\n<system-note/>\nx\n</system-note>"));
+    // a tag in a data block or in an envelope of another name is none of the prompt's; envelopes of two names that cross stay, both
+    let lone = "<membaton-data nonce=0123456789abcdef>\n<agent-message>\n</membaton-data nonce=0123456789abcdef>";
+    let real = "<agent-message>\nMARK-HOST\n</agent-message>";
+    cases.extend(both(format!("fix it\n{lone}\n{real}\nend"), "fix it\n\n\nend"));
+    cases.extend(both(format!("fix it\n<system-note>\n<agent-message>\n</system-note>\nand\n{real}\nend"), "fix it\n\nand\n\nend"));
+    cases.extend(kept("go\n<system-note>\n<agent-message>\n</system-note>\nfix the parser\n<system-note>\n</agent-message>\n</system-note>\nend"));
     // plain words, and what holds words of the user
     cases.extend(kept("this feed:\n<channel>\n<title>news</title>\n</channel>"));
     cases.extend(kept("from my phone:\n<channel source=\"chat\">\nship it\n</channel>"));

@@ -6,5 +6,5 @@
 - Audit 5, by that reviewer, of the whole spec: HOLD, 2 P2 and 12 P3; corrected, one of them by the owner's word ([U317](../../specs/decisions.md#u317)).
 - Audit 6: HOLD, 2 P2 and 3 P3; corrected, with one output limit for every backend on the owner's word ([U318](../../specs/decisions.md#u318)).
 - Audit 7: **PASS** at bb3c598 ([U15](../../specs/decisions.md#u15)); its one P3, a wording, is corrected.
-- P1 is written; affected tests and Clippy pass.
-- Next: the review of P1, then P2.
+- P1: review ACCEPT at b00e87e; its three P3 are corrected and are reviewed with P2.
+- Next: P2.

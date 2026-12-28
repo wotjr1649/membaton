@@ -578,33 +578,61 @@ pub fn own_ranges(host: Host, s: &str) -> Vec<(usize, usize)> {
 }
 
 /// The envelopes that go from a prompt: pairs of one tag, the opening one at the start of a line and the closing one at the end of one. A name with a
-/// tag that stands otherwise, or in a pair of its own name, stays whole. Tags in an injected block or a paste are not looked at.
+/// tag that stands otherwise, or in a pair of its own name, stays whole, and so do two names whose pairs cross: what lies between can be the user's.
+/// Tags in an injected block, a paste or an envelope already found are not looked at.
 fn envelopes(s: &str) -> Vec<(usize, usize)> {
     if !s.contains("</") {
         return Vec::new();
     }
-    let hidden = merged(data_blocks(s).into_iter().chain(wrappers(s)).collect());
-    let seen = |i: &usize| hidden.get(hidden.partition_point(|h| h.1 <= *i)).is_none_or(|h| h.0 > *i);
+    let mut left: Vec<Vec<(usize, bool)>> = HOST_TAGS
+        .iter()
+        .filter(|g| !KEPT_TAGS.contains(g))
+        .map(|g| {
+            let mut tags: Vec<_> = whole_tags(s, &format!("<{g}")).map(|i| (i, true)).chain(whole_tags(s, &format!("</{g}")).map(|i| (i, false))).collect();
+            tags.sort_unstable();
+            tags
+        })
+        .collect();
+    let mut hidden = merged(data_blocks(s).into_iter().chain(wrappers(s)).collect());
     let mut out = Vec::new();
-    for g in HOST_TAGS.iter().filter(|g| !KEPT_TAGS.contains(g)) {
-        let (open, close) = (format!("<{g}"), format!("</{g}"));
-        let mut tags: Vec<(usize, bool)> = whole_tags(s, &open).map(|i| (i, true)).chain(whole_tags(s, &close).map(|i| (i, false))).filter(|(i, _)| seen(i)).collect();
-        tags.sort_unstable();
-        let end = |n: usize| {
-            let until = tags.get(n + 1).map_or(s.len(), |t| t.0);
-            s[tags[n].0..until].find('>').map(|e| tags[n].0 + e + 1)
-        };
-        let pair = |n: usize| {
-            let (&(a, true), &(_, false)) = (tags.get(n)?, tags.get(n + 1)?) else { return None };
-            let (inside, b) = (end(n)?, end(n + 1)?);
-            let blank = [' ', '\t'];
-            let (before, after) = (s[..a].trim_end_matches(blank), s[b..].trim_start_matches(blank));
-            let lines = (before.is_empty() || before.ends_with('\n')) && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"));
-            (lines && !s[..inside].ends_with("/>")).then_some((a, b))
-        };
-        out.extend((0..tags.len()).step_by(2).map(pair).collect::<Option<Vec<_>>>().unwrap_or_default());
+    loop {
+        for tags in &mut left {
+            tags.retain(|&(i, _)| hidden.get(hidden.partition_point(|h| h.1 <= i)).is_none_or(|h| h.0 > i));
+        }
+        let found: Vec<Vec<(usize, usize)>> = left.iter().map(|tags| pairs(s, tags).unwrap_or_default()).collect();
+        let mut all: Vec<(usize, usize, usize)> = found.iter().enumerate().flat_map(|(n, p)| p.iter().map(move |&(a, b)| (a, b, n))).collect();
+        all.sort_unstable();
+        // the pairs that are open where the next begins: one of a name at most
+        let (mut open, mut crossed) = (Vec::<(usize, usize)>::new(), HashSet::new());
+        for &(a, b, n) in &all {
+            open.retain(|o| o.0 > a);
+            for o in open.iter().filter(|o| o.0 < b) {
+                crossed.extend([n, o.1]);
+            }
+            open.push((b, n));
+        }
+        all.retain(|p| !crossed.contains(&p.2));
+        if all.is_empty() {
+            return merged(out);
+        }
+        out.extend(all.iter().map(|&(a, b, _)| (a, b)));
+        hidden = merged(hidden.into_iter().chain(out.iter().copied()).collect());
     }
-    merged(out)
+}
+
+/// The tags of one name as pairs that stand on lines of their own; None when one does not.
+fn pairs(s: &str, tags: &[(usize, bool)]) -> Option<Vec<(usize, usize)>> {
+    let blank = [' ', '\t'];
+    // a tag ends before the next one of its name
+    let end = |n: usize| s[tags[n].0..tags.get(n + 1).map_or(s.len(), |t| t.0)].find('>').map(|e| tags[n].0 + e + 1);
+    let pair = |n: usize| {
+        let (&(a, true), &(_, false)) = (tags.get(n)?, tags.get(n + 1)?) else { return None };
+        let (inside, b) = (end(n)?, end(n + 1)?);
+        let (before, after) = (s[..a].trim_end_matches(blank), s[b..].trim_start_matches(blank));
+        let lines = (before.is_empty() || before.ends_with('\n')) && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"));
+        (lines && !s[..inside].ends_with("/>")).then_some((a, b))
+    };
+    (0..tags.len()).step_by(2).map(pair).collect()
 }
 
 /// The ranges in order, those that touch or overlap as one.
