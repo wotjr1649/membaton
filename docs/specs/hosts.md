@@ -35,7 +35,7 @@ Both hosts run MemBaton's plugin hooks, a fixed line in the host's hook shell th
 
 ## First-line controls
 
-The hook process recognizes a control locally from the first physical line of a main user prompt, trimmed (LF or CRLF). Pasted wrappers, quotations, negations, subagent events, later lines and word prefixes are not controls, plain text outside the vocabulary never becomes a command, and a literal command pasted on the first line cannot be told from a typed one. The daemon validates the typed control again before it changes anything. Executing a control requires no model call or MCP tool ([U234](decisions.md#u234)).
+The hook process recognizes a control locally from the first physical line of a main user prompt, trimmed (LF or CRLF). In a Codex prompt that begins with [the editor's context](summarizer-runs.md#text-of-the-host-in-a-prompt) that is the first line of the request: the rest of the heading's own line when it holds more than blanks, else the line after it ([U317](decisions.md#u317)). Pasted wrappers, quotations, negations, subagent events, later lines and word prefixes are not controls, plain text outside the vocabulary never becomes a command, and a literal command pasted on the first line cannot be told from a typed one. The daemon validates the typed control again before it changes anything. Executing a control requires no model call or MCP tool ([U234](decisions.md#u234)).
 
 | Action | Korean | English |
 | --- | --- | --- |

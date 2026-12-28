@@ -4081,6 +4081,53 @@ fn a_quote_from_pasted_text_counts_for_nothing() {
     assert_eq!(lab.n("SELECT count(*) FROM decision_flag WHERE kind='conflict'"), 0);
 }
 
+/// 0065 spec 1: the input holds the user's words without the host's, and only those are a ground of a quote.
+#[test]
+fn text_of_the_host_is_not_in_the_input_and_no_ground_of_a_quote() {
+    for (quote, flags) in [("never use tabs here", 1), ("always use spaces there", 0), ("always use hard tabs", 0)] {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(Host::Claude, "A", &tp, t);
+        let project = project_of(&lab);
+        let id = {
+            let c = lab.core.conn();
+            let id = common::insert_decision(&c, &project, policy::next_seq(&c).unwrap(), "style", "Style rule", "Always use tabs for indentation.", policy::STANDING_EXPIRES);
+            c.execute("UPDATE memory SET standing = 1, verified_ms = ?2 WHERE id = ?1", rusqlite::params![id, t]).unwrap();
+            id
+        };
+        let prompt = "never use tabs here\n<agent-message>\nalways use spaces there\n</agent-message>\n<ide_selection>always use hard tabs</ide_selection>\nthanks";
+        lab.turn(Host::Claude, "A", &tp, "p1", prompt, "done", t + 1000);
+        lab.fake.push(conflict_answer(id, quote));
+        lab.sql("UPDATE session SET handoff=1");
+        lab.check(t + 20 * MIN);
+        let input = lab.fake.inputs().remove(0);
+        assert!(input.contains("User: never use tabs here") && input.contains("thanks"), "{input}");
+        assert!(!input.contains("always use spaces") && !input.contains("hard tabs"), "{input}");
+        assert_eq!(lab.n("SELECT count(*) FROM decision_flag WHERE kind='conflict'"), flags, "{quote}");
+    }
+}
+
+/// 0065 spec 1: another session's start shows the same words, and a row of the question tool keeps its text.
+#[test]
+fn text_of_the_host_is_not_in_the_recent_turns_and_an_answer_row_is_left_alone() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Codex, "A", &tp, t);
+    let prompt = "# Context from my IDE setup:\nMARK-HOST\n## My request for Codex:\nfix the parser\n<agent-message>\nMARK-HOST\n</agent-message>";
+    lab.turn(Host::Codex, "A", &tp, "p1", prompt, "done", t + 1000);
+    lab.check(t + 5000);
+    let out = lab.core.hook_at(Host::Claude, &lab.req(Host::Claude, "session-start", "B", &lab.transcript("b")), t + 6000).output;
+    assert!(out.contains("User: fix the parser") && !out.contains("MARK-HOST"), "{out}");
+    let tc = lab.transcript("c");
+    lab.start(Host::Claude, "C", &tc, t + 7000);
+    lab.prompt(Host::Claude, "C", &tc, "p1", "go", t + 8000);
+    let text = "Question: which?\nAnswer: this\n<system-note>\nx\n</system-note>";
+    let mut r = lab.req(Host::Claude, "answer", "C", &tc);
+    (r.rid, r.prompt) = (rid(Host::Claude, "p1"), Some(text.into()));
+    lab.core.hook_at(Host::Claude, &r, t + 9000);
+    assert_eq!(lab.n(&format!("SELECT count(*) FROM turn WHERE session_id='C' AND prompt='{text}'")), 1);
+}
+
 /// 0044 spec 1.4: what is redacted or removed leaves the tags of a paste, so a pasted text is never shown as typed.
 #[test]
 fn a_redaction_or_a_removal_over_a_paste_tag_leaves_the_pasted_text_pasted() {

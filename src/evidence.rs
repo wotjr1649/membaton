@@ -8,7 +8,7 @@ use crate::sanitize;
 use crate::scope::{Host, sha256_hex};
 use crate::search::bigram;
 use crate::exclusion::State;
-use crate::summarizer::transcript::{Ids, Line, WINDOW, cut_marker, lineage_record, parse_line, parse_line_within};
+use crate::summarizer::transcript::{Ids, Line, WINDOW, block_free, cut_marker, data_blocks, lineage_record, parse_line, parse_line_within};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -48,6 +48,9 @@ pub const HOST_TAGS: [&str; 31] = [
 /// What Codex sets before the user's words: the editor's open files and selected text under the first heading, then the second one.
 const CODEX_CONTEXT: &str = "# Context from my IDE setup:";
 const CODEX_REQUEST: &str = "## My request for Codex:";
+/// Tags of the list whose text the capture of a prompt keeps (0065 spec 1.3): two hold words of the user, a channel can, the plain words stand in
+/// a feed or a config too, and an injected block has its own rule.
+const KEPT_TAGS: [&str; 8] = ["send_user_message_question_reply", "command-args", "channel", "terminal", "browser", "wake", "relay", "membaton-data"];
 const INTERRUPTED: &str = "[Request interrupted by user";
 const CLAUDE_TYPES: [&str; 30] = [
     "user", "assistant", "system", "attachment", "progress", "summary", "file-history-snapshot", "queue-operation", "ai-title", "custom-title", "last-prompt",
@@ -530,6 +533,115 @@ fn codex_request(s: &str) -> &str {
         None if s.trim_start().starts_with(CODEX_CONTEXT) => "",
         None => s,
     }
+}
+
+/// Where the request of a prompt that begins with Codex's context starts: behind the first heading at the start of a line. The capture asks this and
+/// not [codex_request], since a word it drops is lost: a prompt that only speaks of the heading keeps its text.
+fn request_start(host: Host, s: &str) -> Option<usize> {
+    let from = s.len() - s.trim_start().len();
+    if host != Host::Codex || !s[from..].starts_with(CODEX_CONTEXT) {
+        return None;
+    }
+    s[from..].match_indices(CODEX_REQUEST).map(|(i, _)| from + i).find(|&i| s[..i].ends_with('\n')).map(|i| i + CODEX_REQUEST.len())
+}
+
+/// The text whose first line can be a control of the user (0065 spec 1.7): behind Codex's context the request, on the heading's line or the next.
+pub fn control_text(host: Host, s: &str) -> &str {
+    let Some(from) = request_start(host, s) else { return s };
+    match s[from..].split_once('\n') {
+        Some((line, next)) if line.trim().is_empty() => next,
+        _ => &s[from..],
+    }
+}
+
+/// The byte ranges of a main prompt that the capture keeps, in order (0065 spec 1): without Codex's context, injected blocks and envelopes.
+pub fn own_ranges(host: Host, s: &str) -> Vec<(usize, usize)> {
+    let from = request_start(host, s).unwrap_or(0);
+    let own = &s[from..];
+    let cut = envelopes(own);
+    let mut out = Vec::new();
+    for (mut a, b) in block_free(own) {
+        for &(x, y) in &cut[cut.partition_point(|c| c.1 <= a)..] {
+            if x >= b {
+                break;
+            }
+            if a < x {
+                out.push((from + a, from + x));
+            }
+            a = y;
+        }
+        if a < b {
+            out.push((from + a, from + b));
+        }
+    }
+    out
+}
+
+/// The envelopes that go from a prompt: pairs of one tag, the opening one at the start of a line and the closing one at the end of one. A name with a
+/// tag that stands otherwise, or in a pair of its own name, stays whole. Tags in an injected block or a paste are not looked at.
+fn envelopes(s: &str) -> Vec<(usize, usize)> {
+    if !s.contains("</") {
+        return Vec::new();
+    }
+    let hidden = merged(data_blocks(s).into_iter().chain(wrappers(s)).collect());
+    let seen = |i: &usize| hidden.get(hidden.partition_point(|h| h.1 <= *i)).is_none_or(|h| h.0 > *i);
+    let mut out = Vec::new();
+    for g in HOST_TAGS.iter().filter(|g| !KEPT_TAGS.contains(g)) {
+        let (open, close) = (format!("<{g}"), format!("</{g}"));
+        let mut tags: Vec<(usize, bool)> = whole_tags(s, &open).map(|i| (i, true)).chain(whole_tags(s, &close).map(|i| (i, false))).filter(|(i, _)| seen(i)).collect();
+        tags.sort_unstable();
+        let end = |n: usize| {
+            let until = tags.get(n + 1).map_or(s.len(), |t| t.0);
+            s[tags[n].0..until].find('>').map(|e| tags[n].0 + e + 1)
+        };
+        let pair = |n: usize| {
+            let (&(a, true), &(_, false)) = (tags.get(n)?, tags.get(n + 1)?) else { return None };
+            let (inside, b) = (end(n)?, end(n + 1)?);
+            let blank = [' ', '\t'];
+            let (before, after) = (s[..a].trim_end_matches(blank), s[b..].trim_start_matches(blank));
+            let lines = (before.is_empty() || before.ends_with('\n')) && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"));
+            (lines && !s[..inside].ends_with("/>")).then_some((a, b))
+        };
+        out.extend((0..tags.len()).step_by(2).map(pair).collect::<Option<Vec<_>>>().unwrap_or_default());
+    }
+    merged(out)
+}
+
+/// The ranges in order, those that touch or overlap as one.
+fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The whole pasted blocks of an uncut prompt, by the rule of [blocks] in one pass: that one looks ahead from every tag, which a prompt of
+/// a megabyte does not allow.
+fn wrappers(s: &str) -> Vec<(usize, usize)> {
+    let mut open: HashMap<&str, (usize, Option<usize>)> = HashMap::new();
+    let mut found = Vec::new();
+    for (i, _) in s.match_indices('<') {
+        if let Some((id, len)) = paste_tag(&s[i..], PASTE_CLOSE) {
+            if let Some(o) = open.get_mut(id) {
+                o.1 = Some(i + len);
+            }
+        } else if let Some((id, _)) = paste_tag(&s[i..], PASTE_OPEN)
+            && let Some((a, Some(b))) = open.insert(id, (i, None))
+        {
+            found.push((a, b));
+        }
+    }
+    found.extend(open.into_values().filter_map(|(a, b)| Some((a, b?))));
+    found.sort_unstable();
+    let mut at = 0;
+    // a block that begins inside another is that one's text
+    found.retain(|&(a, b)| a >= at && { at = b; true });
+    found
 }
 
 fn flag(r: &Value, k: &str) -> Option<bool> {

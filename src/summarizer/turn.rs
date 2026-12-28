@@ -5,7 +5,7 @@
 
 use super::{gone_since, mtime_ms, transcript};
 use crate::core::Core;
-use crate::exclusion;
+use crate::{evidence, exclusion};
 use crate::hook::HookRequest;
 use crate::redact::{self, Opts};
 use crate::scope::{Host, Session};
@@ -97,8 +97,13 @@ fn compose(text: String, spans: Spans, seams: &[usize]) -> (String, Spans) {
 /// existing marker, at most 2,000 scalar values). The sanitization is applied to each piece between blocks and the NFC to the whole, so a
 /// removed block never joins two characters of the text into one preserved span.
 pub fn digest(core: &Core, raw: &str) -> Digest {
+    digest_of(core, raw, transcript::block_free(raw))
+}
+
+/// The same of the ranges of `raw` that are kept.
+fn digest_of(core: &Core, raw: &str, kept: Vec<(usize, usize)>) -> Digest {
     let (mut text, mut spans, mut seams) = (String::new(), Spans::new(), Vec::new());
-    for (a, b) in transcript::block_free(raw) {
+    for (a, b) in kept {
         let piece = sanitize::sanitize(&raw[a..b], true);
         if !piece.is_empty() {
             if !text.is_empty() {
@@ -611,7 +616,10 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     // a harness record is no typed prompt; every other line, a former first-line control included, is ordinary prompt text (0028 spec 5)
     let raw = r.prompt.as_ref().map(|t| t.0.as_str());
     let mut d = match raw {
-        Some(p) if !transcript::is_host_record(p) => digest(core, p),
+        Some(p) if transcript::is_host_record(p) => Digest::default(),
+        // what the question tool brings holds nothing that the host set beside a prompt (0065 spec 1)
+        Some(p) if answer => digest(core, p),
+        Some(p) => digest_of(core, p, evidence::own_ranges(host, p)),
         _ => Digest::default(),
     };
     // a chosen label is the agent's wording: no conflict quote may rest on an answer

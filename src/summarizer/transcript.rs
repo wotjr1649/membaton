@@ -416,12 +416,10 @@ pub fn without_blocks(s: &str) -> String {
     block_free(s).into_iter().map(|(a, b)| &s[a..b]).collect()
 }
 
-/// The byte ranges of `s` that `without_blocks` keeps, in order.
-pub fn block_free(s: &str) -> Vec<(usize, usize)> {
+/// The well-formed injected blocks of `s`, in order.
+pub fn data_blocks(s: &str) -> Vec<(usize, usize)> {
     const OPEN: &str = "<membaton-data nonce=";
     let (mut out, mut rest) = (Vec::new(), s);
-    // `at`: where the part of `s` not yet kept or dropped begins
-    let mut at = 0;
     while let Some(i) = rest.find(OPEN) {
         let after = &rest[i + OPEN.len()..];
         let span = after
@@ -431,15 +429,21 @@ pub fn block_free(s: &str) -> Vec<(usize, usize)> {
                 let close = format!("</membaton-data nonce={n}>");
                 after.find(&close).map(|j| j + close.len())
             });
-        match span {
-            Some(len) => {
-                let base = s.len() - rest.len();
-                out.push((at, base + i));
-                rest = &after[len..];
-                at = s.len() - rest.len();
-            }
-            None => rest = after,
+        let from = s.len() - rest.len() + i;
+        rest = &after[span.unwrap_or(0)..];
+        if span.is_some() {
+            out.push((from, s.len() - rest.len()));
         }
+    }
+    out
+}
+
+/// The byte ranges of `s` that `without_blocks` keeps, in order.
+pub fn block_free(s: &str) -> Vec<(usize, usize)> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    for (a, b) in data_blocks(s) {
+        out.push((at, a));
+        at = b;
     }
     out.push((at, s.len()));
     // what is removed leaves the tags of pasted blocks (0044 spec 1.4)

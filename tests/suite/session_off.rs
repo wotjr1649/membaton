@@ -413,6 +413,39 @@ fn only_an_exact_first_physical_line_switches_the_session_off() {
     assert!(o.stdout.contains(TITLE), "{}", o.stdout);
 }
 
+/// 0065 spec 1.7: behind Codex's editor context the first line is that of the request; the context itself and Claude's prompts hold no command.
+#[test]
+fn the_first_line_of_a_request_behind_codexs_context_switches_the_session_off() {
+    let env = Env::start();
+    let (_t, r) = repo("so6b");
+    let home = env.dir.path();
+    let ide = |rest: &str| format!("# Context from my IDE setup:\n\n## Open tabs:\n- a.rs: src/a.rs\n{rest}");
+    let on = [
+        ("codex", ide("## My request for Codex:\nplease memory off")),
+        ("codex", ide("## My request for Codex:\ndo it\nmemory off")),
+        ("codex", ide("## My request for Codex:\n\nmemory off")),
+        ("codex", ide("memory off\n## My request for Codex:\ndo it")),
+        ("codex", ide("memory off")),
+        ("codex", "## My request for Codex:\nmemory off".to_string()),
+        ("claude", ide("## My request for Codex:\nmemory off")),
+    ];
+    for (i, (host, text)) in on.iter().enumerate() {
+        let sid = format!("on{i}");
+        let h = if *host == "codex" { Host::Codex } else { Host::Claude };
+        assert_eq!(hook(home, host, "prompt", &prompt_in(&sid, &r, text)).code, Some(0));
+        assert!(!exclusion::marker_path(home, h, &sid).exists(), "{host} {text:?}");
+    }
+    let off = ["\nmemory off\nCANARYTASK", "\r\n  memory off \r\nCANARYTASK", " memory off\nCANARYTASK", "\n이번에는 기억 없이\nCANARYTASK", " 이번에는 기억 없이"];
+    for (i, rest) in off.iter().enumerate() {
+        let sid = format!("off{i}");
+        let o = hook(home, "codex", "prompt", &prompt_in(&sid, &r, &ide(&format!("## My request for Codex:{rest}"))));
+        assert!(o.stdout.contains("memory is off for the rest of this session"), "{rest:?}: {}", o.stdout);
+        assert_eq!(count_where(&env, &format!("SELECT count(*) FROM meta WHERE k='exclude_session_{}'", exclusion::digest(Host::Codex, &sid))), 1);
+    }
+    assert_eq!(hits(home, "membaton.db", "CANARYTASK"), 0);
+    assert!(!read_log(home).contains("CANARYTASK"));
+}
+
 /// The first-line controls but memory off are retired (0028): a line that used to steer tasks or the handoff is now an ordinary prompt, so it neither
 /// switches the session off nor is dropped from the turn the summarizer reads.
 #[test]

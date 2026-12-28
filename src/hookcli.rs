@@ -4,7 +4,7 @@
 use crate::client;
 use crate::daemon::{self, Home};
 use crate::ensure::{self, Outcome};
-use crate::exclusion;
+use crate::{evidence, exclusion};
 use crate::hook::{ENV_FIELD_MAX, HookRequest, HookResponse, HookText, MAX_BODY};
 use crate::scope::Host;
 use crate::summarizer::transcript;
@@ -188,12 +188,12 @@ pub fn run(host: Host, event: &str) {
     let (Some(session_id), Some(cwd)) = (input["session_id"].as_str(), input["cwd"].as_str()) else {
         return log("standard input lacks session_id or cwd");
     };
-    // U120: a prompt whose first line is exactly a command switches the session off, on either host and only from the main
+    // U120, U317: a prompt whose first line, behind Codex's editor context, is exactly a command switches the session off, on either host and only from the main
     // thread of the conversation: any agent_id (a subagent signal) other than an absent, null or empty one is never a command.
     // The marker is written before the daemon is contacted and carried by every later hook until the daemon confirms.
     let subagent = !(input["agent_id"].is_null() || input["agent_id"].as_str() == Some(""));
     let marker = exclusion::marker_path(&home.dir, host, session_id);
-    let command = event == "prompt" && !subagent && input["prompt"].as_str().is_some_and(exclusion::is_command);
+    let command = event == "prompt" && !subagent && input["prompt"].as_str().is_some_and(|p| exclusion::is_command(evidence::control_text(host, p)));
     if command {
         seed(&marker);
     }

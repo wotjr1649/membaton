@@ -10,7 +10,7 @@ use membaton::core::Core;
 use membaton::hook::{HookRequest, HookResponse};
 use membaton::scope::{self, Git, Host};
 use membaton::summarizer::{self, transcript};
-use membaton::{exclusion, git as mgit, hookcli, policy, settings};
+use membaton::{evidence, exclusion, git as mgit, hookcli, policy, settings};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -495,6 +495,106 @@ fn harness_records_blocks_redactions_and_the_cut_are_applied_in_order_and_their_
     lab.stop(host, "S", Some("k1"), Some(&format!("MARK-ANSWER <membaton-data nonce=0123456789abcdef>MARK-BLOCK</membaton-data nonce=0123456789abcdef> {SECRET}")), None, t + 7000);
     let a = lab.rows(host, "S").into_iter().find(|r| r.rid == rid(host, "k1")).unwrap().answer.unwrap();
     assert_eq!(a, "MARK-ANSWER  [REDACTED]");
+}
+
+/// 0065 spec 1: what the host set beside the user's words goes before the text is stored; what may be the user's own stays.
+#[test]
+fn text_of_the_host_beside_the_users_words_is_not_stored() {
+    use Host::{Claude, Codex};
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    for host in HOSTS {
+        lab.start(host, "S", None, t);
+    }
+    let ide = |rest: &str| format!("# Context from my IDE setup:\n\n## Open tabs:\n- a.rs: src/a.rs\n\n## Active selection of the file:\nMARK-HOST\n{rest}");
+    let wake = "<teammate-message from=\"b\">\nMARK-HOST\n</teammate-message>";
+    let block = "<membaton-data nonce=0123456789abcdef>\nMARK-HOST\n</membaton-data nonce=0123456789abcdef>";
+    let paste = |id: &str, body: &str| format!("<pasted_content id=\"{id}\">\n{body}\n</pasted_content id=\"{id}\">");
+    let both = |p: String, want: &str| HOSTS.map(|h| (h, p.clone(), Some(want.to_string())));
+    let kept = |p: &str| both(p.to_string(), p);
+    let mut cases = vec![
+        // Codex's context, with both forms of the heading line, and one without a request
+        (Codex, ide("## My request for Codex:\nfix the parser"), Some("fix the parser".to_string())),
+        (Codex, ide("## My request for Codex: fix the parser\nnow"), Some("fix the parser\nnow".into())),
+        (Codex, ide("## My request for Codex:\r\nfix the parser\r\n"), Some("fix the parser".into())),
+        (Codex, ide("## My request for Codex:\nkeep this\n## My request for Codex:\nand this"), Some("keep this\n## My request for Codex:\nand this".into())),
+        (Codex, ide("## My request for Codex:\n"), None),
+        (Codex, ide("no heading of a request"), Some(ide("no heading of a request"))),
+        // it is Codex's alone
+        (Claude, ide("## My request for Codex:\nfix the parser"), Some(ide("## My request for Codex:\nfix the parser"))),
+        // an envelope alone leaves nothing
+        (Claude, wake.to_string(), None),
+        (Codex, wake.to_string(), None),
+    ];
+    // a prompt that only speaks of the heading
+    cases.extend(kept("the parser drops text before `## My request for Codex:` headings"));
+    cases.extend(kept("look:\n## My request for Codex:\nwhat is that?"));
+    // envelopes on lines of their own, one or more of a name, also with CRLF and blanks beside them
+    cases.extend(both(format!("fix it\n{wake}\nthen test"), "fix it\n\nthen test"));
+    cases.extend(both(format!("fix it\n{wake}\n{wake}\nthen test"), "fix it\n\n\nthen test"));
+    cases.extend(both(format!("fix it\r\n  {}  \r\nthen test", wake.replace('\n', "\r\n")), "fix it\n    \nthen test"));
+    cases.extend(both("fix it\n<ide_selection>MARK-HOST</ide_selection>".into(), "fix it"));
+    // one that holds a data block, and one that holds a paste
+    cases.extend(both(format!("fix it\n<agent-message>\n{block}\nMARK-HOST\n</agent-message>\nend"), "fix it\n\nend"));
+    cases.extend(both(format!("fix it\n<agent-message>\n{}\n</agent-message>\nend", paste("aa", "MARK-HOST")), "fix it\n\nend"));
+    // inline, open, closed only, nested, repeated in one another: typed text
+    cases.extend(kept("what does <system-note>x</system-note> do?"));
+    cases.extend(kept("see\n<system-note> is never closed"));
+    cases.extend(kept("see\n</system-note>\nalone"));
+    cases.extend(kept("see\n<system-note>\n<system-note>\nx\n</system-note>\n</system-note>"));
+    cases.extend(kept("see\n<system-note>\nx\n</system-note> is a tag"));
+    cases.extend(kept("see\n<system-notes>\nx\n</system-notes>"));
+    // plain words, and what holds words of the user
+    cases.extend(kept("this feed:\n<channel>\n<title>news</title>\n</channel>"));
+    cases.extend(kept("from my phone:\n<channel source=\"chat\">\nship it\n</channel>"));
+    cases.extend(kept("run\n<command-args>\nthe export\n</command-args>"));
+    cases.extend(kept("yes\n<send_user_message_question_reply>\nthe blue one\n</send_user_message_question_reply>"));
+    // nothing goes inside a paste, or over its edge, a data block in it or not
+    let note = "<system-note>\nx\n</system-note>";
+    cases.extend(kept(&format!("why?\n{}", paste("aa", note))));
+    cases.extend(kept(&format!("why?\n{}\ny\n</system-note>", paste("aa", "<system-note>\nx"))));
+    cases.extend(both(format!("why?\n{}", paste("aa", &format!("a\n{block}\n{note}"))), &format!("why?\n{}", paste("aa", &format!("a\n\n{note}")))));
+    for (i, (host, prompt, want)) in cases.into_iter().enumerate() {
+        let id = format!("p{i}");
+        lab.prompt(host, "S", Some(&id), &prompt, t + 1000 * (i as i64 + 1));
+        let row = lab.rows(host, "S").into_iter().find(|r| r.rid == rid(host, &id)).unwrap();
+        assert_eq!(row.prompt, want, "{host:?} {prompt}");
+    }
+}
+
+/// Every tag looks at its own surroundings alone, so a prompt of the largest size takes no time that grows with the number of tags.
+#[test]
+fn a_prompt_of_many_tags_and_pastes_is_read_in_one_pass() {
+    let n = 1 << 20;
+    let note = "<system-note>\nx\n</system-note>\n";
+    let pastes = |k: usize| (0..k).map(|i| format!("<pasted_content id=\"{i}\">\nx\n</pasted_content id=\"{i}\">\n")).collect::<String>();
+    let texts = [note.repeat(n / note.len()), "<system-note".repeat(n / 12) + ">", format!("{}</system-note>", "<system-note>\n".repeat(n / 14)), pastes(16_000), "<pasted_content id=\"a\">".repeat(n / 23) + "</"];
+    let started = std::time::Instant::now();
+    for (i, text) in texts.iter().enumerate() {
+        let kept: usize = evidence::own_ranges(Host::Claude, text).iter().map(|r| r.1 - r.0).sum();
+        assert_eq!(kept, if i == 0 { text.len() / note.len() } else { text.len() }, "{i}: only its line breaks are left of the first");
+    }
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+/// 0065 spec 1: the host's text goes before the cut, so it cannot push the user's words out, and it splits the preserved spans. An answer
+/// and a row of the question tool are stored as they come.
+#[test]
+fn a_long_selection_takes_no_room_and_an_answer_keeps_its_tags() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    lab.start(Host::Codex, "S", None, t);
+    let words = format!("MARK-FIRST {} MARK-LAST", "word ".repeat(300));
+    let prompt = format!("# Context from my IDE setup:\n{}\n## My request for Codex:\n{words}", "selected ".repeat(2000));
+    lab.prompt(Host::Codex, "S", Some("p1"), &prompt, t + 1000);
+    let r = lab.rows(Host::Codex, "S").remove(0);
+    assert_eq!((r.prompt.as_deref(), r.spans), (Some(words.as_str()), Some(format!("[[0,{}]]", words.len()))));
+    let answer = "done\n<system-note>\nx\n</system-note>";
+    lab.stop(Host::Codex, "S", Some("p1"), Some(answer), None, t + 2000);
+    assert_eq!(lab.rows(Host::Codex, "S").remove(0).answer.as_deref(), Some(answer));
+    lab.prompt(Host::Codex, "S", Some("p2"), "one\n<system-note>\nx\n</system-note>\ntwo", t + 3000);
+    let r = lab.rows(Host::Codex, "S").remove(1);
+    assert_eq!((r.prompt.as_deref(), r.spans.as_deref()), (Some("one\n\ntwo"), Some("[[0,4],[4,8]]")));
 }
 
 // ---- section 2: the turn-end check ----
