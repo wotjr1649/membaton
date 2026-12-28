@@ -8,6 +8,7 @@ A summary is made in one way for both hosts: the same instruction, output schema
 The owner wants the same result whichever host a session ran on, and the correction for both ([U313](../../specs/decisions.md#u313)):
 
 - What the host added is left out before the prompt is cut and stored. The capture and the reader of typed text share one list of tags; the capture is the more careful one, since what it drops is lost. The summary, the [recent turns](../../specs/injection.md#recent-turns-at-a-switch) and the search for known items then follow.
+- A control of the user on the first line, such as `memory off`, is read after that text is taken out ([U317](../../specs/decisions.md#u317)).
 - What the summarizer sends gets one skeleton for every backend: an instruction in named parts with examples, an input in named parts, the schema. It is a contract, held by tests, with limits in tokens ([U314](../../specs/decisions.md#u314)).
 - Fewer faulty summaries, shown by a paid measurement ([U315](../../specs/decisions.md#u315)).
 - Every backend takes the effort the user sets, and the API backends cache the fixed part and end an answer at a limit.
