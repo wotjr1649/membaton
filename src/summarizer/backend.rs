@@ -14,6 +14,10 @@ use std::time::Duration;
 pub const SAMPLE_INPUT_FAULT: &str = "the backend refused the fixed sample";
 pub const SAMPLE_INPUT_FAULT_ANTHROPIC: &str = "the backend refused the fixed sample; for anthropic this can be a credit or spend limit";
 pub const SAMPLE_UNUSABLE: &str = "the model's answers do not fit the schema";
+pub const SAMPLE_CUT: &str = "the model's answer to the fixed sample reached summarizer.max_output_tokens";
+
+/// The text of a call that its time limit ended.
+pub const TIME_LIMIT: &str = "time limit";
 
 /// The cause when the fixed sample has an input fault too: an Anthropic spend limit the user set answers HTTP 400.
 pub fn sample_refused(backend: &str) -> &'static str {
@@ -27,25 +31,52 @@ pub struct Request<'a> {
     /// The output JSON Schema (no additional properties).
     pub schema: &'a Value,
     pub model: &'a str,
-    /// `low` or `none`.
+    /// The user's word for the model; one that the backend does not take is its setup error.
     pub effort: &'a str,
+    /// The most output tokens, reasoning included (`summarizer.max_output_tokens`); codex takes no such limit.
+    pub max_output: u32,
     /// `summarizer.timeout_seconds`: at the limit the child is killed and the call fails.
     pub timeout: Duration,
     pub keys: &'a Keys,
+}
+
+/// The tokens of one call as the backend reports them; None: it does not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// The whole input, what was read from a cache and written to it included.
+    pub input: Option<i64>,
+    /// The whole output, reasoning included.
+    pub output: Option<i64>,
+    pub reasoning: Option<i64>,
+    pub cached: Option<i64>,
+    pub written: Option<i64>,
+}
+
+impl Usage {
+    /// Anthropic's `usage`, of the API and of the `claude` CLI: its `input_tokens` leaves out what a cache gave or took.
+    pub fn anthropic(u: &Value) -> Usage {
+        let (cached, written) = (u["cache_read_input_tokens"].as_i64(), u["cache_creation_input_tokens"].as_i64());
+        Usage {
+            input: [u["input_tokens"].as_i64(), written, cached].into_iter().flatten().reduce(|a, b| a + b),
+            output: u["output_tokens"].as_i64(),
+            reasoning: u["output_tokens_details"]["thinking_tokens"].as_i64(),
+            cached,
+            written,
+        }
+    }
 }
 
 /// The model's answer: its JSON text (checked against the schema by the scheduler) and token counts.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Answer {
     pub text: String,
-    pub in_tokens: Option<i64>,
-    pub out_tokens: Option<i64>,
+    pub usage: Usage,
 }
 
 /// Debug output never carries the text: a conflict in it quotes what the user typed.
 impl std::fmt::Debug for Answer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Answer {{ text: {} characters, in_tokens: {:?}, out_tokens: {:?} }}", self.text.chars().count(), self.in_tokens, self.out_tokens)
+        write!(f, "Answer {{ text: {} characters, usage: {:?} }}", self.text.chars().count(), self.usage)
     }
 }
 
@@ -53,9 +84,11 @@ impl std::fmt::Debug for Answer {
 pub enum Failure {
     /// HTTP 400, or a codex file-change item: this input only, unless the fixed sample fails the same way.
     InputFault,
-    /// An answer arrived but cannot be used (missing, not one JSON object, not matching the schema, cut off,
+    /// An answer arrived but cannot be used (missing, not one JSON object, not matching the schema,
     /// a refusal). Handled as an input fault; never transient, since a retry could repeat paid calls.
     Unusable,
+    /// The answer ended at the output limit. A run sends its input once more with twice the limit; anywhere else it is as `Unusable`.
+    Cut(Usage),
     /// Stops this backend; the cause is one of the fixed texts.
     Setup(&'static str),
     /// A plan backend's usage limit: this backend pauses until the reset time (ms) it gave, if any.
@@ -104,6 +137,17 @@ pub struct Reply {
     pub reached: bool,
 }
 
+impl Reply {
+    /// The tokens of the call, of a cut answer too.
+    pub fn usage(&self) -> Usage {
+        match &self.result {
+            Ok(a) => a.usage,
+            Err(Failure::Cut(u)) => *u,
+            Err(_) => Usage::default(),
+        }
+    }
+}
+
 pub trait Backend: Send + Sync {
     fn call(&self, req: &Request) -> Reply;
 }
@@ -130,7 +174,7 @@ const MAX_OUT: usize = 16 * 1024 * 1024;
 pub fn run_child(cmd: &mut Command, input: Vec<u8>, limit: Duration, missing: &'static str) -> Result<Result<Vec<u8>, Failure>, Failure> {
     let o = proc::Opts { stdin: Some(input), stdout: proc::Pipe::Read(MAX_OUT), stoppable: true, ..proc::Opts::new(proc::Kind::Owned, limit) };
     let out = proc::run(cmd, o).map_err(|e| not_started(e, missing))?;
-    Ok(if out.status.is_some() { Ok(out.stdout) } else { Err(Failure::Transient("time limit".into())) })
+    Ok(if out.status.is_some() { Ok(out.stdout) } else { Err(Failure::Transient(TIME_LIMIT.into())) })
 }
 
 /// A backend child that did not start (0016 spec 5): only a missing program is the setup error `missing`; any other
@@ -244,6 +288,8 @@ pub mod fake {
         InputFault,
         /// An answer that arrived but cannot be used (a refusal, cut off).
         Unusable,
+        /// An answer that ended at the output limit.
+        Cut,
         /// A usage limit with this reset time (ms).
         Limit(Option<i64>),
         /// A failure before the backend is reached (no process, no request): `latency_ms` NULL.
@@ -269,6 +315,7 @@ pub mod fake {
         script: Mutex<VecDeque<Step>>,
         inputs: Mutex<Vec<String>>,
         instructions: Mutex<Vec<String>>,
+        limits: Mutex<Vec<u32>>,
         checks: Mutex<VecDeque<Step>>,
         check_inputs: Mutex<Vec<String>>,
     }
@@ -287,6 +334,10 @@ pub mod fake {
         /// The instructions of the calls so far.
         pub fn instructions(&self) -> Vec<String> {
             self.instructions.lock().unwrap().clone()
+        }
+        /// The output limits of the calls so far.
+        pub fn limits(&self) -> Vec<u32> {
+            self.limits.lock().unwrap().clone()
         }
         pub fn push_check(&self, s: Step) {
             self.checks.lock().unwrap().push_back(s);
@@ -311,9 +362,11 @@ pub mod fake {
                 } else {
                     self.inputs.lock().unwrap().push(req.input.to_string());
                     self.instructions.lock().unwrap().push(req.instructions.to_string());
+                    self.limits.lock().unwrap().push(req.max_output);
                 }
             }
-            let answer = |text: String| Reply { result: Ok(Answer { text, in_tokens: Some(10), out_tokens: Some(5) }), reached: true };
+            let usage = Usage { input: Some(10), output: Some(5), reasoning: Some(3), cached: Some(2), written: Some(1) };
+            let answer = |text: String| Reply { result: Ok(Answer { text, usage }), reached: true };
             let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached };
             match step {
                 Step::Answer(t) => answer(t),
@@ -321,9 +374,10 @@ pub mod fake {
                 Step::BadSchema => answer(r#"{"_rules":[],"skip":false,"conflicts":[],"goal":"g"}"#.into()),
                 Step::InputFault => fail(Failure::InputFault, true),
                 Step::Unusable => fail(Failure::Unusable, true),
+                Step::Cut => fail(Failure::Cut(usage), true),
                 Step::Limit(r) => fail(Failure::Limit(r), true),
                 Step::Unreached => fail(Failure::Transient("not reached".into()), false),
-                Step::TimeLimit => fail(Failure::Transient("time limit".into()), true),
+                Step::TimeLimit => fail(Failure::Transient(TIME_LIMIT.into()), true),
                 Step::Other => fail(Failure::Transient("HTTP 500".into()), true),
                 Step::Delayed(t) => fail(Failure::Delayed("HTTP 503".into(), t), true),
                 Step::Item(m) => fail(Failure::Item(m.into()), true),

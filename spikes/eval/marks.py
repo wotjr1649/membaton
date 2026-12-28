@@ -109,8 +109,8 @@ FACT = {"over": "step_over", "running": "step_running", "says": "step_lasting", 
 NO_WORSE = ("doc_missed", "doc_wrong", "ended_early", "not_ended", "item_missed", "needless", "confirmed_beside", "typed_not_user", "user_false")
 PARTS = {"cases": CASES, "steps": STEPS, "e10": E10, "e11": E11}
 READ = ("cases", "steps")  # judged by patterns and two readers; the others by records
-ONE_SUMMARY = 4  # the most calls that one summary makes (first, other work, language, check): logged together at its end, and never when it is stopped
-STOP_AT = 8  # calls left at which a run is stopped: four that a summary may have made unlogged, four for what begins before the next look
+ONE_SUMMARY = 4  # the most calls of one summary that no log shows (first, other work, language, check): logged together at its end, and never when it is stopped; an answer cut at the output limit is logged before it is asked for again
+STOP_AT = 10  # calls left at which a run is stopped: four that a summary may have made unlogged, six for what begins before the next look (two of the four asked for again)
 CAPS = {"e10": {"change": "0062", "runs": 16, "calls": 100}, "e11": {"runs": 24, "calls": 70}}  # change: only what runs under a declaration of the same one spends counts
 MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 showed, for E10
 

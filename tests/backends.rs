@@ -14,7 +14,7 @@ use membaton::hook::HookRequest;
 use membaton::policy;
 use membaton::scope::Host;
 use membaton::summarizer::api::{self, Api};
-use membaton::summarizer::backend::{self, Answer, Failure, Reply, Request};
+use membaton::summarizer::backend::{self, Answer, Failure, Reply, Request, Usage};
 use membaton::summarizer::{self, claude, codex, setup};
 use membaton::{git, settings};
 use serde_json::{Value, json};
@@ -152,7 +152,7 @@ impl Rig {
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = backend::read_env(&self.home);
-        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), timeout, keys: &keys };
+        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), max_output: 8000, timeout, keys: &keys };
         claude::prepare(&self.core, &s).call(&req)
     }
 
@@ -242,7 +242,8 @@ fn claude_runs_the_section_16_command_line_in_its_own_folder_with_only_the_token
     let r = rig.call();
     let a = r.result.clone().unwrap();
     assert_eq!(summarizer::parse_answer(&a.text), summarizer::parse_answer(ANSWER));
-    assert_eq!((a.in_tokens, a.out_tokens, r.reached), (Some(1766), Some(737), true), "cache tokens count as input");
+    let usage = Usage { input: Some(1766), output: Some(737), reasoning: None, cached: Some(0), written: Some(1764) };
+    assert_eq!((a.usage, r.reached), (usage, true), "cache tokens count as input");
     let l = &rig.launches()[0];
     let argv: Vec<String> = serde_json::from_value(l["argv"].clone()).unwrap();
     let schema = summarizer::schema().to_string();
@@ -255,12 +256,13 @@ fn claude_runs_the_section_16_command_line_in_its_own_folder_with_only_the_token
     assert_eq!(l["cwd"], json!(codex::work_dir(&rig.home).to_string_lossy()));
     assert_eq!(l["path"], json!(system32()));
     assert_eq!((&l["token"], &l["stdin"]), (&json!("tok-test-123"), &json!("INPUT")));
+    assert_eq!(l["max_output"], json!("8000"));
     let names = |l: &Value| {
         let mut n: Vec<String> = serde_json::from_value::<Vec<String>>(l["env_names"].clone()).unwrap().iter().map(|n| n.to_uppercase()).collect();
         n.sort();
         n
     };
-    assert_eq!(names(l), ["APPDATA", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "LOCALAPPDATA", "PATH", "SYSTEMROOT", "TEMP", "USERPROFILE", "WINDIR"], "no other .env value");
+    assert_eq!(names(l), ["APPDATA", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "LOCALAPPDATA", "PATH", "SYSTEMROOT", "TEMP", "USERPROFILE", "WINDIR"], "no other .env value");
 }
 
 #[test]
@@ -338,6 +340,46 @@ fn claude_results_are_classified_and_only_status_subtype_and_prefix_are_logged()
     assert!(matches!(rig.call().result, Err(Failure::Transient(_))));
     let log = rig.hook_log();
     assert!(log.contains("api_error_status 500, subtype success, prefix none") && !log.contains("CANARY"), "{log}");
+}
+
+/// What the CLI 0065 looked at reports for an answer cut at the output limit, against a local server.
+#[test]
+fn a_cut_answer_of_claude_is_told_from_an_unusable_one() {
+    let usage = json!({"input_tokens": 400, "cache_creation_input_tokens": 28, "cache_read_input_tokens": 20, "output_tokens": 2560, "output_tokens_details": {"thinking_tokens": 2400}});
+    let cut = Err(Failure::Cut(Usage { input: Some(448), output: Some(2560), reasoning: Some(2400), cached: Some(20), written: Some(28) }));
+    let with = |mut v: Value, more: Value| {
+        v["usage"] = usage.clone();
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        claude::classify(v.to_string().as_bytes()).0
+    };
+    let retries = || claude_err(Value::Null, "", "error_max_structured_output_retries");
+    assert_eq!(with(retries(), json!({"stop_reason": "max_tokens"})), cut, "the tool call was cut");
+    assert_eq!(with(claude_err(Value::Null, "API Error: Claude's response exceeded the 8000 output token maximum.", "success"), json!({"api_error": "max_output_tokens", "stop_reason": "stop_sequence"})), cut, "the text was cut");
+    assert_eq!(with(retries(), json!({"stop_reason": "end_turn"})), Err(Failure::Unusable));
+    assert!(matches!(with(claude_err(Value::Null, "x", "success"), json!({"stop_reason": "max_tokens"})), Err(Failure::Transient(_))));
+    assert_eq!(with(claude_err(json!(401), "x", "success"), json!({"api_error": "max_output_tokens"})), Err(Failure::Setup(claude::TOKEN_REJECTED)));
+}
+
+#[test]
+fn an_effort_or_limit_that_claude_does_not_take_is_its_setup_error() {
+    for text in ["API Error: 400 This model does not support the effort parameter.", "API Error: 400 thinking.type: x", "API Error: 400 max_tokens: 64000 > 32000"] {
+        let (r, note) = claude::classify(claude_err(json!(400), text, "success").to_string().as_bytes());
+        assert_eq!(r, Err(Failure::Setup(claude::REFUSED_LIMITS)), "{text}");
+        assert!(!note.unwrap().contains("API Error"), "the message is not logged");
+    }
+    // a word the CLI would run at its default is refused before a process starts
+    let rig = Rig::new(json!({"claude": {"effort": "minimal"}}));
+    rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
+    assert_eq!(rig.call(), Reply { result: Err(Failure::Setup(claude::WRONG_EFFORT)), reached: false });
+    assert!(rig.launches().is_empty());
+    for effort in claude::EFFORTS {
+        let rig = Rig::new(json!({"claude": {"effort": effort}}));
+        rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
+        assert!(rig.call().result.is_ok());
+        assert_eq!(rig.launches()[0]["argv"][5], json!(effort));
+    }
 }
 
 #[test]
@@ -560,7 +602,7 @@ fn call_api(api: Api, base: &str, input: &str, effort: &str) -> Reply {
     let keys = backend::parse_env("ANTHROPIC_API_KEY=sk-ant-k1\nOPENAI_API_KEY=sk-oa-k2\n");
     let schema = summarizer::schema();
     let model = if api == Api::Anthropic { "claude-haiku-5-5" } else { "gpt-6-luna" };
-    let req = Request { instructions: &instr(), input, schema: &schema, model, effort, timeout: Duration::from_secs(30), keys: &keys };
+    let req = Request { instructions: &instr(), input, schema: &schema, model, effort, max_output: 8000, timeout: Duration::from_secs(30), keys: &keys };
     api::with_base(api, base).call(&req)
 }
 
@@ -579,7 +621,8 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
     for (api, effort) in [(Api::Anthropic, "low"), (Api::Anthropic, "none"), (Api::OpenAi, "none"), (Api::OpenAi, "low")] {
         let (body, ok) = match api {
             Api::Anthropic => {
-                let mut b = json!({"model": "claude-haiku-5-5", "max_tokens": 8000, "system": i, "messages": [{"role": "user", "content": input}],
+                let system = json!([{"type": "text", "text": i, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]);
+                let mut b = json!({"model": "claude-haiku-5-5", "max_tokens": 8000, "system": system, "messages": [{"role": "user", "content": input}],
                     "output_config": {"format": {"type": "json_schema", "schema": schema}, "effort": "low"}});
                 if effort == "none" {
                     b["thinking"] = json!({"type": "disabled"});
@@ -587,7 +630,8 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
                 (b, anthropic_ok(ANSWER))
             }
             Api::OpenAi => (
-                json!({"model": "gpt-6-luna", "instructions": i, "input": input, "reasoning": {"effort": effort},
+                json!({"model": "gpt-6-luna", "prompt_cache_options": {"mode": "explicit"}, "reasoning": {"effort": effort},
+                    "input": [{"role": "developer", "content": [{"type": "input_text", "text": i, "prompt_cache_breakpoint": {"mode": "explicit"}}]}, {"role": "user", "content": input}],
                     "text": {"format": {"type": "json_schema", "name": "checkpoint", "schema": schema, "strict": true}}, "max_output_tokens": 8000, "store": false}),
                 openai_ok(ANSWER),
             ),
@@ -595,7 +639,8 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
         stub.reply(200, ok);
         let r = call_api(api, &stub.url, input, effort);
         let tokens = if api == Api::Anthropic { (896, 319) } else { (391, 143) };
-        assert_eq!(r, Reply { result: Ok(Answer { text: ANSWER.into(), in_tokens: Some(tokens.0), out_tokens: Some(tokens.1) }), reached: true }, "{api:?} {effort}");
+        let usage = Usage { input: Some(tokens.0), output: Some(tokens.1), ..Usage::default() };
+        assert_eq!(r, Reply { result: Ok(Answer { text: ANSWER.into(), usage }), reached: true }, "{api:?} {effort}");
         let g = stub.got().pop().unwrap();
         assert_eq!(String::from_utf8(g.body.clone()).unwrap(), body.to_string(), "{api:?} {effort}: the body byte for byte");
         let head = g.head.to_ascii_lowercase();
@@ -611,6 +656,70 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
             }
         }
     }
+}
+
+/// 0065 spec 4.1, 4.3 and 5.1: any word goes out as it is, with the limit; an OpenAI model that takes no breakpoint gets the request without one.
+#[test]
+fn the_effort_the_limit_and_the_cache_mark_of_a_request() {
+    let schema = json!({"type": "object"});
+    let keys = backend::parse_env("");
+    let body = |api, model: &str, effort: &str, max_output| api::body(api, &Request { instructions: "I", input: "X", schema: &schema, model, effort, max_output, timeout: Duration::from_secs(30), keys: &keys });
+    let a = body(Api::Anthropic, "m", "xhigh", 16_000);
+    assert_eq!((&a["output_config"]["effort"], &a["max_tokens"], a.get("thinking")), (&json!("xhigh"), &json!(16_000), None));
+    let a = body(Api::Anthropic, "m", "none", 500);
+    assert_eq!((&a["output_config"]["effort"], &a["max_tokens"], &a["thinking"]), (&json!("low"), &json!(500), &json!({"type": "disabled"})));
+    for model in ["gpt-5.6", "gpt-5.6-luna", "gpt-5.10", "gpt-6-luna", "gpt-6.2-sol", "gpt-10"] {
+        let o = body(Api::OpenAi, model, "minimal", 64_000);
+        assert_eq!((&o["reasoning"]["effort"], &o["max_output_tokens"], &o["prompt_cache_options"]["mode"]), (&json!("minimal"), &json!(64_000), &json!("explicit")), "{model}");
+        assert!(o.get("instructions").is_none() && o["input"][0]["content"][0]["text"] == "I" && o["input"][1] == json!({"role": "user", "content": "X"}), "{model}: {o}");
+    }
+    for model in ["gpt-5.5", "gpt-5", "gpt-4.1-mini", "o5", "luna", "gpt-", "gpt-x.9", "gpt-6.x", "my-gpt-6"] {
+        let o = body(Api::OpenAi, model, "low", 8000);
+        assert!(o["instructions"] == "I" && o["input"] == "X" && !o.to_string().contains("prompt_cache"), "{model}: {o}");
+    }
+}
+
+#[test]
+fn an_effort_that_is_no_word_reaches_no_api() {
+    let stub = Stub::start();
+    for api in [Api::Anthropic, Api::OpenAi] {
+        for effort in ["", "High", "x-high", "abcdefghijklmnopq"] {
+            assert_eq!(call_api(api, &stub.url, "x", effort), Reply { result: Err(Failure::Setup(api.wrong_effort())), reached: false }, "{effort}");
+        }
+    }
+    assert!(stub.got().is_empty());
+}
+
+/// 0065 spec 4.2 and 4.4, by status and body alone.
+#[test]
+fn a_refused_setting_and_a_cut_answer_of_both_apis() {
+    let (an, oa) = (Api::Anthropic, Api::OpenAi);
+    let c = |api, status: u16, body: Value| api::classify(api, Some(status), &body.to_string());
+    let message = |m: &str| json!({"type": "error", "error": {"type": "invalid_request_error", "message": m}});
+    for m in ["This model does not support the effort parameter.", "adaptive thinking is not supported on this model", "max_tokens: 64000 > 32000, which is the maximum"] {
+        assert_eq!(c(an, 400, message(m)), Err(Failure::Setup(an.refused_limits())), "{m}");
+    }
+    assert_eq!(c(an, 400, message("messages: text content blocks must be non-empty")), Err(Failure::InputFault));
+    for p in ["reasoning.effort", "reasoning", "max_output_tokens"] {
+        assert_eq!(c(oa, 400, json!({"error": {"param": p, "message": "x"}})), Err(Failure::Setup(oa.refused_limits())), "{p}");
+    }
+    for e in [json!({"param": "input", "message": "effort"}), json!({"param": null, "message": "max_output_tokens"})] {
+        assert_eq!(c(oa, 400, json!({"error": e})), Err(Failure::InputFault), "only the parameter tells");
+    }
+    let mut a = anthropic_ok("{\"work\":");
+    a["stop_reason"] = json!("max_tokens");
+    a["usage"] = json!({"input_tokens": 50, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 850, "output_tokens": 8000, "output_tokens_details": {"thinking_tokens": 7000}});
+    assert_eq!(c(an, 200, a), Err(Failure::Cut(Usage { input: Some(900), output: Some(8000), reasoning: Some(7000), cached: Some(850), written: Some(0) })), "the whole input");
+    let cut = |reason: &str| {
+        json!({"status": "incomplete", "incomplete_details": {"reason": reason}, "output": [{"type": "reasoning"}],
+            "usage": {"input_tokens": 900, "input_tokens_details": {"cached_tokens": 768, "cache_write_tokens": 128}, "output_tokens": 8000, "output_tokens_details": {"reasoning_tokens": 8000}}})
+    };
+    let usage = Usage { input: Some(900), output: Some(8000), reasoning: Some(8000), cached: Some(768), written: Some(128) };
+    assert_eq!(c(oa, 200, cut("max_output_tokens")), Err(Failure::Cut(usage)));
+    assert_eq!(c(oa, 200, cut("content_filter")), Err(Failure::Unusable));
+    let mut refused = cut("max_output_tokens");
+    refused["output"] = json!([{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]);
+    assert_eq!(c(oa, 200, refused), Err(Failure::Unusable), "a refusal is no cut answer");
 }
 
 #[test]
@@ -638,7 +747,7 @@ fn the_status_comes_from_the_write_out_line_and_the_rules_apply_in_order() {
     let schema = summarizer::schema();
     for (api, text) in [(oa, ""), (an, "ANTHROPIC_API_KEY=\" \"\n"), (oa, "OPENAI_API_KEY=''\n"), (an, "ANTHROPIC_API_KEY=\n")] {
         let keys = backend::parse_env(text);
-        let req = Request { instructions: "i", input: "x", schema: &schema, model: "m", effort: "low", timeout: Duration::from_secs(30), keys: &keys };
+        let req = Request { instructions: "i", input: "x", schema: &schema, model: "m", effort: "low", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys };
         assert_eq!(api::with_base(api, &stub.url).call(&req), Reply { result: Err(Failure::Setup(api.no_key())), reached: false });
     }
 }
@@ -670,11 +779,9 @@ fn every_status_rule_and_answer_sign_of_both_apis() {
     // HTTP 200: the answer, or an unusable one
     let ok = Some(200);
     assert_eq!(c(an, ok, anthropic_ok(ANSWER)).map(|a| a.text), Ok(ANSWER.to_string()));
-    for reason in ["max_tokens", "refusal"] {
-        let mut v = anthropic_ok(ANSWER);
-        v["stop_reason"] = json!(reason);
-        assert_eq!(c(an, ok, v), Err(Failure::Unusable), "{reason}");
-    }
+    let mut v = anthropic_ok(ANSWER);
+    v["stop_reason"] = json!("refusal");
+    assert_eq!(c(an, ok, v), Err(Failure::Unusable), "refusal");
     assert_eq!(c(an, ok, json!({"content": [{"type": "thinking", "thinking": "t"}], "stop_reason": "end_turn"})), Err(Failure::Unusable), "end_turn without a text block");
     assert_eq!(c(oa, ok, openai_ok(ANSWER)).map(|a| a.text), Ok(ANSWER.to_string()));
     let mut v = openai_ok(ANSWER);
@@ -706,11 +813,9 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     assert_eq!(rig.outcomes(), ["malformed", "skipped_malformed"]);
     assert_eq!((rig.ses("A"), n()), ((0, false, 0), 2));
     // unusable answers count the same way: the input once, then once more on the same turns, never a sample
-    let mut cut = anthropic_ok(ANSWER);
-    cut["stop_reason"] = json!("max_tokens");
     let mut refusal = anthropic_ok(ANSWER);
     refusal["stop_reason"] = json!("refusal");
-    let cases = [cut, refusal, anthropic_ok(r#"{"work":-1,"_rules": [], "skip": false}"#), json!({"content": [], "stop_reason": "end_turn"})];
+    let cases = [refusal, anthropic_ok(r#"{"work":-1,"_rules": [], "skip": false}"#), json!({"content": [], "stop_reason": "end_turn"})];
     for (k, bad) in cases.into_iter().enumerate() {
         let before = n();
         stub.reply(200, bad);
@@ -722,6 +827,26 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
         assert!(tp.exists());
         rig.core.conn().execute("DELETE FROM turn WHERE session_id=?1", [&sid]).unwrap();
     }
+    // an answer cut at the limit goes out once more in the same run, with twice the limit and nothing else changed (0065 spec 4.4)
+    let mut cut = anthropic_ok(ANSWER);
+    cut["stop_reason"] = json!("max_tokens");
+    let before = n();
+    stub.reply(200, cut);
+    stub.reply(200, anthropic_ok(ANSWER));
+    rig.pending("C0", t + 130 * MIN);
+    rig.check(t + 136 * MIN);
+    let mut sent: Vec<Value> = stub.got()[before..].iter().map(|g| serde_json::from_slice(&g.body).unwrap()).collect();
+    assert_eq!(sent.iter().map(|b| b["max_tokens"].as_i64().unwrap()).collect::<Vec<_>>(), [8000, 16_000]);
+    sent[1]["max_tokens"] = json!(8000);
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!((&rig.outcomes()[rig.outcomes().len() - 2..], rig.ses("C0").0), (&["cut".to_string(), "written".into()][..], 0));
+    // a refused effort or limit stops the backend and costs no turn (0065 spec 4.2)
+    stub.reply(400, json!({"type": "error", "error": {"type": "invalid_request_error", "message": "CANARY-91: effort is not supported"}}));
+    rig.pending("C1", t + 140 * MIN);
+    rig.check(t + 146 * MIN);
+    assert_eq!((rig.meta("summary_stop_cause_anthropic").as_deref(), rig.ses("C1").0), (Some(Api::Anthropic.refused_limits()), 1));
+    assert!(!rig.hook_log().contains("CANARY-91"), "the message is never logged");
+    rig.core.conn().execute_batch("DELETE FROM meta WHERE k LIKE 'summary_stop%'; DELETE FROM turn WHERE session_id='C1'; UPDATE session SET pending_ms=NULL WHERE session_id='C1';").unwrap();
     // a 500 is retried
     stub.reply(500, json!({}));
     rig.pending("T0", t + 160 * MIN);
@@ -890,7 +1015,7 @@ fn fake_curl(dir: &Path, more: Value) -> PathBuf {
 fn curl_call(curl: &Path, timeout: Duration) -> Reply {
     let keys = backend::parse_env("ANTHROPIC_API_KEY=sk-ant-k1\n");
     let schema = summarizer::schema();
-    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "claude-haiku-5-5", effort: "low", timeout, keys: &keys };
+    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "claude-haiku-5-5", effort: "low", max_output: 8000, timeout, keys: &keys };
     api::with_curl(Api::Anthropic, "http://127.0.0.1:9", curl).call(&req)
 }
 

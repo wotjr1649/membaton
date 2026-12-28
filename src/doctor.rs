@@ -530,7 +530,7 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     // U139: the seven calendar dates ending today in the current zone (UTC while it cannot be read), read-only, counting the raw UTC timestamps in half-open ranges
     let days = zone.calendar_days(now, 7);
     let basis = zone.label(now);
-    usage(&conn, &days, &basis, r);
+    usage(&conn, &days, &basis, s.summarizer.max_output_tokens, r);
     waits(&conn, now, zone, r);
     turns(&conn, now, r);
     items(&conn, now, r);
@@ -563,19 +563,26 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
 
 /// Reached calls and the known tokens by backend for the calendar date of today and for the seven calendar dates ending with it, in
 /// the current zone (`days`, newest first, as half-open UTC ranges); a call whose input or output tokens are not known is counted apart,
-/// never as zero.
-fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, r: &mut Report) {
+/// never as zero. Beside them the parts of the tokens that a backend reports, the answers cut at the output limit, and those of Codex, which takes no
+/// such limit, that are longer than `limit`.
+fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, limit: u32, r: &mut Report) {
     let by_backend = |from: i64, to: i64| -> String {
         let rows: rusqlite::Result<Vec<String>> = conn
             .prepare(
                 "SELECT coalesce(backend, '?'), count(*), coalesce(sum(in_tokens), 0), coalesce(sum(out_tokens), 0),
-                        coalesce(sum(in_tokens IS NULL OR out_tokens IS NULL), 0)
+                        coalesce(sum(in_tokens IS NULL OR out_tokens IS NULL), 0), sum(cached_tokens), sum(written_tokens), sum(reasoning_tokens),
+                        coalesce(sum(outcome = 'cut'), 0), coalesce(sum(backend = 'codex' AND out_tokens > ?3), 0)
                  FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2 GROUP BY 1 ORDER BY 1",
             )
             .and_then(|mut st| {
-                st.query_map([from, to], |row| {
+                st.query_map([from, to, i64::from(limit)], |row| {
                     let (b, n, i, o, u): (String, i64, i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
-                    Ok(format!("{b} {n} calls, {i} input and {o} output tokens known, {u} with unknown tokens"))
+                    let part = |k: usize, word: &str| row.get::<_, Option<i64>>(k).map(|t| t.map(|t| format!("{t} {word}")));
+                    let parts: Vec<String> = [part(5, "of the input from a cache")?, part(6, "written to a cache")?, part(7, "of the output reasoning")?].into_iter().flatten().collect();
+                    let parts = if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) };
+                    let more = |k: usize, text: &str| row.get::<_, i64>(k).map(|n| if n > 0 { format!(", {n} {text}") } else { String::new() });
+                    let (cut, long) = (more(8, "cut at summarizer.max_output_tokens and sent again")?, more(9, "longer than summarizer.max_output_tokens, which Codex does not take")?);
+                    Ok(format!("{b} {n} calls, {i} input and {o} output tokens known{parts}, {u} with unknown tokens{cut}{long}"))
                 })?
                 .collect()
             });

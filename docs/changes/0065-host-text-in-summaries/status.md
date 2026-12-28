@@ -7,4 +7,5 @@
 - Audit 6: HOLD, 2 P2 and 3 P3; corrected, with one output limit for every backend on the owner's word ([U318](../../specs/decisions.md#u318)).
 - Audit 7: **PASS** at bb3c598 ([U15](../../specs/decisions.md#u15)); its one P3, a wording, is corrected.
 - P1: review ACCEPT at b00e87e; its three P3 are corrected and are reviewed with P2.
-- Next: P2.
+- P2: effort, output limit, cut answers, cache marks, token parts and schema 20 are built with their contracts; review asked.
+- Next: P2's review, then P3.

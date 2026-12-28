@@ -2062,10 +2062,11 @@ class SummaryNotFinal(EvalAbort):
 # a written or skipped summary; the language rule's corrective round; a rejected, superseded or vanished one; a malformed answer, which the product retries once on
 # the same turns ('malformed') and then skips ('skipped_malformed'); a legacy session's work consumed without a call ('skipped_legacy'); the retention drop of old
 # turns ('dropped_old'); the check call after a summary, whose failure changes nothing of the run ('items', 'items_failed'); the first call of a run that asks
-# again with another work's document ('other_work': the second call's row ends the group, so it ends no wait). Every other word is a fault; the product names setup_error, limited and failed, and only those words are ever kept (an
+# again with another work's document ('other_work': the second call's row ends the group, so it ends no wait); an answer cut at the output limit, sent once
+# more in the same run ('cut': the last row ends the group). Every other word is a fault; the product names setup_error, limited and failed, and only those words are ever kept (an
 # unknown one is stored as "unknown").
 SUMMARY_OK = ("test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy", "dropped_old",
-              "items", "items_failed", "other_work")
+              "items", "items_failed", "other_work", "cut")
 # The outcomes after which a group's turns are consumed (its pending work cleared). Not 'malformed' (retried), 'skipped_legacy' (no new turn's summary),
 # 'rejected' (Take::Hold): those consume nothing, and pending can clear later by the retention drop alone.
 SUMMARY_DONE = ("written", "skip", "skipped_clean", "skipped_malformed")
@@ -3212,7 +3213,7 @@ def guard_checks(check, tmp, planted):
                         r"INSERT INTO summary_log\([^)]*\)\s*VALUES\s*\([^)]*'([a-z_]+)'", r'\boutcome = if [^;]*?\{ "([a-z_]+)" \}', r'\boutcome = if [^;]*\belse \{ "([a-z_]+)" \}'):
                 words |= set(re.findall(pat, t))
         product = {"test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy",
-                   "dropped_old", "items", "items_failed", "setup_error", "limited", "failed", "other_work"}
+                   "dropped_old", "items", "items_failed", "setup_error", "limited", "failed", "other_work", "cut"}
         done_words = {"written", "skip", "skipped_clean", "skipped_malformed"}  # the outcomes that consume a group (rejected is held: Take::Hold)
         check("the outcome words the product logs", sorted(words), sorted(product))
         check("the classification is exactly the product's words", sorted(set(SUMMARY_OK) | set(SUMMARY_FAULT_WORDS)), sorted(product))

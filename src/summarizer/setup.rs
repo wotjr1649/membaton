@@ -259,6 +259,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         schema: &schema,
         model: s.model(b),
         effort: s.effort(b),
+        max_output: s.max_output_tokens,
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)).min(left),
         keys: &keys,
     };
@@ -275,7 +276,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     if core.summarizer.stopping() {
         return no_call(STOPPING);
     }
-    let a = r.result.as_ref().ok();
+    let (a, usage) = (r.result.as_ref().ok(), r.usage());
     let judged = judge(&r);
     // the fixed sample refused as input, or an answer that does not fit the schema, is a setup error of the test (a run treats both as a
     // malformed answer of its turns instead)
@@ -283,6 +284,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         Ok(_) => ("test", None, None),
         Err(Failure::InputFault) => ("setup_error", Some(backend::sample_refused(b)), None),
         Err(Failure::Unusable) => ("setup_error", Some(backend::SAMPLE_UNUSABLE), None),
+        Err(Failure::Cut(_)) => ("setup_error", Some(backend::SAMPLE_CUT), None),
         Err(Failure::Setup(c)) => ("setup_error", Some(*c), None),
         Err(Failure::Limit(_)) => ("limited", None, None),
         Err(f) => ("failed", None, f.transient().map(|t| t.0.to_string())),
@@ -311,8 +313,10 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
             set_stop(core, &tx, "-", b, c, w).map_err(db)?;
         }
         tx.execute(
-            "INSERT INTO summary_log(at_ms, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![at, b, s.model(b), outcome, SAMPLE.chars().count() as i64, a.and_then(|a| a.in_tokens), a.and_then(|a| a.out_tokens), latency, prompt_sha(&instructions, &schema)],
+            "INSERT INTO summary_log(at_ms, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha, reasoning_tokens, cached_tokens, written_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![at, b, s.model(b), outcome, SAMPLE.chars().count() as i64, usage.input, usage.output, latency, prompt_sha(&instructions, &schema), usage.reasoning, usage.cached,
+                    usage.written],
         )
         .map_err(db)?;
         tx.commit().map_err(db)?;
@@ -321,7 +325,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     core.summarizer.note_stored();
     Ok(json!({
         "ok": outcome == "test", "backend": b, "outcome": outcome, "error": stop.map(String::from).or(error),
-        "answer": a.filter(|_| judged.is_ok()).map(|a| super::shown_answer(&a.text)), "in_tokens": a.and_then(|a| a.in_tokens), "out_tokens": a.and_then(|a| a.out_tokens),
+        "answer": a.filter(|_| judged.is_ok()).map(|a| super::shown_answer(&a.text)), "in_tokens": usage.input, "out_tokens": usage.output,
         "latency_ms": latency, "login_deleted": login_deleted
     }))
 }

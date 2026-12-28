@@ -8,7 +8,7 @@
 //! - `grandchild`: before answering, start a copy of itself that inherits stdout and sleeps 120 s (its pid recorded);
 //!   `hang`: after answering, stay alive until killed.
 //!
-//! It records its command line, folder, environment variable names, the values of `CLAUDE_CONFIG_DIR`, `PATH` and the
+//! It records its command line, folder, environment variable names, the values of `CLAUDE_CONFIG_DIR`, `PATH`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS` and the
 //! test's `CLAUDE_CODE_OAUTH_TOKEN`, for each proxy variable whether it is the tests' marker (never its value), whether `.credentials.json` was in `CLAUDE_CONFIG_DIR` at launch (by
 //! `symlink_metadata`, never opened), and its stdin in `fake_claude.log` there. It reads no other file.
 
@@ -45,6 +45,7 @@ fn main() {
         "config_dir": std::env::var("CLAUDE_CONFIG_DIR").ok(),
         "path": std::env::var("PATH").ok(),
         "token": std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok(),
+        "max_output": std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS").ok(),
         "cred_present": std::fs::symlink_metadata(&cred).is_ok(),
         "stdin": stdin,
     });

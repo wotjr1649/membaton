@@ -189,7 +189,7 @@ impl Rig {
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = Keys::default();
-        let req = Request { instructions: &instr(), input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), timeout, keys: &keys };
+        let req = Request { instructions: &instr(), input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), max_output: 8000, timeout, keys: &keys };
         codex::prepare(&self.core, &s).call(&req)
     }
 
@@ -370,7 +370,7 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
         ],
     }));
     let r = rig.call(Duration::from_secs(30));
-    assert_eq!(r, Reply { result: Ok(backend::Answer { text: ANSWER.into(), in_tokens: Some(321), out_tokens: Some(45) }), reached: true });
+    assert_eq!(r, Reply { result: Ok(backend::Answer { text: ANSWER.into(), usage: backend::Usage { input: Some(321), output: Some(45), reasoning: Some(21), cached: Some(300), written: Some(0) } }), reached: true });
     let start = &rig.starts()[0];
     let work = codex::work_dir(&rig.home);
     let argv: Vec<String> = serde_json::from_value(start["argv"].clone()).unwrap();
@@ -965,7 +965,7 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
     rig.core.summarizer.reload();
     let s = rig.core.summarizer.settings();
     let (schema, keys) = (summarizer::schema(), Keys::default());
-    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "other-model", effort: "none", timeout: Duration::from_secs(30), keys: &keys };
+    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "other-model", effort: "none", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys };
     assert_eq!(codex::prepare(&rig.core, &s).call(&req), Reply { result: Err(Failure::Setup(codex::PAIR)), reached: false });
     assert_eq!(rig.starts().len(), started + 3);
 }

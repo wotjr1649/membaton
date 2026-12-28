@@ -1538,6 +1538,35 @@ fn an_answer_about_a_listed_work_is_asked_again_with_its_document_and_goes_into_
     assert!(prompt(&lab, Host::Claude, "A", "a2", t + 21 * MIN).contains("Goal: goal B"), "a session moved to an existing work is owed it");
 }
 
+/// 0065 spec 4.4 and 6: the call for the other work is a call of the run; the row that the run still holds is stored with the cut answer's.
+#[test]
+fn a_cut_answer_for_another_work_is_sent_again_and_each_paid_call_is_in_the_ledger_once() {
+    for ends in [false, true] {
+        let (lab, t, _, b) = works_ab();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        lab.fake.push(reply(json!({"work": b})));
+        lab.fake.push(Step::Cut);
+        lab.fake.push(reply(json!({"work": b, "add": {"next": ["for B"]}})));
+        if ends {
+            let core = std::sync::Arc::downgrade(&lab.core);
+            lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |at: &str| {
+                if at == "cut" {
+                    membaton::exclusion::turn_off(&core.upgrade().unwrap(), "claude", "A").unwrap();
+                }
+            }));
+        }
+        lab.check(t + 20 * MIN);
+        if ends {
+            assert_eq!((outcomes(&lab), lab.fake.limits()), (vec!["other_work".to_string(), "cut".into()], vec![8000, 8000]));
+            continue;
+        }
+        assert_eq!((outcomes(&lab), lab.fake.limits()), (vec!["other_work".to_string(), "cut".into(), "written".into()], vec![8000, 8000, 16_000]));
+        let inputs = lab.fake.inputs();
+        assert!(inputs[1] == inputs[2] && inputs[1].contains("Goal: goal B"), "{}", inputs[1]);
+        assert!(texts(&lab, b).contains(&"for B".into()));
+    }
+}
+
 #[test]
 fn a_run_calls_again_once() {
     let (lab, t, a, b) = works_ab();

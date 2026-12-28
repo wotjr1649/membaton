@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "19";
+pub const SCHEMA_VERSION: &str = "20";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -490,6 +490,28 @@ pub fn migrate_19(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Schema 19 to 20 (0065): the parts of a call's tokens beside its whole input and output, as the backend reports them. NULL in every row there is:
+/// nothing is made up of what was not kept.
+#[doc(hidden)]
+pub const MIGRATE_20: [&str; 4] = [
+    "ALTER TABLE summary_log ADD COLUMN reasoning_tokens INTEGER",
+    "ALTER TABLE summary_log ADD COLUMN cached_tokens INTEGER",
+    "ALTER TABLE summary_log ADD COLUMN written_tokens INTEGER",
+    "UPDATE meta SET v='20' WHERE k='schema_version'",
+];
+
+/// Schema 19 to 20 inside the caller's transaction; `stop` as for [`migrate_16`].
+#[doc(hidden)]
+pub fn migrate_20(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
+    for (i, sql) in MIGRATE_20.iter().enumerate() {
+        if i == stop {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some("schema 20 stopped".into())));
+        }
+        tx.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
 /// The expiries of a migrated document (0034 spec 1; `?1` `retention.checkpoint`, `?2` `:now + retention.grace`): a goal or entry keeps its own
 /// last edit plus the retention, at least the grace, never past its document; the document then holds the latest of them, or, holding nothing,
 /// its last edit plus the retention.
@@ -911,6 +933,7 @@ fn create(conn: &mut Connection) -> rusqlite::Result<()> {
         migrate_17(&tx, usize::MAX)?;
         migrate_18(&tx, usize::MAX)?;
         migrate_19(&tx, usize::MAX)?;
+        migrate_20(&tx, usize::MAX)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -951,7 +974,7 @@ pub fn steps_to_15(tx: &Connection) -> rusqlite::Result<()> {
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -1144,6 +1167,10 @@ fn migration_steps(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
         migrate_19(&tx, usize::MAX)?;
         indexed = true;
     }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("19") {
+        migrate_20(&tx, usize::MAX)?;
+        indexed = true;
+    }
     tx.commit()?;
     Ok(indexed)
 }
@@ -1311,11 +1338,11 @@ mod guard_tests {
     fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
         let d = Dir::new();
         let c = open(&d.db()).unwrap();
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"] {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
-        for v in BAD.into_iter().chain([Some("0"), Some("20")]) {
+        for v in BAD.into_iter().chain([Some("0"), Some("21")]) {
             set_version(&d.db(), v);
             assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
         }
@@ -1338,7 +1365,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);

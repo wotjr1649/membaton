@@ -2,7 +2,7 @@
 //! `%SystemRoot%\System32\curl.exe`, with the whole request (URL, headers with the key, body and `write-out`)
 //! written to curl's stdin as a curl config, so no key reaches a command line or a file.
 
-use super::backend::{self, Answer, Backend, Failure, Reply, Request, deadline_after, MAX_DEADLINE_MS};
+use super::backend::{self, Answer, Backend, Failure, Reply, Request, Usage, deadline_after, MAX_DEADLINE_MS};
 // a quoted curl config value escapes `\` and `"` as a TOML basic string does (the body is serialized JSON, so it
 // holds no raw line break)
 use super::codex::toml_basic as quote;
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const NO_CURL: &str = "curl.exe is missing from System32";
 /// The `anthropic-version` header (0001 evidence, S1d).
@@ -60,6 +60,20 @@ impl Api {
             Api::OpenAi => "the OpenAI account reached its credit or spend limit",
         }
     }
+    /// The setup error of an effort that is no word the API could take.
+    pub fn wrong_effort(self) -> &'static str {
+        match self {
+            Api::Anthropic => "summarizer.anthropic.effort is not a word of 1 to 16 small letters",
+            Api::OpenAi => "summarizer.openai.effort is not a word of 1 to 16 small letters",
+        }
+    }
+    /// The setup error of an HTTP 400 that names the effort or the output limit.
+    pub fn refused_limits(self) -> &'static str {
+        match self {
+            Api::Anthropic => "the Anthropic API refused summarizer.anthropic.effort or summarizer.max_output_tokens for this model",
+            Api::OpenAi => "the OpenAI API refused summarizer.openai.effort or summarizer.max_output_tokens for this model",
+        }
+    }
     /// The setup error of HTTP 401, 403 and 404.
     pub fn refused(self) -> &'static str {
         match self {
@@ -99,25 +113,59 @@ pub fn curl_args(limit: Duration) -> Vec<String> {
     ["-q", "--silent", "--show-error", "--max-time", &limit.as_secs().to_string(), "--config", "-"].map(String::from).to_vec()
 }
 
-/// The request body (0001 evidence, S1d).
+/// Whether `word` can be an effort: the API decides which ones a model takes.
+pub fn effort_word(word: &str) -> bool {
+    (1..=16).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// Whether the words of an HTTP 400 name the effort or the output limit.
+pub(super) fn names_limits(message: &str) -> bool {
+    ["effort", "thinking", "max_tokens"].iter().any(|w| message.contains(w))
+}
+
+/// Whether an OpenAI model takes a cache breakpoint: `gpt-` and a version of 5.6 or more, compared as two numbers.
+fn takes_breakpoint(model: &str) -> bool {
+    let Some(rest) = model.strip_prefix("gpt-") else { return false };
+    let version = rest.split('-').next().unwrap_or_default();
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    let number = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u32>().ok()).flatten();
+    matches!((number(major), number(minor)), (Some(a), Some(b)) if (a, b) >= (5, 6))
+}
+
+/// The request body (0001 evidence, S1d; the cached instruction: 0065 spec 5).
 pub fn body(api: Api, req: &Request) -> Value {
     match api {
         Api::Anthropic => {
+            let effort = if req.effort == "none" { "low" } else { req.effort };
             let mut b = json!({
-                "model": req.model, "max_tokens": 8000, "system": req.instructions,
+                "model": req.model, "max_tokens": req.max_output,
+                // an hour: the summaries of a working day often lie more than five minutes apart
+                "system": [{"type": "text", "text": req.instructions, "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
                 "messages": [{"role": "user", "content": req.input}],
-                "output_config": {"format": {"type": "json_schema", "schema": req.schema}, "effort": "low"}
+                "output_config": {"format": {"type": "json_schema", "schema": req.schema}, "effort": effort}
             });
             if req.effort == "none" {
                 b["thinking"] = json!({"type": "disabled"});
             }
             b
         }
-        Api::OpenAi => json!({
-            "model": req.model, "instructions": req.instructions, "input": req.input, "reasoning": {"effort": req.effort},
-            "text": {"format": {"type": "json_schema", "name": "checkpoint", "schema": req.schema, "strict": true}},
-            "max_output_tokens": 8000, "store": false
-        }),
+        Api::OpenAi => {
+            let mut b = json!({
+                "model": req.model, "reasoning": {"effort": req.effort},
+                "text": {"format": {"type": "json_schema", "name": "checkpoint", "schema": req.schema, "strict": true}},
+                "max_output_tokens": req.max_output, "store": false
+            });
+            if takes_breakpoint(req.model) {
+                // explicit mode: the input, which differs each time, is not billed as a cache write
+                let fixed = json!({"type": "input_text", "text": req.instructions, "prompt_cache_breakpoint": {"mode": "explicit"}});
+                b["prompt_cache_options"] = json!({"mode": "explicit"});
+                b["input"] = json!([{"role": "developer", "content": [fixed]}, {"role": "user", "content": req.input}]);
+            } else {
+                b["instructions"] = json!(req.instructions);
+                b["input"] = json!(req.input);
+            }
+            b
+        }
     }
 }
 
@@ -147,6 +195,9 @@ impl Backend for Http {
     fn call(&self, req: &Request) -> Reply {
         let unreached = |f| Reply { result: Err(f), reached: false };
         let Some(key) = req.keys.get(self.api.key_name()) else { return unreached(Failure::Setup(self.api.no_key())) };
+        if !effort_word(req.effort) {
+            return unreached(Failure::Setup(self.api.wrong_effort()));
+        }
         let Ok(env) = backend::child_env() else {
             return unreached(Failure::Transient("cannot build the minimal environment".into()));
         };
@@ -155,6 +206,7 @@ impl Backend for Http {
         let cfg = config(self.api, &self.api.url(&self.base), key, &body(self.api, req).to_string());
         let mut cmd = Command::new(curl);
         cmd.args(curl_args(req.timeout)).env_clear().envs(env);
+        let t = Instant::now();
         let out = match backend::run_child(&mut cmd, cfg.into_bytes(), req.timeout, NO_CURL) {
             Ok(o) => o,
             Err(f) => return unreached(f),
@@ -164,7 +216,12 @@ impl Backend for Http {
             let out = String::from_utf8_lossy(&out);
             let (headers, out) = split_head(&out);
             let (body, status) = out.rsplit_once('\n').unwrap_or(("", out));
-            classify_with(self.api, status.trim().parse().ok().filter(|&s| s != 0), &headers, crate::policy::wall_ms(), body)
+            let status = status.trim().parse().ok().filter(|&s| s != 0);
+            // curl has the same time limit and can end first
+            if status.is_none() && t.elapsed() >= req.timeout {
+                return Err(Failure::Transient(backend::TIME_LIMIT.into()));
+            }
+            classify_with(self.api, status, &headers, crate::policy::wall_ms(), body)
         });
         Reply { result, reached: true }
     }
@@ -372,6 +429,7 @@ pub fn classify_with(api: Api, status: Option<u16>, h: &Headers, now: i64, body:
     match status {
         _ if spend => Err(Failure::Setup(api.spend())),
         Some(401 | 403 | 404) => Err(Failure::Setup(api.refused())),
+        Some(400) if refused_limits(api, e) => Err(Failure::Setup(api.refused_limits())),
         Some(400) => Err(Failure::InputFault),
         Some(429) => Err(Failure::Limit(limit_deadline(api, h, now))),
         Some(s @ (503 | 529)) => Err(match one(h, "retry-after").and_then(|r| retry_after(r, now)).filter(|&d| d > now) {
@@ -384,14 +442,35 @@ pub fn classify_with(api: Api, status: Option<u16>, h: &Headers, now: i64, body:
     }
 }
 
-/// The answer of an HTTP 200 body; anything else in it is an unusable answer (missing, cut off or refused).
+/// Whether an HTTP 400 is about the effort or the output limit: OpenAI names the parameter, Anthropic has it in its message.
+fn refused_limits(api: Api, e: &Value) -> bool {
+    match api {
+        Api::Anthropic => e["message"].as_str().is_some_and(names_limits),
+        Api::OpenAi => matches!(e["param"].as_str(), Some("reasoning" | "reasoning.effort" | "max_output_tokens")),
+    }
+}
+
+/// The answer of an HTTP 200 body; anything else in it is an unusable answer (missing or refused), or one cut at the output limit.
 // spec: a 200 body that is not JSON, and an OpenAI `status` other than `completed` or `incomplete`, are read as a
 // missing answer (unusable), not as transient, so the same paid input is not resent
 fn answer(api: Api, v: &Value) -> Result<Answer, Failure> {
     let u = &v["usage"];
-    let tokens = |text: &str| Answer { text: text.into(), in_tokens: u["input_tokens"].as_i64(), out_tokens: u["output_tokens"].as_i64() };
+    let usage = match api {
+        Api::Anthropic => Usage::anthropic(u),
+        Api::OpenAi => Usage {
+            input: u["input_tokens"].as_i64(),
+            output: u["output_tokens"].as_i64(),
+            reasoning: u["output_tokens_details"]["reasoning_tokens"].as_i64(),
+            cached: u["input_tokens_details"]["cached_tokens"].as_i64(),
+            written: u["input_tokens_details"]["cache_write_tokens"].as_i64(),
+        },
+    };
+    let tokens = |text: &str| Answer { text: text.into(), usage };
     match api {
         Api::Anthropic => {
+            if v["stop_reason"] == "max_tokens" {
+                return Err(Failure::Cut(usage));
+            }
             if v["stop_reason"] != "end_turn" {
                 return Err(Failure::Unusable);
             }
@@ -401,6 +480,9 @@ fn answer(api: Api, v: &Value) -> Result<Answer, Failure> {
         Api::OpenAi => {
             let output = v["output"].as_array().map(Vec::as_slice).unwrap_or_default();
             let refused = output.iter().filter_map(|o| o["content"].as_array()).flatten().any(|c| c["type"] == "refusal");
+            if !refused && v["status"] == "incomplete" && v["incomplete_details"]["reason"] == "max_output_tokens" {
+                return Err(Failure::Cut(usage));
+            }
             if v["status"] != "completed" || refused {
                 return Err(Failure::Unusable);
             }

@@ -2578,8 +2578,7 @@ struct LogRow {
     at_ms: Option<i64>,
     outcome: &'static str,
     in_chars: Option<i64>,
-    in_tokens: Option<i64>,
-    out_tokens: Option<i64>,
+    usage: backend::Usage,
     latency_ms: Option<i64>,
     /// The digest of the prompt of a row's call ([`prompt_sha`]); None: a row of no call.
     prompt_sha: Option<String>,
@@ -2590,17 +2589,15 @@ struct LogRow {
 impl LogRow {
     /// A row of no call.
     fn none(outcome: &'static str) -> LogRow {
-        LogRow { at_ms: None, outcome, in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, prompt_sha: None, items: None }
+        LogRow { at_ms: None, outcome, in_chars: None, usage: backend::Usage::default(), latency_ms: None, prompt_sha: None, items: None }
     }
     /// A row of a call the daemon made (or tried to make) with its prompt.
     fn of(core: &Core, outcome: &'static str, input: Option<&str>, r: &Reply, latency: Option<i64>) -> LogRow {
-        let a = r.result.as_ref().ok();
         LogRow {
             at_ms: None,
             outcome,
             in_chars: input.map(|i| i.chars().count() as i64),
-            in_tokens: a.and_then(|a| a.in_tokens),
-            out_tokens: a.and_then(|a| a.out_tokens),
+            usage: r.usage(),
             latency_ms: latency,
             prompt_sha: Some(current_sha(core)),
             items: None,
@@ -2839,7 +2836,7 @@ pub fn event_id_at(host: Host, session_id: &str, offset: u64, item: i64, input: 
 /// One call to backend `b` with the daemon's checks around it: the shutdown, and claude's login file before and after.
 /// The last value is the setup cause when a `.credentials.json` could not be deleted after the call.
 #[allow(clippy::too_many_arguments)]
-fn attempt(core: &Core, s: &SummarizerSettings, b: &str, backend: &dyn Backend, host: &str, prompt: (&str, &Value), input: &str, keys: &backend::Keys) -> (Reply, Option<i64>, Option<&'static str>) {
+fn attempt(core: &Core, s: &SummarizerSettings, b: &str, backend: &dyn Backend, host: &str, prompt: (&str, &Value), input: &str, max_output: u32, keys: &backend::Keys) -> (Reply, Option<i64>, Option<&'static str>) {
     let stopping = || (Reply { result: Err(Failure::Transient("the daemon is stopping".into())), reached: false }, None, None);
     if core.summarizer.stopping() {
         return stopping();
@@ -2860,6 +2857,7 @@ fn attempt(core: &Core, s: &SummarizerSettings, b: &str, backend: &dyn Backend, 
         schema: prompt.1,
         model: s.model(b),
         effort: s.effort(b),
+        max_output,
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)),
         keys,
     };

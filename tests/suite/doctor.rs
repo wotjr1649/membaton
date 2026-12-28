@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 19"),
+        ("[ok] database:", "integrity ok, schema 20"),
         ("[ok] last prune:", "not yet"),
         ("[ok] backups:", "no migration backups; the daemon's hourly tick keeps only the newest backup and deletes it once its name time and its file time are both more than 7d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
@@ -1425,7 +1425,15 @@ fn the_usage_line_counts_reached_calls_by_backend_with_known_and_unknown_tokens(
     call(today - 3 * 86_400_000, "codex", Some(5), Some(50), Some(5)); // inside the 7 days
     call(today - 7 * 86_400_000, "codex", Some(5), Some(1000), Some(1000)); // outside them
     let r = lab.run();
-    let line = r.lines.iter().find(|l| l.starts_with("[ok] summarizer usage:")).unwrap_or_else(|| panic!("{}", r.text()));
+    let line = r.lines.iter().find(|l| l.starts_with("[ok] summarizer usage:")).unwrap_or_else(|| panic!("{}", r.text())).clone();
+    // 0065 spec 6: what a backend says of the parts of its tokens, the cut answers and Codex's long ones
+    conn.execute_batch(&format!("DELETE FROM summary_log;
+        INSERT INTO summary_log(at_ms, backend, outcome, in_tokens, out_tokens, latency_ms, reasoning_tokens, cached_tokens, written_tokens) VALUES
+          ({0}, 'openai', 'cut', 900, 8000, 5, 7900, 800, 0), ({0}, 'openai', 'written', 900, 300, 5, 200, 800, NULL),
+          ({0}, 'codex', 'written', 100, 8001, 5, 7000, NULL, NULL), ({0}, 'codex', 'written', 100, 8000, 5, 1, NULL, NULL)", today + 1)).unwrap();
+    let parts = lab.run().text();
+    assert!(parts.contains("openai 2 calls, 1800 input and 8300 output tokens known (1600 of the input from a cache, 0 written to a cache, 8100 of the output reasoning), 0 with unknown tokens, 1 cut at summarizer.max_output_tokens and sent again"), "{parts}");
+    assert!(parts.contains("codex 2 calls, 200 input and 16001 output tokens known (7001 of the output reasoning), 0 with unknown tokens, 1 longer than summarizer.max_output_tokens, which Codex does not take"), "{parts}");
     assert!(line.contains("today: claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 3 calls, 120 input and 10 output tokens known, 2 with unknown tokens."), "{line}");
     assert!(line.contains("Last 7 calendar dates (UTC): claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 4 calls, 170 input and 15 output tokens known, 2 with unknown tokens"), "{line}");
 }

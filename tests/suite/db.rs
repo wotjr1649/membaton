@@ -68,7 +68,7 @@ fn open_sets_pragmas_schema_and_meta() {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE name=?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "table {t}");
     }
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(columns(&c, "memory").last().map(|c| c.0.as_str()), Some("source_ms"), "schema 15's columns come last: schema 9's task_id went with the task objects");
     assert_eq!(columns(&c, "session").last().map(|c| c.0.as_str()), Some("chose_seq"), "schema 19's columns come last");
     assert_eq!(columns(&c, "session").iter().rev().nth(2).map(|c| c.0.as_str()), Some("work_id"), "schema 16's column comes before them");
@@ -204,7 +204,7 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     }
     assert!(backups(dir.path()).is_empty());
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"), "1 to 2 to 3 to 4 to 5 to 6 to 7 to 8 in one migration");
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"), "1 to 2 to 3 to 4 to 5 to 6 to 7 to 8 in one migration");
     assert_eq!(columns(&c, "delivery"), columns(&db::open(&dir.path().join("fresh.db")).unwrap(), "delivery"), "the chain ends with the schema's ledger");
     assert_eq!(columns(&c, "session"), fresh, "the migrated table is the schema's, column for column");
     let names: Vec<String> = fresh.iter().map(|c| c.0.clone()).collect();
@@ -219,7 +219,7 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     assert_eq!(rows, [("a".into(), Some(10), None, 3, 4, 5, 0, 0, 1), ("b".into(), None, None, 8, 0, 9, 0, 0, 1)], "rows kept, summary_offset NULL, start served");
     let title: String = c.query_row("SELECT title FROM memory", [], |r| r.get(0)).unwrap();
     assert_eq!(title, "kept title");
-    assert!(columns(&c, "summary_log").iter().map(|c| c.0.as_str()).eq(["at_ms", "host", "session_id", "backend", "model", "outcome", "in_chars", "in_tokens", "out_tokens", "latency_ms", "prompt_sha", "dropped_turns", "items_stored", "items_corrected", "items_unchanged", "items_refused"]));
+    assert!(columns(&c, "summary_log").iter().map(|c| c.0.as_str()).eq(["at_ms", "host", "session_id", "backend", "model", "outcome", "in_chars", "in_tokens", "out_tokens", "latency_ms", "prompt_sha", "dropped_turns", "items_stored", "items_corrected", "items_unchanged", "items_refused", "reasoning_tokens", "cached_tokens", "written_tokens"]));
     // a row inserted after the migration gets summary_offset 0
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','new','w','p','x',0,0,0,0)", []).unwrap();
     let off: Option<i64> = c.query_row("SELECT summary_offset FROM session WHERE session_id='new'", [], |r| r.get(0)).unwrap();
@@ -238,7 +238,7 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     // reopening migrates nothing and backs up nothing again; an unknown version is refused
     let c = db::open(&p).unwrap();
     assert_eq!(backups(dir.path()).len(), 1);
-    c.execute("UPDATE meta SET v='20' WHERE k='schema_version'", []).unwrap();
+    c.execute("UPDATE meta SET v='21' WHERE k='schema_version'", []).unwrap();
     drop(c);
     assert!(db::open(&p).is_err());
 }
@@ -256,7 +256,7 @@ fn schema_3_migrates_to_4_after_one_backup_and_old_ledger_rows_keep_null() {
         c.execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms) VALUES ('codex', 's', 'n', 'start', 1, 5)", []).unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(columns(&c, "delivery"), fresh, "the migrated table is the schema's, column for column");
     let id: Option<i64> = c.query_row("SELECT memory_id FROM delivery WHERE nonce='n'", [], |r| r.get(0)).unwrap();
     assert_eq!(id, None, "no backfill");
@@ -466,7 +466,7 @@ fn schema_4_closures_reduce_to_direct_provenance_phase_by_phase() {
 
     // the migration on open: one backup, then the same rows as the phases
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(source_rows(&c), trimmed, "the migration runs exactly the phases, deterministically");
     assert_eq!(strings(&c, CORE), core, "states, roots, payload_sha and event_id unchanged");
     // 0014: the open scrubs the raw event key into its digest
@@ -516,7 +516,7 @@ fn a_failed_schema_5_migration_leaves_schema_4_whole_and_the_next_open_migrates(
         c.execute_batch("ALTER TABLE session DROP COLUMN recv_rowid;").unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(held(&c, id["D"]), [id["C"]]);
 }
 
@@ -803,7 +803,7 @@ fn the_scrub_runs_on_every_supported_schema_before_the_backup() {
             seed_raw(&c)
         };
         let mut c = db::open_with(&p, Some(DTOKEN)).unwrap();
-        assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"), "schema {n}");
+        assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"), "schema {n}");
         assert_scrubbed(&c, rows);
         assert_eq!(backups(dir.path()).len(), 1, "schema {n}: one migration backup");
         no_raw_values(dir.path());
@@ -825,7 +825,7 @@ fn the_scrub_runs_on_every_supported_schema_before_the_backup() {
 fn a_fresh_database_is_schema_12_and_accepts_abandoned() {
     let dir = TempDir::new("fresh6");
     let c = db::open_with(&dir.path().join("m.db"), Some(DTOKEN)).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(db::meta_get(&c, "scrub_cleanup").unwrap(), None, "nothing scrubbed");
     c.execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state) VALUES ('codex', 's', 'n', 'start', 1, 5, 'abandoned')", []).unwrap();
     assert!(c.execute("UPDATE delivery SET state='nonsense'", []).is_err(), "the CHECK still holds");
@@ -843,7 +843,7 @@ fn a_future_schema_is_refused_with_its_files_unchanged() {
     {
         let c = db::open(&p).unwrap();
         seed_raw(&c);
-        c.execute("UPDATE meta SET v='20' WHERE k='schema_version'", []).unwrap();
+        c.execute("UPDATE meta SET v='21' WHERE k='schema_version'", []).unwrap();
     }
     let before = file_bytes(dir.path());
     assert!(hits(dir.path(), "m.db", RAW) > 0 && hits(dir.path(), "m.db", DTOKEN) > 0, "the byte search finds what is there");
@@ -913,7 +913,7 @@ fn a_crash_after_the_scrub_commit_is_finished_by_the_next_open() {
     assert!(backups(dir.path()).is_empty());
     assert!(hits(dir.path(), "m.db", RAW) > 0, "the raw values wait in the files");
     let c = db::open_with(&p, Some(DTOKEN)).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_scrubbed(&c, rows);
     assert_eq!(backups(dir.path()).len(), 1);
     no_raw_values(dir.path());
@@ -939,7 +939,7 @@ fn two_openers_at_once_scrub_and_migrate_once() {
         b.join().unwrap().unwrap();
     });
     let c = db::open_with(&p, Some(DTOKEN)).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_scrubbed(&c, rows);
     assert_eq!(strings(&c, "SELECT rowid || nonce FROM delivery"), ["40n"]);
     assert_eq!(backups(dir.path()).len(), 1, "one migration, one backup");
@@ -971,7 +971,7 @@ fn schema_6_rebuilds_the_ledger_keeping_rowids_receipts_and_next_seq() {
         (strings(&c, LEDGER), strings(&c, "SELECT json_array(cursor_seq, served_seq, hook_seq) FROM session"))
     };
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!((strings(&c, LEDGER), strings(&c, "SELECT json_array(cursor_seq, served_seq, hook_seq) FROM session")), before);
     assert!(columns(&c, "session").iter().all(|c| c.0 != "recv_rowid"), "the receipt cursor of the retired task control is dropped by schema 13");
     assert_eq!(db::meta_get(&c, "next_seq").unwrap().as_deref(), Some("60"), "next_seq never lowered");
@@ -1006,7 +1006,7 @@ fn a_failed_migration_rolls_back_and_keeps_the_committed_scrub() {
         c.execute_batch("DROP TABLE delivery_6;").unwrap();
     }
     let c = db::open_with(&p, Some(DTOKEN)).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(strings(&c, "SELECT rowid || nonce FROM delivery"), ["9n"]);
 }
 
@@ -1051,7 +1051,7 @@ fn plan(c: &Connection, sql: &str) -> String {
 fn a_fresh_database_has_the_schema_7_columns_and_indexes() {
     let dir = TempDir::new("fresh7");
     let c = db::open(&dir.path().join("m.db")).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     let cols = columns(&c, "session");
     let cols = &cols[..cols.len() - 3 - 3 - 1 - 2]; // schema 8's standing_promotions, schema 11's turn_gen and legacy, schema 13's three, schema 16's work_id and schema 19's two come after (schema 9's columns and recv_rowid are dropped again)
     // schema 12 dropped thirteen of them (0023): the others keep their order
@@ -1061,8 +1061,8 @@ fn a_fresh_database_has_the_schema_7_columns_and_indexes() {
     assert_eq!(SESSION_7.to_vec(), SESSION_7_SHAPE.iter().map(|c| c.0).collect::<Vec<_>>());
     assert_eq!(cols[cols.len() - kept.len() - 1].0, "start_served");
     assert!(cols.iter().all(|c| c.0 != "recv_rowid"), "schema 13 drops the receipt cursor of the retired task control");
-    // the other tables are untouched by schema 7 (then come schema 10's `prompt_sha`, schema 11's `dropped_turns` and schema 15's four counts)
-    assert_eq!(columns(&c, "summary_log").len(), 16);
+    // the other tables are untouched by schema 7 (then come schema 10's `prompt_sha`, schema 11's `dropped_turns`, schema 15's four counts and schema 20's three)
+    assert_eq!(columns(&c, "summary_log").len(), 19);
     assert_eq!(columns(&c, "delivery").iter().rev().nth(1).map(|c| c.0.as_str()), Some("memory_id"), "memory_id is followed by schema 13's doc_rev alone");
     let idx: BTreeSet<String> = index_sql(&c).into_iter().map(|i| i.0).collect();
     for i in INDEXES_7.into_iter().filter(|i| !["summary_log_session", "memory_ckpt_worktree", "memory_ckpt_branch"].contains(i)) {
@@ -1111,7 +1111,7 @@ fn schema_6_migrates_to_7_once_keeping_every_row_offset_and_receipt() {
     };
     assert!(backups(dir.path()).is_empty());
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(strings(&c, before.3), before.0, "sessions: pending, retry and the summary offsets are untouched");
     assert_eq!(strings(&c, LEDGER), before.1, "receipt numbers and states");
     assert_eq!(strings(&c, "SELECT json_array(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms) FROM summary_log"), before.2);
@@ -1201,7 +1201,7 @@ fn a_failed_schema_7_migration_rolls_back_whole_and_a_retry_succeeds() {
         c.execute_batch("DROP TABLE memory_dec_trust;").unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(strings(&c, "SELECT json_array(session_id, summary_offset, pending_ms, retry_ms, fails) FROM session ORDER BY session_id"), rows);
     assert_eq!(strings(&c, LEDGER), ledger);
     assert!(backups(dir.path()).len() <= 2, "one backup per attempt at most");
@@ -1230,7 +1230,7 @@ fn many_openers_of_a_schema_6_database_migrate_to_7_once() {
         }
     });
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(strings(&c, "SELECT json_array(session_id, summary_offset, summary_item) FROM session ORDER BY session_id"), [r#"["a",123456,0]"#, r#"["b",null,0]"#]);
     assert_eq!(strings(&c, "SELECT rowid || nonce FROM delivery"), ["50n1"]);
     assert_eq!(backups(dir.path()).len(), 1, "one migration, one backup: a loser removes the backup it made");
@@ -1242,7 +1242,7 @@ fn a_schema_newer_than_13_is_refused_untouched_and_the_backup_is_the_way_back() 
     let p = dir.path().join("m.db");
     {
         let c = db::open(&p).unwrap();
-        c.execute("UPDATE meta SET v='20' WHERE k='schema_version'", []).unwrap();
+        c.execute("UPDATE meta SET v='21' WHERE k='schema_version'", []).unwrap();
     }
     let before = file_bytes(dir.path());
     assert!(db::open(&p).is_err());
@@ -1296,7 +1296,7 @@ fn schema_7_migrates_to_8_once_keeping_every_row_position_and_receipt() {
     };
     assert!(backups(dir.path()).is_empty());
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     let after: Vec<Vec<String>> = queries.iter().map(|q| strings(&c, q)).collect();
     assert_eq!(after, before, "every row of every earlier table is as it was: positions, holds, deadlines, receipts, ids, next_seq");
     for t in ["session", "memory"] {
@@ -1396,7 +1396,7 @@ fn a_failed_schema_8_migration_rolls_back_whole_and_a_retry_succeeds() {
         c.execute_batch("DROP TABLE notice_issued;").unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     let after: Vec<Vec<String>> = queries.iter().map(|q| strings(&c, q)).collect();
     assert_eq!(after, before);
     assert!(backups(dir.path()).len() <= 2, "one backup per attempt at most");
@@ -1426,7 +1426,7 @@ fn many_openers_of_a_schema_7_database_migrate_to_8_once() {
         }
     });
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(queries.iter().map(|q| strings(&c, q)).collect::<Vec<_>>(), before, "the rows are those of the one migration");
     assert_eq!(backups(dir.path()).len(), 1, "one migration, one backup: a loser removes the backup it made");
 }
@@ -1442,7 +1442,7 @@ fn every_earlier_schema_reaches_12_in_one_open_with_one_backup() {
             insert_decision(&c, "p", 1, "t", "kept title", "kept body", 100);
         }
         let c = db::open(&p).unwrap();
-        assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"), "schema {n}");
+        assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"), "schema {n}");
         for t in ["session", "memory", "delivery", "task", "memory_range"].into_iter().chain(TABLES_8) {
             assert_eq!(columns(&c, t), columns(&fresh, t), "schema {n}: {t}");
         }
@@ -1456,7 +1456,7 @@ fn every_earlier_schema_reaches_12_in_one_open_with_one_backup() {
 
 #[test]
 fn a_newer_malformed_or_missing_version_is_refused_untouched_by_every_open_before_scrub_or_backup() {
-    for v in [Some("20"), Some("08"), Some("09"), Some("7x"), Some(" 9"), Some("9 "), Some(""), None] {
+    for v in [Some("21"), Some("08"), Some("09"), Some("7x"), Some(" 9"), Some("9 "), Some(""), None] {
         let dir = TempDir::new("badver");
         let p = dir.path().join("m.db");
         {
@@ -1613,7 +1613,7 @@ fn schema_8_migrates_to_13_releasing_each_held_checkpoint_to_the_later_of_its_de
     // past the retention every one of them has expired like any other checkpoint
     assert_eq!(live_ids(&c, l.hw + 25 * D), l.protect, "within the retention every one that was held is readable");
     assert_eq!(live_ids(&c, l.hw + 120 * D), Vec::<i64>::new(), "and none is held for ever");
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(strings(&c, LEGACY_ROWS), rows, "bodies, provenance, order, states and times are as they were");
     assert_eq!(expiries(&c, &l.other), others, "no row that was not held has another expiry");
     released(&c, &l.protect, &was, lo, hi);
@@ -1659,7 +1659,7 @@ fn many_openers_of_a_schema_8_database_with_unfinished_checkpoints_migrate_and_r
     });
     let c = db::open(&p).unwrap();
     assert_eq!(live_ids(&c, l.hw + 25 * D), l.protect);
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(strings(&c, LEGACY_ROWS), rows);
     assert_eq!(expiries(&c, &l.other), others);
     assert_eq!(c.query_row::<i64, _, _>("SELECT count(*) FROM handoff", [], |r| r.get(0)).unwrap(), 0, "no document, whatever the live unfinished checkpoints");
@@ -1685,7 +1685,7 @@ fn the_migration_judges_eligibility_by_the_guarded_clock_not_the_wall_clock() {
     // the held one is released from the guarded clock (the high-water mark), not from the wall clock
     let at: i64 = c.query_row("SELECT expires_ms FROM memory WHERE id = ?1", [open], |r| r.get(0)).unwrap();
     assert!(at >= wall + 5 * D + policy::ms(membaton::settings::Settings::default().retention_checkpoint), "{at}");
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
 }
 
 #[test]
@@ -1763,7 +1763,7 @@ fn a_failed_schema_9_migration_rolls_back_whole_and_a_retry_releases_once() {
         c.execute_batch("DROP TABLE memory_range;").unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(live_ids(&c, l.hw + 25 * D), l.protect);
     assert!(columns(&c, "task").is_empty(), "the task table of the schema 9 step is gone again at the end of schema 13");
     assert_eq!(c.query_row::<i64, _, _>("SELECT count(*) FROM memory WHERE expires_ms >= 253402300799999", [], |r| r.get(0)).unwrap(), 0);
@@ -1858,12 +1858,12 @@ fn seed_9_tasks(c: &Connection) {
 fn a_fresh_database_has_the_schema_10_columns_and_no_checkpoint_index_in_work_order() {
     let dir = TempDir::new("fresh10");
     let c = db::open(&dir.path().join("m.db")).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     let names = |t: &str| columns(&c, t).into_iter().map(|c| c.0).collect::<Vec<_>>();
-    // schema 10's `prompt_sha` is followed by schema 11's `dropped_turns` and schema 15's four counts
+    // schema 10's `prompt_sha` is followed by schema 11's `dropped_turns`, schema 15's four counts and schema 20's three
     let log = names("summary_log");
-    assert_eq!(log[log.len() - 6], "prompt_sha", "the digest of a call's prompt");
-    assert_eq!(columns(&c, "summary_log")[log.len() - 6].1, "TEXT");
+    assert_eq!(log[log.len() - 9], "prompt_sha", "the digest of a call's prompt");
+    assert_eq!(columns(&c, "summary_log")[log.len() - 9].1, "TEXT");
     // schema 10's `task.touched_ms` went with the task table
     assert!(columns(&c, "task").is_empty());
     // schema 10's work order index went with schema 16: no read uses it
@@ -1893,7 +1893,7 @@ fn schema_9_migrates_to_10_once_keeping_every_row_and_backfilling_the_user_touch
     };
     assert!(backups(dir.path()).is_empty());
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     // the task table, and with it the backfilled touches, is dropped at the end of schema 13: nothing is left to read them from
     assert!(columns(&c, "task").is_empty());
     assert_eq!(c.query_row::<Option<String>, _, _>("SELECT prompt_sha FROM summary_log", [], |r| r.get(0)).unwrap(), None, "rows of no digest hold NULL");
@@ -1941,7 +1941,7 @@ fn many_openers_of_a_schema_9_database_migrate_to_10_once() {
         }
     });
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert!(columns(&c, "task").is_empty(), "the task table is gone once, whichever opener ran the migration");
     assert_eq!(backups(dir.path()).len(), 1, "one migration, one backup: a loser removes the backup it made");
 }
@@ -1965,7 +1965,7 @@ fn a_failed_schema_10_migration_rolls_back_whole_and_a_retry_succeeds() {
         c.execute_batch("ALTER TABLE task DROP COLUMN touched_ms;").unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert!(columns(&c, "task").is_empty());
 }
 
@@ -1999,7 +1999,7 @@ fn names(c: &Connection, table: &str) -> Vec<String> {
 fn a_fresh_database_has_the_schema_11_turn_tables_the_legacy_column_and_their_indexes() {
     let dir = TempDir::new("fresh11");
     let c = db::open(&dir.path().join("m.db")).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(columns(&c, "session").iter().rev().nth(6).map(|c| c.0.as_str()), Some("legacy"), "schema 11's column comes before schema 13's three");
     assert_eq!(columns(&c, "session").iter().rev().nth(3).map(|c| (c.2, c.3.clone())), Some((1, Some("0".to_string()))), "NOT NULL DEFAULT 0");
     let turn = names(&c, "turn");
@@ -2069,7 +2069,7 @@ fn schema_10_migrates_to_11_flagging_each_session_with_a_stored_path_or_active_l
         c.execute("INSERT INTO meta(k, v) VALUES ('next_seq', '99') ON CONFLICT(k) DO UPDATE SET v=excluded.v", []).unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     let flags: std::collections::BTreeMap<String, i64> = {
         let mut st = c.prepare("SELECT session_id, legacy FROM session").unwrap();
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
@@ -2108,7 +2108,7 @@ fn a_failed_schema_11_migration_rolls_back_whole_and_a_retry_succeeds() {
         c.execute_batch("ALTER TABLE session DROP COLUMN legacy;").unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(count(&c, "SELECT legacy FROM session WHERE session_id='a'"), 1);
 }
 
@@ -2135,7 +2135,7 @@ fn many_openers_of_a_schema_10_database_migrate_to_11_once() {
         }
     });
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(strings(&c, "SELECT json_array(session_id, summary_offset, legacy) FROM session"), [r#"["a",5,1]"#]);
     assert_eq!(backups(dir.path()).len(), 1, "one migration, one backup: a loser removes the backup it made");
 }
@@ -2147,10 +2147,10 @@ fn a_fresh_schema_11_summary_log_ends_with_the_nullable_dropped_turns_integer() 
     let dir = TempDir::new("fresh-dropped");
     let c = db::open(&dir.path().join("m.db")).unwrap();
     let log = columns(&c, "summary_log");
-    // schema 15's four counts follow it
-    let dropped = &log[log.len() - 5];
+    // schema 15's four counts and schema 20's three follow it
+    let dropped = &log[log.len() - 8];
     assert_eq!((dropped.0.as_str(), dropped.1.as_str(), dropped.2, dropped.3.clone()), ("dropped_turns", "INTEGER", 0, None), "one nullable INTEGER without a default, after prompt_sha: {log:?}");
-    assert_eq!(log[log.len() - 6].0, "prompt_sha");
+    assert_eq!(log[log.len() - 9].0, "prompt_sha");
     c.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'codex', 's', 'skipped_legacy')", []).unwrap();
     assert_eq!(count(&c, "SELECT count(*) FROM summary_log WHERE dropped_turns IS NULL"), 1, "an unrelated row leaves it NULL");
 }
@@ -2170,7 +2170,7 @@ fn schema_10_migrates_to_11_adding_dropped_turns_with_every_existing_row_null_an
     }
     let c = db::open(&p).unwrap();
     let log = names(&c, "summary_log");
-    assert_eq!(log[log.len() - 5], "dropped_turns", "schema 15's four counts follow it: {log:?}");
+    assert_eq!(log[log.len() - 8], "dropped_turns", "schema 15's four counts and schema 20's three follow it: {log:?}");
     assert_eq!(count(&c, "SELECT count(*) FROM summary_log WHERE dropped_turns IS NULL"), 2, "no existing row gets a value");
     assert_eq!(
         strings(&c, "SELECT json_array(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha) FROM summary_log ORDER BY at_ms"),
@@ -2200,7 +2200,7 @@ fn a_schema_11_migration_that_fails_leaves_no_dropped_turns_column_behind() {
 const KEPT_7: [&str; 8] = ["summary_item", "retry_reason", "hold_reason", "hold_record_sha", "hold_settings_sha", "wait_id", "wait_reason", "wait_ack_id"];
 
 fn assert_schema_12_shape(c: &Connection, what: &str) {
-    assert_eq!(db::meta_get(c, "schema_version").unwrap().as_deref(), Some("19"), "{what}");
+    assert_eq!(db::meta_get(c, "schema_version").unwrap().as_deref(), Some("20"), "{what}");
     let session = names(c, "session");
     for (d, _) in DROPPED_12 {
         assert!(!session.iter().any(|n| n == d), "{what}: {d} is dropped");
@@ -2367,7 +2367,7 @@ const LEGACY_META_GONE: [&str; 5] = ["seg_9001", "seg_zz", "rst_9001", "ctlr_abc
 
 /// What the end of schema 13 leaves, read on the migrated store.
 fn assert_end_of_13(c: &Connection, at: i64, lo: i64, hi: i64, held: [i64; 2], rows: &[String], fresh: &Connection) {
-    assert_eq!(db::meta_get(c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(c, "schema_version").unwrap().as_deref(), Some("20"));
     // no document is made, whatever the live and held checkpoints: a worktree's document begins with its first edit (0029)
     assert_eq!(count(c, "SELECT (SELECT count(*) FROM handoff) + (SELECT count(*) FROM handoff_item) + (SELECT count(*) FROM handoff_rev) + (SELECT count(*) FROM handoff_event)"), 0);
     assert!(membaton::handoff::load(c, "p", "w").unwrap().is_none() && membaton::handoff::load(c, "p", "f").unwrap().is_none());
@@ -2532,7 +2532,7 @@ fn schema_13_migrates_to_14_keeping_rows_ids_the_sequence_children_and_the_index
     let c = db::open(&p).unwrap();
     let hi = policy::wall_ms();
     let fresh = db::open(&dir.path().join("fresh.db")).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(pragma(&c, "foreign_keys"), "1");
     assert_eq!(pragma(&fresh, "foreign_keys"), "1");
     assert_eq!(strings(&c, ROWS_13), rows);
@@ -2590,7 +2590,7 @@ fn a_failed_migration_to_14_rolls_back_and_the_older_schema_stays_usable() {
     assert_eq!(count(&c, "SELECT count(*) FROM sqlite_master WHERE name IN ('item_anchor', 'item_shown', 'memory_14', 'tombstone_14')"), 0);
     c.execute("DELETE FROM decision_flag WHERE memory_id=999999", []).unwrap();
     drop(c);
-    assert_eq!(db::meta_get(&db::open(&p).unwrap(), "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&db::open(&p).unwrap(), "schema_version").unwrap().as_deref(), Some("20"));
 }
 
 #[test]
@@ -2617,7 +2617,7 @@ fn many_openers_of_a_schema_13_database_migrate_to_14_once() {
         }
     });
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(strings(&c, ROWS_13), rows);
     assert_eq!(strings(&c, TOMBSTONES_13), tombstones);
     assert_eq!(backups(&home).len(), 1, "one migration, one backup: a loser removes the backup it made");
@@ -2658,7 +2658,7 @@ fn schema_14_migrates_to_15_keeping_values_counts_keys_and_the_index() {
     let c = db::open(&p).unwrap();
     let fresh = db::open(&dir.path().join("fresh.db")).unwrap();
     for x in [&c, &fresh] {
-        assert_eq!(db::meta_get(x, "schema_version").unwrap().as_deref(), Some("19"));
+        assert_eq!(db::meta_get(x, "schema_version").unwrap().as_deref(), Some("20"));
         assert_eq!(pragma(x, "foreign_keys"), "1");
     }
     assert_eq!(strings(&c, MEMORY_14), rows);
@@ -2712,7 +2712,7 @@ fn many_openers_of_a_schema_14_database_migrate_to_15_once() {
             h.join().unwrap().unwrap();
         }
     });
-    assert_eq!(db::meta_get(&db::open(&p).unwrap(), "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&db::open(&p).unwrap(), "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(backups(&home).len(), 1, "one migration, one backup");
 }
 
@@ -2882,7 +2882,7 @@ fn schema_15_migrates_to_16_giving_each_document_a_work_and_keeping_every_value(
     assert_eq!(before.len(), 4 + 4 + 4 + 3, "the fixture");
     drop(c);
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(handoff_rows(&c, true), before);
     // each document, the empty and the expired one too, is one work that has not ended; ids above every number given, in revision order
     assert_eq!(works_by_id(&c), ["500 w-old", "501 w-작업 폴더", "502 w-a", "503 w-empty"]);
@@ -3022,7 +3022,7 @@ fn schema_16_migrates_to_17_keeping_every_row_and_placing_only_the_end_that_a_su
     let before = kept(&c, &of);
     drop(c);
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(kept(&c, &of), before);
     assert_eq!(
         strings(&c, "SELECT json_array(id, goal_pos_ms, goal_pos, applied_ms, applied, done_ms, done_pos, done_host, done_session, end_pos_ms, end_pos) FROM handoff ORDER BY id"),
@@ -3069,7 +3069,7 @@ fn a_step_to_schema_17_that_fails_at_open_leaves_16_and_its_recovery_copy() {
     assert_eq!((dump(&c), backups(dir.path()).len()), (before, 1));
     c.execute_batch("DROP TABLE work_turn_closed").unwrap();
     drop(c);
-    assert_eq!(db::meta_get(&db::open(&p).unwrap(), "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&db::open(&p).unwrap(), "schema_version").unwrap().as_deref(), Some("20"));
 }
 
 // ---- 0059: an item given by its title (schema 18) ----
@@ -3093,7 +3093,7 @@ fn schema_17_migrates_to_18_keeping_every_row_and_taking_what_was_given_as_given
     let before = kept(&c, &of);
     drop(c);
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(kept(&c, &of), before);
     assert_eq!((count(&c, "SELECT count(*) FROM item_shown"), count(&c, "SELECT count(*) FROM item_shown WHERE title_only = 0")), (3, 3));
     let bak = backups(dir.path());
@@ -3122,7 +3122,7 @@ fn schema_18_migrates_to_19_keeping_every_row_and_making_nothing_up() {
     let before = kept(&c, &of);
     drop(c);
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!(kept(&c, &of), before);
     let works = count(&c, "SELECT count(*) FROM handoff");
     assert!(works > 0 && count(&c, "SELECT count(*) FROM handoff WHERE left_ms IS NULL AND opened_ms IS NULL") == works);
@@ -3142,6 +3142,51 @@ fn schema_19_stopped_before_any_statement_leaves_the_database_as_it_was() {
     for stop in 0..db::MIGRATE_19.len() {
         let tx = c.unchecked_transaction().unwrap();
         assert!(db::migrate_19(&tx, stop).is_err(), "statement {stop}");
+        drop(tx);
+        assert_eq!(dump(&c), before, "statement {stop}");
+    }
+}
+
+// ---- 0065: the parts of a call's tokens (schema 20) ----
+
+/// A schema 19 database: that of schema 18 taken one step on by the product, with a call in its ledger.
+fn store_19(p: &std::path::Path) -> Connection {
+    let c = store_18(p);
+    db::migrate_19(&c, usize::MAX).unwrap();
+    c.execute_batch("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_tokens, out_tokens, latency_ms) VALUES (5, 'claude', 'S', 'codex', 'm', 'written', 100, 20, 9)").unwrap();
+    c
+}
+
+#[test]
+fn schema_19_migrates_to_20_keeping_every_row_and_making_nothing_up() {
+    let dir = TempDir::new("m20");
+    let p = dir.path().join("m.db");
+    let c = store_19(&p);
+    let of = tables_of(&c);
+    let before = kept(&c, &of);
+    drop(c);
+    let c = db::open(&p).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
+    assert_eq!(kept(&c, &of), before);
+    assert_eq!(strings(&c, "SELECT json_array(in_tokens, out_tokens, reasoning_tokens, cached_tokens, written_tokens) FROM summary_log WHERE at_ms=5"), ["[100,20,null,null,null]"]);
+    let bak = backups(dir.path());
+    assert!(bak.len() == 1 && bak[0].file_name().unwrap().to_string_lossy().starts_with("m.db.v19-"), "{bak:?}");
+    // the way back: the copy is a schema 19 database with every row
+    let old = Connection::open(&bak[0]).unwrap();
+    assert_eq!((db::meta_get(&old, "schema_version").unwrap().as_deref(), kept(&old, &of)), (Some("19"), before));
+    let fresh = db::open(&dir.path().join("fresh.db")).unwrap();
+    let objects = |c: &Connection| strings(c, "SELECT json_array(type, name, tbl_name, sql) FROM sqlite_master WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type, name");
+    assert_eq!(objects(&c), objects(&fresh));
+}
+
+#[test]
+fn schema_20_stopped_before_any_statement_leaves_the_database_as_it_was() {
+    let dir = TempDir::new("stop20");
+    let c = store_19(&dir.path().join("m.db"));
+    let before = dump(&c);
+    for stop in 0..db::MIGRATE_20.len() {
+        let tx = c.unchecked_transaction().unwrap();
+        assert!(db::migrate_20(&tx, stop).is_err(), "statement {stop}");
         drop(tx);
         assert_eq!(dump(&c), before, "statement {stop}");
     }

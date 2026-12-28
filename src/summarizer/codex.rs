@@ -4,7 +4,7 @@
 // reading: MemBaton never opens the link target: the CLI tests it with GetFileAttributesW, and both sides
 // read the link itself only with symlink_metadata and read_link, which do not follow it.
 
-use super::backend::{self, Answer, Backend, Failure, Reply, Request};
+use super::backend::{self, Answer, Backend, Failure, Reply, Request, Usage};
 use crate::core::Core;
 use crate::settings::SummarizerSettings;
 use serde_json::{Value, json};
@@ -720,8 +720,15 @@ impl Session {
             (s, _) => return Err(Failure::Transient(format!("the turn ended {}", s.unwrap_or("without a status")))),
         }
         let text = self.answer.take().map(|a| a.1).ok_or(Failure::Unusable)?;
-        let total = self.usage.as_ref().map(|u| &u["total"]);
-        Ok(Answer { text, in_tokens: total.and_then(|t| t["inputTokens"].as_i64()), out_tokens: total.and_then(|t| t["outputTokens"].as_i64()) })
+        let n = |k: &str| self.usage.as_ref().and_then(|u| u["total"][k].as_i64());
+        let usage = Usage {
+            input: n("inputTokens"),
+            output: n("outputTokens"),
+            reasoning: n("reasoningOutputTokens"),
+            cached: n("cachedInputTokens"),
+            written: n("cacheWriteInputTokens"),
+        };
+        Ok(Answer { text, usage })
     }
 }
 

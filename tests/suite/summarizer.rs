@@ -3837,7 +3837,7 @@ fn a_violating_answer_gets_one_corrective_call_and_a_usable_second_answer_is_app
 
 #[test]
 fn a_skipped_or_unusable_corrective_answer_applies_the_first_with_its_items_left_out() {
-    for (step, tag) in [(Step::Skip, "skip"), (Step::Unusable, "unusable"), (Step::BadSchema, "bad schema"), (Step::InputFault, "input fault")] {
+    for (step, tag) in [(Step::Skip, "skip"), (Step::Unusable, "unusable"), (Step::BadSchema, "bad schema"), (Step::InputFault, "input fault"), (Step::Cut, "cut, without a second send")] {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
         lab.fake.push(jp_answer());
@@ -4068,7 +4068,7 @@ fn gate(lab: &Lab, b: &str) -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::s
 
 fn answered() -> Reply {
     let text = json!({"work": -1, "_rules": [], "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
-    Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
+    Reply { result: Ok(backend::Answer { text, usage: backend::Usage::default() }), reached: true }
 }
 
 /// A call whose tree the shutdown or the time limit ended.
@@ -6543,7 +6543,7 @@ fn p6_no_conflict_quote_reaches_a_debug_text_the_admin_answer_a_log_or_any_store
     // (the fake scripts the retired shape; the backend adapter puts it into the document edit before the summarizer reads it)
     let text = crate::common::current_shape(&reshape(&text), "");
     let parsed = summarizer::parse_answer(&text).unwrap();
-    let reply = Reply { result: Ok(backend::Answer { text: text.clone(), in_tokens: Some(1), out_tokens: Some(1) }), reached: true };
+    let reply = Reply { result: Ok(backend::Answer { text: text.clone(), usage: backend::Usage::default() }), reached: true };
     for shown in [format!("{parsed:?}"), format!("{reply:?}"), format!("{:?}", reply.result), format!("{:#?}", parsed)] {
         assert!(!shown.contains(MARKER), "{shown}");
     }

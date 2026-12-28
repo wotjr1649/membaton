@@ -564,6 +564,171 @@ fn a_malformed_answer_is_retried_once_on_exactly_the_same_turns_and_a_second_one
     assert!(lab.fake.inputs()[2].contains("MARK-P2") && lab.outcomes().last().map(String::as_str) == Some("written"));
 }
 
+// ---- 0065 spec 4.4 and 6: an answer cut at the output limit ----
+
+/// (outcome, reached, input, output, reasoning, cached and written tokens) of each row of the ledger.
+type Paid = (String, bool, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
+fn paid(lab: &Lab) -> Vec<Paid> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT outcome, latency_ms IS NOT NULL, in_tokens, out_tokens, reasoning_tokens, cached_tokens, written_tokens FROM summary_log ORDER BY rowid").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// Whether nothing of the backend's state was touched: no stop, no circuit, no pause.
+fn untouched(lab: &Lab) -> bool {
+    lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary\\_stop%' ESCAPE '\\' OR k LIKE 'summary\\_breaker%' ESCAPE '\\' OR k LIKE 'summary\\_limit%' ESCAPE '\\'") == 0
+}
+
+#[test]
+fn a_cut_answer_is_sent_once_more_at_once_with_twice_the_limit() {
+    for (setting, limits) in [(json!({}), [8000, 16_000]), (json!({"max_output_tokens": 500}), [500, 1000]), (json!({"max_output_tokens": 40_000}), [40_000, 64_000])] {
+        let lab = Lab::new(setting);
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(Host::Claude, "A", &tp, t);
+        lab.turn(Host::Claude, "A", &tp, "p1", "MARK-P1", "MARK-A1", t + 1000);
+        lab.fake.push(Step::Cut);
+        lab.check(t + 20 * MIN);
+        let ins = lab.fake.inputs();
+        assert!(ins.len() == 2 && ins[0] == ins[1], "the same input: {ins:?}");
+        assert_eq!(lab.fake.limits(), limits);
+        let row = |o: &str| (o.to_string(), true, Some(10), Some(5), Some(3), Some(2), Some(1));
+        assert_eq!(paid(&lab), [row("cut"), row("written")]);
+        assert_eq!((lab.edits(), lab.rows("A"), lab.col("A", "fails").as_deref()), (1, 0, Some("0")));
+        assert_eq!(lab.n("SELECT count(DISTINCT prompt_sha) FROM summary_log WHERE prompt_sha IS NOT NULL"), 1);
+        assert!(untouched(&lab));
+    }
+}
+
+#[test]
+fn an_answer_cut_twice_or_out_of_time_the_second_time_is_a_malformed_one() {
+    for second in [Step::Cut, Step::TimeLimit] {
+        let (lab, _tp, t) = malformed_lab();
+        let tb = lab.transcript("b");
+        lab.start(Host::Codex, "B", &tb, t);
+        lab.turn(Host::Codex, "B", &tb, "q1", "MARK-B1", "MARK-B2", t + 2000);
+        lab.sql("UPDATE session SET handoff=1 WHERE session_id='A'");
+        let of_a = |lab: &Lab| lab.fake.inputs().iter().filter(|i| i.contains("MARK-P1")).count();
+        lab.fake.push(Step::Cut);
+        lab.fake.push(second.clone());
+        lab.check(t + 20 * MIN);
+        assert_eq!(lab.outcomes()[..2], ["cut", "malformed"], "{second:?}");
+        assert_eq!((of_a(&lab), lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed=1")), (2, 1, 1), "{second:?}: the turns stay for one more run");
+        assert!(untouched(&lab), "{second:?}: no stop, no circuit");
+        assert_eq!(lab.col("A", "fails").as_deref(), Some("0"));
+        // the backend runs on for the other session
+        assert_eq!((lab.outcomes()[2..].to_vec(), lab.rows("B")), (vec!["written".to_string()], 0), "{second:?}");
+        // and when the next run ends so too the turns are consumed and counted
+        lab.fake.push(Step::Cut);
+        lab.fake.push(second.clone());
+        lab.check(t + 40 * MIN);
+        assert_eq!(lab.outcomes()[3..], ["cut", "skipped_malformed"], "{second:?}");
+        assert_eq!((of_a(&lab), lab.rows("A"), lab.edits()), (4, 0, 1), "{second:?}: one edit, of B");
+        assert!(untouched(&lab), "{second:?}");
+    }
+}
+
+#[test]
+fn a_second_send_that_ends_otherwise_keeps_the_turns_by_its_own_rule() {
+    for (second, outcome) in [(Step::Other, "failed"), (Step::Limit(None), "limited"), (Step::Setup("no key"), "setup_error")] {
+        let (lab, _tp, t) = malformed_lab();
+        lab.fake.push(Step::Cut);
+        lab.fake.push(second.clone());
+        lab.check(t + 20 * MIN);
+        assert_eq!(lab.outcomes(), ["cut", outcome]);
+        assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed<>0")), (1, 0), "{outcome}");
+    }
+    // the time limit of a first send is a failure of the provider, as ever
+    let (lab, _tp, t) = malformed_lab();
+    lab.fake.push(Step::TimeLimit);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.outcomes(), lab.col("A", "fails").as_deref()), (vec!["failed".to_string()], Some("1")));
+}
+
+#[test]
+fn a_cut_answer_is_in_the_ledger_before_the_second_send() {
+    // the daemon stops while the second send is out
+    let (lab, _tp, t) = malformed_lab();
+    let core = Arc::downgrade(&lab.core);
+    p2f2_at(&lab, "cut", move || {
+        let core = core.upgrade().unwrap();
+        let n: i64 = core.conn().query_row("SELECT count(*) FROM summary_log WHERE outcome='cut'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "committed before the checks of the second send");
+        core.summarizer.stop();
+    });
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.outcomes(), lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed<>0")), (vec!["cut".to_string()], 1, 0));
+}
+
+#[test]
+fn a_snapshot_that_no_longer_holds_after_a_cut_answer_gets_no_second_send_and_no_stale_row() {
+    let (lab, _tp, t) = malformed_lab();
+    let core = Arc::downgrade(&lab.core);
+    p2f2_at(&lab, "cut", move || exclusion::turn_off(&core.upgrade().unwrap(), "claude", "A").unwrap());
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.edits()), (1, vec!["cut".to_string()], 0));
+    // a row that changed: the next call is a first one, of the group as it is now
+    let late = |lab: &Lab, tp: &Path| HookRequest { rid: rid(Host::Claude, "p1"), answer: Some("MARK-LATE".into()), ..lab.req(Host::Claude, "stop", "A", tp) };
+    let (lab, tp, t) = malformed_lab();
+    let (core, changed) = (Arc::downgrade(&lab.core), late(&lab, &tp));
+    p2f2_at(&lab, "cut", move || {
+        core.upgrade().unwrap().hook_at(Host::Claude, &changed, t + 20 * MIN);
+    });
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    lab.check(t + 60 * MIN);
+    assert_eq!((lab.outcomes(), lab.fake.limits()), (vec!["cut".to_string(), "written".into()], vec![8000, 8000]));
+    assert!(lab.fake.inputs()[1].contains("MARK-LATE"));
+    // and one that stops to hold while the second send is out is a stale row beside it
+    let (lab, tp, t) = malformed_lab();
+    let (core, late) = (Arc::downgrade(&lab.core), late(&lab, &tp));
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    lab.core.summarizer.set_test_probe(Arc::new(move |at: &str| {
+        if at == "attempt" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            core.upgrade().unwrap().hook_at(Host::Claude, &late, t + 20 * MIN);
+        }
+    }));
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.outcomes()[..2].to_vec(), lab.edits()), (vec!["cut".to_string(), "stale".into()], 0), "{:?}", lab.outcomes());
+}
+
+#[test]
+fn a_cut_answer_that_cannot_be_stored_is_not_sent_again_and_holds_the_calls() {
+    let (lab, _tp, t) = malformed_lab();
+    lab.sql("CREATE TEMP TRIGGER no_ledger BEFORE INSERT ON summary_log BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;");
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.rows("A")), (1, 1), "no second send");
+    lab.check(t + 24 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "the wait of an outcome that cannot be stored");
+    lab.sql("DROP TRIGGER no_ledger");
+    lab.check(t + 26 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.rows("A")), (2, vec!["written".to_string()], 0));
+    assert!(lab.log_text().contains("cannot store a cut answer") && !lab.log_text().contains("MARK-"));
+}
+
+#[test]
+fn a_cut_answer_of_another_vendor_starts_its_episode() {
+    let lab = Lab::new(json!({"backends": ["claude", "openai"], "cross_vendor": true}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.turn(Host::Claude, "A", &tp, "p1", "MARK-P1", "MARK-A1", t + 1000);
+    let core = Arc::downgrade(&lab.core);
+    p2f2_at(&lab, "cut", move || {
+        let core = core.upgrade().unwrap();
+        assert_eq!(membaton::db::meta_get(&core.conn(), "summary_vendor_backend").unwrap().as_deref(), Some("openai"));
+        core.summarizer.stop();
+    });
+    lab.fake.push(Step::Setup("x"));
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.outcomes(), ["setup_error", "cut"]);
+    assert_eq!(lab.n("SELECT count(*) FROM meta WHERE k='summary_vendor_open'"), 1, "a reached call counts, whatever becomes of the run");
+}
+
 #[test]
 fn a_malformed_answer_then_a_valid_one_writes_and_survives_a_restart_in_between() {
     let (mut lab, _tp, t) = malformed_lab();
@@ -714,7 +879,7 @@ fn a_closed_turn_pending_at_the_upgrade_is_kept_by_the_migration_and_the_first_e
         to_schema_12(&c);
     }
     lab.reopen();
-    assert_eq!(membaton::db::meta_get(&lab.core.conn(), "schema_version").unwrap().as_deref(), Some("19"));
+    assert_eq!(membaton::db::meta_get(&lab.core.conn(), "schema_version").unwrap().as_deref(), Some("20"));
     assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM handoff")), (1, 0), "the migration keeps the closed turn and makes no document");
     // the existing trigger and guards take it from here: a run whose backend returns a non-empty edit writes the document from that turn
     lab.check(t + 20 * MIN);

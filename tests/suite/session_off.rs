@@ -704,7 +704,7 @@ impl Backend for Gate {
 
 fn answered() -> Reply {
     let text = json!({"work": -1, "_rules": [], "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
-    Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
+    Reply { result: Ok(backend::Answer { text, usage: backend::Usage::default() }), reached: true }
 }
 
 fn gated(lab: &Lab) -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<Reply>) {

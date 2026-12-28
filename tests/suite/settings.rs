@@ -201,7 +201,14 @@ fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     for (k, v) in [
         ("summarizer.backends", r#"["ollama"]"#),
         ("summarizer.backends", "codex"),
-        ("summarizer.anthropic.effort", "high"),
+        ("summarizer.anthropic.effort", "High"),
+        ("summarizer.anthropic.effort", ""),
+        ("summarizer.openai.effort", "x-high"),
+        ("summarizer.openai.effort", "abcdefghijklmnopq"),
+        ("summarizer.claude.effort", "none"),
+        ("summarizer.claude.effort", "minimal"),
+        ("summarizer.max_output_tokens", "499"),
+        ("summarizer.max_output_tokens", "64001"),
         ("summarizer.idle_minutes", "0"),
         ("summarizer.idle_minutes", "1441"),
         ("summarizer.timeout_seconds", "9"),
@@ -216,13 +223,19 @@ fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
         ("summarizer.timeout_seconds", "10"),
         ("summarizer.claude_path", "C:\\x\\claude.exe"),
         ("summarizer.claude.model", "sonnet"),
+        ("summarizer.claude.effort", "xhigh"),
+        ("summarizer.anthropic.effort", "max"),
+        ("summarizer.openai.effort", "abcdefghijklmnop"),
+        ("summarizer.max_output_tokens", "64000"),
     ] {
         set(d.path(), k, v).unwrap_or_else(|e| panic!("{k}={v}: {e}"));
     }
     let s = load(d.path(), &no_env).settings.summarizer;
     assert_eq!((s.list(), s.model("claude"), s.model("codex")), (&["claude".to_string()][..], "sonnet", "gpt-6-luna"));
-    assert_eq!((s.idle_minutes, s.timeout_seconds), (1440, 10));
-    // each backend's own model; effort none for the API backends and codex (the catalog decides what codex may run); claude runs at low
+    assert_eq!((s.idle_minutes, s.timeout_seconds, s.max_output_tokens), (1440, 10, 64_000));
+    assert_eq!((s.effort("claude"), s.effort("anthropic"), s.effort("openai")), ("xhigh", "max", "abcdefghijklmnop"));
+    set(d.path(), "summarizer.max_output_tokens", "500").unwrap();
+    // each backend's own model and effort; the catalog decides what codex may run, the API what its model takes
     put(&d, br#"{"summarizer": {"codex": {"model": "m1"}, "openai": {"model": "m4", "effort": "none"}, "anthropic.effort": "none", "codex.effort": "none"}}"#);
     let l = load(d.path(), &no_env);
     let s = &l.settings.summarizer;
@@ -253,6 +266,31 @@ fn a_wrong_codex_pair_never_falls_back_to_its_defaults() {
     assert_eq!(pair(r#"{"summarizer": {"codex": 5}}"#), g("", "", 1));
     // an explicit child wins over a malformed parent wherever the parent stands in the file
     assert_eq!(pair(r#"{"summarizer": {"codex": 5}, "summarizer.codex.effort": "none"}"#), g("", "none", 1));
+}
+
+/// 0065 spec 4.1: the same holds for the effort of every other backend, which its own check then refuses; its model keeps its default.
+#[test]
+fn a_wrong_effort_of_any_backend_never_falls_back_to_its_default() {
+    let d = TempDir::new("set");
+    for b in ["claude", "anthropic", "openai"] {
+        let effort = |body: String| {
+            put(&d, body.as_bytes());
+            let l = load(d.path(), &no_env);
+            let s = l.settings.summarizer;
+            (s.effort(b).to_string(), s.model(b).to_string(), s.effort("codex").to_string(), l.errors.len())
+        };
+        let model = Settings::default().summarizer.model(b).to_string();
+        let want = |e: &str, n| (e.to_string(), model.clone(), "medium".to_string(), n);
+        for wrong in ["5", "\"\"", "\"LOW\"", "\"lo w\"", "\"hgih1\""] {
+            assert_eq!(effort(format!(r#"{{"summarizer": {{"{b}": {{"effort": {wrong}}}}}}}"#)), want("", 1), "{b} {wrong}");
+        }
+        assert_eq!(effort(format!(r#"{{"summarizer": {{"{b}": {{"effort": null}}}}}}"#)), want("low", 0));
+        assert_eq!(effort(format!(r#"{{"summarizer": {{"{b}": 5}}}}"#)), want("", 1), "a parent that is no object");
+        assert_eq!(effort(format!(r#"{{"summarizer": {{"{b}": 5}}, "summarizer.{b}.effort": "high"}}"#)), want("high", 1));
+    }
+    put(&d, br#"{"summarizer": {"max_output_tokens": 5}}"#);
+    let l = load(d.path(), &no_env);
+    assert_eq!((l.settings.summarizer.max_output_tokens, l.errors.len()), (8000, 1), "a wrong limit is its default, as a wrong number is everywhere");
 }
 
 /// Only the Codex log age stays deferred: 0017 P2 activates the other ten keys of the seven-key regression, and
@@ -444,6 +482,7 @@ fn the_example_file_names_each_activated_key_at_its_default_and_leaves_the_defer
         assert_eq!(at(key), Some(value), "{key} in settings.example.json");
     }
     assert_eq!(at("summarizer.codex.effort"), Some(serde_json::json!("medium")));
+    assert_eq!((at("summarizer.claude.effort"), at("summarizer.max_output_tokens")), (Some(serde_json::json!("low")), Some(serde_json::json!(8000))));
     for key in DEFERRED {
         assert_eq!(at(key), None, "{key} is deferred and stays out of the example");
         assert!(!keys().any(|k| k == key));

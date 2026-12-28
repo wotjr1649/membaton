@@ -153,7 +153,7 @@ fn main() {
             json!({"method": "item/started", "params": params(json!({"type": "userMessage", "id": "i0", "content": []}))}),
             json!({"method": "item/completed", "params": params(json!({"type": "agentMessage", "id": "i1", "text": answer, "phase": "final_answer"}))}),
             json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "thread-1", "turnId": "turn-1",
-                "tokenUsage": {"total": {"inputTokens": 321, "outputTokens": 45}, "last": {"inputTokens": 321, "outputTokens": 45}}}}),
+                "tokenUsage": {"total": {"inputTokens": 321, "cachedInputTokens": 300, "cacheWriteInputTokens": 0, "outputTokens": 45, "reasoningOutputTokens": 21}, "last": {"inputTokens": 321, "outputTokens": 45}}}}),
             json!({"method": "turn/completed", "params": {"threadId": "thread-1", "turn": {"id": "turn-1", "status": "completed", "items": []}}}),
         ];
         let before = script["before"].as_array().cloned().unwrap_or_default();

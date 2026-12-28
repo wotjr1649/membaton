@@ -1234,6 +1234,7 @@ fn a_failed_check_call_changes_nothing_but_its_row() {
         Step::Other,
         Step::Unusable,
         Step::InputFault,
+        Step::Cut,
         Step::Unreached,
         Step::Answer("no".into()),
         Step::Answer(r#"{"changes":[{"id":1}]}"#.into()),

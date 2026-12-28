@@ -3,7 +3,7 @@
 //! plugin store are not written. The only login is `CLAUDE_CODE_OAUTH_TOKEN` from `.env`; that folder holds no
 //! `.credentials.json` (`delete_cred`), since a stale one can take precedence over the token.
 
-use super::backend::{self, Answer, Backend, Failure, Reply, Request};
+use super::backend::{self, Answer, Backend, Failure, Reply, Request, Usage};
 use super::codex;
 use crate::core::Core;
 use crate::settings::SummarizerSettings;
@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub const NO_EXE: &str = "the Claude executable is missing";
 pub const NO_TOKEN: &str = "Claude needs CLAUDE_CODE_OAUTH_TOKEN in .env: run `claude setup-token` and add the token";
 pub const TOKEN_REJECTED: &str = "Claude rejected CLAUDE_CODE_OAUTH_TOKEN in .env; run `claude setup-token` and replace it";
+pub const WRONG_EFFORT: &str = "summarizer.claude.effort is not low, medium, high, xhigh or max";
+pub const REFUSED_LIMITS: &str = "Claude refused summarizer.claude.effort or summarizer.max_output_tokens for this model";
 pub const CANNOT_DELETE: &str = "cannot delete .credentials.json in MemBaton's Claude folder";
 
 /// Shown once per host at session start, and by the `summarizer test` that deleted it, after a regular
@@ -30,6 +32,10 @@ const CRED: &str = ".credentials.json";
 const LOGIN_PREFIXES: [&str; 2] = ["Failed to authenticate", "Not logged in"];
 /// The exact structured `api_error` value of a plan usage limit.
 const USAGE_LIMIT: &str = "usage_limit_reached";
+/// And that of an answer whose text ended at the output limit.
+const OUTPUT_LIMIT: &str = "max_output_tokens";
+/// The words the CLI takes for `--effort`; it runs another word at its default and says so on stderr alone.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// `~/.membaton/state/claude-home`.
 pub fn claude_home(home: &Path) -> PathBuf {
@@ -97,6 +103,9 @@ impl Backend for Claude {
         let unreached = |f| Reply { result: Err(f), reached: false };
         // the token is the only login; the user's own Claude folder is never used
         let Some(token) = req.keys.get(TOKEN) else { return unreached(Failure::Setup(NO_TOKEN)) };
+        if !EFFORTS.contains(&req.effort) {
+            return unreached(Failure::Setup(WRONG_EFFORT));
+        }
         let Ok(env) = backend::child_env() else {
             return unreached(Failure::Transient("cannot build the minimal environment".into()));
         };
@@ -108,6 +117,7 @@ impl Backend for Claude {
             .env_clear()
             .envs(env)
             .env("CLAUDE_CONFIG_DIR", &self.dir)
+            .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", req.max_output.to_string())
             .current_dir(&self.work)
             .env(TOKEN, token);
         let out = match backend::run_child(&mut cmd, req.input.as_bytes().to_vec(), req.timeout, NO_EXE) {
@@ -136,10 +146,8 @@ pub fn classify(out: &[u8]) -> (Result<Answer, Failure>, Option<String>) {
             if so.is_null() {
                 return (Err(Failure::Unusable), None);
             }
-            let u = &v["usage"];
             // spec: the input token count includes cache writes and reads (S1b: 2 input and 1,764 cache-write tokens)
-            let input = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().filter_map(|k| u[k].as_i64()).reduce(|a, b| a + b);
-            (Ok(Answer { text: so.to_string(), in_tokens: input, out_tokens: u["output_tokens"].as_i64() }), None)
+            (Ok(Answer { text: so.to_string(), usage: Usage::anthropic(&v["usage"]) }), None)
         }
         Some(true) => {
             let status = v["api_error_status"].as_i64();
@@ -154,7 +162,12 @@ pub fn classify(out: &[u8]) -> (Result<Answer, Failure>, Option<String>) {
                 _ if matches!(status, Some(401 | 403)) || prefix.is_some() => Failure::Setup(TOKEN_REJECTED),
                 Some(429) => Failure::Limit(None),
                 _ if structured => Failure::Limit(None),
+                Some(400) if v["result"].as_str().is_some_and(super::api::names_limits) => Failure::Setup(REFUSED_LIMITS),
                 Some(400) => Failure::InputFault,
+                // the text ended at the limit, or the answer's tool call did, in each of the CLI's own attempts
+                _ if v["api_error"].as_str() == Some(OUTPUT_LIMIT) || (subtype == "error_max_structured_output_retries" && v["stop_reason"] == "max_tokens") => {
+                    Failure::Cut(Usage::anthropic(&v["usage"]))
+                }
                 _ if subtype == "error_max_structured_output_retries" => Failure::Unusable,
                 // a plan usage limit that comes with api_error_status null stays here
                 _ => Failure::Transient(format!("Claude reported an error (api_error_status {shown}, subtype {subtype})")),

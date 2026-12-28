@@ -301,8 +301,17 @@ pub const DROPPED_12: [(&str, &str); 13] = [
     ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
 ];
 
+/// Takes back what schema 20 added (0065 P2), for migration fixtures.
+pub fn to_schema_19(conn: &Connection) {
+    if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("20") {
+        return;
+    }
+    conn.execute_batch("ALTER TABLE summary_log DROP COLUMN written_tokens; ALTER TABLE summary_log DROP COLUMN cached_tokens; ALTER TABLE summary_log DROP COLUMN reasoning_tokens; UPDATE meta SET v='19' WHERE k='schema_version';").unwrap();
+}
+
 /// Takes back what schema 19 added (0061 P1), for migration fixtures.
 pub fn to_schema_18(conn: &Connection) {
+    to_schema_19(conn);
     if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("19") {
         return;
     }

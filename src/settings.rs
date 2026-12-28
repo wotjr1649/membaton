@@ -1,6 +1,7 @@
 //! Settings (spec section 10): `settings.json` in the MemBaton home, nested by dotted key,
 //! with environment variable overrides for the keys that allow them.
 
+use crate::summarizer::{api, claude};
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,11 @@ pub const LIST_UNKNOWN: &str = "`summarizer.backends` names an unknown backend";
 pub const LIST_TWICE: &str = "`summarizer.backends` names a backend twice";
 pub const LIST_VENDORS: &str = "`summarizer.backends` names backends of both vendors; set `summarizer.cross_vendor` to true to allow that";
 
+/// The default effort of each backend, in `BACKENDS` order.
+const DEFAULT_EFFORTS: [&str; 4] = ["medium", "low", "low", "low"];
+/// The largest `summarizer.max_output_tokens`, and the most that the second send of a cut answer asks for.
+pub const MAX_OUTPUT_TOKENS: u32 = 64_000;
+
 /// The `summarizer.*` keys of sections 10 and 16 (0002 section 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummarizerSettings {
@@ -101,11 +107,10 @@ pub struct SummarizerSettings {
     pub cross_vendor: bool,
     /// `summarizer.<backend>.model` in `BACKENDS` order; None: that backend's default (`model()`).
     pub models: [Option<String>; 4],
-    /// `summarizer.codex.effort`, paired with the Codex model. Empty: a wrong value, which the Codex setup check refuses.
-    pub codex_effort: String,
-    /// `summarizer.anthropic.effort` and `summarizer.openai.effort`: `low` or `none`.
-    pub anthropic_effort: String,
-    pub openai_effort: String,
+    /// `summarizer.<backend>.effort` in `BACKENDS` order. Empty: a wrong value, which the backend refuses before its call.
+    pub efforts: [String; 4],
+    /// The most output tokens of a call, reasoning included, on every backend that takes a limit (U318).
+    pub max_output_tokens: u32,
     pub idle_minutes: u32,
     /// 0023 section 2: the removed `summarizer.daily_calls` still holds a 0 or an invalid value in the file. Every call stops
     /// (capture and retention go on) until the key is deleted; any other value is only an unknown key.
@@ -124,9 +129,8 @@ impl Default for SummarizerSettings {
             backends: Ok(vec![]),
             cross_vendor: false,
             models: Default::default(),
-            codex_effort: "medium".into(),
-            anthropic_effort: "low".into(),
-            openai_effort: "low".into(),
+            efforts: DEFAULT_EFFORTS.map(String::from),
+            max_output_tokens: 8000,
             idle_minutes: 5,
             leftover_daily_stop: false,
             timeout_seconds: 120,
@@ -150,24 +154,21 @@ impl SummarizerSettings {
         }
     }
 
-    /// The API backends' and codex's `summarizer.<backend>.effort`; claude always runs at `low` (its CLI offers nothing less).
+    /// `summarizer.<backend>.effort`, else the backend's default.
     pub fn effort(&self, backend: &str) -> &str {
-        match backend {
-            "codex" => &self.codex_effort,
-            "anthropic" => &self.anthropic_effort,
-            "openai" => &self.openai_effort,
-            _ => "low",
-        }
+        BACKENDS.iter().position(|b| *b == backend).map_or("", |i| &self.efforts[i])
     }
 
-    /// A wrong value of the Codex pair, or a parent that is no object, is neither its default nor guessed: the pair becomes empty,
-    /// which the Codex setup check refuses before any call (U163).
-    fn hide_codex_pair(&mut self, key: &str) {
+    /// A wrong effort or Codex model, or a parent that is no object, is neither its default nor guessed: the value becomes empty,
+    /// which the backend refuses before any call (U163, U314).
+    fn hide_pair(&mut self, key: &str) {
         if matches!(key, "summarizer" | "summarizer.codex" | "summarizer.codex.model") {
             self.models[0] = Some(String::new());
         }
-        if matches!(key, "summarizer" | "summarizer.codex" | "summarizer.codex.effort") {
-            self.codex_effort.clear();
+        for (b, effort) in BACKENDS.iter().zip(&mut self.efforts) {
+            if key == "summarizer" || key.strip_prefix("summarizer.").is_some_and(|k| k == *b || k.strip_suffix(".effort") == Some(*b)) {
+                effort.clear();
+            }
         }
     }
 
@@ -240,6 +241,8 @@ enum Kind {
     /// An integer from min to max.
     Between { min: u32, max: u32 },
     OneOf(&'static [&'static str]),
+    /// An effort that an API judges: any word it could be.
+    Effort,
     /// A path naming an `.exe` (section 16: an npm `.cmd` shim would need `cmd.exe`).
     Exe,
     /// `summarizer.backends`.
@@ -279,8 +282,10 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.claude.model", Kind::Str, false),
     ("summarizer.anthropic.model", Kind::Str, false),
     ("summarizer.openai.model", Kind::Str, false),
-    ("summarizer.anthropic.effort", Kind::OneOf(&["low", "none"]), false),
-    ("summarizer.openai.effort", Kind::OneOf(&["low", "none"]), false),
+    ("summarizer.claude.effort", Kind::OneOf(&claude::EFFORTS), false),
+    ("summarizer.anthropic.effort", Kind::Effort, false),
+    ("summarizer.openai.effort", Kind::Effort, false),
+    ("summarizer.max_output_tokens", Kind::Between { min: 500, max: MAX_OUTPUT_TOKENS }, false),
     ("summarizer.idle_minutes", Kind::Between { min: 1, max: 1440 }, false),
     ("summarizer.timeout_seconds", Kind::Between { min: 10, max: 600 }, false),
     ("summarizer.stuck_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
@@ -356,6 +361,8 @@ fn check(kind: Kind, v: &Value) -> Result<(), String> {
         (Kind::Between { min, max }, _) => Err(format!("expected an integer from {min} to {max}")),
         (Kind::OneOf(set), Value::String(s)) if set.contains(&s.as_str()) => Ok(()),
         (Kind::OneOf(set), _) => Err(format!("expected one of {}", set.join(", "))),
+        (Kind::Effort, Value::String(s)) if api::effort_word(s) => Ok(()),
+        (Kind::Effort, _) => Err("expected a word of 1 to 16 small letters".into()),
         (Kind::Exe, Value::String(s)) if s.len() > 4 && s.to_ascii_lowercase().ends_with(".exe") => Ok(()),
         (Kind::Exe, _) => Err("expected the path of an .exe".into()),
         (Kind::Backends, v) => backend_list(v).map(|_| ()).map_err(String::from),
@@ -365,7 +372,7 @@ fn check(kind: Kind, v: &Value) -> Result<(), String> {
 /// Text from the environment or the CLI to a JSON value of the key's kind.
 fn from_text(kind: Kind, s: &str) -> Value {
     match kind {
-        Kind::Duration | Kind::DurationUpTo { .. } | Kind::Str | Kind::OneOf(_) | Kind::Exe => Value::String(s.to_string()),
+        Kind::Duration | Kind::DurationUpTo { .. } | Kind::Str | Kind::OneOf(_) | Kind::Effort | Kind::Exe => Value::String(s.to_string()),
         Kind::Cap { .. } if s == "off" => Value::String(s.to_string()),
         Kind::Count { .. } | Kind::Cap { .. } | Kind::Port | Kind::Between { .. } => s.parse::<u64>().map_or(Value::Null, Value::from),
         Kind::Backends => serde_json::from_str(s).unwrap_or(Value::Null),
@@ -424,12 +431,14 @@ impl Settings {
             "summarizer.backends" => self.summarizer.backends = backend_list(v),
             "summarizer.cross_vendor" => self.summarizer.cross_vendor = v.as_bool().unwrap_or(false),
             "summarizer.codex.model" => self.summarizer.models[0] = v.as_str().map(String::from),
-            "summarizer.codex.effort" => self.summarizer.codex_effort = v.as_str().unwrap_or("medium").into(),
+            "summarizer.codex.effort" => self.summarizer.efforts[0] = v.as_str().unwrap_or_default().into(),
+            "summarizer.claude.effort" => self.summarizer.efforts[1] = v.as_str().unwrap_or_default().into(),
+            "summarizer.anthropic.effort" => self.summarizer.efforts[2] = v.as_str().unwrap_or_default().into(),
+            "summarizer.openai.effort" => self.summarizer.efforts[3] = v.as_str().unwrap_or_default().into(),
+            "summarizer.max_output_tokens" => self.summarizer.max_output_tokens = num(),
             "summarizer.claude.model" => self.summarizer.models[1] = v.as_str().map(String::from),
             "summarizer.anthropic.model" => self.summarizer.models[2] = v.as_str().map(String::from),
             "summarizer.openai.model" => self.summarizer.models[3] = v.as_str().map(String::from),
-            "summarizer.anthropic.effort" => self.summarizer.anthropic_effort = v.as_str().unwrap_or("low").into(),
-            "summarizer.openai.effort" => self.summarizer.openai_effort = v.as_str().unwrap_or("low").into(),
             "summarizer.idle_minutes" => self.summarizer.idle_minutes = num(),
             "summarizer.timeout_seconds" => self.summarizer.timeout_seconds = num(),
             "summarizer.stuck_retry_minutes" => self.summarizer.stuck_retry_minutes = num(),
@@ -616,7 +625,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                                 if matches!(kind, Kind::Cap { .. }) {
                                     l.settings.set_cap(&key, Cap::Invalid);
                                 }
-                                l.settings.summarizer.hide_codex_pair(&key);
+                                l.settings.summarizer.hide_pair(&key);
                                 l.errors.push(format!("{key}: {e}"))
                             }
                         },
@@ -631,7 +640,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                             if key == "summarizer" {
                                 l.settings.summarizer.leftover_daily_stop = true;
                             }
-                            l.settings.summarizer.hide_codex_pair(&key);
+                            l.settings.summarizer.hide_pair(&key);
                             // and a `summarizer` that is no object hides the list: an explicit opt-out must not be guessed from it
                             if key == "summarizer" {
                                 l.settings.summarizer.backends = Err(LIST_PARENT);

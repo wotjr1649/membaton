@@ -1029,7 +1029,7 @@ def selfcheck(check, tmp):
     at_cap = lambda n, calls: f"setup: the cap of the part: {n} runs, {calls} calls"
     check("part: the caps hold before a run starts", (part("p5", {k: [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for k in o}, spent=[lost_one] * (runs - 16))[:2], part("p6", {o[i]: [{"provider_calls": each}] for i in range(8)})[:2], part("p7", {o[i]: [{"provider_calls": None}] for i in range(8)})[:2]),
           ((13, at_cap(13, 26)), (4, at_cap(4, 4 * each)), (1, f"setup: the calls of a run are not counted: {o[0]} 1")))
-    check("part: a run starts only while its calls and eight more are left", (part("p7b", {}, earlier=[{**miss, "provider_calls": room, "order": o[0], "pair": "x"}])[0], part("p7c", {}, earlier=[{**miss, "provider_calls": room + 1, "order": o[0], "pair": "x"}])[0]), (1, 0))
+    check("part: a run starts only while its calls and those of STOP_AT are left", (part("p7b", {}, earlier=[{**miss, "provider_calls": room, "order": o[0], "pair": "x"}])[0], part("p7c", {}, earlier=[{**miss, "provider_calls": room + 1, "order": o[0], "pair": "x"}])[0]), (1, 0))
     check("part: a run that was cut, or whose daemon was stopped while a summary was due, counts four calls more", (part("p6c", {o[i]: [{"provider_calls": each - 4, "cut": True}] for i in range(8)})[:2], part("p6d", {}, earlier=[{**miss, "abort": {"reason": "host"}, "provider_calls": each - 4, "order": o[0], "pair": "x"}] * 4)[:2]),
           ((4, at_cap(4, 4 * each)), (0, at_cap(4, 4 * each))))
     check("part: what another declaration spent counts for the cap", part("p6e", {}, spent=[lost_one] * (runs - 8))[:2], (8, "ended"))
@@ -1090,7 +1090,7 @@ def selfcheck(check, tmp):
         return r.out, E["Rep"].observe(r), stop_cause([{"abort": {"reason": "backend"}, "summary_faults": r.out.get("summary_faults")}])
     (root / "cap").mkdir()
     shutil.copy2(db, root / "cap" / "membaton.db")
-    check("part: inside a run the daemon is stopped when eight calls are left", (capped(10)[:2], capped(9), capped(None)[:2]),
+    check("part: inside a run the daemon is stopped when STOP_AT calls are left", (capped(M["STOP_AT"] + 2)[:2], capped(M["STOP_AT"] + 1), capped(None)[:2]),
           (({}, []), ({"stopped": True, "summary_faults": ["cap"], "why": "backend"}, ["cap"], "harness"), ({}, [])))
     def uncounted(room):
         try:
@@ -1277,7 +1277,7 @@ def selfcheck(check, tmp):
             seen_due.append(is_due(due))
     check("a summary may be under way: a session waits and is idle for a minute, or another one has begun; a log that cannot be read says yes", seen_due + [is_due(root / "no-such.db")], [False, False, True, True, False, True])
     src_calls = src("summarizer/digest.rs")
-    check("the product's calls of one summary are at most four", (src_calls.count("attempt(core, s, b,"), src_calls.count("call(&input)?"), src_calls.count("call(&again)"), M["ONE_SUMMARY"]), (2, 2, 1, 4))
+    check("the product's calls of one summary are at most six, four of them unlogged at once", (src_calls.count("attempt(core, s, b,"), src_calls.count("send(&input,"), src_calls.count("call(input, "), src_calls.count("call(&again, false)"), M["ONE_SUMMARY"], M["STOP_AT"]), (2, 2, 2, 1, 4, 10))
     dec = root / "decl.json"
     args = types.SimpleNamespace(part="e10", declaration=str(dec), declaration_sha256=None, resume=None, harness_cause=None, claude_model="m", claude_effort="e", codex_model="m", codex_effort="e", release_sha256=None, continuation_sha256=None)
     vs = {"claude": "1", "codex": "2", "membaton": "3"}

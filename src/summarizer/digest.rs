@@ -1393,6 +1393,16 @@ enum Rev {
     Source,
 }
 
+/// How a call of the run itself ended, with the second send that a cut answer gets (0065 spec 4.4).
+enum Sent {
+    /// The last reply, its latency and its time.
+    Got(Reply, Option<i64>, i64),
+    /// No call was made: the group is past its interval.
+    Past,
+    /// The answer was cut and the run ends before the second send; what was paid is in the ledger, or the wait of an outcome that could not be stored holds.
+    Ended(Ran),
+}
+
 /// What is logged when the source could not be judged again after a call was made (a fixed text: no data).
 const RECHECK_FAILED: &str = "the source could not be judged again after the call; its result is not applied";
 
@@ -1502,10 +1512,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 return finish(core, s, b, c, Fin { defer: Some((until, why)), ..Fin::new(vec![], Fails::Keep) }, now()).map(|deferred| if deferred { Ran::Held } else { Ran::Changed });
             }
             Gate::No => {
-                if !core.summarizer.stopping() && core.summarizer.settings() != *s {
-                    log(core, host, "the settings changed during the run; it ends before its next call");
-                    core.summarizer.wake();
-                }
+                settings_changed(core, s, host);
                 return Ok(Ran::Held);
             }
         }
@@ -1515,20 +1522,70 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         // the last gate before the provider (the first call, a fallback, a correction): the age of the group at the very time this attempt is stamped,
         // the startup retention and the clock rule's value; none is sent for a group known to be past the interval, and nothing is charged. No
         // connection is held into the call
-        let call = |input: &str| -> rusqlite::Result<Option<_>> {
+        let call = |input: &str, again: bool| -> rusqlite::Result<Option<_>> {
             core.summarizer.probe("attempt");
             let at = now();
             if turn::expired_known(core, &core.conn(), at, c.rows.iter().map(|r| r.closed_ms))? {
                 return Ok(None);
             }
-            let (r, latency, a) = attempt(core, s, b, &*backend, host, (&instructions, &schema), input, &keys);
+            let limit = if again { s.max_output_tokens.saturating_mul(2).min(crate::settings::MAX_OUTPUT_TOKENS) } else { s.max_output_tokens };
+            let (mut r, latency, a) = attempt(core, s, b, &*backend, host, (&instructions, &schema), input, limit, &keys);
             if a.is_some() {
                 after.set(a);
+            }
+            // the answer is too long for the time limit too: it stays a cut one, and no failure of the provider
+            if again && r.reached && matches!(&r.result, Err(Failure::Transient(m)) if m == backend::TIME_LIMIT) {
+                r.result = Err(Failure::Cut(backend::Usage::default()));
             }
             seen.borrow_mut().extend(saw(&r));
             Ok(Some((r, latency, at)))
         };
-        let Some((mut reply, mut latency, mut at1)) = call(&input)? else { return Ok(Ran::Held) };
+        // a call of the run itself: an answer cut at the output limit is in the ledger, with an `other_work` row still `held`, before the same input
+        // goes out once more with twice the limit
+        let send = |input: &str, shown: &Shown, list: &[Other], held: &mut Option<LogRow>| -> rusqlite::Result<Sent> {
+            let Some((r, latency, at)) = call(input, false)? else { return Ok(Sent::Past) };
+            if !matches!(r.result, Err(Failure::Cut(_))) || core.summarizer.stopping() {
+                return Ok(Sent::Got(r, latency, at));
+            }
+            let rows: Vec<LogRow> = held.take().into_iter().chain([LogRow::of(core, "cut", Some(input), &r, latency).at(at)]).collect();
+            if let Err(e) = store_paid(core, s, b, c, &rows, now()) {
+                log(core, host, &format!("cannot store a cut answer (database error: {e}); it is not asked for again now"));
+                core.summarizer.note_unstored(now(), None);
+                return Ok(Sent::Ended(Ran::Held));
+            }
+            core.summarizer.note_stored();
+            core.summarizer.probe("cut");
+            // the checks before every attempt; from here on nothing sends this paid input again at once
+            let go = revalidate(shown, list).and_then(|rev| if matches!(rev, Rev::Ok) { recheck(core, s, b, p, now()).map(Some) } else { Ok(None) });
+            Ok(match go {
+                Ok(Some(Gate::Go)) => match call(input, true) {
+                    Ok(Some((r, latency, at))) => Sent::Got(r, latency, at),
+                    Ok(None) => Sent::Past,
+                    Err(_) => {
+                        log(core, host, RECHECK_FAILED);
+                        Sent::Ended(Ran::Stale)
+                    }
+                },
+                Ok(Some(Gate::Wait(until, why))) => {
+                    let deferred = finish(core, s, b, c, Fin { defer: Some((until, why)), ..Fin::new(vec![], Fails::Keep) }, now())?;
+                    Sent::Ended(if deferred { Ran::Held } else { Ran::Stale })
+                }
+                Ok(Some(Gate::No)) => {
+                    settings_changed(core, s, host);
+                    Sent::Ended(Ran::Held)
+                }
+                Ok(None) => Sent::Ended(Ran::Stale),
+                Err(_) => {
+                    log(core, host, RECHECK_FAILED);
+                    Sent::Ended(Ran::Stale)
+                }
+            })
+        };
+        let (mut reply, mut latency, mut at1) = match send(&input, &shown, list, &mut None)? {
+            Sent::Got(r, l, at) => (r, l, at),
+            Sent::Past => return Ok(Ran::Held),
+            Sent::Ended(ran) => return Ok(ran),
+        };
         if core.summarizer.stopping() {
             return Ok(Ran::Held);
         }
@@ -1539,6 +1596,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             before = Some(LogRow::of(core, "other_work", Some(&input), &reply, latency).at(at1));
             let void = || Fin { void: true, ..Fin::new(vec![], Fails::Keep) };
             // a database error from here on leaves the paid call to the ledger
+            let mut ended = None;
             let mut ask = || -> rusqlite::Result<()> {
                 let live = {
                     let conn = core.conn();
@@ -1552,10 +1610,11 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         (shown, list) = (named, &[]);
                         (head, asked) = (text, choice(core, &shown, list));
                         input = compose(&head, &asked);
-                        let next = if live && matches!(revalidate(&shown, list)?, Rev::Ok) && matches!(recheck(core, s, b, p, now())?, Gate::Go) { call(&input)? } else { None };
-                        match next {
-                            Some(second) => (reply, latency, at1) = second,
-                            None => early = Some(void()),
+                        let ready = live && matches!(revalidate(&shown, list)?, Rev::Ok) && matches!(recheck(core, s, b, p, now())?, Gate::Go);
+                        match if ready { send(&input, &shown, list, &mut before)? } else { Sent::Past } {
+                            Sent::Got(r, l, at) => (reply, latency, at1) = (r, l, at),
+                            Sent::Past => early = Some(void()),
+                            Sent::Ended(ran) => ended = Some(ran),
                         }
                     }
                 }
@@ -1567,6 +1626,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
             if core.summarizer.stopping() {
                 return Ok(Ran::Held);
+            }
+            if let Some(ran) = ended {
+                return Ok(ran);
             }
             first = Some(a);
         }
@@ -1636,7 +1698,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                     let again = format!("{}\n\n{}{language}", &input[..input.len() - language.len()], core.language.note(script));
                     // a correction for a group that expired meanwhile, or whose last gate could not be read, is not made: the reached first reply is
                     // recorded once and nothing of it is applied
-                    let second = call(&again).unwrap_or_else(|_| {
+                    let second = call(&again, false).unwrap_or_else(|_| {
                         log(core, host, RECHECK_FAILED);
                         None
                     });
@@ -1649,7 +1711,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                                 let goal = if applied.goal.is_empty() { String::new() } else { a2.goal.clone() };
                                 (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, Answer { work: applied.work, goal, ..a2 });
                             }
-                            Ok(_) | Err(Failure::Unusable | Failure::InputFault) => rows.push(row2("language")),
+                            Ok(_) | Err(Failure::Unusable | Failure::InputFault | Failure::Cut(_)) => rows.push(row2("language")),
                             Err(Failure::Setup(c)) => {
                                 rows.push(row2("setup_error"));
                                 stop = Some(c);
@@ -1699,7 +1761,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                             return None;
                         }
                         // its failure, stop and limit are its own: nothing of them reaches the session or the backend's state
-                        let (r, latency, _) = attempt(core, s, b, &*backend, host, (CHECK_INSTRUCTIONS, &check_schema()), input, &keys);
+                        let (r, latency, _) = attempt(core, s, b, &*backend, host, (CHECK_INSTRUCTIONS, &check_schema()), input, s.max_output_tokens, &keys);
                         Some((r, latency, at))
                     };
                     match items::check_input(core, p, &answer, &known, &turns.users, now()).and_then(|found| match found {
@@ -1725,8 +1787,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), begins, since, left_out, lost, refs, rules, items, first };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, void, ..consumed(rows) }
             }
-            // a malformed answer: retried once on exactly the same turns, then skipped and counted. It is no failure of the provider
-            Err(Failure::InputFault | Failure::Unusable) => {
+            // a malformed answer, one that was cut twice among them: retried once on exactly the same turns, then skipped and counted. It is no
+            // failure of the provider
+            Err(Failure::InputFault | Failure::Unusable | Failure::Cut(_)) => {
                 if c.unit {
                     Fin { take: Take::Malformed, ..Fin::new(vec![row("skipped_malformed")], Fails::Reset) }
                 } else {
@@ -2039,32 +2102,61 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         None if rows.iter().any(|r| r.latency_ms.is_some()) => end_pause(&tx, b)?,
         None => {}
     }
-    if let (Some(head), Some(r)) = (s.list().first(), rows.get(f.fin_row))
-        && r.latency_ms.is_some()
-    {
-        if vendor(b) != vendor(head) {
-            if db::meta_get(&tx, "summary_vendor_open")?.is_none() {
-                meta_put(&tx, "summary_vendor_since", &w.to_string())?;
-                meta_put(&tx, "summary_vendor_backend", b)?;
-                meta_put(&tx, "summary_vendor_open", "1")?;
-            }
-        } else if matches!(r.outcome, "written" | "skip" | "rejected") {
-            tx.execute("DELETE FROM meta WHERE k='summary_vendor_open'", [])?;
-        }
+    if let Some(r) = rows.get(f.fin_row).filter(|r| r.latency_ms.is_some()) {
+        vendor_reached(&tx, s, b, r.outcome, w)?;
     }
     breaker_apply(&tx, b, &f.seen, w)?;
     items_apply(core, &tx, h, b, &f.seen, w)?;
-    for r in &rows {
-        tx.execute(
-            "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha,
-                                     items_stored, items_corrected, items_unchanged, items_refused)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![r.at_ms.unwrap_or(w), h, sid, b, s.model(b), r.outcome, r.in_chars, r.in_tokens, r.out_tokens, r.latency_ms, r.prompt_sha,
-                    r.items.map(|i| i[0]), r.items.map(|i| i[1]), r.items.map(|i| i[2]), r.items.map(|i| i[3])],
-        )?;
-    }
+    ledger(&tx, s, b, c, &rows, w)?;
     tx.commit()?;
     Ok(cur.is_some())
+}
+
+/// The vendor episode after a reached call to `b` with this outcome.
+fn vendor_reached(tx: &Connection, s: &SummarizerSettings, b: &str, outcome: &str, w: i64) -> rusqlite::Result<()> {
+    let Some(head) = s.list().first() else { return Ok(()) };
+    if vendor(b) != vendor(head) {
+        if db::meta_get(tx, "summary_vendor_open")?.is_none() {
+            meta_put(tx, "summary_vendor_since", &w.to_string())?;
+            meta_put(tx, "summary_vendor_backend", b)?;
+            meta_put(tx, "summary_vendor_open", "1")?;
+        }
+    } else if matches!(outcome, "written" | "skip" | "rejected") {
+        tx.execute("DELETE FROM meta WHERE k='summary_vendor_open'", [])?;
+    }
+    Ok(())
+}
+
+fn ledger(tx: &Connection, s: &SummarizerSettings, b: &str, c: &Call, rows: &[LogRow], w: i64) -> rusqlite::Result<()> {
+    for r in rows {
+        tx.execute(
+            "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha,
+                                     items_stored, items_corrected, items_unchanged, items_refused, reasoning_tokens, cached_tokens, written_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![r.at_ms.unwrap_or(w), c.p.host.as_str(), c.p.session_id, b, s.model(b), r.outcome, r.in_chars, r.usage.input, r.usage.output, r.latency_ms, r.prompt_sha,
+                    r.items.map(|i| i[0]), r.items.map(|i| i[1]), r.items.map(|i| i[2]), r.items.map(|i| i[3]), r.usage.reasoning, r.usage.cached, r.usage.written],
+        )?;
+    }
+    Ok(())
+}
+
+/// The rows of calls that were paid while their run goes on: nothing of the snapshot changes, and a stop of the daemon loses none of them.
+fn store_paid(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, rows: &[LogRow], w: i64) -> rusqlite::Result<()> {
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if rows.iter().any(|r| r.latency_ms.is_some()) {
+        vendor_reached(&tx, s, b, "cut", w)?;
+    }
+    ledger(&tx, s, b, c, rows, w)?;
+    tx.commit()
+}
+
+/// A run that ends before a call because the settings are no longer those it began with is told in the log, and the next check comes at once.
+fn settings_changed(core: &Core, s: &SummarizerSettings, host: &str) {
+    if !core.summarizer.stopping() && core.summarizer.settings() != *s {
+        log(core, host, "the settings changed during the run; it ends before its next call");
+        core.summarizer.wake();
+    }
 }
 
 // ---- the document ----
