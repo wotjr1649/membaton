@@ -36,11 +36,18 @@ pub const CODES: [&str; 9] = ["unbound", "no_transcript", "unreadable", "format_
 /// The originators of an interactive Codex session; any other (or none) is a weak source.
 const CODEX_INTERACTIVE: [&str; 2] = ["codex-tui", "Codex Desktop"];
 /// Tags of the host and of MemBaton's own injection: a block that holds one (a closed injected block aside) is no evidence,
-/// even when it is incomplete.
-const HOST_TAGS: [&str; 13] = [
+/// even when it is incomplete. The third line is what an editor or a browser has open or selected, the fourth what another session, an agent or a
+/// channel wrote, the last those of Codex, an answer beside the question that the agent worded among them.
+pub const HOST_TAGS: [&str; 27] = [
     "system-reminder", "command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr", "local-command-caveat",
-    "bash-input", "bash-stdout", "bash-stderr", "task-notification", "user-prompt-submit-hook", "membaton-data",
+    "bash-input", "bash-stdout", "bash-stderr", "bash-exit-code", "task-notification", "user-prompt-submit-hook", "membaton-data",
+    "ide_opened_file", "ide_selection", "terminal", "browser",
+    "cross-session-message", "teammate-message", "agent-message", "coordinator-task", "channel",
+    "send_user_message_question_reply", "codex_delegation", "subagent_notification", "agent_message_board_notification",
 ];
+/// What Codex sets before the user's words: the editor's open files and selected text under the first heading, then the second one.
+const CODEX_CONTEXT: &str = "# Context from my IDE setup:";
+const CODEX_REQUEST: &str = "## My request for Codex:";
 const INTERRUPTED: &str = "[Request interrupted by user";
 const CLAUDE_TYPES: [&str; 30] = [
     "user", "assistant", "system", "attachment", "progress", "summary", "file-history-snapshot", "queue-operation", "ai-title", "custom-title", "last-prompt",
@@ -489,7 +496,7 @@ fn claude_blocks(content: &Value, alive: &dyn Fn() -> bool) -> Option<Vec<String
 /// The text entries of a Codex user message (a string, or elements of a known text or non-text type).
 fn codex_blocks(content: &Value, alive: &dyn Fn() -> bool) -> Option<Vec<String>> {
     match content {
-        Value::String(s) => Some(vec![s.clone()]),
+        Value::String(s) => Some(vec![codex_request(s).to_string()]),
         Value::Array(a) => {
             let mut out = Vec::new();
             for e in a {
@@ -499,7 +506,7 @@ fn codex_blocks(content: &Value, alive: &dyn Fn() -> bool) -> Option<Vec<String>
                 let o = e.as_object()?;
                 let t = o.get("type")?.as_str()?;
                 match (o.get("text"), TEXT_TYPES.contains(&t), NON_TEXT_TYPES.contains(&t)) {
-                    (Some(Value::String(s)), true, _) => out.push(s.clone()),
+                    (Some(Value::String(s)), true, _) => out.push(codex_request(s).to_string()),
                     (None, _, true) => {}
                     _ => return None,
                 }
@@ -507,6 +514,16 @@ fn codex_blocks(content: &Value, alive: &dyn Fn() -> bool) -> Option<Vec<String>
             Some(out)
         }
         _ => None,
+    }
+}
+
+/// The user's own words of a Codex message: what follows the last heading of the request, since a selected text can hold that heading too. A context
+/// without it leaves nothing.
+fn codex_request(s: &str) -> &str {
+    match s.rfind(CODEX_REQUEST) {
+        Some(i) => &s[i + CODEX_REQUEST.len()..],
+        None if s.trim_start().starts_with(CODEX_CONTEXT) => "",
+        None => s,
     }
 }
 
@@ -525,6 +542,10 @@ fn claude_input(r: &Value, session: &str, offset: u64, alive: &dyn Fn() -> bool)
         return None;
     }
     if r.get("toolUseResult").is_some_and(|t| !t.is_null()) || r["message"]["role"].as_str() != Some("user") {
+        return None;
+    }
+    // a message whose origin the host names as another than the person: another session, an agent, a channel
+    if r.get("origin").is_some_and(|o| !o.is_null() && o["kind"] != "human") {
         return None;
     }
     let blocks = claude_blocks(&r["message"]["content"], alive)?;
@@ -1263,8 +1284,9 @@ pub fn typed_name(b: &Bound, holds: &dyn Fn(&str) -> bool, max_input: usize, tok
 }
 
 /// The same pieces of the text a prompt hook brings: none of a host record. The hook does not say whether its session is an interactive one.
-pub fn prompt_pieces(prompt: &str, max_input: usize, token: Option<&str>) -> Vec<String> {
-    input(0, true, vec![prompt.to_string()], &|| true).map_or_else(Vec::new, |i| typed_pieces(&i, max_input, token))
+pub fn prompt_pieces(host: Host, prompt: &str, max_input: usize, token: Option<&str>) -> Vec<String> {
+    let own = if host == Host::Codex { codex_request(prompt) } else { prompt };
+    input(0, true, vec![own.to_string()], &|| true).map_or_else(Vec::new, |i| typed_pieces(&i, max_input, token))
 }
 
 /// The pieces of an input's typed spans, none when the spans are longer together than `max_input` characters.

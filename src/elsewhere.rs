@@ -25,6 +25,10 @@ pub fn name_of(path: &str) -> String {
     let folder = path.strip_suffix("/.git").or_else(|| path.strip_suffix("/.membaton"));
     let last = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
     let name = folder.map_or_else(|| last(path.strip_suffix(".git").unwrap_or(path)), last);
+    // the root of a drive has no folder name, and its letter stands in every path on it
+    if name.ends_with(':') {
+        return String::new();
+    }
     sanitize::one_line(&sanitize::sanitize(&name, true)).trim().to_string()
 }
 

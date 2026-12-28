@@ -380,7 +380,7 @@ impl Core {
     /// The line on another project that the user's words in this prompt name (0064 spec 7). A lookup that fails costs the line alone.
     fn project_line(&self, ses: &Session, r: &HookRequest, w: i64) -> Option<crate::elsewhere::Line> {
         let prompt = r.prompt.as_ref().filter(|_| !r.sub)?;
-        let pieces = crate::evidence::prompt_pieces(&prompt.0, self.settings.standing_quote_text_max as usize, Some(&self.token));
+        let pieces = crate::evidence::prompt_pieces(ses.host, &prompt.0, self.settings.standing_quote_text_max as usize, Some(&self.token));
         if pieces.is_empty() {
             return None;
         }

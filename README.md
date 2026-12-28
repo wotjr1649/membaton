@@ -59,7 +59,9 @@ Your words, your CLI command or cited lines that match verify an item. Nothing e
 
 ### Looking into another project
 
-A session reads the memory of its own project only. To have an agent look into another one, type that project's folder name in the session, for example "how did we solve this in my-other-repo?". The agent can then search that project with `memory_recall`, and only read it. A name in a paste, a tool result or an option you picked does not count, and neither does a run without a terminal. The first time in a session that you name a project with memory, MemBaton adds one line that tells the agent so. What the agent answers in that turn is not summarized into the project you are in.
+A session reads the memory of its own project only. To have an agent look into another one, type that project's folder name in the session, for example "how did we solve this in my-other-repo?". The agent can then search that project with `memory_recall`, and only read it. A name in a paste, in a tool result, in an option you picked or in what your editor has open or selected does not count, and neither does a run without you at the prompt (`claude -p`, `codex exec`). The first time in a session that you name a project with memory, MemBaton adds one line that tells the agent so. What the agent answers in that turn is not summarized into the project you are in. A later turn that repeats it can be, and the agent can still write it down itself.
+
+The name counts wherever you type it as a word, also in an ordinary sentence. A project whose folder has a common name, such as `notes` or `api`, is therefore opened by any prompt that uses the word; close it if you do not want that.
 
 If two projects have the same folder name, the agent is told to ask you. `membaton project close` in a project's folder shuts it to the sessions of all others, `open` lets them in again and `status` shows which it is. See [knowledge](docs/specs/knowledge.md#another-project) for the rules and limits.
 

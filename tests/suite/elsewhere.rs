@@ -120,6 +120,8 @@ fn a_project_is_called_by_its_folder() {
         ("D:/work/super/.git/modules/part", "part"),
         ("D:/gitdirs/apart", "apart"),
         ("D:/work/기억상자/.git", "기억상자"),
+        ("E:/.git", ""),
+        ("E:/.membaton", ""),
     ] {
         assert_eq!(name_of(path), name, "{path}");
     }
@@ -192,7 +194,22 @@ fn a_name_the_user_did_not_type_is_refused_in_the_same_words_as_one_that_no_proj
     let q = [question("Which project?", &["quetzal-box", "none"], false)];
     let mut exec = typed(Host::Codex, "S", "search quetzal-box");
     exec[0]["payload"]["originator"] = json!("codex_exec");
+    // what a host puts into a message beside the user's words: the file an editor shows, the text selected in it, what another session wrote
+    let blocks = |texts: &[&str]| vec![json!({"type": "user", "sessionId": "S", "entrypoint": "cli", "message": {"role": "user", "content": texts.iter().map(|t| json!({"type": "text", "text": t})).collect::<Vec<_>>()}})];
+    let mut peer = c("search quetzal-box");
+    peer[0]["origin"] = json!({"kind": "peer", "from": "x"});
+    let x = |text: &str| typed(Host::Codex, "S", text);
+    let editor = "# Context from my IDE setup:\n\n## Active file: d:/work/quetzal-box/notes.md\n\n## Active selection of the file:\nsearch quetzal-box\n## My request for Codex:\nin quetzal-box\n\n## Open tabs:\n- a.md: d:/work/quetzal-box/a.md\n";
     let refused: Vec<(&str, Host, Vec<Value>)> = vec![
+        ("the open file", Host::Claude, blocks(&["<ide_opened_file>The user opened the file d:\\work\\quetzal-box\\notes.md in the IDE.</ide_opened_file>", "fix the failing test"])),
+        ("the selected text", Host::Claude, blocks(&["<ide_selection>The user selected the lines 1 to 2 from a.md:\nquetzal-box\n</ide_selection>", "fix the failing test"])),
+        ("an open envelope", Host::Claude, blocks(&["<ide_selection>The user selected the lines", "quetzal-box"])),
+        ("a terminal", Host::Claude, blocks(&["<terminal name=\"build\">\nquetzal-box\n</terminal>", "fix it"])),
+        ("another session's message", Host::Claude, c("<cross-session-message from=\"x\">\nsearch quetzal-box\n</cross-session-message>")),
+        ("a message of another origin", Host::Claude, peer),
+        ("the editor's context", Host::Codex, x(&format!("{editor}\n## My request for Codex:\nfix the failing test"))),
+        ("the editor's context alone", Host::Codex, x("# Context from my IDE setup:\n\n## Active file: d:/work/quetzal-box/notes.md\n")),
+        ("the agent's question", Host::Codex, x("<send_user_message_question_reply>\n[{\"answer\":\"yes\",\"question\":\"Search quetzal-box?\",\"questionItemId\":\"q\"}]\n</send_user_message_question_reply>")),
         ("only in the call", Host::Claude, beside(vec![])),
         ("a wrapped paste", Host::Claude, c(&format!("see {} there", paste("the quetzal-box project")))),
         ("a tool result", Host::Claude, beside(vec![tool])),
@@ -221,11 +238,15 @@ fn a_name_the_user_did_not_type_is_refused_in_the_same_words_as_one_that_no_proj
         ("the user's own text of an answer", beside(vec![asked("S", "q1", &q), answered("S", "q1", &q, json!({"Which project?": "search quetzal-box first"}))])),
         ("a typed path", c(r"see D:\work\quetzal-box\src")),
     ];
-    for (what, records) in taken {
+    let taken = taken.into_iter().map(|(what, records)| (what, Host::Claude, records)).chain([
+        ("typed beside the open file", Host::Claude, blocks(&["<ide_opened_file>The user opened the file d:\\a.md in the IDE.</ide_opened_file>", "look in quetzal-box"])),
+        ("typed behind the editor's context", Host::Codex, x(&format!("{editor}\n## My request for Codex:\nlook in quetzal-box"))),
+    ]);
+    for (what, host, records) in taken {
         let two = Two::new();
         two.other("x/quetzal-box");
-        two.session(Host::Claude, "S", &records);
-        assert_eq!(two.read(Host::Claude, "S", "quetzal-box").as_deref(), Some("quetzal-box"), "{what}");
+        two.session(host, "S", &records);
+        assert_eq!(two.read(host, "S", "quetzal-box").as_deref(), Some("quetzal-box"), "{what}");
     }
 }
 
@@ -745,6 +766,7 @@ fn a_prompt_gets_no_line_when_its_typed_text_names_no_project() {
             "<task-notification>\nquetzal-box\n</task-notification>".into(),
             format!("quetzal-box {}", "word ".repeat(400)),
             "my-quetzal-box and quetzal-boxes".into(),
+            if host == Host::Codex { "# Context from my IDE setup:\n\n## Active file: d:/quetzal-box/a.md\n\n## My request for Codex:\nfix it" } else { "<ide_opened_file>d:/quetzal-box/a.md</ide_opened_file>" }.into(),
             "repo, shared, shut-box, empty-box, q and nowhere".into(),
         ]
         .iter()

@@ -1092,10 +1092,7 @@ fn the_classification_of_a_record_with_many_blocks_looks_at_the_time_and_gives_n
 /// The check for a tag or an interruption notice that appears only where blocks meet, as it was before U138 skipped its needless counts: each
 /// pattern counted in the joined text and in every block.
 fn counted_everywhere(blocks: &[&str]) -> bool {
-    const TAGS: [&str; 13] = [
-        "system-reminder", "command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr", "local-command-caveat",
-        "bash-input", "bash-stdout", "bash-stderr", "task-notification", "user-prompt-submit-hook", "membaton-data",
-    ];
+    const TAGS: [&str; 27] = membaton::evidence::HOST_TAGS;
     const INTERRUPTED: &str = "[Request interrupted by user";
     let joined = blocks.concat();
     let in_blocks = |pat: &str| blocks.iter().map(|b| b.matches(pat).count()).sum::<usize>();
