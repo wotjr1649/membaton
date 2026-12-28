@@ -7,11 +7,11 @@ A summary is made in one way for both hosts: the same instruction, output schema
 
 The owner wants the same result whichever host a session ran on, and the correction for both ([U313](../../specs/decisions.md#u313)):
 
-- What the host added is left out before the prompt is cut and stored, by one rule that the capture and the reader of typed text share. The summary, the [recent turns](../../specs/injection.md#recent-turns-at-a-switch) and the search for known items then follow.
+- What the host added is left out before the prompt is cut and stored. The capture and the reader of typed text share one list of tags; the capture is the more careful one, since what it drops is lost. The summary, the [recent turns](../../specs/injection.md#recent-turns-at-a-switch) and the search for known items then follow.
 - What the summarizer sends gets one skeleton for every backend: an instruction in named parts with examples, an input in named parts, the schema. It is a contract, held by tests, with limits in tokens ([U314](../../specs/decisions.md#u314)).
 - Fewer faulty summaries, shown by a paid measurement ([U315](../../specs/decisions.md#u315)).
 - Every backend takes the effort the user sets, and the API backends cache the fixed part and end an answer at a limit.
 
 What stays different, since Codex does not give it to a hook: a paste is not marked, and the answers of a question tool are not sent.
 
-Not in this change without the owner's word: a paid run beyond those of [U315](../../specs/decisions.md#u315), a real call to an API, a release, the update of the owner's PC, a deletion, another default model or effort.
+Not in this change without the owner's word: a paid run beyond those of [U316](../../specs/decisions.md#u316), a real call to an API, a release, the update of the owner's PC, a deletion, another default model or effort.
