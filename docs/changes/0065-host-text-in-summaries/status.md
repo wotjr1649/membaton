@@ -8,5 +8,5 @@
 - Audit 7: **PASS** at bb3c598 ([U15](../../specs/decisions.md#u15)); its one P3, a wording, is corrected.
 - P1: review ACCEPT at b00e87e; its three P3 are corrected and are reviewed with P2.
 - P2: review ACCEPT at 65ee480, after a HOLD at aa517a9 with 1 P2 and 2 P3. Arm A is that build.
-- P3: the constants of the estimate are fitted; spec 3 now measures the 5 % on the input alone, audit 8 PASS at e19c26c, its one P3 corrected.
-- P3: spec 2 and 3 built, with contracts, golden files and the map of the old sentences; the affected tests and Clippy pass. Next: its review, then P4.
+- P3: the constants of the estimate are fitted (audit 8 PASS at e19c26c); review of the build ACCEPT at 5b97bce, after a HOLD at 66ad4c0 with 2 P2 and 5 P3; its last P3, two wordings of the examples, are corrected.
+- P4: the harness and the private measurement scripts ACCEPT at 5b97bce, after a HOLD with 1 P2 and 5 P3. Next: stage 1 of the paid runs.
