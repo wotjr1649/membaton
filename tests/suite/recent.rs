@@ -2696,3 +2696,55 @@ fn turns_closed_in_one_millisecond_are_shown_newest_by_their_number() {
     assert_eq!((at(1), at(2), at(3), shown(&out)), (None, None, None, 3), "{out}");
     assert!(at(6) < at(5) && at(5) < at(4), "newest first: {out}");
 }
+
+// ---- 0059: the list of titles takes nothing from what a start shows ----
+
+#[test]
+fn a_block_without_its_list_of_titles_is_the_block_of_the_same_data_without_facts() {
+    for host in [Host::Claude, Host::Codex] {
+        for max in [200, 1200, 2200] {
+            let block = |facts: bool| {
+                let mut fx = Fx::new();
+                fx.s.session_start_max_tokens = max;
+                let me = fx.session(host, "me", "w", NOW, true);
+                fx.d.conn.execute("UPDATE session SET start_served = 0", []).unwrap();
+                fx.session(Host::Claude, "other", "w", NOW - MIN, true);
+                (1..=2).for_each(|i| {
+                    fx.turn(Host::Claude, "other", "w", i * MIN);
+                });
+                fx.document("w");
+                for i in 0..15 {
+                    insert_decision(&fx.d.conn, "p", 900_000 + i, &format!("t{i}"), &format!("decision {i}"), &"long body ".repeat(if max == 2200 { 20 } else { 60 }), NOW + 30 * D);
+                }
+                if facts {
+                    ["fact", "lesson", "reference"].iter().for_each(|k| {
+                        insert_item(&fx.d.conn, "p", k, "x", NOW + 30 * D);
+                    });
+                }
+                fx.start(&me)
+            };
+            let (with, plain) = (block(true), block(false));
+            assert!(plain.contains("Goal: the goal") && title_list(&plain).is_none(), "{plain}");
+            assert_eq!(without_nonce(&without_titles(&with)), without_nonce(&plain), "{host:?} at {max}");
+            // the budget is used up by what stood there before, so the list stands above it
+            if max == 1200 {
+                assert!(membaton::inject::est_tokens(&with) > 1200, "{with}");
+            }
+            assert!(host == Host::Codex && max == 2200 || title_list(&with).is_some_and(|l| l.0.len() == 2 && l.1 == 1), "{host:?} at {max}: {with}");
+        }
+    }
+}
+
+#[test]
+fn the_list_of_titles_stands_between_the_decisions_and_the_recent_turns() {
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.d.conn.execute("UPDATE session SET start_served = 0", []).unwrap();
+    fx.session(Host::Claude, "other", "w", NOW - MIN, true);
+    fx.turn(Host::Claude, "other", "w", MIN);
+    insert_decision(&fx.d.conn, "p", 900_000, "t", "A DECISION TITLE", "body", NOW + 30 * D);
+    insert_item(&fx.d.conn, "p", "fact", "a fact", NOW + 30 * D);
+    let out = fx.start(&me);
+    let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s} in {out}"));
+    assert!(at("A DECISION TITLE") < at(TITLES_HEADING) && at("] a fact") < at(recent::HEADING), "{out}");
+}

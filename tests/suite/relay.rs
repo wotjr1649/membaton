@@ -540,7 +540,7 @@ fn the_local_discover_reads_the_instruction_variant_from_the_settings_file_at_ea
     let port = home.port;
     std::fs::write(home.path().join("settings.json"), json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string()).unwrap();
     let text = discover(&mut r);
-    assert!(text.contains("Handoff is automatic") && text.contains("handoff_edit under agreed") && !text.contains("Before stopping"), "a listed backend: variant A");
+    assert!(text.contains("Handoff is automatic") && text.contains("under agreed (handoff_edit)") && !text.contains("Before stopping"), "a listed backend: variant A");
     std::fs::write(home.path().join("settings.json"), "{").unwrap();
     assert!(discover(&mut r).contains("Before stopping after edits"), "an unreadable file: variant B");
     r.close();

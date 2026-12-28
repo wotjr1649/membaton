@@ -56,7 +56,7 @@ pub(crate) fn waiting(b: &Bed, sid: &str) -> i64 {
 
 fn shown(b: &Bed, sid: &str) -> Vec<i64> {
     let db = b.env.db();
-    let mut st = db.prepare("SELECT memory_id FROM item_shown WHERE session_id=?1 ORDER BY memory_id").unwrap();
+    let mut st = db.prepare("SELECT memory_id FROM item_shown WHERE session_id=?1 AND title_only=0 ORDER BY memory_id").unwrap();
     st.query_map([sid], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
@@ -167,7 +167,9 @@ fn a_start_block_and_a_delta_carry_preferences_and_leave_out_conflicted_and_drif
     b.tracked("a.txt", b"alpha\nbeta\ngamma\n");
     let early = b.codex("early");
     b.write(&cx, k::quoted(json!({"kind": "preference", "topic_key": "tabs", "title": "gannet preference", "body": "spaces", "standing": true, "expected_revision": 0, "expected_state": "none"})));
-    b.write(&cx, k::item("fact", "narwhal fact", "never carried"));
+    // a fact is listed by its title, and so is one whose lines are gone, for no file is read for the list (0059)
+    let listed = k::id(&b.write(&cx, k::item("fact", "narwhal fact", "its body is not carried")));
+    let drifted = k::id(&b.write(&cx, k::with(k::item("fact", "petrel fact", "beta"), json!({"anchors": [{"path": "a.txt", "line": 2, "lines": 1}]}))));
     // two sessions that did not know each other's: both conflicted
     b.write(&cx, decision("port", "walrus one", "4100"));
     let two = b.write(&early, decision("port", "walrus two", "4200"));
@@ -177,9 +179,12 @@ fn a_start_block_and_a_delta_carry_preferences_and_leave_out_conflicted_and_drif
     std::fs::write(b.repo.join("a.txt"), "alpha\nBETA\ngamma\n").unwrap();
     let block = start(&b, "starts");
     assert!(block.contains("gannet preference") && block.contains("osprey kept"), "{block}");
-    for gone in ["narwhal", "walrus one", "walrus two", "puffin"] {
+    for gone in ["not carried", "walrus one", "walrus two", "puffin"] {
         assert!(!block.contains(gone), "{gone}: {block}");
     }
+    assert_eq!(crate::common::title_list(&block), Some((vec![format!("- [{drifted}] petrel fact"), format!("- [{listed}] narwhal fact")], 0)), "{block}");
+    let opened = b.get(&cx, drifted).to_string();
+    assert!(opened.contains("drifted"), "{opened}");
     assert!(block.contains("3 more decisions"), "{block}");
     // the delta of a session already started: the same, and its cursor passes what is left out
     b.codex("watch");
@@ -436,4 +441,21 @@ fn removing_the_last_live_entry_beside_an_expired_one_leaves_the_document_live()
     assert_eq!((out["applied"].as_bool(), out["revision"].as_i64()), (Some(true), Some(revision)), "{out}");
     // it holds nothing, so it lasts the retention from this edit
     assert_eq!(b.int(&format!("SELECT (expires_ms - updated_ms) / {D} FROM handoff")), 30);
+}
+
+// ---- 0059: an item listed by its title at a start ----
+
+#[test]
+fn a_forget_reaches_the_sessions_an_item_was_listed_to_and_opening_it_gives_it() {
+    let b = Bed::new("r-titles");
+    let cx = b.codex("cx");
+    let fact = k::id(&b.write(&cx, k::item("fact", "narwhal fact", "body")));
+    let (starts, _) = (b.codex("starts"), b.codex("other"));
+    let title_only = |sid: &str| b.int(&format!("SELECT title_only FROM item_shown WHERE session_id='{sid}' AND memory_id={fact}"));
+    assert_eq!((title_only("starts"), title_only("other")), (1, 1));
+    b.get(&starts, fact);
+    assert_eq!((title_only("starts"), title_only("other")), (0, 1));
+    closed_turn(&b, "other");
+    let gone = forget(&b, &cx, fact);
+    assert_eq!((gone["turns_consumed"].as_i64(), waiting(&b, "other")), (Some(1), 0), "{gone}");
 }

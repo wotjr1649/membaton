@@ -32,7 +32,7 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `retention.checkpoint` / `.decision` / `.grace` | `30d` / `90d` / `7d` | No |
 | `retention.standing_grace` | `90d` (a standing row leaving `active`, [storage.md](storage.md#standing-decisions)) | No |
 | `retention.backup` | `7d` (migration backups, [storage.md](storage.md#backups-and-logs)) | No |
-| `inject.session_start.max_tokens` | 1200 | Yes |
+| `inject.session_start.max_tokens` | 1200 (estimated tokens; the [list of titles](injection.md#titles-at-the-first-start) of a first start may stand above it) | Yes |
 | `inject.session_start.decisions` | 15 | Yes |
 | `inject.prompt_delta.max_items` | 3 | Yes |
 | `inject.stale.reverify_after` / `.promote_before_expiry` | `60d` / `14d` | Yes |

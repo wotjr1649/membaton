@@ -615,14 +615,45 @@ pub fn item_meta(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<ItemM
 /// Records the items a session is given (0034 spec 5): those of an answer and those its document entries record. A checkpoint is no
 /// item, and a session that is not registered has nothing to record.
 pub fn record_shown(conn: &Connection, host: &str, session: &str, ids: &[i64]) -> rusqlite::Result<()> {
-    let mut st = conn.prepare_cached(
-        "INSERT OR IGNORE INTO item_shown(host, session_id, memory_id)
-         SELECT ?1, ?2, id FROM memory WHERE id = ?3 AND kind <> 'checkpoint' AND EXISTS(SELECT 1 FROM session WHERE host = ?1 AND session_id = ?2)",
-    )?;
+    record_rows(conn, host, session, ids, "0", "DO UPDATE SET title_only = 0 WHERE title_only <> 0")
+}
+
+/// Records the items of which a session is given the title alone (0059 spec 3); one it was given before stays as it is.
+pub fn record_listed(conn: &Connection, host: &str, session: &str, ids: &[i64]) -> rusqlite::Result<()> {
+    record_rows(conn, host, session, ids, "1", "DO NOTHING")
+}
+
+fn record_rows(conn: &Connection, host: &str, session: &str, ids: &[i64], title_only: &str, there: &str) -> rusqlite::Result<()> {
+    let mut st = conn.prepare_cached(&format!(
+        "INSERT INTO item_shown(host, session_id, memory_id, title_only)
+         SELECT ?1, ?2, id, {title_only} FROM memory WHERE id = ?3 AND kind <> 'checkpoint' AND EXISTS(SELECT 1 FROM session WHERE host = ?1 AND session_id = ?2)
+         ON CONFLICT(host, session_id, memory_id) {there}"
+    ))?;
     for id in ids {
         st.execute(params![host, session, id])?;
     }
     Ok(())
+}
+
+/// The two reads of the list of titles at a start (0059 spec 2), of `memory_titles` alone: the newest live facts and lessons, a merge of one
+/// range of each kind, and how many live facts, lessons and references there are. The terms with literals are those of the partial index,
+/// which a kind in a parameter would not match.
+pub const TITLES_SQL: &str = "SELECT id, title, seq FROM memory INDEXED BY memory_titles
+       WHERE project_id = ?1 AND kind = 'fact' AND kind IN ('fact','lesson','reference') AND state = 'active' AND expires_ms > ?2
+     UNION ALL SELECT id, title, seq FROM memory INDEXED BY memory_titles
+       WHERE project_id = ?1 AND kind = 'lesson' AND kind IN ('fact','lesson','reference') AND state = 'active' AND expires_ms > ?2
+     ORDER BY seq DESC LIMIT 40";
+pub const TITLES_LIVE_SQL: &str = "SELECT count(*) FROM memory INDEXED BY memory_titles
+     WHERE project_id = ?1 AND kind IN ('fact','lesson','reference') AND state = 'active' AND expires_ms > ?2";
+
+/// The id and title of the newest 40 live facts and lessons of a project, newest first.
+pub fn newest_titles(conn: &Connection, project: &str, now: i64) -> rusqlite::Result<Vec<(i64, String)>> {
+    conn.prepare_cached(TITLES_SQL)?.query_map(params![project, now], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+/// The live facts, lessons and references of a project.
+pub fn titles_live(conn: &Connection, project: &str, now: i64) -> rusqlite::Result<usize> {
+    conn.prepare_cached(TITLES_LIVE_SQL)?.query_row(params![project, now], |r| r.get::<_, i64>(0)).map(|n| n as usize)
 }
 
 /// The items among `ids` that stand by their anchors, each with them: their files are read without the connection.
@@ -1857,14 +1888,14 @@ pub(crate) fn write_in(tx: &Connection, o: &Origin, d: &ItemInput, it: &Intent, 
             }
             aside = sure;
         }
-        // neither named: a session that began before the active item was recorded and was never given it did not know it
+        // neither named: a session that began before the active item was recorded and was never given it (its title alone is not the item) did not know it
         let mut both = false;
         if let Some(h) = live_head.filter(|h| !aside && !confirmed && d.id.is_none() && d.expected_revision.is_none() && !h.standing)
             && (h.host.as_str(), h.session_id.as_deref()) != (o.host, o.session_id)
         {
             both = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session WHERE host = ?1 AND session_id = ?2 AND started_ms < ?3)
-                   AND NOT EXISTS(SELECT 1 FROM item_shown WHERE host = ?1 AND session_id = ?2 AND memory_id = ?4)",
+                   AND NOT EXISTS(SELECT 1 FROM item_shown WHERE host = ?1 AND session_id = ?2 AND memory_id = ?4 AND title_only = 0)",
                 params![o.host, o.session_id, h.created_ms, h.id],
                 |r| r.get(0),
             )?;

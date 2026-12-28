@@ -206,6 +206,9 @@ fn the_known_items_are_those_given_or_stored_by_the_session_then_those_search_fi
     let given = s.agent("decision", "Cache size", "The cache\nholds 64 MB.");
     let found = s.confirmed("Pelican route", "The pelican flies north.");
     policy::record_shown(&s.lab.core.conn(), "claude", "A", &[given]).unwrap();
+    // a title alone is not the item (0059): one is not listed for it, and the one that search finds is not marked as given
+    let titled = s.agent("fact", "Teal title", "only its title was listed");
+    let title_rows = || policy::record_listed(&s.lab.core.conn(), "claude", "A", &[titled, found]).unwrap();
     // never listed: standing, in conflict, expired, another project's
     let standing = s.agent("decision", "Pelican standing", "pelican standing body");
     s.lab.core.conn().execute("UPDATE memory SET standing=1, topic_key='standing' WHERE id=?1", [standing]).unwrap();
@@ -221,6 +224,8 @@ fn the_known_items_are_those_given_or_stored_by_the_session_then_those_search_fi
         s.lab.fake.push(Step::Answer(reply));
         s.turn(prompt, "done");
         s.lab.core.conn().execute("DELETE FROM item_shown WHERE memory_id=?1", [found]).unwrap();
+        title_rows();
+        assert_eq!(s.lab.n(&format!("SELECT sum(title_only) FROM item_shown WHERE memory_id IN ({titled}, {found})")), 2);
         s.check();
     };
     only_search("where does the pelican fly", answer(&[fact("Own note", "stored by this session")]));

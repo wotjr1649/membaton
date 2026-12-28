@@ -261,6 +261,10 @@ pub struct Assembly {
     pub agent_ids: Vec<i64>,
     /// Decisions left out (line limit and budget): "N more decisions (use memory_recall)".
     pub omitted: usize,
+    /// The titles of facts and lessons of a session's first start, one line each, and the live facts, lessons and references that are not
+    /// among them (0059 spec 2). No reduction takes them: they are added to what the reduction left.
+    pub titles: Vec<String>,
+    pub unlisted: usize,
     /// The recent turns of other sessions of a normal or late start ([crate::recent], 0026 item 4): after the decisions, and the first thing the
     /// reduction takes.
     pub recent: Option<crate::recent::Section>,
@@ -268,11 +272,11 @@ pub struct Assembly {
 
 impl Assembly {
     pub fn is_empty(&self) -> bool {
-        self.document.is_none() && self.ended.is_none() && self.list.is_none() && self.standing.is_empty() && self.cli.is_empty() && self.agent.is_empty() && self.omitted == 0 && self.recent.is_none()
+        self.document.is_none() && self.ended.is_none() && self.list.is_none() && self.standing.is_empty() && self.cli.is_empty() && self.agent.is_empty() && self.omitted == 0 && self.titles.is_empty() && self.recent.is_none()
     }
 
     pub fn items(&self) -> usize {
-        usize::from(self.document.is_some()) + usize::from(self.list.is_some()) + self.standing.len() + self.cli.len() + self.agent.len() + self.recent.as_ref().map_or(0, |r| r.items())
+        usize::from(self.document.is_some()) + usize::from(self.list.is_some()) + self.standing.len() + self.cli.len() + self.agent.len() + self.titles.len() + self.recent.as_ref().map_or(0, |r| r.items())
     }
 
     pub fn render(&self) -> String {
@@ -311,6 +315,13 @@ impl Assembly {
         }
         if self.omitted > 0 {
             line(&format!("{} more decisions (use memory_recall)", self.omitted));
+        }
+        if !self.titles.is_empty() {
+            line("Facts and lessons (memory_get opens one by id):");
+            self.titles.iter().for_each(|t| line(t));
+            if self.unlisted > 0 {
+                line(&format!("{} more facts, lessons and references (memory_recall searches them)", self.unlisted));
+            }
         }
         if let Some(r) = &self.recent {
             line(&r.render());
@@ -599,6 +610,8 @@ fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, n
 /// `host_only`, and when they do not the document is left out (`budget`) and the rest is fitted alone.
 #[derive(Default)]
 struct Built {
+    /// What `text` renders; empty with an empty text.
+    a: Assembly,
     /// The items the text gives: those of its lines and those its document entries record.
     shown: Vec<i64>,
     items: usize,
@@ -681,7 +694,47 @@ fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, drifted: 
         shown.extend(j.ended.as_ref().and_then(|(_, source)| *source));
     }
     shown.extend(a.list.iter().flat_map(|l| l.sources()));
-    Ok(Some(Built { shown, items: a.items(), text, doc_rev, none }))
+    Ok(Some(Built { shown, items: a.items(), text, doc_rev, none, a }))
+}
+
+/// The titles a list has at most, their characters, and the estimated tokens a list makes a block longer by at most (0059 spec 2).
+const TITLES: usize = 20;
+const TITLE_CHARS: usize = 60;
+const TITLES_TOKENS: usize = 300;
+
+/// Adds the list of titles to a built start: as many lines from the newest as fit `host_only` and the list's own room, which is beside the
+/// configured budget and never taken from the rest. Without room for one line the start stays as it is. An item in conflict is
+/// passed; whether one drifted is not asked, so that no file is read for the list. Returns the items listed.
+fn add_titles(conn: &Connection, cx: &StartCtx, now: i64, x: &mut Built, host_only: &dyn Fn(&str) -> bool) -> rusqlite::Result<Vec<i64>> {
+    let project = &cx.session.project_id;
+    let (mut ids, mut lines) = (Vec::new(), Vec::new());
+    for (id, title) in policy::newest_titles(conn, project, now)? {
+        if ids.len() == TITLES {
+            break;
+        }
+        if !policy::left_out(conn, id, now, None)? {
+            ids.push(id);
+            lines.push(format!("- [{id}] {}", cut(&title, TITLE_CHARS)));
+        }
+    }
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let live = policy::titles_live(conn, project, now)?;
+    let room = est_tokens(&x.text) + TITLES_TOKENS.min(cx.settings.session_start_max_tokens as usize / 4);
+    let mut a = std::mem::take(&mut x.a);
+    a.titles = lines;
+    while !a.titles.is_empty() {
+        a.unlisted = live.saturating_sub(a.titles.len());
+        let text = a.render();
+        if est_tokens(&text) <= room && host_only(&text) {
+            (x.items, x.text) = (a.items(), text);
+            break;
+        }
+        a.titles.pop();
+    }
+    ids.truncate(a.titles.len());
+    Ok(ids)
 }
 
 /// A start served the document: `doc_seen` moves to its revision at serve (as `cursor_seq` does), `doc_served` records it and nothing is owed.
@@ -749,13 +802,13 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
     let b = Budget { host: cx.session.host, max_tokens: cx.settings.session_start_max_tokens as usize };
     let full = |t: &str| b.fits(t) && host_fits(b.host, &crate::hookcli::session_start_output(notice, t));
     let host_only = |t: &str| host_fits(b.host, &crate::hookcli::session_start_output(notice, t));
-    let built = build_start(&tx, cx, now, &j, rec.drifted, (compact, true), &full, &host_only)?;
-    let (items, text, doc_rev, none, shown) = match built {
-        Some(x) => (x.items, x.text, x.doc_rev, x.none, x.shown),
-        None => (0, String::new(), None, doc_none(&j.doc), Vec::new()),
-    };
+    let mut built = build_start(&tx, cx, now, &j, rec.drifted, (compact, true), &full, &host_only)?.unwrap_or_else(|| Built { none: doc_none(&j.doc), ..Default::default() });
+    // the list of titles comes with the first start of a session alone
+    let listed = if delivery::start_served(&tx, cx.session)? { Vec::new() } else { add_titles(&tx, cx, now, &mut built, &host_only)? };
+    let Built { items, text, doc_rev, none, shown, .. } = built;
     // recorded before the answer leaves: a failure is that of any database error, and nothing of the block is sent
     policy::record_shown(&tx, cx.session.host.as_str(), &cx.session.session_id, &shown)?;
+    policy::record_listed(&tx, cx.session.host.as_str(), &cx.session.session_id, &listed)?;
     delivery::insert(&tx, cx.session, &text, &Entry { kind: "start", source, attempt: 1, due: false, seqs: None, doc_rev }, rec, w)?;
     started(&tx, cx.session)?;
     match (doc_rev, &j.doc) {

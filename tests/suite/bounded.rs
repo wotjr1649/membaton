@@ -40,13 +40,18 @@ struct Steps(Box<AtomicU64>, *mut rusqlite::ffi::sqlite3);
 
 impl Steps {
     fn on(c: &Connection) -> Steps {
+        Steps::every(c, 100)
+    }
+    /// Counted in units of `n` steps.
+    fn every(c: &Connection, n: i32) -> Steps {
+        let unit = n;
         unsafe extern "C" fn tick(arg: *mut std::ffi::c_void) -> std::ffi::c_int {
             unsafe { &*(arg as *const AtomicU64) }.fetch_add(1, Ordering::Relaxed);
             0
         }
         let n = Box::new(AtomicU64::new(0));
         let h = unsafe { c.handle() };
-        unsafe { rusqlite::ffi::sqlite3_progress_handler(h, 100, Some(tick), &*n as *const AtomicU64 as *mut _) };
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(h, unit, Some(tick), &*n as *const AtomicU64 as *mut _) };
         Steps(n, h)
     }
     fn read(&self) -> u64 {
@@ -1304,4 +1309,45 @@ fn the_delta_count_is_the_decision_count_and_stays_a_covering_scan() {
         assert_eq!(total, n + 1); // the decision of seq 1 and 6..=3005
         assert!(used <= 250, "statistics {refreshed}: the delta count took {used} units");
     }
+}
+
+// ---- 0059: the list of titles at a start ----
+
+#[test]
+fn the_two_reads_of_the_list_of_titles_take_their_index_and_do_the_same_steps_beside_any_number_of_decisions() {
+    let measure = |decisions: usize| {
+        let d = db();
+        let tx = d.conn.unchecked_transaction().unwrap();
+        // the ids of the newest 40 of the two listed kinds
+        let mut want = Vec::new();
+        for i in 0..60 {
+            let id = insert_item(&tx, "p", ["fact", "lesson", "reference"][i % 3], &format!("item {i}"), FAR);
+            if i % 3 < 2 {
+                want.insert(0, id);
+            }
+            insert_item(&tx, "q", "fact", &format!("elsewhere {i}"), FAR);
+        }
+        for i in 0..decisions {
+            insert_decision(&tx, "p", policy::next_seq(&tx).unwrap(), &format!("topic-{i}"), &format!("decision {i}"), "body", FAR);
+        }
+        tx.commit().unwrap();
+        membaton::db::refresh_stats(&d.conn).unwrap();
+        for sql in [policy::TITLES_SQL, policy::TITLES_LIVE_SQL] {
+            let p = plan(&d.conn, sql, &[&"p", &T0]);
+            assert!(p.contains("memory_titles") && !p.contains("TEMP B-TREE") && !p.contains("SCAN"), "{p}");
+        }
+        let run = |sql: &str| {
+            let mut st = d.conn.prepare(sql).unwrap();
+            let k = Steps::every(&d.conn, 1);
+            let n = st.query_map(params!["p", T0], |r| r.get::<_, i64>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>();
+            (k.read(), n)
+        };
+        let (listed, live) = (run(policy::TITLES_SQL), run(policy::TITLES_LIVE_SQL));
+        assert_eq!((want.len(), listed.1, live.1), (40, want, vec![60]));
+        (listed.0, live.0)
+    };
+    let (few, many) = (measure(100), measure(10_000));
+    println!("titles steps (list, count): {few:?} beside 100 decisions, {many:?} beside 10000");
+    assert!(few.0 > 0 && few.1 > 0);
+    assert_eq!(few, many);
 }

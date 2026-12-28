@@ -33,10 +33,10 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 | `confirmed` | The user's words, typed or chosen, or CLI command support it | yes | yes |
 | `anchored` | The cited lines were read and matched | yes | yes |
 | `unverified` | Neither | with its label | yes |
-| `drifted` | A cited run of lines is gone or changed | with its label | no |
+| `drifted` | A cited run of lines is gone or changed | with its label | no; its title may stand in the [list at a first start](injection.md#titles-at-the-first-start) |
 | `conflicted` | Another item says otherwise and neither replaces the other ([below](#writing-and-correcting)) | with its label and the other id | no |
 
-- Until T4 a session start and the prompt delta carry `decision` items as they carry decisions today, and `preference` items with the standing decisions. `fact`, `lesson` and `reference` are found by search only, also after T4.
+- Until T4 a session start and the prompt delta carry `decision` items as they carry decisions today, and `preference` items with the standing decisions. The first start of a session lists the titles of the newest `fact` and `lesson` items ([injection](injection.md#titles-at-the-first-start)); a `conflicted` one is passed, and a `drifted` one may stand there, since its label comes when it is opened. That list has no body and no `reference` item, and only counts what it leaves out; besides it these kinds are found by search, also after T4, and an id from either opens the item.
 - Only two things verify: the user's words, as [typed user text](transcript.md#typed-user-text) or a chosen answer, or a CLI command; and a record written again whose anchors the daemon finds in place at that moment. A chosen option verifies and renews and never makes or restores a standing item ([U247](decisions.md#u247), [storage](storage.md#standing-decisions)).
 - Reading, injection, an agent's assurance, an edit of another item and a new commit alone never verify.
 - A read may find an `anchored` item `drifted`. That is judged for the worktree that reads, since another branch can still hold the lines, and the label goes when the lines are back there. The check is bounded, and an item not checked in time is shown as `anchored`. Nothing a read does extends an item.

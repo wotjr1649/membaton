@@ -712,30 +712,34 @@ fn knowledge(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
 }
 
 /// 0044 spec 7: over the last 7 days and per host, the sessions that started, how many of them searched or opened memory and what a start
-/// cost; then how many live facts, lessons and references were given to a session, a lower bound since `item_shown` rows go with their
-/// session. Counts only, and none of them says that memory changed anything.
+/// cost, with those seen for 15 minutes or more by their `session` row counted apart (0059 spec 4); then how many live facts, lessons and
+/// references were given to a session, a lower bound since `item_shown` rows go with their session. Counts only, and none of them says that
+/// memory changed anything.
 fn memory_counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
     const ITEM: &str = "memory counts";
     // one pass over the metrics rows: an `mcp:` row counts 1 item for any answer that is not a tool error (mcp-tools.md)
-    let sessions = || -> rusqlite::Result<Vec<(String, [i64; 4])>> {
+    let sessions = || -> rusqlite::Result<Vec<(String, [i64; 6])>> {
         conn.prepare(
-            "SELECT host, count(*), sum(opened), sum(tokens), sum(starts) FROM
+            "SELECT host, count(*), sum(opened), sum(tokens), sum(starts), sum(long), sum(long AND opened) FROM
+              (SELECT m.*, coalesce(s.last_seen_ms - s.started_ms >= 900000, 0) long FROM
                (SELECT host, session_id, sum(point = 'session_start') starts, sum(CASE WHEN point = 'session_start' THEN est_tokens ELSE 0 END) tokens,
                   max(point <> 'session_start' AND items = 1) opened
                 FROM metrics WHERE at_ms >= ?1 AND session_id IS NOT NULL AND point IN ('session_start', 'mcp:memory_recall', 'mcp:memory_get')
-                GROUP BY host, session_id HAVING starts > 0)
+                GROUP BY host, session_id HAVING starts > 0) m
+               LEFT JOIN session s ON s.host = m.host AND s.session_id = m.session_id)
              GROUP BY host",
         )?
-        .query_map([now - 7 * 86_400_000], |row| Ok((row.get(0)?, [row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?])))?
+        .query_map([now - 7 * 86_400_000], |row| Ok((row.get(0)?, [row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?])))?
         .collect()
     };
     let started = if s.metrics_enabled {
         sessions().map(|rows| {
             let of = |(host, name): (&str, &str)| match rows.iter().find(|x| x.0 == host) {
                 None => format!("{name} 0 sessions started"),
-                Some(&(_, [n, opened, tokens, starts])) => format!(
-                    "{name} {n} {} started, {opened} of them searched or opened memory, {} estimated tokens at a start on average",
+                Some(&(_, [n, opened, tokens, starts, long, used])) => format!(
+                    "{name} {n} {} started, {opened} of them searched or opened memory{}, {} estimated tokens at a start on average",
                     if n == 1 { "session" } else { "sessions" },
+                    if long > 0 { format!(", {long} of them were seen for 15 minutes or more, {used} of these searched or opened memory") } else { String::new() },
                     (tokens + starts / 2) / starts
                 ),
             };
@@ -745,7 +749,7 @@ fn memory_counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, 
         Ok("the sessions of the last 7 days are not recorded while metrics.enabled is off".into())
     };
     let given: rusqlite::Result<(i64, i64)> = conn.query_row(
-        "SELECT coalesce(sum(EXISTS(SELECT 1 FROM item_shown s WHERE s.memory_id = m.id)), 0), count(*) FROM memory m INDEXED BY item_title
+        "SELECT coalesce(sum(EXISTS(SELECT 1 FROM item_shown s WHERE s.memory_id = m.id AND s.title_only = 0)), 0), count(*) FROM memory m INDEXED BY item_title
          WHERE m.kind <> 'checkpoint' AND m.kind IN ('fact', 'lesson', 'reference') AND m.state = 'active' AND m.expires_ms > ?1",
         [now],
         |row| Ok((row.get(0)?, row.get(1)?)),

@@ -233,6 +233,49 @@ pub fn insert_decision(conn: &Connection, project: &str, seq: i64, topic: &str, 
     conn.last_insert_rowid()
 }
 
+/// An unverified item of `kind` without a topic, written straight into the table with the next `seq` by codex session "writer".
+pub fn insert_item(conn: &Connection, project: &str, kind: &str, title: &str, expires_ms: i64) -> i64 {
+    let (norm, fts) = membaton::search::index_row(title, "body");
+    conn.execute(
+        "INSERT INTO memory(seq, project_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id, occurred_ms, verified_ms, created_ms, expires_ms)
+         VALUES (?1, ?2, ?3, ?4, 'body', ?5, ?6, 'agent', 1, 0, 'codex', 'writer', 0, 0, 0, ?7)",
+        params![policy::next_seq(conn).unwrap(), project, kind, title, norm, fts, expires_ms],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+pub const TITLES_HEADING: &str = "Facts and lessons (memory_get opens one by id):";
+pub const TITLES_REST: &str = " more facts, lessons and references (memory_recall searches them)";
+
+/// The list of titles in a start block (0059): its lines, and the number of its last line (0 without one). None without a list.
+pub fn title_list(text: &str) -> Option<(Vec<String>, usize)> {
+    let mut rest = text.lines().skip_while(|l| *l != TITLES_HEADING).skip(1).peekable();
+    rest.peek()?;
+    let mut lines = Vec::new();
+    while let Some(l) = rest.next_if(|l| l.starts_with("- [")) {
+        lines.push(l.to_string());
+    }
+    let more = rest.next().and_then(|l| l.strip_suffix(TITLES_REST)).map_or(0, |n| n.parse().unwrap());
+    Some((lines, more))
+}
+
+/// The block without its list of titles.
+pub fn without_titles(text: &str) -> String {
+    let Some((lines, more)) = title_list(text) else { return text.to_string() };
+    let mut list = format!("\n{TITLES_HEADING}\n{}", lines.join("\n"));
+    if more > 0 {
+        list.push_str(&format!("\n{more}{TITLES_REST}"));
+    }
+    assert!(text.contains(&list), "{text}");
+    text.replacen(&list, "", 1)
+}
+
+/// The block with its nonces blanked, to compare two of them.
+pub fn without_nonce(text: &str) -> String {
+    text.lines().map(|l| if l.contains("membaton-data nonce=") { "" } else { l }).collect::<Vec<_>>().join("\n")
+}
+
 /// The columns schema 7 adds to `session`, in the order of the migration (0018 spec 3, 4, 7).
 pub const SESSION_7: [&str; 21] = [
     "summary_item", "summary_record_sha", "summary_more", "retry_reason", "block_len", "block_parser",
@@ -258,8 +301,17 @@ pub const DROPPED_12: [(&str, &str); 13] = [
     ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
 ];
 
+/// Takes back what schema 18 added (0059 P1), for migration fixtures.
+pub fn to_schema_17(conn: &Connection) {
+    if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("18") {
+        return;
+    }
+    conn.execute_batch("DROP INDEX memory_titles; ALTER TABLE item_shown DROP COLUMN title_only; UPDATE meta SET v='17' WHERE k='schema_version';").unwrap();
+}
+
 /// Takes back what schema 17 added (0057 P1), for migration fixtures.
 pub fn to_schema_16(conn: &Connection) {
+    to_schema_17(conn);
     if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("17") {
         return;
     }

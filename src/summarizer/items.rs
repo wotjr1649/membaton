@@ -20,7 +20,7 @@ const CANDIDATES: usize = 8;
 
 /// Live, ordinary, not in conflict: ?1 the project, ?2 now, ?3 and ?4 the session.
 const LISTABLE: &str = "SELECT m.id, m.kind, m.title, m.body, m.verification = 'confirmed',
-    EXISTS(SELECT 1 FROM item_shown s WHERE s.host = ?3 AND s.session_id = ?4 AND s.memory_id = m.id), m.by_summary, m.host, m.session_id,
+    EXISTS(SELECT 1 FROM item_shown s WHERE s.host = ?3 AND s.session_id = ?4 AND s.memory_id = m.id AND s.title_only = 0), m.by_summary, m.host, m.session_id,
     coalesce(m.words, '')
   FROM memory m WHERE m.project_id = ?1 AND m.state = 'active' AND m.expires_ms > ?2 AND m.standing = 0
     AND m.kind IN ('decision', 'fact', 'lesson', 'reference')
@@ -56,7 +56,7 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
     let host = p.host.as_str();
     let mut found: Vec<Found> = conn
         .prepare(&format!(
-            "{LISTABLE} AND m.id IN (SELECT memory_id FROM item_shown WHERE host = ?3 AND session_id = ?4
+            "{LISTABLE} AND m.id IN (SELECT memory_id FROM item_shown WHERE host = ?3 AND session_id = ?4 AND title_only = 0
                UNION SELECT id FROM memory INDEXED BY memory_summary WHERE host = ?3 AND session_id = ?4 AND by_summary = 1)
              ORDER BY m.seq DESC LIMIT {OWN_MAX}"
         ))?

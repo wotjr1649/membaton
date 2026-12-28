@@ -217,7 +217,7 @@ fn schema_2_migrates_to_3_after_one_backup_and_existing_sessions_count_as_starte
         c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','old','w','p','x',0,0,0,0)", []).unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("17"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("18"));
     let served = |sid: &str| -> i64 { c.query_row("SELECT start_served FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap() };
     assert_eq!(served("old"), 1, "an existing session gets no second start injection");
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','new','w','p','x',0,0,0,0)", []).unwrap();
@@ -1235,4 +1235,36 @@ fn a_cleared_line_acked_but_missed_goes_again_beside_a_decision_delta_and_a_miss
     assert_eq!(out.matches(inject::CLEARED_LINE).count(), 1, "{out}");
     let rows = rig.docs("S");
     assert_eq!(rows[..2], [doc("start", Some("startup"), 1, "resent", Some(rev0)), doc("start", Some("startup"), 2, "pending", None)][..], "{rows:?}");
+}
+
+// ---- 0059: a start that is the list of titles alone ----
+
+#[test]
+fn a_missed_block_of_titles_is_withdrawn_or_made_again_without_them_and_a_delivered_one_is_not_sent_again() {
+    for (delivered, decided) in [(false, false), (false, true), (true, true)] {
+        let rig = Rig::new();
+        let (t, h) = (rig.t, Host::Claude);
+        rig.resume_switch("on");
+        let project = rig.other(t).project_id;
+        insert_item(&rig.core.conn(), &project, "fact", "the only fact", t + 30 * D);
+        let block = rig.start_from(h, "S", "startup", None, t + 1000).output;
+        assert_eq!(title_list(&block).map(|l| l.0.len()), Some(1), "{block}");
+        assert_eq!(rig.hook(h, "prompt", "S", t + 1500).output, "");
+        if delivered {
+            append(&rig.tp("S"), &[rec(h, "SessionStart", &block)]);
+        }
+        rig.check(h, "S", t + 3000);
+        assert_eq!(rig.rows("S"), [led("start", if delivered { "delivered" } else { "missed" }, 1, 0)]);
+        if decided {
+            rig.decide("a", "a decision since", t + 4000);
+        }
+        if delivered {
+            assert_eq!(rig.start_from(h, "S", "resume", None, t + 5000).output, "");
+        }
+        let p = rig.hook(h, "prompt", "S", t + 6000).output;
+        assert!(title_list(&p).is_none() && !p.contains("the only fact") && p.contains("a decision since") == decided, "{p}");
+        let first = &rig.rows("S")[0];
+        assert_eq!(first.1, match (delivered, decided) { (true, _) => "delivered", (_, true) => "resent", _ => "withdrawn" });
+        assert_eq!(p.is_empty(), !decided);
+    }
 }

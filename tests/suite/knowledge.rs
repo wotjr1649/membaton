@@ -276,7 +276,13 @@ fn an_unaware_session_leaves_both_in_conflict_and_an_aware_one_replaces() {
     let a4 = b.write(&early, json!({"topic_key": "cache", "expected_revision": 3, "title": "cache", "body": "cache is off"}));
     assert!(a4.get("conflicts_with").is_none(), "{a4}");
     let early2 = b.codex("early2");
+    let early3 = b.codex("early3");
     let fresh = b.write(&early, json!({"topic_key": "cache", "title": "cache", "body": "cache is gone"}));
+    // its title alone is no knowledge of what it says (0059)
+    b.env.db().execute("INSERT INTO item_shown(host, session_id, memory_id, title_only) VALUES ('codex', 'early3', ?1, 1)", [id(&fresh)]).unwrap();
+    let titled = b.write(&early3, json!({"topic_key": "cache", "title": "cache", "body": "cache is elsewhere"}));
+    assert_eq!(titled["conflicts_with"], fresh["id"], "{titled}");
+    b.env.db().execute("DELETE FROM memory WHERE id=?1", [id(&titled)]).unwrap();
     // shown to it: it replaces
     b.env.db().execute("INSERT INTO item_shown(host, session_id, memory_id) VALUES ('codex', 'early2', ?1)", [id(&fresh)]).unwrap();
     let shown = b.write(&early2, json!({"topic_key": "cache", "title": "cache", "body": "cache is back"}));

@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 17"),
+        ("[ok] database:", "integrity ok, schema 18"),
         ("[ok] last prune:", "not yet"),
         ("[ok] backups:", "no migration backups; the daemon's hourly tick keeps only the newest backup and deletes it once its name time and its file time are both more than 7d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
@@ -589,6 +589,8 @@ fn the_memory_counts_line_counts_sessions_per_host_and_the_items_given() {
     }
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('claude', 'c1', 'w', 'p1', 'x', 0, 0, 0, 0)", []).unwrap();
     c.execute("INSERT INTO item_shown(host, session_id, memory_id) SELECT 'claude', 'c1', id FROM memory WHERE id IN (1, 5, 6)", []).unwrap();
+    // a title alone gives no item (0059)
+    c.execute("INSERT INTO item_shown(host, session_id, memory_id, title_only) VALUES ('claude', 'c1', 2, 1)", []).unwrap();
     drop(c);
     let r = lab.run();
     assert_eq!(
@@ -600,6 +602,38 @@ fn the_memory_counts_line_counts_sessions_per_host_and_the_items_given() {
     let r = lab.run();
     assert_eq!(line(&r), "[ok] memory counts: the sessions of the last 7 days are not recorded while metrics.enabled is off. 1 of 4 live facts, lessons and references were given to a session (a lower bound).");
     assert_eq!(r.errors, 0, "{}", r.text());
+}
+
+/// 0059 spec 4: of the sessions that started, those seen for 15 minutes or more by their `session` row, and how many of these used memory.
+#[test]
+fn the_memory_counts_line_counts_the_long_sessions_apart() {
+    let lab = Lab::good();
+    let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let put = |host: &str, sid: &str, searched: bool, span: Option<i64>| {
+        for point in [Some("session_start"), searched.then_some("mcp:memory_recall")].into_iter().flatten() {
+            c.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, 1, 0, 100, 0)", rusqlite::params![now - 1000, host, sid, point]).unwrap();
+        }
+        if let Some(span) = span {
+            c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES (?1, ?2, 'w', 'p1', 'x', ?3, ?3 + ?4, 0, 0)", rusqlite::params![host, sid, now, span]).unwrap();
+        }
+    };
+    let quarter = 15 * 60_000;
+    put("claude", "searched", true, Some(quarter));
+    put("claude", "did-not", false, Some(10 * quarter));
+    put("claude", "short", true, Some(quarter - 1));
+    put("claude", "no-row", true, None);
+    put("claude", "back", true, Some(-quarter));
+    // no long one: the part is absent
+    put("codex", "short", true, Some(0));
+    drop(c);
+    let line = |r: &Report| r.lines.iter().find(|l| l.contains("] memory counts:")).cloned().unwrap_or_default();
+    assert_eq!(
+        line(&lab.run()),
+        "[ok] memory counts: last 7 days: Claude 5 sessions started, 4 of them searched or opened memory, 2 of them were seen for 15 minutes or more, 1 of these searched or opened memory, 100 estimated tokens at a start on average; Codex 1 session started, 1 of them searched or opened memory, 100 estimated tokens at a start on average. 0 of 0 live facts, lessons and references were given to a session (a lower bound)."
+    );
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "metrics": {"enabled": false}}).to_string()).unwrap();
+    assert_eq!(line(&lab.run()), "[ok] memory counts: the sessions of the last 7 days are not recorded while metrics.enabled is off. 0 of 0 live facts, lessons and references were given to a session (a lower bound).");
 }
 
 /// 0044 spec 2.3: how many entries left a handoff document for space in the last 7 days, by section; `agreed` among them warns.
