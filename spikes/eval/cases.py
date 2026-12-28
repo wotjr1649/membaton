@@ -18,7 +18,8 @@ WORKS, M = E["WORKS"], runpy.run_path(str(HERE / "marks.py"))
 kind, KINDS = M["kind"], M["KINDS"]
 SECTIONS = ("changed", "agreed", "tried", "open", "next")
 DEBUG_ONLY = WORKS["DEBUG_ONLY"]
-LEDGER = E["MAIN"] / "artifacts" / "0055" / "ledger.jsonl"  # of every plan and worktree of change 0055, so that no option hides what has run
+LEDGER = E["MAIN"] / "artifacts" / "0065" / "ledger.jsonl"  # of every plan, terminal and worktree of change 0065, so that no option hides what has run
+CAP = 480  # the provider calls of change 0065 in all (its spec 7.1), those of a part that is run again among them
 ORDER = (("draft", None), ("judged", "steps"), ("judged", "documents"), ("judged", "items"), ("alarm", "steps"), ("compare", "steps"))  # 0053 spec 3.6; the last one decides nothing
 
 
@@ -641,6 +642,7 @@ class Runner:
         self.home = self.dir / "mbhome"
         self.home.mkdir()
         self.done = 0  # the relay's own count
+        self.reserve = None if a.backend == "stub" else a.reserve
         self.late = {}  # runs without an answer, with what read() needs to look at them again
         self.env = test_env(self.home)
         self.port = free_port()
@@ -656,6 +658,12 @@ class Runner:
 
     def calls(self):
         return E["provider_calls"](self.home / "membaton.db")
+
+    def capped(self):
+        """Stops the part when so few of the calls reserved for it are left that a summary under way could pass them."""
+        made = self.calls()
+        if self.reserve is not None and (made is None or M["at_cap"](max(made, self.done), self.reserve)):
+            raise Stopped("the calls reserved for this part are used")
 
     def cli(self, *a, cwd=None, **more):
         return subprocess.run([self.a.exe, *a], env={**self.env, **more}, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=120)
@@ -734,12 +742,19 @@ class Runner:
             self.unshown.append(f"{case['id']}: {e}")
             return 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stub"}}
 
+    @staticmethod
+    def whole_input(u):
+        return sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+
     @classmethod
     def relayed_error(cls, j):
-        """What the product's claude backend makes of a result without an answer (claude.rs), in the words of the API: a usage limit, an answer
-        that does not fit the schema, or a failed call that is tried again. None: there is an answer."""
+        """What the product's claude backend makes of a result without an answer (claude.rs), in the words of the API: a cut answer, a usage limit,
+        an answer that does not fit the schema, or a failed call that is tried again. None: there is an answer."""
         if not j.get("is_error"):
             return None if isinstance(j.get("structured_output"), dict) else (200, cls.message({}))
+        if j.get("api_error") == "max_output_tokens" or j.get("subtype") == "error_max_structured_output_retries" and j.get("stop_reason") == "max_tokens":
+            u = j.get("usage") or {}
+            return 200, {**cls.message({}, tokens=(cls.whole_input(u), u.get("output_tokens") or 0)), "stop_reason": "max_tokens"}  # the product asks once more with twice the limit
         if j.get("api_error_status") == 429:
             return 429, {"type": "error", "error": {"type": "rate_limit_error", "message": "relay"}}
         if j.get("api_error_status") is None and j.get("subtype") == "error_max_structured_output_retries":
@@ -755,10 +770,12 @@ class Runner:
         try:
             keep = {k: v for k, v in self.env.items() if not k.startswith("MEMBATON")}
             keep |= {k: os.environ[k] for k in ("CLAUDE_CODE_OAUTH_TOKEN",) if k in os.environ}
-            keep["CLAUDE_CONFIG_DIR"] = str(tmp / "cfg")
+            keep |= {"CLAUDE_CONFIG_DIR": str(tmp / "cfg"), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(body["max_tokens"])}
             (tmp / "cwd").mkdir()
+            said = body["system"]  # a text, or since 0065 blocks with a mark for the cache, which the command has no place for
+            said = said if isinstance(said, str) else "".join(b["text"] for b in said)
             cmd = [self.a.claude, "-p", "--model", self.a.claude_model, "--effort", "low", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                   "--no-session-persistence", "--output-format", "json", "--json-schema", json.dumps(body["output_config"]["format"]["schema"], separators=(",", ":")), "--system-prompt", body["system"]]
+                   "--no-session-persistence", "--output-format", "json", "--json-schema", json.dumps(body["output_config"]["format"]["schema"], separators=(",", ":")), "--system-prompt", said]
             r = subprocess.run(cmd, input=body["messages"][0]["content"].encode(), env=keep, cwd=tmp / "cwd", capture_output=True, timeout=115)  # under the product's own limit of 120 s
             j = json.loads(r.stdout.decode("utf-8", "replace"))
             u = j.get("usage") or {}
@@ -766,7 +783,7 @@ class Runner:
                 print("relay: no answer", j.get("subtype"), j.get("api_error_status"), flush=True)
                 return bad
             self.models.update((j.get("modelUsage") or {}).keys())
-            return 200, self.message(j["structured_output"], self.a.claude_model, (sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")), u.get("output_tokens") or 0))
+            return 200, self.message(j["structured_output"], self.a.claude_model, (self.whole_input(u), u.get("output_tokens") or 0))
         except Exception as e:
             print("relay:", type(e).__name__, flush=True)
             return failed
@@ -886,6 +903,7 @@ class Runner:
                 cause = stop_cause(c, since)
             if cause:
                 raise Stopped(cause)
+            self.capped()
             time.sleep(0.3)
         row = self.read(name, case, a, known, declared)
         if not row["answer"]:
@@ -895,7 +913,8 @@ class Runner:
     def read(self, name, case, a, known, declared, closed=False):
         """The row of a run as the database stands now. closed: the ten minutes were over without an answer, whatever came later."""
         with self.db() as c:
-            log = [dict(r) for r in c.execute("SELECT outcome, model, in_tokens, out_tokens, latency_ms FROM summary_log WHERE session_id=?", (a,))]
+            more = [n for n in ("reasoning_tokens", "cached_tokens", "written_tokens") if n in columns(c, "summary_log")]
+            log = [dict(r) for r in c.execute(f"SELECT {', '.join(['outcome', 'model', 'in_tokens', 'out_tokens', 'latency_ms', *more])} FROM summary_log WHERE session_id=?", (a,))]
         ok = answered(log, self.has("turn", a), closed)
         db = self.home / "membaton.db"
         docs = [d for d in E["doc_rows"](db, strict=True) if d["project_id"] == known["project"]]
@@ -960,7 +979,7 @@ def plan_of(a, cases):
     limit = lambda c: kind(c["id"]) in M["LIMITS"]
     only = set((a.only or "").split(","))
     if a.plan == "draft":
-        return [(c, 1 if a.backend == "stub" else 5) for c in order if not a.only or c["id"] in only]
+        return [(c, 1 if a.backend == "stub" else (a.runs or (1, 5))[1]) for c in order if not a.only or c["id"] in only]
     if a.plan == "limit":
         return [(c, 5) for c in order if limit(c)]
     if a.plan == "compare":
@@ -1015,8 +1034,17 @@ def judged_before(plan, declared, past):
 
 
 def end_line(line, ended, calls, whole):
-    """The line that ends a part, or None while its daemon still runs: what it stored may still change, so the part stays without an end."""
+    """The line that ends a part, or None while its daemon still runs: what it stored may still change, so the part stays without an end. A part that
+    is not whole may have been stopped in a summary, whose calls no log shows; calls None: the log cannot be read."""
+    kept = line.get("reserve")
+    if kept is not None and (calls is None or not whole):
+        calls = kept if calls is None else min(kept, calls + M["ONE_SUMMARY"])
     return {"close": line["open"], "at": time.strftime("%Y-%m-%d %H:%M:%S"), "calls": calls, "whole": whole} if ended else None
+
+
+def spent():
+    """The calls of the parts that ended and what the others reserved: one without an end keeps its reservation."""
+    return sum(x["calls"] if "close" in x else x.get("reserve") or 0 for x in parts())
 
 
 def write_line(line):
@@ -1040,6 +1068,9 @@ def begin(a, plan, declared, line):
     """Writes the line that begins a part, or says why it may not start any more: another driver can have begun it since the first look."""
     with alone():
         why = may_start(a, plan, declared)
+        need = line.get("reserve") or 0  # run() starts no paid part without one
+        if not why and (left := CAP - spent()) < need:
+            why = f"{left} of {CAP} calls are left and this part reserves {need}: the owner is asked"
         if not why:
             write_line(line)
     return why
@@ -1246,6 +1277,10 @@ def run(a):
     if not why and a.backend != "stub":
         why = may_start(a, plan, declared)
     part = a.out.with_name(a.out.name + ".part")
+    first = a.runs[0] if a.runs and a.backend != "stub" else 1
+    wanted = sum(n - first + 1 for _, n in plan)
+    if not why and a.backend != "stub" and not (a.reserve or 0) > M["STOP_AT"]:
+        why = "a part names the calls it reserves, more than the few at which it stops"
     if not why and (a.out.exists() or part.exists()):
         why = "its rows file is there already"
     if why:
@@ -1257,7 +1292,7 @@ def run(a):
     else:
         r.serve(r.stub if a.backend == "stub" else r.relay)
     line = {"open": secrets.token_hex(8), "plan": a.plan, "set": a.set, "backend": a.backend, "declaration": a.declaration_sha256, "declaration_file": str(a.declaration.resolve()) if a.declaration else None,
-            "out": str(a.out), "dir": str(r.dir), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+            "out": str(a.out), "dir": str(r.dir), "reserve": a.reserve, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
     if a.backend != "stub" and (why := begin(a, plan, declared, line)):  # before the daemon: a judged set whose driver is killed was begun all the same
         raise SystemExit(f"not started: {why}")
     daemon, whole = subprocess.Popen([a.exe, "daemon", "run"], env=r.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), False
@@ -1276,14 +1311,15 @@ def run(a):
             r.settings(backends=["codex"], codex_path=str(a.codex), codex={"model": a.codex_model, "effort": a.codex_effort})
         with open(part, "x", encoding="utf-8") as f:
             f.write(json.dumps({"plan": a.plan, "set": a.set, "backend": a.backend, "exe": M["sha"](a.exe), "declaration": a.declaration_sha256, "at": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
-            for n in range(1, max(k for _, k in plan) + 1):
+            for n in range(first, max(k for _, k in plan) + 1):
                 for case, runs in plan:
                     if n > runs or stopped:
                         continue
                     try:
+                        r.capped()
                         row = r.one(case, n, a.declaration_sha256)
                     except Stopped as e:
-                        stopped = f"a setup error in {case['id']}-{n} stopped the backend {e}"
+                        stopped = f"stopped in {case['id']}-{n}: {e}"
                         continue
                     if case["id"] in facts:
                         row["facts"] = facts[case["id"]]
@@ -1291,7 +1327,7 @@ def run(a):
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                     f.flush()
                     print(row["run"], "no answer" if not row["answer"] else sorted(row["flags"]) or "clean", [x["outcome"] for x in row["log"]], row["beside"] or "", flush=True)
-        whole = not stopped and len(rows) == sum(n for _, n in plan)
+        whole = not stopped and len(rows) == wanted
     finally:
         print("stop", r.cli("daemon", "stop").stdout.strip())
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -1302,10 +1338,10 @@ def run(a):
             settle(part, a.out, rows, whole)  # before the ledger's line: a part whose rows are not there is not whole
         if not ended:
             stopped = "the daemon did not end: the part is not whole"
-        if a.backend != "stub" and (closing := end_line(line, ended, r.calls(), whole)):
+        if a.backend != "stub" and (closing := end_line(line, ended, None if (made := r.calls()) is None else max(made, r.done), whole)):
             write_line(closing)  # only now: a summary that ended while the daemon stopped has logged its calls
     models = sorted({m for x in rows for m in x["models"]})
-    print(f"{len(rows)} of {sum(n for _, n in plan)} runs, {r.calls()} calls, models {models}, " + (stopped or "whole"))
+    print(f"{len(rows)} of {wanted} runs, {r.calls()} calls, models {models}, " + (stopped or "whole"))
     if a.plan == "draft":
         print(draft_rule(cases, rows))
     print("runs noted for the reader: " + ", ".join(f"{n} {c}" for n, c in counted(rows).items()))
@@ -1668,7 +1704,7 @@ def selfcheck():
         check("seeding: the last release's one document", got["old"], ([("Move ", ["Photos ", "Copy th", "Written"], ["summarizer"] * 2 + ["agent"], True)], True))
 
         # plans and stops
-        ns = lambda **k: types.SimpleNamespace(**{"plan": "judged", "set": "works", "backend": "codex", "limits": "s1-x,s3-x", "only": None, "declaration": None, "declaration_sha256": "d", "exe": str(t / "exe"), "dir": t / "run",
+        ns = lambda **k: types.SimpleNamespace(**{"plan": "judged", "set": "works", "backend": "codex", "limits": "s1-x,s3-x", "only": None, "runs": None, "reserve": None, "declaration": None, "declaration_sha256": "d", "exe": str(t / "exe"), "dir": t / "run",
                                                   "codex_home": None, "codex": None, "claude": None, "cases": [], "codex_model": "m", "codex_effort": "e", "claude_model": "c", **k})
         size = lambda **k: (lambda p: (len(p), sum(n for _, n in p)))(plan_of(ns(**k), cases))
         check("plans: cases and runs", {k: size(**v) for k, v in {"works": {}, "documents": {"set": "documents"}, "items": {"set": "items"}, "speakers": {"set": "speakers"}, "draft": {"plan": "draft"}, "limit": {"plan": "limit"}, "alarm": {"plan": "alarm", "set": None},
@@ -1753,6 +1789,35 @@ def selfcheck():
             write_line(one)
         other.join(15)
         check("0053 spec 3.1: of two drivers that both may start a part only one begins it", (waits, got, (t / "ledger").read_text(encoding="utf-8").count('"judged"')), (True, ["the set was begun under this declaration"], 1))
+        # change 0065: one cap over every part and terminal
+        draft = ns(**two)
+        opens = lambda n, k: begun(n, "draft", None, reserve=k)
+        room = lambda k, *lines: (said(*lines), begin(draft, plan_of(draft, cases), {}, opens("new", k)), spent())[1:]
+        left = lambda n, k: f"{n} of 480 calls are left and this part reserves {k}: the owner is asked"
+        check("0065: a part starts only when what it reserves is left; one that ended counts by its calls, one without an end by its reservation",
+              [room(40), room(41, opens(1, 440)), room(40, opens(1, 440)), room(400, opens(1, 440), end(1, calls=80)), room(401, opens(1, 440), end(1, calls=80)), room(1, opens(1, 200), end(1, calls=180, whole=False), opens(2, 300))],
+              [(None, 40), (left(40, 41), 440), (None, 480), (None, 480), (left(400, 401), 80), (left(0, 1), 480)])
+        said(opens(1, 420))
+        got = []
+        ends = [threading.Thread(target=lambda n=n: got.append(begin(draft, plan_of(draft, cases), {}, opens(n, 40)))) for n in ("x", "y")]
+        for th in ends:
+            th.start()
+        for th in ends:
+            th.join(15)
+        check("0065: of two terminals that both want the last calls one gets them", (sorted(got, key=str), spent()), (sorted([None, left(20, 40)], key=str), 460))
+        ends = lambda *x: {k: v for k, v in end_line(opens(1, 60), *x).items() if k == "calls"}["calls"]
+        check("0065: a whole part gives back what it did not use; one that was stopped is charged for a summary under way, one whose log cannot be read for all",
+              (ends(True, 24, True), ends(True, 24, False), ends(True, 58, False), ends(True, None, True), end_line(opens(1, 60), False, 24, True)), (24, 24 + M["ONE_SUMMARY"], 60, 60, None))
+        r = Runner.__new__(Runner)
+        def stops(reserve, made, relayed=0):
+            r.reserve, r.done, r.calls = reserve, relayed, lambda: made
+            try:
+                return r.capped()
+            except Stopped as e:
+                return str(e)
+        full = "the calls reserved for this part are used"
+        check("0065: a part stops while a summary under way still fits its reservation", [stops(40, 29), stops(40, 30), stops(40, 3, 30), stops(40, None), stops(None, 10 ** 6)], [None, full, full, full, None])
+        check("0065: the runs of a stage", [[n for _, n in plan_of(ns(**{**two, "runs": k}), cases)] for k in ((1, 2), (3, 5), None)], [[2, 2], [5, 5], [5, 5]])
         said({**one, "dir": "x", "out": "y"}, {"close": "1", "at": "z", "calls": 15, "cut": False, "whole": True}, begun(2, "draft", None))
         check("a part whose daemon did not end gets no end in the ledger, so it is not whole", (end_line(begun(1, "alarm", "steps"), False, 30, True), {k: v for k, v in end_line(begun(1, "alarm", "steps"), True, 30, True).items() if k != "at"}),
               (None, {"close": "1", "calls": 30, "whole": True}))
@@ -1802,6 +1867,18 @@ def selfcheck():
         # the relay beside a command
         told = [Runner.relayed_error(j) for j in ({"structured_output": {"a": 1}}, {"structured_output": None}, {"is_error": True, "api_error_status": 429},
                                                   {"is_error": True, "subtype": "error_max_structured_output_retries"}, {"is_error": True, "api_error_status": 500}, {"is_error": True})]
+        cut = [Runner.relayed_error({"is_error": True, "usage": {"input_tokens": 1, "cache_read_input_tokens": 2, "output_tokens": 9}, **j}) for j in ({"api_error": "max_output_tokens"}, {"subtype": "error_max_structured_output_retries", "stop_reason": "max_tokens"})]
+        check("0065: the relay tells a cut answer with its tokens", [(x[0], x[1]["stop_reason"], x[1]["usage"]) for x in cut], [(200, "max_tokens", {"input_tokens": 3, "output_tokens": 9})] * 2)
+        fake = t / "claude.py"  # writes down what the relay hands to the command
+        fake.write_text("import json,os,sys\na=sys.argv\nprint(json.dumps({'is_error': False, 'usage': {'input_tokens': 5, 'output_tokens': 6}, 'modelUsage': {'m': {}}, 'structured_output': {'said': a[a.index('--system-prompt') + 1], 'most': os.environ['CLAUDE_CODE_MAX_OUTPUT_TOKENS'], 'effort': a[a.index('--effort') + 1], 'input': sys.stdin.read()}}))", encoding="utf-8")
+        shim = t / "claude.cmd"
+        shim.write_text(f'@"{sys.executable}" -I "{fake}" %*\n', encoding="utf-8")
+        r = Runner.__new__(Runner)
+        r.a, r.done, r.models, r.env = argparse.Namespace(claude=str(shim), claude_model="haiku"), 0, set(), test_env("none")
+        ask = lambda system: r.relay({"system": system, "max_tokens": 8000, "messages": [{"content": "in"}], "output_config": {"format": {"schema": {}}}})
+        told_ = [ask(s) for s in ("be brief", [{"type": "text", "text": "be brief", "cache_control": {"type": "ephemeral"}}])]
+        check("0065: the relay hands on the instruction as text, whether or not it comes in blocks, and the limit of the answer",
+              ([json.loads(x[1]["content"][0]["text"]) for x in told_], r.done), ([{"said": "be brief", "most": "8000", "effort": "low", "input": "in"}] * 2, 2))
         check("the relay tells a usage limit, an unusable answer and a failed call apart", [x and (x[0], x[1].get("content", [{}])[0].get("text")) for x in told],
               [None, (200, "{}"), (429, None), (200, "{}"), (529, None), (529, None)])
         ask = "import json,sys,urllib.request as u;p=u.build_opener(u.ProxyHandler({}));g=lambda *a:json.loads(p.open(u.Request('http://127.0.0.1:'+sys.argv[1]+'/',*a)).read());sys.exit(7 if g()['model']=='haiku' and g(b'{\"n\":3}')=={'got':3} else 1)"
@@ -1851,7 +1928,7 @@ def selfcheck():
         no = subprocess.run([sys.executable, "-I", "-X", "utf8", __file__, "run", "--plan", "limit", "--backend", "stub", "--exe", str(t / "x"), "--cases", str(t / "x"), "--dir", str(t / "x"), "--out", str(t / "x"), "--ledger", str(t / "x")],
                             capture_output=True, text=True, encoding="utf-8").stderr
         check("one ledger for all plans and worktrees: in the main checkout, no option changes it, the self-check does not write there",
-              (real, "unrecognized arguments: --ledger" in no, stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0055" / "ledger.jsonl", True, True))
+              (real, "unrecognized arguments: --ledger" in no, stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0065" / "ledger.jsonl", True, True))
         globals()["LEDGER"] = real
 
     text = "<document>\nHandoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n</document>\n<turns>\nUser: Move the photos 99\n</turns>\n<known_items>\n- [15] decision, confirmed: Upload retries\n</known_items>\n<question>\nwork: which work are the turns on?\n- 14: Move the photos\n</question>"
@@ -1894,6 +1971,8 @@ def main():
     r.add_argument("--facts", type=Path, help="a list of facts that no pattern can tell, as <case>/says<n>: both readers judge them; needed once a mark is judged")
     r.add_argument("--limits", help="the two limit cases that are judged, by id")
     r.add_argument("--only", help="plan draft: the cases, by id")
+    r.add_argument("--runs", type=lambda t: tuple(map(int, t.split("-"))), help="plan draft: the runs of each case, as 1-2 or 3-5, instead of all five")
+    r.add_argument("--reserve", type=int, help="the most provider calls of this part, taken from the cap of the change while it runs")
     r.add_argument("--label", default="right", choices=["right", "rule_only", *WRONG], help="backend stub: the answer it gives")
     r.add_argument("--codex", type=Path, help="the Codex executable")
     r.add_argument("--codex-home", type=Path, help="the marked Codex test home")
@@ -1926,6 +2005,8 @@ def main():
         bad = try_patterns(pats, json.loads(a.wordings.read_text(encoding="utf-8")))
         print("\n".join(bad) or "every pattern judges its wordings rightly")
         return 1 if bad else 0
+    if a.runs and not (a.plan == "draft" and len(a.runs) == 2 and 1 <= a.runs[0] <= a.runs[1] <= 5):
+        ap.error("--runs is for plan draft, two numbers from 1 to 5")
     if a.plan == "judged" and not a.set:
         ap.error("--plan judged needs --set")
     if a.backend == "codex" and not (a.codex_model and a.codex_effort):
