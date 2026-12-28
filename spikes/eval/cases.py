@@ -1033,11 +1033,11 @@ def judged_before(plan, declared, past):
     return None
 
 
-def end_line(line, ended, calls, whole):
+def end_line(line, ended, calls, whole, due=False):
     """The line that ends a part, or None while its daemon still runs: what it stored may still change, so the part stays without an end. A part that
-    is not whole may have been stopped in a summary, whose calls no log shows; calls None: the log cannot be read."""
+    is not whole, or in which a summary was due at the stop, may have been stopped in one, whose calls no log shows; calls None: the log cannot be read."""
     kept = line.get("reserve")
-    if kept is not None and (calls is None or not whole):
+    if kept is not None and (calls is None or not whole or due):
         calls = kept if calls is None else min(kept, calls + M["ONE_SUMMARY"])
     return {"close": line["open"], "at": time.strftime("%Y-%m-%d %H:%M:%S"), "calls": calls, "whole": whole} if ended else None
 
@@ -1338,7 +1338,7 @@ def run(a):
             settle(part, a.out, rows, whole)  # before the ledger's line: a part whose rows are not there is not whole
         if not ended:
             stopped = "the daemon did not end: the part is not whole"
-        if a.backend != "stub" and (closing := end_line(line, ended, None if (made := r.calls()) is None else max(made, r.done), whole)):
+        if a.backend != "stub" and (closing := end_line(line, ended, None if (made := r.calls()) is None else max(made, r.done), whole, any(not x["answer"] for x in rows) or E["summary_due"](r.home / "membaton.db"))):
             write_line(closing)  # only now: a summary that ended while the daemon stopped has logged its calls
     models = sorted({m for x in rows for m in x["models"]})
     print(f"{len(rows)} of {wanted} runs, {r.calls()} calls, models {models}, " + (stopped or "whole"))
@@ -1806,8 +1806,8 @@ def selfcheck():
             th.join(15)
         check("0065: of two terminals that both want the last calls one gets them", (sorted(got, key=str), spent()), (sorted([None, left(20, 40)], key=str), 460))
         ends = lambda *x: {k: v for k, v in end_line(opens(1, 60), *x).items() if k == "calls"}["calls"]
-        check("0065: a whole part gives back what it did not use; one that was stopped is charged for a summary under way, one whose log cannot be read for all",
-              (ends(True, 24, True), ends(True, 24, False), ends(True, 58, False), ends(True, None, True), end_line(opens(1, 60), False, 24, True)), (24, 24 + M["ONE_SUMMARY"], 60, 60, None))
+        check("0065: a whole part gives back what it did not use; one that was stopped, or that left a run without its answer, is charged for a summary under way, one whose log cannot be read for all",
+              (ends(True, 24, True), ends(True, 24, True, True), ends(True, 24, False), ends(True, 58, False), ends(True, None, True), end_line(opens(1, 60), False, 24, True)), (24, 24 + M["ONE_SUMMARY"], 24 + M["ONE_SUMMARY"], 60, 60, None))
         r = Runner.__new__(Runner)
         def stops(reserve, made, relayed=0):
             r.reserve, r.done, r.calls = reserve, relayed, lambda: made

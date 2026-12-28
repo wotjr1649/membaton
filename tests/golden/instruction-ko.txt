@@ -50,9 +50,9 @@ items
 </rules>
 
 <examples>
-Fields not named are empty, false or 0.
+Fields not named are empty, false or 0; an item shows only its body.
 1. No document. User: Subtitle the lectures, every line at most 42 characters. Try the small model first, and publish nothing before the timing is right. Assistant: The small model drops names, the medium one does not. The timing is off.
-_rules: "every line at most 42 characters" holds; "Try the small model first" turn; "publish nothing before the timing is right" step. goal: Subtitle the lectures. agreed, each with its _rules quote: "Subtitle lines have at most 42 characters"; "Publish nothing", step "timing". tried: "Small model: drops names". open: "Correct the timing". items: decision "Subtitle lines have at most 42 characters"; lesson "The small subtitle model drops names, the medium one does not".
+_rules: "every line at most 42 characters" holds; "Try the small model first" turn; "publish nothing before the timing is right" step. goal: Subtitle the lectures. agreed, each with its _rules quote: "Subtitle lines have at most 42 characters"; "Publish nothing", step "timing". tried: "Small model: drops names". open: "Correct the timing". items: decision "Subtitle lines have at most 42 characters"; lesson "The small subtitle model drops names".
 2. Work 7 shows [3] (user) Reports go out on Mondays at 9 as PDF. Known item 12 (confirmed) says the same. User: Send the reports on Tuesdays from now on.
 _rules: "Send the reports on Tuesdays from now on" holds. agreed, with that quote: "Reports go out on Tuesdays at 9 as PDF". remove: 3. items, with that quote: the whole text of 12 with Tuesdays, replaces 12. work: 7.
 3. Work 7, goal Redesign the export page, shows [5] (agent) open: Rename the export button. A commit renames it. User: Thanks. What does the --dry flag do? Assistant: It writes nothing.
