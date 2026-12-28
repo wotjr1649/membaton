@@ -130,6 +130,41 @@ fn no_text_of_the_data_can_open_or_close_a_part() {
     assert!(input.matches("Klingon").count() >= 8, "each part was tried: {input}");
 }
 
+/// Spec 3.2: what each part costs is counted as it is sent, so an input of a token over the limit is cut and one a little under it is whole.
+#[test]
+fn an_input_is_cut_when_it_would_pass_the_limit_by_one_token() {
+    let sent = |pad: usize| {
+        let r = Rig::new();
+        r.turn(1, "Start with the bus passes.", "Started.");
+        r.summarize(20, vec![answer(0, "Print the bus passes", &["Bus passes are A6 cards"], json!({}))]);
+        let b = r.lab.transcript("b");
+        r.lab.start(Host::Codex, "B", &b, r.lab.t + 21 * MIN);
+        r.lab.turn(Host::Codex, "B", &b, "q1", "Now the timetable.", "Fine.", r.lab.t + 22 * MIN);
+        r.summarize(40, vec![answer(0, "Reprint the timetable", &[], json!({}))]);
+        r.standing(&[("Paper", "Buy recycled paper only."), ("Ink", "Black ink only.")]);
+        r.known(&["The laser printer jams on thick card", "The office printer takes A4 only"]);
+        for n in 0..3 {
+            commit(&r.lab.repo, &format!("passes{n}.html"));
+            std::fs::write(r.lab.repo.join(format!("draft{n}.txt")), "x").unwrap();
+        }
+        for n in 0..7 {
+            r.turn(900 + n, &"word\n".repeat(200), &"text\n".repeat(200));
+        }
+        r.turn(910, &format!("{}now", "x".repeat(pad)), "Done.");
+        r.summarize(90, vec![]).remove(0)
+    };
+    // pad that brings the whole input to a number of tokens, from one that is measured whole
+    let first = sent(100);
+    assert!(!first.contains("left out]") && tokens(&first) < INPUT_MAX - 100, "{}", tokens(&first));
+    let room = |to: usize| 100 + (to - tokens(&first)) * 100 / 36;
+    let whole = sent(room(INPUT_MAX - 60));
+    assert!(!whole.contains("left out]") && tokens(&whole) > INPUT_MAX - 70, "{}", tokens(&whole));
+    for over in [1, 6] {
+        let cut = sent(room(INPUT_MAX + over) + 3);
+        assert!(cut.contains("[1 earlier answers and 0 earlier prompts left out]") && tokens(&cut) <= INPUT_MAX, "{over}: {}", tokens(&cut));
+    }
+}
+
 /// Spec 3.4: the second call shows another work's document and is not cut again, however much longer that one is.
 #[test]
 fn a_second_call_changes_only_the_document_and_the_question() {
