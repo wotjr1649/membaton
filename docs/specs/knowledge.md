@@ -85,7 +85,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
   - A name **names** a project when it is not the name of the session's own project and exactly one *open* project of that name holds a live item; one that holds none, a legacy checkpoint aside, is not counted. A name that fits several is asked back to the user, and nothing is said about a project before its name is found typed.
   - Closing: `membaton project close` ([CLI](cli.md#memory-commands)) shuts a project to the sessions of every other one from the next call on. Its own sessions notice nothing. Open is the default. Of two projects of one name, closing one opens the way to the other.
   - A prompt that names such a project says once that it has memory ([the line](delivery.md#the-line-on-another-project)).
-  - Known limits. What a session read stays in its context: a later turn, also one that a background agent's result opens, can repeat it, and a summary of that turn may store it in this project; an agent can record it by its own call or in a commit subject. A project with the name of the session's own one is read only after a rename.
+  - Known limits. What a session read stays in its context: a later turn, also one that a background agent's result opens, can repeat it, and a summary of that turn may store it in this project; an agent can record it by its own call or in a commit subject. Text that another program types into the terminal counts as typed. A project with the name of the session's own one is read only after a rename.
 - **Personal items (T5)** apply to every project. They are made only by promoting an item on the user's words, keep its origin, and can be withdrawn. Nothing is promoted automatically.
 
 ## Forgetting

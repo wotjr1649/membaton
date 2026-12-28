@@ -12,7 +12,7 @@ MemBaton keeps what a user and their agents learn while working, so that a later
 | Looked up when needed | Code structure, committed documents, git history, whether tests pass now | The repository is the truth; memory points to it by path or commit and never restates it |
 | Never stored | Secrets, whole conversations, unselected tool output, a model's guess that the user approved something | Cost, privacy, and no authority from memory |
 
-The [knowledge core](knowledge.md) is the contract for this. It is built in stages: T1 is built, and of T2 the [summarizer's items](summarizer-runs.md#items), so the product holds each project's decisions, facts, lessons, references and preferences and the handoff document of each worktree, as [storage](storage.md) describes; the rest of T2 and T3 to T5 are not built.
+The [knowledge core](knowledge.md) is the contract for this. It is built in stages, and its status line says which are built. So far the product holds each project's decisions, facts, lessons, references and preferences and the handoff document of each worktree, as [storage](storage.md) describes, and a session can read [another project](knowledge.md#another-project) whose name the user typed.
 
 Claude Code and Codex can also keep a memory of their own ([Claude Code](https://code.claude.com/docs/en/memory#auto-memory), [Codex](https://learn.chatgpt.com/docs/customization/memories): how to view it and turn it off). MemBaton reads and changes none of it, so a correction or a forget in MemBaton does not change what a host remembers.
 

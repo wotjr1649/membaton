@@ -30,7 +30,7 @@ These are classification rules for transcript readers. Only the [hook digest](su
 
 ## Typed user text
 
-Use these checks for [standing-decision quotes](storage.md#standing-decisions) over MCP and for the [name of another project](#typed-project-name). Read the bound session’s normalized transcript path outside the connection. Recheck host, session, project, binding and path in the write transaction. A changed binding or failed read supplies no evidence. [Digest conflicts](summarizer-runs.md#output) use only the preserved spans that stay in a sent `User:` entry.
+Use these checks for [standing-decision quotes](storage.md#standing-decisions) over MCP and for the [name of another project](#typed-project-name). Read the bound session’s normalized transcript path outside the connection. Recheck host, session, project, binding and path in the write transaction, or for a project's name on the connection that reads its items. A changed binding or failed read supplies no evidence. [Digest conflicts](summarizer-runs.md#output) use only the preserved spans that stay in a sent `User:` entry.
 
 | Host | Typed user text | Strong evidence | Never |
 | --- | --- | --- | --- |

@@ -707,7 +707,7 @@ fn a_prompt_that_names_another_project_says_once_that_it_has_memory() {
         let tp = two.session(host, "S", &[]);
         let (lab, t) = (&two.lab, two.lab.t);
         let say = |sid: &str, tp: &Path, n: i64, text: &str| lab.said(host, sid, tp, &format!("p{n}"), text, t + n * 1000);
-        assert_eq!(say("S", &tp, 1, "an ordinary request"), "", "{host:?}");
+        assert_eq!(say("S", &tp, 1, "an ordinary request in repo"), "", "{host:?}: its own name");
         // the first name of the text, then the second, which had to wait, then none
         assert_eq!(say("S", &tp, 2, "compare second with quetzal-box에서"), line_of("second", 2), "{host:?}");
         assert_eq!(say("S", &tp, 3, "compare second with quetzal-box에서"), line_of("Quetzal-Box", 2), "{host:?}");
@@ -756,8 +756,8 @@ fn a_prompt_gets_no_line_when_its_typed_text_names_no_project() {
         let mut r = lab.req(host, "prompt", "S", &tp);
         (r.prompt, r.sub) = (Some("look in quetzal-box".into()), true);
         assert_eq!(lab.core.hook_at(host, &r, t + 20_000).output, "", "{host:?}");
-        // the same words as the user's own bring it, and with memory off they do not
-        assert_eq!(lab.said(host, "S", &tp, "p8", "look in quetzal-box", t + 30_000), line_of("quetzal-box", 2), "{host:?}");
+        // the same words as the user's own bring it, also behind names that name none, and with memory off they do not
+        assert_eq!(lab.said(host, "S", &tp, "p8", "compare repo, shared, shut-box and empty-box with quetzal-box", t + 30_000), line_of("quetzal-box", 2), "{host:?}");
         let off = two.session(host, "OFF", &[]);
         let mut r = lab.req(host, "prompt", "OFF", &off);
         (r.prompt, r.off) = (Some("memory off".into()), true);
