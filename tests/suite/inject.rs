@@ -244,7 +244,7 @@ fn the_lines_of_the_other_works_leave_before_anything_else_and_their_count_stays
             assert_eq!(rest(&a), rest(&base), "nothing else before them at {max}");
             assert!(out.contains(handoff::OTHERS_HEAD) && out.contains(&format!("\n{} more: `membaton handoff list` shows all.\n", 7 - kept)), "{out}");
         } else {
-            assert!(out.contains("\nOther live works here: 7. handoff_edit without arguments lists them.\n"), "{out}");
+            assert!(out.contains("\nOther live works here: 7. `membaton handoff list` shows all.\n"), "{out}");
         }
         seen.insert(kept);
     }

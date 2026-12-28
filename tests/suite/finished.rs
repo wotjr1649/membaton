@@ -124,6 +124,28 @@ fn a_session_whose_memory_is_off_holds_no_work() {
     }
 }
 
+/// The author of a work whose memory only its marker on disk says is off: what it wrote goes before the choice, which then falls on what is left.
+#[test]
+fn a_work_that_its_author_leaves_empty_is_not_chosen() {
+    // B counts alone, both count, and B is the only live one but for A, which is said to be done
+    for (case, want) in [("alone", 'A'), ("both", 'A'), ("later", '-')] {
+        let (lab, t, a, b) = worked(&[('A', 0), ('B', 30), ('B', 60), ('B', 90), ('B', if case == "both" { 91 } else { 120 })]);
+        let w = t + 121 * MIN;
+        if case == "later" {
+            start(&lab, C, "N", w);
+            lab.sql(&format!("UPDATE session SET work_id=NULL WHERE session_id='N'; UPDATE handoff SET done_ms=1, done_pos=1, done_host='claude', done_session='A' WHERE id={a}"));
+        }
+        mark_off(&lab, X, "B", false);
+        let on = if case == "later" {
+            prompt(&lab, C, "N", "n1", w + 1);
+            work_of(&lab, "N").map_or('-', |id| if id == b { 'B' } else { 'A' })
+        } else {
+            new_session_gets(&lab, "N", w, (a, b))
+        };
+        assert_eq!((on, texts(&lab, b).len()), (want, 0), "{case}");
+    }
+}
+
 /// 1.4: a session that was found gone and of which a hook comes before the choice is there.
 #[test]
 fn a_session_that_comes_back_before_the_choice_holds_its_work() {
@@ -785,7 +807,7 @@ fn a_start_with_a_document_names_the_other_live_works_under_it() {
     assert!(work_of(&lab, "N") == Some(b) && beside(&out) == want, "{out}");
 
     // after compaction the count, also in the copy that a prompt sends again; the copy of another start has the lines
-    let counted = format!("Other live works here: 6. {COUNTED}");
+    let counted = "Other live works here: 6. `membaton handoff list` shows all.".to_string();
     let compact = send(&lab, X, "session-start", "N", w, |r| r.source = Some("compact".into())).output;
     assert!(compact.contains("Goal: goal B\n") && beside(&compact) == [&counted], "{compact}");
     for (i, (source, want)) in [("compact", vec![counted.clone()]), ("resume", want.clone())].into_iter().enumerate() {
@@ -821,6 +843,21 @@ fn a_line_beside_a_document_is_of_no_author_that_is_off_and_its_item_is_recorded
         let counted = format!("Other live works here: 1. {COUNTED}");
         assert_eq!(beside(&out), if unreadable { vec![counted.as_str()] } else { vec![] }, "{out}");
     }
+    // one author's switch empties a work beyond the five lines too, and cuts the first of another's, whose line then is of another author
+    let (lab, t, _, b) = works_ab();
+    let of = |sid: &str, args: Value| call(&lab, C, sid, args).unwrap()["work"].as_i64().unwrap();
+    start(&lab, C, "O", t);
+    let sixth = of("O", json!({"work": 0, "goal": "goal O"}));
+    for i in 0..4 {
+        of("A", json!({"work": 0, "goal": format!("goal {i}")}));
+    }
+    let first = of("O", json!({"work": 0, "goal": "goal first"}));
+    of("A", json!({"work": first, "add": {"next": ["entry of A"]}}));
+    lab.sql(&format!("UPDATE handoff SET revision = revision - 1000 WHERE id={sixth}"));
+    mark_off(&lab, C, "O", false);
+    let out = start(&lab, X, "B", t + 1000);
+    assert_eq!((work_of(&lab, "B"), lab.n("SELECT count(*) FROM handoff WHERE goal <> ''")), (Some(b), 6), "{out}");
+    assert!(beside(&out).len() == 7 && beside(&out)[1].contains("entry of A") && beside(&out)[6].starts_with("1 more: "), "{out}");
     let (mut lab, t, a, _) = works_ab();
     let item = item_on_the_line_of(&lab, a);
     for (source, tokens, shown) in [("compact", 1200, 0), ("startup", 100, 0), ("startup", 1200, 1)] {

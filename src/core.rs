@@ -263,8 +263,7 @@ impl Core {
             let after_clear = r.event == "session-start" && r.source.as_deref() == Some("clear");
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let now = policy::rule_now(&tx, w)?;
-            handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, Some(&visit), now)?;
+            handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, Some(&visit), w)?;
             // reading: compaction is not a trigger (U29), so a compaction session-start marks no handoff
             if r.event == "session-start" && r.source.as_deref() != Some("compact") {
                 summarizer::hand_over(self, &tx, ses)?;

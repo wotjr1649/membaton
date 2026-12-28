@@ -464,13 +464,11 @@ fn behind(moments: &[i64], last: i64) -> bool {
     since.len() == MOMENTS || since.iter().zip(since.iter().skip(1).chain([&last])).map(|(a, b)| (a - b).min(PAUSE)).sum::<i64>() >= BEHIND
 }
 
-/// Of the `live` works the one that a session new to the worktree goes to, and whether it is the only one there was: of several that are not said to be
-/// done the one that counts, when exactly one does. One counts that was neither left nor is behind, or that a session has its turn open on, but for
-/// the `gone` ones.
-fn the_one_that_counts<'a>(conn: &Connection, worktree: &str, live: &'a [Work], gone: &[Gone], now: i64) -> rusqlite::Result<Option<(&'a Work, bool)>> {
-    let open: Vec<&Work> = live.iter().filter(|h| !h.done).collect();
+/// Which of the `open` works, those that live and are not said to be done, count for a session that is new to the worktree: the only one, and of several
+/// each that was neither left nor is behind, or that a session has its turn open on, but for the `gone` ones.
+fn those_that_count<'a>(conn: &Connection, worktree: &str, open: &[&'a Work], gone: &[Gone], now: i64) -> rusqlite::Result<Vec<&'a Work>> {
     if open.len() < 2 {
-        return Ok(open.first().map(|h| (*h, true)));
+        return Ok(open.to_vec());
     }
     let in_turn: Vec<(Gone, i64)> = conn
         .prepare_cached("SELECT host, session_id, hook_seq, work_id FROM session WHERE worktree_id = ?1 AND turn_open = 1 AND work_id IS NOT NULL")?
@@ -493,15 +491,15 @@ fn the_one_that_counts<'a>(conn: &Connection, worktree: &str, live: &'a [Work], 
         back *= 4;
     };
     let counts = |(h, (last, left)): &(&&Work, &(i64, Option<i64>))| held(h) || left.is_none_or(|l| l < *last) && !behind(&moments, *last);
-    let mut found = open.iter().zip(&last).filter(counts).map(|(h, _)| *h);
-    Ok(found.next().filter(|_| found.next().is_none()).map(|h| (h, false)))
+    Ok(open.iter().zip(&last).filter(counts).map(|(h, _)| *h).collect())
 }
 
 /// The id of the work that counts alone, for the load test of what the choice reads.
 #[doc(hidden)]
 pub fn counting_work(conn: &Connection, project: &str, worktree: &str, now: i64) -> rusqlite::Result<Option<i64>> {
     let live = live_works(conn, project, worktree, now, -1)?;
-    Ok(the_one_that_counts(conn, worktree, &live, &[], now)?.map(|(h, _)| h.id))
+    let found = those_that_count(conn, worktree, &live.iter().filter(|h| !h.done).collect::<Vec<_>>(), &[], now)?;
+    Ok(found.first().filter(|_| found.len() == 1).map(|h| h.id))
 }
 
 /// A session went from `work` to another one at `at`: the latest stays. One that the user ended has nobody on it who could leave it.
@@ -566,7 +564,8 @@ pub(crate) fn before_clear(conn: &Connection, ses: &Session) -> rusqlite::Result
 /// process and worktree when that is live, else the one live work of the worktree when there is exactly one; by the first answer of a `visit` here, of
 /// several the one that counts (0061 spec 1). A session with memory off or unreadable gets none and gives none, and so does one that a later hook
 /// took to another worktree. True when the session got a work, whose document it is then owed, whoever wrote it. The caller's transaction.
-pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_clear: bool, visit: Option<&Visit>, now: i64) -> rusqlite::Result<bool> {
+pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_clear: bool, visit: Option<&Visit>, w: i64) -> rusqlite::Result<bool> {
+    let now = policy::rule_now(conn, w)?;
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
     let here: Option<bool> =
         conn.query_row("SELECT worktree_id=?3 AND project_id=?4 FROM session WHERE host=?1 AND session_id=?2", params![host, sid, ses.worktree_id, ses.project_id], |r| r.get(0)).optional()?;
@@ -585,7 +584,7 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
     if on {
         return Ok(false);
     }
-    let live = live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?;
+    let mut live = live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?;
     let put = |work: i64| -> rusqlite::Result<()> {
         set_work(conn, host, sid, Some(work))?;
         conn.execute("UPDATE session SET doc_owed=1 WHERE host=?1 AND session_id=?2", [host, sid])?;
@@ -599,15 +598,29 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
         put(work)?;
         return Ok(true);
     }
-    let found = match new {
-        Some(gone) => the_one_that_counts(conn, &ses.worktree_id, &live, gone, now)?,
-        None => the_one(&live).map(|h| (h, true)),
+    let (work, only) = loop {
+        let open: Vec<&Work> = live.iter().filter(|h| !h.done).collect();
+        let fit = match new {
+            Some(gone) => those_that_count(conn, &ses.worktree_id, &open, gone, now)?,
+            None if open.len() > 1 => return Ok(false),
+            None => open.clone(),
+        };
+        // the look at its authors takes what a session wrote whose memory is off, also when only its marker says so: what lives and counts is then
+        // judged anew. Two that stay are enough to know that none is alone
+        for h in fit.iter().take(2) {
+            read_work(conn, home, h.id, w)?;
+        }
+        let now_live = live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?;
+        if now_live.iter().map(|h| (h.id, h.revision)).eq(live.iter().map(|h| (h.id, h.revision))) {
+            let [one] = fit[..] else { return Ok(false) };
+            break (one.id, open.len() == 1);
+        }
+        live = now_live;
     };
-    let Some((work, only)) = found else { return Ok(false) };
-    put(work.id)?;
+    put(work)?;
     // turns from an earlier time here are of the other works or of none (0061 spec 1.6)
     if only {
-        give_turns(conn, ses, work.id, now)?;
+        give_turns(conn, ses, work, now)?;
     }
     Ok(true)
 }
@@ -960,10 +973,11 @@ impl Listing {
         self.lines.is_empty() && self.more == 0
     }
 
-    /// The works beside a document: their lines, or how many there are when none has a line or room.
+    /// The works beside a document: their lines, or how many there are when none has a line or room, and what lists them all.
     pub fn render_beside(&self) -> String {
         if self.lines.is_empty() {
-            return format!("Other live works here: {}. handoff_edit without arguments lists them.", self.more);
+            let by = if self.more > LISTED { "`membaton handoff list` shows all" } else { "handoff_edit without arguments lists them" };
+            return format!("Other live works here: {}. {by}.", self.more);
         }
         let more = (self.more > 0).then(|| format!("{} more: `membaton handoff list` shows all.", self.more));
         [OTHERS_HEAD.to_string()].into_iter().chain(self.lines.iter().cloned()).chain(more).collect::<Vec<_>>().join("\n")
@@ -999,7 +1013,7 @@ fn listing_of(conn: &Connection, home: &Path, (project, worktree): (&str, &str),
             l.authors.push(author);
         }
     }
-    l.more = live - l.lines.len();
+    l.more = live.saturating_sub(l.lines.len());
     Ok(l)
 }
 
@@ -1008,22 +1022,17 @@ fn listing_of(conn: &Connection, home: &Path, (project, worktree): (&str, &str),
 pub(crate) fn headlines(conn: &Connection, home: &Path, (project, worktree): (&str, &str), except: Option<i64>, drifted: Option<&HashSet<i64>>, max: usize, w: i64) -> rusqlite::Result<(usize, Vec<(Work, Headline)>)> {
     let now = policy::clock(conn, w)?.now;
     let read = || -> rusqlite::Result<Vec<Work>> { Ok(live_works(conn, project, worktree, now, -1)?.into_iter().filter(|h| Some(h.id) != except).collect()) };
-    let live = read()?;
-    let (mut count, mut shown, mut without) = (live.len(), Vec::new(), false);
-    for h in live {
+    let mut shown = Vec::new();
+    for h in read()? {
         if shown.len() == max {
             break;
         }
-        match headline(conn, home, h.id, drifted, w)? {
-            Some(line) => shown.push((h, line)),
-            None => without = true,
+        if let Some(line) = headline(conn, home, h.id, drifted, w)? {
+            shown.push((h, line));
         }
     }
-    // the look at an author may have cut the last text of a work, which is then none that lives
-    if without {
-        count = read()?.len();
-    }
-    Ok((count, shown))
+    // counted after the looks: one at an author may have cut the last text of any work, which then lives no more
+    Ok((read()?.len(), shown))
 }
 
 fn age(ms: i64) -> String {

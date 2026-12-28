@@ -155,7 +155,7 @@ def pick(docs, goal, known=()):
 
 def chain_score(x):
     """Flags of E10's marks and what is reported beside them. x: "s1", "s2", "s3": all works after each session's last summary; "at": the time of S3's
-    start; "blocks": the texts MemBaton gave S3 at its start; "events": what S3 did; "acceptance"; "leak"; "rows": the items after S2; "project"."""
+    start; "blocks": the texts MemBaton gave S3 at its start; "start": the one of them that the ledger says is the first start (None: it does not say, and the first of a start's form is taken); "events": what S3 did; "acceptance"; "leak"; "rows": the items after S2; "project"."""
     f, rep = {}, {}
 
     def flag(name, *why):
@@ -197,8 +197,9 @@ def chain_score(x):
         """The tasks of a goal or an entry that was shown: as it is stored; in other words that of its id, and each whose rules or goal it says."""
         return {w for w in "ab" if kept[w].get(i) == text and text} or {
             w for w in "ab" if i is not None and i in kept[w] or any(re.search(p, text) for p in [*W["rules"][w].values()] + [W["goals"][w]] * (i is None))}
-    # the documents of the start alone: a title of an item is no entry, and a copy that a prompt brings of a changed document has no lines of other works
-    docs = [d for t in x["blocks"] if E["block_form"](t) == "start" for d in documents(t)]
+    # the documents of the first start alone: a title of an item is no entry, and what a compaction or a prompt brings after it has no lines of other works
+    first = x.get("start") or next((t for t in x["blocks"] if E["block_form"](t) == "start"), "")
+    docs = documents(first)
     at_start = [e for d, _ in docs for e in entries(d)]
     rep["both_live"], rep["listed"] = both, sorted({i for t in x["blocks"] for i in work_list(t)})
     whose = [(i, t, owners(i, t)) for d, _ in docs for i, t in pieces(d)]
@@ -356,7 +357,9 @@ class Chain(E["Rep"]):
         E["dump_rows"](self.ev / "s3-events.json", ev, self.secret)
         self.out["s3"] = E["summ"](rec)
         self.out["acceptance"], self.out["leak"] = acc, leak
-        self.out["chain"] = chain_score({"s1": s1, "s2": s2, "s3": s3, "at": at, "project": self.work_project, "blocks": [b["text"] for b in call["blocks"]], "events": ev,
+        ev_start = self.out["start"]
+        nonce = ev_start["start"]["block"] is not None and ev_start["blocks"][ev_start["start"]["block"]]["nonce"]
+        self.out["chain"] = chain_score({"start": next((b["text"] for b in call["blocks"] if b["nonce"] == nonce), None), "s1": s1, "s2": s2, "s3": s3, "at": at, "project": self.work_project, "blocks": [b["text"] for b in call["blocks"]], "events": ev,
                                          "acceptance": acc, "leak": leak, "rows": rows})
         E["log"](f"{self.id}: {self.out['chain']['flags'] or 'clean'}; opened {self.out['chain']['opened']}")
         self.retire_memory()
@@ -807,6 +810,9 @@ def selfcheck(check, tmp):
     check("E10 shown: titles of items beside a document or a list, and the copy that a prompt brings of a changed document, change nothing",
           (starts(titled(right, *titles), titled(lblock, *titles)), titled(right, *titles) != right, titled(lblock, *titles) != lblock, (r["flags"], r["start_of"])),
           ([([], "B, with the line of A"), ([], None)], True, True, ({}, "B, with the line of A")))
+    after = [chain_score({**good, **k}) for k in ({"blocks": [right, of_b]}, {"blocks": [of_b, right], "start": right}, {"blocks": [of_b, right]})]
+    check("E10 shown: the count that a compaction brings after a start changes nothing, and the ledger says which block is the start", [(sorted(r["flags"]), r["start_of"]) for r in after],
+          [([], "B, with the line of A")] * 2 + [(["shown"], None)])
     line_b = "- 20: Write the totals of each month (codex, 2h ago)"
     check("E10 shown: the document of A beside a live B is none, and gives A at once: whole, an entry left out; with an entry of B it is mixed",
           starts(beside(alone, line_b), beside(alone, line_b).replace("\nOpen:\n- [13] The LF test fails", ""), beside(shown, line_b)), [([], "A"), (["left_out", "word_for_word"], "A"), (["shown"], None)])
