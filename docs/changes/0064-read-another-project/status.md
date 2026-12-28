@@ -3,5 +3,5 @@
 - State: **open** since 2026-12-28, on the owner's word ([U311](../../specs/decisions.md#u311)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - P0: the free investigation is done; its counts and notes are private evidence. The owner chose the whole contract with one line at a prompt, and a CLI command to close a project ([U312](../../specs/decisions.md#u312)).
 - Found built: the list first and the body by id, the isolation of projects, the refusal to a session with memory off, a reader of [typed user text](../../specs/transcript.md#typed-user-text), and a column that marks a turn whose answer is not kept, so no schema step is needed.
-- Spec audit ([U15](../../specs/decisions.md#u15)): pending. No product code before its PASS is recorded here.
+- Spec audit ([U15](../../specs/decisions.md#u15)): the first one held it (a project with the session's own name could be opened by id; three points to correct); corrected, the second is pending. No product code before its PASS is recorded here.
 - Next: the audit, then P1.
