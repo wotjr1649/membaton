@@ -1,8 +1,9 @@
-//! The five MCP tools (spec section 9) on rmcp. No tool takes a project, worktree, path or `cwd`;
-//! the scope is the session the call is bound to (section 4). Every write is `trust='agent'`.
+//! The five MCP tools (spec section 9) on rmcp. No tool takes a worktree, path or `cwd`; the scope is the session the call is bound to
+//! (section 4). The name of another project counts only once the user has typed it (0064). Every write is `trust='agent'`.
 
 use crate::anchor::{self, Cite};
 use crate::core::Core;
+use crate::elsewhere;
 use crate::evidence::{self, Bound, Proof};
 use crate::handoff::{self, Actor, Section, Who};
 use crate::policy::{self, DecisionRetire, ForgetOutcome, Guard, Intent, ItemInput, Origin, Outcome, Target, Trust};
@@ -104,7 +105,7 @@ pub enum ScopeArg {
 #[serde(deny_unknown_fields)]
 pub struct RecallArgs {
     pub query: Option<String>,
-    /// Rephrased, in English and user's language
+    /// Rephrased, English and user's language
     #[schemars(length(max = 3))]
     pub also: Option<Vec<String>>,
     pub kinds: Option<Vec<KindArg>>,
@@ -115,6 +116,8 @@ pub struct RecallArgs {
     /// UTC
     #[schemars(regex(pattern = r"^\d{4}-\d\d-\d\d(T\d\d:\d\d:\d\dZ)?$"))]
     pub since: Option<String>,
+    /// Other project the user typed
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -173,7 +176,7 @@ pub struct UpsertArgs {
     /// 240 shown
     #[schemars(length(max = 2000))]
     pub body: String,
-    /// Synonyms, in English and user's language
+    /// Synonyms, English and user's language
     #[schemars(length(max = 160))]
     pub words: Option<String>,
     /// Proving file lines
@@ -249,7 +252,7 @@ pub struct ForgetArgs {
     pub id: Option<i64>,
     pub topic_key: Option<String>,
     pub retire: Option<bool>,
-    /// Quote, revision, state: retire, forget standing chain
+    /// Quote, revision, state: retire/forget standing
     pub user_quote: Option<String>,
     pub expected_revision: Option<i64>,
     pub expected_state: Option<String>,
@@ -399,7 +402,7 @@ pub fn still_live(core: &Core, ses: &Session) -> Result<(), String> {
 
 /// The connection, after a check under it that the bound session has not been switched off since the call was bound (U120): a
 /// call bound before the switch is refused at its read or write, with the same fixed words as at binding.
-fn live<'a>(core: &'a Core, ses: &Session) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
+pub(crate) fn live<'a>(core: &'a Core, ses: &Session) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
     // a Codex copy's first header (a file replaced or completed since the call was bound), outside the lock, before the last check under it
     if crate::exclusion::gate(core, ses.host, &ses.session_id).map_err(db_err)? {
         return Err(crate::exclusion::DENIED.into());
@@ -614,26 +617,18 @@ pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut 
         KindArg::Checkpoint => "checkpoint",
     }).collect();
     let worktree = matches!(a.scope, Some(ScopeArg::Worktree)).then_some(ses.worktree_id.as_str());
+    if let Some(name) = &a.project {
+        if worktree.is_some() {
+            return Err("scope worktree is of this session's own project: leave `scope` or `project` out".into());
+        }
+        return recall_elsewhere(core, ses, name, (a.query.as_deref(), &also), &kinds, since_ms, limit);
+    }
     let f = Filter { kinds: &kinds, worktree_id: worktree, since_ms };
-    let query = a.query.as_deref().map(str::trim).filter(|q| !q.is_empty());
-    let labels = |conn: &rusqlite::Connection, hits: &[Hit], now: i64| {
-        // what each item's label needs; a checkpoint has none
-        hits.iter().map(|h| (h.kind != "checkpoint").then(|| policy::item_meta(conn, h.id, now)).transpose()).collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
-    };
+    let query = a.query.as_deref();
     let mut conn = live(core, ses)?;
     let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
     let mut p = Params { project_id: &ses.project_id, now_ms: now, limit };
-    let (mut hits, more) = match query {
-        Some(q) => search::recall(&conn, q, &also, &p, &f).map_err(db_err)?,
-        None => {
-            // one row past the limit tells whether more exist, so nothing is counted and that row is never shown
-            p.limit += 1;
-            let mut hits = search::list(&conn, &p, &f).map_err(db_err)?;
-            let more = hits.len() > limit;
-            hits.truncate(limit);
-            (hits, more)
-        }
-    };
+    let (mut hits, more) = found(&conn, (query, &also), &p, &f)?;
     let mut meta = labels(&conn, &hits, now)?;
     // the anchors of the anchored items are checked without the connection, all within one budget; the page's rows are then read again by id,
     // and a result is used only for a row still served (a row's anchors never change)
@@ -658,13 +653,61 @@ pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut 
     }
     // recorded as shown before the answer leaves; a failure fails the call
     policy::record_shown(&conn, ses.host.as_str(), &ses.session_id, &hits.iter().map(|h| h.id).collect::<Vec<_>>()).map_err(db_err)?;
+    Ok(entries(&hits, meta, &holds, query, more).to_string())
+}
+
+/// The recall of another project (0064 spec 3): the search or the list of its items alone, given with its name. No cited file is read, since the
+/// files are another worktree's.
+fn recall_elsewhere(core: &Core, ses: &Session, name: &str, asked: (Option<&str>, &[String]), kinds: &[&str], since_ms: Option<i64>, limit: usize) -> ToolOut {
+    let (mut conn, other) = elsewhere::reach(core, ses, name)?.map_err(|r| r.text().to_string())?;
+    let all = ["decision", "fact", "lesson", "reference", "preference"];
+    let wanted: Vec<&str> = all.into_iter().filter(|k| kinds.is_empty() || kinds.contains(k)).collect();
+    // an empty list of kinds would be every kind, the legacy checkpoints too
+    let (hits, meta, more) = if wanted.is_empty() {
+        Default::default()
+    } else {
+        let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+        let (hits, more) = found(&conn, asked, &Params { project_id: &other.id, now_ms: now, limit }, &Filter { kinds: &wanted, worktree_id: None, since_ms })?;
+        let meta = labels(&conn, &hits, now)?;
+        (hits, meta, more)
+    };
+    elsewhere::given(&mut conn, ses, &hits.iter().map(|h| h.id).collect::<Vec<_>>()).map_err(db_err)?;
+    Ok(json!({"project": other.name, "items": entries(&hits, meta, &HashMap::new(), asked.0, more)}).to_string())
+}
+
+/// A query without its outer blanks; None when nothing is left, which asks for the newest.
+fn asked_for(query: Option<&str>) -> Option<&str> {
+    query.map(str::trim).filter(|q| !q.is_empty())
+}
+
+/// The page of a recall, and whether a list has more.
+fn found(conn: &rusqlite::Connection, (query, also): (Option<&str>, &[String]), p: &Params, f: &Filter) -> Result<(Vec<Hit>, bool), String> {
+    match asked_for(query) {
+        Some(q) => search::recall(conn, q, also, p, f).map_err(db_err),
+        None => {
+            // one row past the limit tells whether more exist, so nothing is counted and that row is never shown
+            let mut hits = search::list(conn, &Params { limit: p.limit + 1, ..*p }, f).map_err(db_err)?;
+            let more = hits.len() > p.limit;
+            hits.truncate(p.limit);
+            Ok((hits, more))
+        }
+    }
+}
+
+/// What each item's label needs; a checkpoint has none.
+fn labels(conn: &rusqlite::Connection, hits: &[Hit], now: i64) -> Result<Vec<Option<policy::ItemMeta>>, String> {
+    hits.iter().map(|h| (h.kind != "checkpoint").then(|| policy::item_meta(conn, h.id, now)).transpose()).collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+}
+
+/// The index entries of a recall's answer.
+fn entries(hits: &[Hit], meta: Vec<Option<policy::ItemMeta>>, holds: &HashMap<i64, Vec<Option<bool>>>, query: Option<&str>, more: bool) -> Value {
     // U186: a single identifier query shows its match in the preview
-    let id = query.and_then(search::bigram::single_identifier);
+    let id = asked_for(query).and_then(search::bigram::single_identifier);
     let mut items: Vec<Value> = hits
         .iter()
         .zip(meta)
         .map(|(h, m)| {
-            let mut v = json!({"id": h.id, "kind": h.kind, "title": h.title, "preview": preview(h, id.as_deref())});
+            let mut v = json!({"id": h.id, "kind": h.kind, "title": h.title, "date": inject::ymd(h.occurred_ms), "preview": preview(h, id.as_deref())});
             if let Some(m) = m {
                 v["verification"] = json!(m.label(holds.get(&h.id).map_or(&[], Vec::as_slice)));
                 if let Some(o) = m.conflicts_with {
@@ -677,12 +720,31 @@ pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut 
     if let (true, Some(last)) = (more, items.last_mut()) {
         last["more"] = json!(true);
     }
-    Ok(Value::Array(items).to_string())
+    Value::Array(items)
 }
 
 /// Checks the user's quote against the bound session's own transcript, with no database held: the binding is read under a short
 /// lock, the file after it. A failure is logged as its fixed code only; a database error is an error, not a failed quote.
 fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String> {
+    let max = core.settings.standing_quote_text_max as usize;
+    let proof = match transcript_of(core, ses)? {
+        Ok(b) => evidence::verify_judged(b, quote, max, 0, Some(&core.token), &lineage_judge(core, ses)),
+        Err(code) => Proof::Failed(code),
+    };
+    if let Proof::Failed(code) = &proof {
+        quote_log(core, ses, code);
+    }
+    Ok(proof)
+}
+
+/// U248: the judgment of the ids that the lineage records of the session's transcript give; an excluded one switches this session off, and a
+/// database error is as unsure as an unreadable marker.
+pub(crate) fn lineage_judge<'a>(core: &'a Core, ses: &'a Session) -> impl Fn(&[String]) -> crate::exclusion::State + 'a {
+    |ids| crate::exclusion::inherit(core, ses.host, &ses.session_id, ids).unwrap_or(crate::exclusion::State::Unsure)
+}
+
+/// The transcript in which the bound session's user is looked for, as its binding is now, or the code why there is none. No file is opened.
+pub(crate) fn transcript_of(core: &Core, ses: &Session) -> Result<Result<Bound, &'static str>, String> {
     use rusqlite::OptionalExtension;
     // U120: before any transcript or candidate path is looked at
     drop(live(core, ses)?);
@@ -692,39 +754,30 @@ fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String>
         .optional()
         .map_err(db_err)?;
     let bound = |path: String, cand: Option<evidence::Cand>| Bound { host: ses.host, session: ses.session_id.clone(), project: ses.project_id.clone(), worktree: ses.worktree_id.clone(), pid: ses.host_pid, ctime: ses.host_ctime, path, cand };
-    let max = core.settings.standing_quote_text_max as usize;
-    // U248: the ids the lineage records read give; an excluded one switches this session off, and a database error is as unsure as an
-    // unreadable marker
-    let judge = |ids: &[String]| crate::exclusion::inherit(core, ses.host, &ses.session_id, ids).unwrap_or(crate::exclusion::State::Unsure);
     // the file of a host-identified fork may hold the parent's history under any provenance: no quote of it is checked, whenever its
     // path was stored, and a file that exists now changes nothing; there is no host signal that separates its own lines from copied ones
     let mid = crate::exclusion::mid_kind(&core.conn(), ses.host.as_str(), &ses.session_id).map_err(db_err)?;
-    let proof = match row {
-        Some(_) if matches!(mid.as_deref(), Some("fork" | "copy")) => Proof::Failed("unbound"),
-        Some((Some(path), _)) => evidence::verify_judged(bound(path, None), quote, max, 0, Some(&core.token), &judge),
+    Ok(match row {
+        Some(_) if matches!(mid.as_deref(), Some("fork" | "copy")) => Err("unbound"),
+        Some((Some(path), _)) => Ok(bound(path, None)),
         // U116: nothing stored. Only the path offered by the very registration this call is bound to (never a newer or older one), when no other
         // session stores or offers it; the write transaction confirms the same facts again
         Some((None, seq)) if seq == ses.hook_seq => match core.summarizer.candidates.get(ses.host.as_str(), &ses.session_id, seq) {
             // a fork, resume or compaction (any session first seen inside a conversation) could be naming a file that holds copied history;
             // its offer still counts against another session naming the same path, but it is never read as its own first path
-            _ if mid.is_some() => Proof::Failed("no_transcript"),
-            None => Proof::Failed("no_transcript"),
+            _ if mid.is_some() => Err("no_transcript"),
+            None => Err("no_transcript"),
             Some(path) => {
                 if evidence::path_taken(&core.conn(), ses.host.as_str(), &ses.session_id, &path).map_err(db_err)? || !core.summarizer.candidates.holds(ses.host.as_str(), &ses.session_id, seq, &path) {
-                    Proof::Failed("unbound")
+                    Err("unbound")
                 } else {
-                    let cand = evidence::Cand { seq, reg: core.summarizer.candidates.clone() };
-                    evidence::verify_judged(bound(path, Some(cand)), quote, max, 0, Some(&core.token), &judge)
+                    Ok(bound(path, Some(evidence::Cand { seq, reg: core.summarizer.candidates.clone() })))
                 }
             }
         },
-        Some((None, _)) => Proof::Failed("unbound"),
-        None => Proof::Failed("no_transcript"),
-    };
-    if let Proof::Failed(code) = &proof {
-        quote_log(core, ses, code);
-    }
-    Ok(proof)
+        Some((None, _)) => Err("unbound"),
+        None => Err("no_transcript"),
+    })
 }
 
 /// One fixed code in hook.log (\`<host> quote <code>\`), for the doctor's counts: never the quote, a digest or a path.
@@ -744,6 +797,100 @@ fn with_pair(words: &str, current_revision: i64, current_state: &str) -> String 
     format!("{words} {}", json!({"current_revision": current_revision, "current_state": current_state}))
 }
 
+/// A row as `memory_get` answers with it.
+type Detail = (policy::Row, policy::Sources, Option<policy::DecisionView>, Option<policy::ItemMeta>);
+
+fn detail(core: &Core, conn: &rusqlite::Connection, project: &str, id: i64) -> Result<Option<Detail>, String> {
+    let w = policy::wall_ms();
+    let Some((r, src, view)) = policy::get_view(conn, project, id, w, &core.settings).map_err(db_err)? else { return Ok(None) };
+    let meta = (r.kind != "checkpoint").then(|| policy::item_meta(conn, r.id, policy::clock(conn, w)?.now)).transpose().map_err(db_err)?;
+    Ok(Some((r, src, view, meta)))
+}
+
+/// What a `memory_get` of an id says that the session is not given.
+fn not_found(core: &Core, ses: &Session, conn: &rusqlite::Connection, id: i64) -> Result<String, String> {
+    let now = policy::rule_now(conn, policy::wall_ms()).map_err(db_err)?; // the lookup before has recorded the clock
+    let work = handoff::names_work(conn, &core.summarizer.home, (&ses.project_id, &ses.worktree_id), id, now).map_err(db_err)?;
+    let how = if work { format!(". {id} is a work, not a memory: open it with handoff_edit and only `work`: {id}") } else { String::new() };
+    Ok(format!("not found: {id}{how}"))
+}
+
+/// `memory_get` of a bound call (a function of its own, so that a test can run it with the probe between its transcript read and its item read).
+#[doc(hidden)]
+pub fn memory_get_call(core: &Core, ses: &Session, id: i64) -> ToolOut {
+    let mut conn = live(core, ses)?;
+    let Some(mut got) = detail(core, &conn, &ses.project_id, id)? else {
+        let missing = not_found(core, ses, &conn, id)?;
+        let now = policy::rule_now(&conn, policy::wall_ms()).map_err(db_err)?;
+        let Some(name) = elsewhere::holder(&conn, &ses.project_id, id, now).map_err(db_err)? else { return Err(missing) };
+        drop(conn);
+        let Ok((mut conn, other)) = elsewhere::reach(core, ses, &name)? else { return Err(missing) };
+        // live as at the look before: of another project no expired or retired row is given
+        let got = detail(core, &conn, &other.id, id)?.filter(|(r, _, view, _)| r.kind != "checkpoint" && view.as_ref().is_some_and(|v| v.state == "live"));
+        let Some(got) = got else { return Err(missing) };
+        elsewhere::given(&mut conn, ses, &[id]).map_err(db_err)?;
+        let mut v = detail_json(got, &[]);
+        v["project"] = json!(other.name);
+        return Ok(v.to_string());
+    };
+    let mut holds = Vec::new();
+    // anchors are checked without the connection, and the item is read again for the answer
+    if let Some(m) = got.3.as_ref().filter(|m| !m.anchors.is_empty()) {
+        let root = crate::scope::worktree_path(&conn, &ses.worktree_id).map_err(db_err)?;
+        drop(conn);
+        holds = anchor::check(root.as_deref().map(Path::new), &m.anchors);
+        conn = live(core, ses)?;
+        got = match detail(core, &conn, &ses.project_id, id)? {
+            Some(g) => g,
+            None => return Err(not_found(core, ses, &conn, id)?),
+        };
+    }
+    // the decisions a checkpoint's detail lists are given with it
+    let shown: Vec<i64> = std::iter::once(got.0.id).chain(got.1.relies_ids.iter().copied()).collect();
+    policy::record_shown(&conn, ses.host.as_str(), &ses.session_id, &shown).map_err(db_err)?;
+    Ok(detail_json(got, &holds).to_string())
+}
+
+/// The answer of `memory_get`; `holds` says of each anchor whether it holds, none of them when it was not looked at.
+fn detail_json((r, src, view, meta): Detail, holds: &[Option<bool>]) -> Value {
+    let body = if r.kind == "checkpoint" {
+        let c = policy::Checkpoint::from_row(&r);
+        let mut b = json!({"goal": c.goal, "changed": c.changed, "why": c.why, "verified": c.verified, "open": c.open, "next": c.next});
+        // the standing decisions it relies on, resolved in the read's own snapshot (a retired or purged one is gone); absent when none is left
+        if !src.relies.is_empty() {
+            b["relies_on"] = json!(src.relies);
+        }
+        b
+    } else {
+        Value::String(r.body.clone())
+    };
+    let evidence = r.evidence.as_deref().and_then(|e| serde_json::from_str::<Value>(e).ok());
+    let mut v = json!({"id": r.id, "kind": r.kind, "topic_key": r.topic_key, "title": r.title, "revision": r.revision,
+                       "body": body, "evidence": evidence, "sources": src.titles});
+    if src.more > 0 {
+        v["sources_more"] = json!(src.more);
+    }
+    // an item also tells its state and its chain's head (0017 table F); a checkpoint only adds `relies_on` when it has live references
+    if let Some(w) = view {
+        v["state"] = json!(w.state);
+        v["standing"] = json!(w.standing);
+        v["until"] = json!(w.until);
+        v["current_revision"] = json!(w.current_revision);
+        v["current_state"] = json!(w.current_state);
+    }
+    if let Some(m) = meta {
+        v["verification"] = json!(m.label(holds));
+        v["origin"] = json!({"host": r.host, "session": r.session_id, "recorded_ms": r.created_ms});
+        if let Some(o) = m.conflicts_with {
+            v["conflicts_with"] = json!(o);
+        }
+        if !m.anchors.is_empty() {
+            v["anchors"] = m.anchors.iter().enumerate().map(|(i, a)| json!({"path": a.path, "lines": a.lines, "holds": holds.get(i).copied().flatten()})).collect();
+        }
+    }
+    v
+}
+
 #[tool_router]
 impl Mcp {
     #[tool(
@@ -753,73 +900,9 @@ impl Mcp {
         self.run("memory_recall", ctx, move |core, ses| memory_recall_call(core, ses, a)).await
     }
 
-    #[tool(description = "Body, evidence, sources")]
+    #[tool(description = "Body, evidence")]
     async fn memory_get(&self, Parameters(a): Parameters<GetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run("memory_get", ctx, move |core, ses| {
-            let read = |conn: &rusqlite::Connection| -> Result<_, String> {
-                let w = policy::wall_ms();
-                let Some((r, src, view)) = policy::get_view(conn, &ses.project_id, a.id, w, &core.settings).map_err(db_err)? else {
-                    let now = policy::rule_now(conn, w).map_err(db_err)?; // the lookup above has recorded the clock
-                    let work = handoff::names_work(conn, &core.summarizer.home, (&ses.project_id, &ses.worktree_id), a.id, now).map_err(db_err)?;
-                    let how = if work { format!(". {0} is a work, not a memory: open it with handoff_edit and only `work`: {0}", a.id) } else { String::new() };
-                    return Err(format!("not found: {}{how}", a.id));
-                };
-                let meta = (r.kind != "checkpoint").then(|| policy::item_meta(conn, r.id, policy::clock(conn, w)?.now)).transpose().map_err(db_err)?;
-                Ok((r, src, view, meta))
-            };
-            let mut conn = live(core, ses)?;
-            let mut got = read(&conn)?;
-            let mut holds = Vec::new();
-            // anchors are checked without the connection, and the item is read again for the answer
-            if let Some(m) = got.3.as_ref().filter(|m| !m.anchors.is_empty()) {
-                let root = crate::scope::worktree_path(&conn, &ses.worktree_id).map_err(db_err)?;
-                drop(conn);
-                holds = anchor::check(root.as_deref().map(Path::new), &m.anchors);
-                conn = live(core, ses)?;
-                got = read(&conn)?;
-            }
-            let (r, src, view, meta) = got;
-            // the decisions a checkpoint's detail lists are given with it
-            let shown: Vec<i64> = std::iter::once(r.id).chain(src.relies_ids.iter().copied()).collect();
-            policy::record_shown(&conn, ses.host.as_str(), &ses.session_id, &shown).map_err(db_err)?;
-            let body = if r.kind == "checkpoint" {
-                let c = policy::Checkpoint::from_row(&r);
-                let mut b = json!({"goal": c.goal, "changed": c.changed, "why": c.why, "verified": c.verified, "open": c.open, "next": c.next});
-                // the standing decisions it relies on, resolved in the read's own snapshot (a retired or purged one is gone); absent when none is left
-                if !src.relies.is_empty() {
-                    b["relies_on"] = json!(src.relies);
-                }
-                b
-            } else {
-                Value::String(r.body.clone())
-            };
-            let evidence = r.evidence.as_deref().and_then(|e| serde_json::from_str::<Value>(e).ok());
-            let mut v = json!({"id": r.id, "kind": r.kind, "topic_key": r.topic_key, "title": r.title, "revision": r.revision,
-                               "body": body, "evidence": evidence, "sources": src.titles});
-            if src.more > 0 {
-                v["sources_more"] = json!(src.more);
-            }
-            // an item also tells its state and its chain's head (0017 table F); a checkpoint only adds `relies_on` when it has live references
-            if let Some(w) = view {
-                v["state"] = json!(w.state);
-                v["standing"] = json!(w.standing);
-                v["until"] = json!(w.until);
-                v["current_revision"] = json!(w.current_revision);
-                v["current_state"] = json!(w.current_state);
-            }
-            if let Some(m) = meta {
-                v["verification"] = json!(m.label(&holds));
-                v["origin"] = json!({"host": r.host, "session": r.session_id, "recorded_ms": r.created_ms});
-                if let Some(o) = m.conflicts_with {
-                    v["conflicts_with"] = json!(o);
-                }
-                if !m.anchors.is_empty() {
-                    v["anchors"] = m.anchors.iter().enumerate().map(|(i, a)| json!({"path": a.path, "lines": a.lines, "holds": holds.get(i).copied().flatten()})).collect();
-                }
-            }
-            Ok(v.to_string())
-        })
-        .await
+        self.run("memory_get", ctx, move |core, ses| memory_get_call(core, ses, a.id)).await
     }
 
     #[tool(
@@ -919,7 +1002,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Forget by id or topic_key, not both; chain+dependents. No CLI decisions"
+        description = "Forget by id or topic_key; chain+dependents. No CLI decisions"
     )]
     async fn memory_forget(&self, Parameters(Strict(a)): Parameters<Strict<ForgetArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("memory_forget", ctx, move |core, ses| {

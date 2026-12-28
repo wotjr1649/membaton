@@ -606,7 +606,8 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
         text.push_str(t["description"].as_str().unwrap());
         let props: Vec<&str> = t["inputSchema"]["properties"].as_object().map(|p| p.keys().map(String::as_str).collect()).unwrap_or_default();
         for p in &props {
-            assert!(!banned.contains(p), "{name} takes {p}");
+            // a name of another project, which counts only once the user typed it (0064), and in no other tool
+            assert!(!banned.contains(p) || (name == "memory_recall" && *p == "project"), "{name} takes {p}");
             // the only `scope` is memory_recall's filter within the bound project
             assert!(*p != "scope" || name == "memory_recall", "{name} takes scope");
         }
@@ -634,10 +635,10 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     let doc = |n: &str, k: &str| tool(n)["inputSchema"]["properties"][k]["description"].as_str().unwrap_or_default().to_string();
     for (n, words) in [
         ("memory_recall", &["Search or list newest.", "Exact ids/paths/numbers", "short tech terms"][..]),
-        ("memory_get", &["Body, evidence, sources"]),
+        ("memory_get", &["Body, evidence"]),
         ("decision_upsert", &["Any item kind", "one current per topic_key", "id replaces one", "Never copy repo content; cite path."]),
         ("handoff_edit", &["Handoff beyond repo", "no args reads"]),
-        ("memory_forget", &["id or topic_key, not both", "chain+dependents", "No CLI decisions"]),
+        ("memory_forget", &["id or topic_key", "chain+dependents", "No CLI decisions"]),
     ] {
         words.iter().for_each(|w| assert!(desc(n).contains(w), "{n}: {w}"));
     }
@@ -661,16 +662,17 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     assert_eq!(doc("decision_upsert", "expected_state"), "none: rev 0");
     assert_eq!(prop("decision_upsert", "expected_state")["enum"], json!(membaton::policy::STATES));
     assert_eq!(doc("decision_upsert", "standing"), "user rule; false: ordinary; omit: auto");
-    assert_eq!(doc("memory_forget", "user_quote"), "Quote, revision, state: retire, forget standing chain");
+    assert_eq!(doc("memory_forget", "user_quote"), "Quote, revision, state: retire/forget standing");
     assert_eq!(doc("memory_forget", "confirm"), "Plan token");
     assert_eq!(prop("decision_upsert", "event_id")["pattern"], json!("^[A-Za-z0-9._:-]{1,64}$"));
     assert_eq!((doc("memory_recall", "limit").as_str(), &prop("memory_recall", "limit")["default"]), ("", &json!(5)));
     assert_eq!((&prop("memory_recall", "limit")["minimum"], &prop("memory_recall", "limit")["maximum"]), (&json!(1), &json!(10)));
     assert_eq!((doc("memory_recall", "scope").as_str(), &prop("memory_recall", "scope")["default"]), ("", &json!("project")));
     // an agent sees the schema only: the texts that ask for both languages
-    assert_eq!(doc("memory_recall", "also"), "Rephrased, in English and user's language");
-    assert_eq!(doc("decision_upsert", "words"), "Synonyms, in English and user's language");
+    assert_eq!(doc("memory_recall", "also"), "Rephrased, English and user's language");
+    assert_eq!(doc("decision_upsert", "words"), "Synonyms, English and user's language");
     assert_eq!(doc("decision_upsert", "anchors"), "Proving file lines");
+    assert_eq!(doc("memory_recall", "project"), "Other project the user typed");
     // the form of `since` is the schema's, the zone the text's
     assert_eq!(doc("memory_recall", "since"), "UTC");
     assert_eq!(prop("memory_recall", "since")["pattern"], json!(r"^\d{4}-\d\d-\d\d(T\d\d:\d\d:\d\dZ)?$"));

@@ -599,7 +599,8 @@ pub fn on_answer(core: &Core, host: Host, r: &HookRequest, arrived: i64, w: i64)
 
 /// A main prompt (spec sections 1 and 2) or an answer: closes the turn that is still open as a stand-in, then opens its own row. For a prompt the
 /// caller has judged the exclusion gate and the copy judgment; the exclusion is judged again under the write lock. A prompt or answer older than the
-/// newest row of its session (its generation is before that row's) opens nothing and closes nothing. A prompt whose identity is already known
+/// newest row of its session (its generation is before that row's) opens nothing and closes nothing. In a turn that read another project's memory
+/// (`quiet`) a further message is quiet too and an answer opens nothing: its question may hold what was read (0064 spec 6). A prompt whose identity is already known
 /// is the same one again (nothing is left of its text, no row of it is held, or a held row of it has this text), and otherwise a further
 /// message of its turn, which takes the same path as a new one. False only for an answer of a session that is not known.
 fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: i64) -> rusqlite::Result<bool> {
@@ -617,7 +618,7 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     if answer {
         d.spans = None;
     }
-    let quiet = false;
+    let mut quiet = false;
     let (path, end) = transcript_end(core, host, sid, r).unzip();
     let host = host.as_str();
     let mut conn = core.conn();
@@ -634,10 +635,12 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
         }
     };
     if let Some(rid) = r.rid.as_deref() {
-        let (held, same): (bool, bool) = tx.query_row(
-            "SELECT count(*)>0, coalesce(max(prompt IS ?4), 0) FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3",
+        let held: bool;
+        let same: bool;
+        (held, same, quiet) = tx.query_row(
+            "SELECT count(*)>0, coalesce(max(prompt IS ?4), 0), coalesce(max(quiet), 0) FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3",
             params![host, sid, rid, d.text],
-            |x| Ok((x.get(0)?, x.get(1)?)),
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
         )?;
         // nothing left of the text is a host record inside the running turn, not a message; a mark alone holds no text to tell one by,
         // and is all an answer needs where no row is held
@@ -648,7 +651,8 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
         } else {
             marked(&tx, host, sid, rid)?
         };
-        if known {
+        // a mark does not tell whether its turn was quiet, so there the session decides
+        if known || (answer && (quiet || (!held && crate::elsewhere::was_given(&tx, host, sid)?))) {
             return Ok(true);
         }
     }

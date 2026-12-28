@@ -9,6 +9,7 @@ pub mod git;
 pub mod db;
 pub mod delivery;
 pub mod doctor;
+pub mod elsewhere;
 pub mod ensure;
 pub mod evidence;
 pub mod exclusion;

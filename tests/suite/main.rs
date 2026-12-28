@@ -13,6 +13,7 @@ mod delivery;
 mod detect;
 mod digest;
 mod doctor;
+mod elsewhere;
 mod eval;
 mod evidence;
 mod finished;

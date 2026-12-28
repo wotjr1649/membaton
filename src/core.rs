@@ -803,7 +803,7 @@ impl Core {
                     RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
                 };
             }
-            "decision-add" | "item-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "handoff-show" | "handoff-clear" | "handoff-work" => {}
+            "decision-add" | "item-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "project-reads" | "handoff-show" | "handoff-clear" | "handoff-work" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
         // a fresh lookup (spec 2.2)
@@ -851,6 +851,19 @@ impl Core {
                 }
                 let on = exclusion::default_on(&conn, host.as_str(), &sc.worktree_id).map_err(db)?;
                 Ok(json!({"host": host.as_str(), "default": if on { "exclude" } else { "normal" }}))
+            }
+            "project-reads" => {
+                // 0064 spec 8: whether sessions of other projects may read this one's memory when their user typed its name
+                let key = crate::elsewhere::closed_key(p);
+                let conn = self.conn();
+                match b["action"].as_str().unwrap_or("") {
+                    "close" => drop(conn.execute("INSERT OR IGNORE INTO meta(k, v) VALUES (?1, '1')", [&key]).map_err(db)?),
+                    "open" => drop(conn.execute("DELETE FROM meta WHERE k=?1", [&key]).map_err(db)?),
+                    "status" => {}
+                    _ => return Err("action must be close, open or status".into()),
+                }
+                let closed = crate::elsewhere::is_closed(&conn, p).map_err(db)?;
+                Ok(json!({"project": crate::elsewhere::name_of(&sc.project_path), "reads": if closed { "closed" } else { "open" }}))
             }
             "decision-add" | "item-add" => {
                 // the identified scope's worktree path, read without the connection held

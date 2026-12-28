@@ -1320,13 +1320,15 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
     let mut users = Vec::new();
     let mut words = (0, 0);
     let conn = core.conn();
-    let mut st = conn.prepare_cached("SELECT prompt, answer, prompt_spans FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND closed_ms IS NOT NULL")?;
+    let mut st = conn.prepare_cached("SELECT prompt, answer, prompt_spans, quiet FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND closed_ms IS NOT NULL")?;
     for (i, r) in c.rows.iter().enumerate() {
         if !keep_p[i] && !keep_a[i] {
             continue;
         }
-        let Some((prompt, answer, spans)) = st
-            .query_row(params![c.p.host.as_str(), c.p.session_id, r.turn, r.version], |x| Ok((x.get::<_, Option<String>>(0)?, x.get::<_, Option<String>>(1)?, x.get::<_, Option<String>>(2)?)))
+        let Some((prompt, answer, spans, quiet)) = st
+            .query_row(params![c.p.host.as_str(), c.p.session_id, r.turn, r.version], |x| {
+                Ok((x.get::<_, Option<String>>(0)?, x.get::<_, Option<String>>(1)?, x.get::<_, Option<String>>(2)?, x.get::<_, bool>(3)?))
+            })
             .optional()?
         else {
             return Ok(None);
@@ -1335,8 +1337,10 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
             // only a question tool's row has no spans; spans that cannot be read preserve nothing
             let spans: Option<Vec<(usize, usize)>> = spans.map(|t| serde_json::from_str(&t).unwrap_or_default());
             let (entries, typed) = evidence::entries(&text, spans.as_deref());
-            users.extend(entries.iter().filter(|e| !e.starts_with("Pasted ")).cloned());
-            lines.extend(entries);
+            let own = |e: &&String| !e.starts_with("Pasted ");
+            users.extend(entries.iter().filter(own).cloned());
+            // of a turn that read another project's memory only what the user typed is a source (0064 spec 6.3)
+            lines.extend(entries.iter().filter(|e| !quiet || own(e)).cloned());
             prompts.push(text.chars().take(WORDING_CHARS).collect::<String>());
             // a quote counts only inside one preserved span of the typed text of a prompt that is sent (never across a seam or an omission)
             let spans_typed = typed;

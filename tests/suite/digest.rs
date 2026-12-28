@@ -46,7 +46,7 @@ fn reshape(text: &str) -> String {
 }
 
 /// The fake backend as the summarizer's backend, answering in the shape of the document edit.
-struct Doc(Arc<Fake>);
+pub(crate) struct Doc(pub(crate) Arc<Fake>);
 
 impl Backend for Doc {
     fn call(&self, req: &Request) -> Reply {
@@ -196,7 +196,7 @@ impl Lab {
         self.core.conn().query_row(&format!("SELECT CAST({col} AS TEXT) FROM session WHERE session_id=?1"), [sid], |r| r.get(0)).unwrap()
     }
 
-    fn outcomes(&self) -> Vec<String> {
+    pub(crate) fn outcomes(&self) -> Vec<String> {
         let c = self.core.conn();
         let mut st = c.prepare("SELECT outcome FROM summary_log ORDER BY rowid").unwrap();
         st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()

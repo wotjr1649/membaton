@@ -1236,62 +1236,94 @@ pub fn verify_judged(b: Bound, q: &str, max_input: usize, from: u64, token: Opti
         Ok(n) => n,
         Err(c) => return Proof::Failed(c),
     };
+    let mut matches = Matches::default();
+    let conflict = match each_input(&b, judge, &mut |i| {
+        if i.offset >= from {
+            matches.look(i, &nq, max_input, token);
+        }
+    }) {
+        Ok(c) => c,
+        Err(c) => return Proof::Failed(c),
+    };
+    let redacted = matches.redacted;
+    match matches.best(conflict) {
+        Some((strong, i)) => Proof::Verified(Verified { strong, chosen: i.chosen, attest: attest(&b, &i, token), bound: b }),
+        None if redacted => Proof::Failed("redacted"),
+        None => Proof::Failed("not_found"),
+    }
+}
+
+/// Whether `holds` finds a project's name (0064 spec 2) in the user's typed words in the transcript at `b.path`, read and judged as for a quote: in one
+/// piece of an interactive input that is no chosen answer and whose typed spans have together at most `max_input` characters. Of a wrapped paste
+/// beside them nothing is counted. A failure is its code.
+pub fn typed_name(b: &Bound, holds: &dyn Fn(&str) -> bool, max_input: usize, token: Option<&str>, judge: &dyn Fn(&[String]) -> State) -> Result<bool, &'static str> {
+    let mut found = false;
+    let conflict = each_input(b, judge, &mut |i| found = found || (i.interactive && !i.chosen && typed_pieces(&i, max_input, token).iter().any(|p| holds(p))))?;
+    Ok(found && !conflict)
+}
+
+/// The pieces of an input's typed spans, none when the spans are longer together than `max_input` characters.
+fn typed_pieces(i: &Input, max_input: usize, token: Option<&str>) -> Vec<String> {
+    if i.spans.iter().map(|s| s.text.chars().count()).sum::<usize>() > max_input {
+        return Vec::new();
+    }
+    i.spans.iter().flat_map(|s| pieces(&s.text, token)).collect()
+}
+
+/// Reads the transcript at `b.path` whole, forward on one handle, and hands every input of the bound session to `each`. Ok says whether the origin
+/// is in doubt, so that no input is an interactive one; Err is the code by which nothing of the file counts, whatever `each` has seen.
+fn each_input(b: &Bound, judge: &dyn Fn(&[String]) -> State, each: &mut dyn FnMut(Input)) -> Result<bool, &'static str> {
     let cand = b.cand.is_some();
     if cand && !local_drive(&b.path) {
-        return Proof::Failed("unbound");
+        return Err("unbound");
     }
-    if cand && let Err(c) = plain_ancestors(Path::new(&b.path)) {
-        return Proof::Failed(c);
+    if cand {
+        plain_ancestors(Path::new(&b.path))?;
     }
     // one handle for the first line and the rest, and a file that got shorter meanwhile is not the file the first line came from; a
     // candidate's is opened without following a final link and judged by what the handle is
     let opened = if cand { OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&b.path) } else { std::fs::File::open(Path::new(&b.path)) };
     let mut f = match opened {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Proof::Failed("no_transcript"),
-        Err(_) => return Proof::Failed("unreadable"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err("no_transcript"),
+        Err(_) => return Err("unreadable"),
     };
-    if cand && let Err(c) = plain_handle(&f, Path::new(&b.path)) {
-        return Proof::Failed(c);
+    if cand {
+        plain_handle(&f, Path::new(&b.path))?;
     }
-    let Ok(before) = f.metadata().map(|m| m.len()) else { return Proof::Failed("unreadable") };
+    let Ok(before) = f.metadata().map(|m| m.len()) else { return Err("unreadable") };
     let head = match b.host {
         Host::Claude => Ok(Head::Missing),
         Host::Codex => first_line(&mut f).map(|l| codex_head(l.as_deref(), &b.session)),
     };
-    let Ok(head) = head else { return Proof::Failed("unreadable") };
+    let Ok(head) = head else { return Err("unreadable") };
     let mut lines = Lines::new(b.host, &b.session, head, before.saturating_sub(REACH));
-    let (mut matches, mut inputs) = (Matches::default(), Vec::new());
+    let mut inputs = Vec::new();
     let read = each_line(&mut f, before, |line, offset| {
         // with no time limit a line is always read
         let _ = lines.read(line, offset, &|| true, &mut inputs);
-        inputs.drain(..).filter(|i| i.offset >= from).for_each(|i| matches.look(i, &nq, max_input, token));
+        inputs.drain(..).for_each(&mut *each);
     });
     if read.is_err() {
-        return Proof::Failed("unreadable");
+        return Err("unreadable");
     }
     if f.metadata().map_or(0, |m| m.len()) < before || (cand && !(plain_ancestors(Path::new(&b.path)).is_ok() && plain_handle(&f, Path::new(&b.path)).is_ok() && same_file(&f, Path::new(&b.path)))) {
-        return Proof::Failed("unreadable");
+        return Err("unreadable");
     }
     if head == Head::Foreign || (cand && b.host == Host::Codex && !matches!(head, Head::Meta { .. })) {
-        return Proof::Failed("unbound");
+        return Err("unbound");
     }
     if !lines.lineage.0.is_empty() {
         match judge(&lines.lineage.0) {
             State::Normal => {}
-            State::Off => return Proof::Failed("unbound"),
-            State::Unsure => return Proof::Failed("unreadable"),
+            State::Off => return Err("unbound"),
+            State::Unsure => return Err("unreadable"),
         }
     }
     if lines.known == 0 && lines.unknown > 0 {
-        return Proof::Failed("format_unknown");
+        return Err("format_unknown");
     }
-    let redacted = matches.redacted;
-    match matches.best(lines.conflict) {
-        Some((strong, i)) => Proof::Verified(Verified { strong, chosen: i.chosen, attest: attest(&b, &i, token), bound: b }),
-        None if redacted => Proof::Failed("redacted"),
-        None => Proof::Failed("not_found"),
-    }
+    Ok(lines.conflict)
 }
 
 #[cfg(test)]

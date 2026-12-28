@@ -1455,44 +1455,49 @@ fn resolve_quote<'a>(tx: &Connection, who: &Who, p: Option<&'a Proof>) -> rusqli
         Some(Proof::Verified(v)) => {
             let b = &v.bound;
             let mine = who.trust == Trust::Agent && b.host.as_str() == who.host && Some(b.session.as_str()) == who.session && b.project == who.project;
-            // the binding of the call, not only the path: the same worktree and host process, and the path stored for them
-            type Binding = (Option<String>, String, Option<i64>, Option<i64>, i64);
-            let now: Option<Binding> = tx
-                .query_row(
-                    "SELECT transcript_path, worktree_id, host_pid, host_ctime, hook_seq FROM session WHERE host=?1 AND session_id=?2 AND project_id=?3",
-                    params![b.host.as_str(), b.session, b.project],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
-            // a candidate path (U116) holds only while nothing is stored, its registration is still the session's latest, the registry still offers
-            // exactly this path for that registration to this session alone, and no session stores it; a later hook, Stop, a stored path or a
-            // second claim made during the transcript read ends it
-            // (a database error is an error here, never "unbound": it must not turn into an ordinary fallback)
-            let taken = if b.cand.is_some() { crate::evidence::path_taken(tx, b.host.as_str(), &b.session, &b.path)? } else { false };
-            let source = |path: &Option<String>, seq: i64| match &b.cand {
-                None => path.as_deref() == Some(b.path.as_str()),
-                Some(c) => path.is_none() && seq == c.seq && c.reg.holds(b.host.as_str(), &b.session, c.seq, &b.path) && !taken,
-            };
-            let same = now.is_some_and(|(path, wt, pid, ctime, seq)| source(&path, seq) && wt == b.worktree && pid == b.pid && ctime == b.ctime);
-            // a Claude session is the bound one only while it is the latest of its process (the rule of `scope::bind`): after a /clear
-            // an older row of the same process, with its path and pair unchanged, no longer speaks for the caller
-            let current = b.host != Host::Claude
-                || match (b.pid, b.ctime) {
-                    (Some(pid), Some(ctime)) => {
-                        let top: Option<String> = tx
-                            .query_row(
-                                "SELECT session_id FROM session WHERE host='claude' AND host_pid=?1 AND host_ctime=?2 ORDER BY hook_seq DESC LIMIT 1",
-                                params![pid, ctime],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        top.as_deref() == Some(b.session.as_str())
-                    }
-                    _ => false,
-                };
-            if mine && same && current { Q::Ok(v) } else { Q::Failed("unbound") }
+            if still_bound(tx, b)? && mine { Q::Ok(v) } else { Q::Failed("unbound") }
         }
     })
+}
+
+/// Whether the stored binding still is the one the transcript was read for.
+pub(crate) fn still_bound(conn: &Connection, b: &crate::evidence::Bound) -> rusqlite::Result<bool> {
+    // the binding of the call, not only the path: the same worktree and host process, and the path stored for them
+    type Binding = (Option<String>, String, Option<i64>, Option<i64>, i64);
+    let now: Option<Binding> = conn
+        .query_row(
+            "SELECT transcript_path, worktree_id, host_pid, host_ctime, hook_seq FROM session WHERE host=?1 AND session_id=?2 AND project_id=?3",
+            params![b.host.as_str(), b.session, b.project],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    // a candidate path (U116) holds only while nothing is stored, its registration is still the session's latest, the registry still offers
+    // exactly this path for that registration to this session alone, and no session stores it; a later hook, Stop, a stored path or a
+    // second claim made during the transcript read ends it
+    // (a database error is an error here, never "unbound": it must not turn into an ordinary fallback)
+    let taken = if b.cand.is_some() { crate::evidence::path_taken(conn, b.host.as_str(), &b.session, &b.path)? } else { false };
+    let source = |path: &Option<String>, seq: i64| match &b.cand {
+        None => path.as_deref() == Some(b.path.as_str()),
+        Some(c) => path.is_none() && seq == c.seq && c.reg.holds(b.host.as_str(), &b.session, c.seq, &b.path) && !taken,
+    };
+    let same = now.is_some_and(|(path, wt, pid, ctime, seq)| source(&path, seq) && wt == b.worktree && pid == b.pid && ctime == b.ctime);
+    // a Claude session is the bound one only while it is the latest of its process (the rule of `scope::bind`): after a /clear
+    // an older row of the same process, with its path and pair unchanged, no longer speaks for the caller
+    let current = b.host != Host::Claude
+        || match (b.pid, b.ctime) {
+            (Some(pid), Some(ctime)) => {
+                let top: Option<String> = conn
+                    .query_row(
+                        "SELECT session_id FROM session WHERE host='claude' AND host_pid=?1 AND host_ctime=?2 ORDER BY hook_seq DESC LIMIT 1",
+                        params![pid, ctime],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                top.as_deref() == Some(b.session.as_str())
+            }
+            _ => false,
+        };
+    Ok(same && current)
 }
 
 /// The quote was verified, so this names what it cannot do, not a failed check (U247).

@@ -33,6 +33,18 @@ pub fn session_default(call: Call, ui: &mut dyn Ui, cwd: &str, host: &str, actio
     Ok(true)
 }
 
+/// `project close|open|status` (0064 spec 8): whether a session of another project can read this project's memory.
+pub fn project_reads(call: Call, ui: &mut dyn Ui, cwd: &str, action: &str) -> Result<bool, String> {
+    let v = call("project-reads", json!({"cwd": cwd, "action": action}))?;
+    let name = s(&v, "project");
+    ui.say(&if v["reads"] == "closed" {
+        format!("Project \"{name}\" is closed: no session of another project can read its memory. Its own sessions are not changed.")
+    } else {
+        format!("Project \"{name}\" is open: a session of another project can read its memory, and only read it, once its user has typed the name \"{name}\" there.")
+    });
+    Ok(true)
+}
+
 /// The body naming a target by id or topic in the CLI's folder.
 pub fn target(cwd: &str, id: Option<i64>, topic: Option<&str>) -> Value {
     json!({"cwd": cwd, "id": id, "topic": topic})

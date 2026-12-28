@@ -23,6 +23,8 @@ pub struct Hit {
     pub kind: String,
     /// The stored body (a checkpoint's is JSON).
     pub body: String,
+    /// The time `since` filters by.
+    pub occurred_ms: i64,
 }
 
 /// `memory_recall` filters (spec section 9). The default passes every live row of the project.
@@ -63,7 +65,7 @@ pub fn index_row(title: &str, body: &str) -> (String, String) {
 }
 
 const OUTER: &str = "m.project_id = :project AND m.state = 'active' AND m.expires_ms > :now";
-const COLS: &str = "m.id, m.seq, m.title, m.kind, m.body";
+const COLS: &str = "m.id, m.seq, m.title, m.kind, m.body, m.occurred_ms";
 /// The rank of a row before the page is cut: the exact identifiers it holds, then a current correction; then (full text) relevance. `:ids` is NULL
 /// without an identifier.
 const CONTEXT: &str = "(m.kind = 'decision' AND m.revision > 1) DESC";
@@ -129,7 +131,7 @@ fn collect(conn: &Connection, sql: &str, p: &Params, f: &Filter, more: &[(&str, 
 
 /// A row of [`COLS`].
 fn hit(r: &rusqlite::Row) -> rusqlite::Result<Hit> {
-    Ok(Hit { id: r.get(0)?, seq: r.get(1)?, title: r.get(2)?, kind: r.get(3)?, body: r.get(4)? })
+    Ok(Hit { id: r.get(0)?, seq: r.get(1)?, title: r.get(2)?, kind: r.get(3)?, body: r.get(4)?, occurred_ms: r.get(5)? })
 }
 
 pub fn search(conn: &Connection, query: &str, p: &Params) -> rusqlite::Result<Vec<Hit>> {

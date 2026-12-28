@@ -420,3 +420,18 @@ fn an_old_checkpoint_row_prints_its_real_date_and_a_retired_one_says_so_and_none
     assert!(ui.lines[0].starts_with("8 checkpoint active agent r1 expires 2027-01-15 UTC"), "{:?}", ui.lines);
     assert!(!ui.lines.join("\n").contains("kept while"));
 }
+
+#[test]
+fn a_project_says_whether_other_projects_can_read_it() {
+    for (action, reads, words) in [("close", "closed", "is closed: no session of another project can read"), ("open", "open", "once its user has typed the name \"box\" there"), ("status", "closed", "is closed")] {
+        let mut ui = Script::default();
+        let mut sent = Vec::new();
+        let mut call = |op: &str, body: Value| {
+            sent.push((op.to_string(), body));
+            Ok(json!({"project": "box", "reads": reads}))
+        };
+        assert_eq!(memcli::project_reads(&mut call, &mut ui, "D:/p", action), Ok(true));
+        assert_eq!(sent, [("project-reads".to_string(), json!({"cwd": "D:/p", "action": action}))]);
+        assert!(ui.lines.len() == 1 && ui.lines[0].starts_with("Project \"box\" ") && ui.lines[0].contains(words), "{:?}", ui.lines);
+    }
+}

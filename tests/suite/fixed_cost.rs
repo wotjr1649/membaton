@@ -13,8 +13,8 @@ const TOTAL_MAX: usize = 500;
 const ALL_PROSE_MAX: usize = 300;
 /// The catalog without any description string: names, schemas, bounds, requiredness, enums. Re-pinned when `memory_recall` took further
 /// wordings and the schemas took the date form, the defaults and the handoff sections' bounds the parameter texts had carried, and when
-/// `handoff_edit` took `work` (0051 spec 4).
-const SHAPE_SHA: &str = "136be830153ce49afe93fc96083ba757250cc0474867325937323909929ae47e";
+/// `handoff_edit` took `work` (0051 spec 4), and when `memory_recall` took `project` (0064).
+const SHAPE_SHA: &str = "51ac346f2878680393bd0f0093d8d9f49e8e217c0e43ecd94ccc90f8b2ea17f6";
 
 fn catalog() -> Vec<Value> {
     mcp::tools_list_result(None)["tools"].as_array().expect("tools").clone()

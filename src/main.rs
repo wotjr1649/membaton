@@ -161,6 +161,18 @@ enum Cmd {
         #[arg(value_enum)]
         action: SessionAction,
     },
+    /// Whether sessions of other projects can read this project's memory once their user typed its name: close, open, or status
+    Project {
+        #[arg(value_enum)]
+        action: ProjectAction,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ProjectAction {
+    Close,
+    Open,
+    Status,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -389,6 +401,14 @@ fn main() -> ExitCode {
                 SessionAction::Status => "status",
             });
             return memory(|call, ui, cwd, _| memcli::session_default(call, ui, cwd, host, action));
+        }
+        Cmd::Project { action } => {
+            let action = match action {
+                ProjectAction::Close => "close",
+                ProjectAction::Open => "open",
+                ProjectAction::Status => "status",
+            };
+            return memory(|call, ui, cwd, _| memcli::project_reads(call, ui, cwd, action));
         }
         Cmd::Retention { action: RetentionCmd::Apply { dry_run } } => return memory(|call, ui, _, _| memcli::retention_apply(call, ui, dry_run)),
     };
