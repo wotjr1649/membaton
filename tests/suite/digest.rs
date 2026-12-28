@@ -602,7 +602,10 @@ fn a_cut_answer_is_sent_once_more_at_once_with_twice_the_limit() {
 
 #[test]
 fn an_answer_cut_twice_or_out_of_time_the_second_time_is_a_malformed_one() {
-    for second in [Step::Cut, Step::TimeLimit] {
+    // the twofold limit can be over what the model takes, which the first send did not show: the setting is no wrong one
+    use membaton::summarizer::{api::Api, claude};
+    let refused = [claude::REFUSED_LIMITS, Api::Anthropic.refused_limits(), Api::OpenAi.refused_limits()].map(Step::Setup);
+    for second in [Step::Cut, Step::TimeLimit].into_iter().chain(refused) {
         let (lab, _tp, t) = malformed_lab();
         let tb = lab.transcript("b");
         lab.start(Host::Codex, "B", &tb, t);

@@ -1432,7 +1432,7 @@ fn the_usage_line_counts_reached_calls_by_backend_with_known_and_unknown_tokens(
           ({0}, 'openai', 'cut', 900, 8000, 5, 7900, 800, 0), ({0}, 'openai', 'written', 900, 300, 5, 200, 800, NULL),
           ({0}, 'codex', 'written', 100, 8001, 5, 7000, NULL, NULL), ({0}, 'codex', 'written', 100, 8000, 5, 1, NULL, NULL)", today + 1)).unwrap();
     let parts = lab.run().text();
-    assert!(parts.contains("openai 2 calls, 1800 input and 8300 output tokens known (1600 of the input from a cache, 0 written to a cache, 8100 of the output reasoning), 0 with unknown tokens, 1 cut at summarizer.max_output_tokens and sent again"), "{parts}");
+    assert!(parts.contains("openai 2 calls, 1800 input and 8300 output tokens known (1600 of the input from a cache, 0 written to a cache, 8100 of the output reasoning), 0 with unknown tokens, 1 cut at summarizer.max_output_tokens"), "{parts}");
     assert!(parts.contains("codex 2 calls, 200 input and 16001 output tokens known (7001 of the output reasoning), 0 with unknown tokens, 1 longer than summarizer.max_output_tokens, which Codex does not take"), "{parts}");
     assert!(line.contains("today: claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 3 calls, 120 input and 10 output tokens known, 2 with unknown tokens."), "{line}");
     assert!(line.contains("Last 7 calendar dates (UTC): claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 4 calls, 170 input and 15 output tokens known, 2 with unknown tokens"), "{line}");

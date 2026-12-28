@@ -1533,8 +1533,10 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             if a.is_some() {
                 after.set(a);
             }
-            // the answer is too long for the time limit too: it stays a cut one, and no failure of the provider
-            if again && r.reached && matches!(&r.result, Err(Failure::Transient(m)) if m == backend::TIME_LIMIT) {
+            // the answer is too long for the time limit too, or the model does not take the twofold limit: it stays a cut one, and neither a
+            // failure of the provider nor a wrong setting, with which the first send went through
+            let refused = [super::claude::REFUSED_LIMITS, super::api::Api::Anthropic.refused_limits(), super::api::Api::OpenAi.refused_limits()];
+            if again && r.reached && matches!(&r.result, Err(Failure::Transient(m)) if m == backend::TIME_LIMIT) || again && matches!(&r.result, Err(Failure::Setup(c)) if refused.contains(c)) {
                 r.result = Err(Failure::Cut(backend::Usage::default()));
             }
             seen.borrow_mut().extend(saw(&r));

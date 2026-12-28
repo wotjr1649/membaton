@@ -581,7 +581,7 @@ fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, limit: u
                     let parts: Vec<String> = [part(5, "of the input from a cache")?, part(6, "written to a cache")?, part(7, "of the output reasoning")?].into_iter().flatten().collect();
                     let parts = if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) };
                     let more = |k: usize, text: &str| row.get::<_, i64>(k).map(|n| if n > 0 { format!(", {n} {text}") } else { String::new() });
-                    let (cut, long) = (more(8, "cut at summarizer.max_output_tokens and sent again")?, more(9, "longer than summarizer.max_output_tokens, which Codex does not take")?);
+                    let (cut, long) = (more(8, "cut at summarizer.max_output_tokens")?, more(9, "longer than summarizer.max_output_tokens, which Codex does not take")?);
                     Ok(format!("{b} {n} calls, {i} input and {o} output tokens known{parts}, {u} with unknown tokens{cut}{long}"))
                 })?
                 .collect()

@@ -123,7 +123,7 @@ Commit the document edit, the [items](#items), exact deletion of the snapshot, i
 | `dropped_old` | Apply [turn retention](#turn-retention) without a call |
 | `items`, `items_failed` | The row of a [check call](#check-call), beside the run's final outcome: no effect of its own on the snapshot, the session or the backend |
 | `other_work` | The row of the first of two calls ([The work of the result](#the-work-of-the-result)), beside the run's final outcome: no effect of its own |
-| `cut` | The row of an answer that was [cut and asked for again](#cut-answer), beside the run's final outcome: no effect of its own |
+| `cut` | The row of an answer that was [cut at the output limit](#cut-answer), beside the run's final outcome: no effect of its own |
 
 - A policy hold made before stays on its rows: restoring its event or deleting its rows ends it, and time, appends, path changes, model changes, successful tests and restarts do not. No run creates one now.
 - Persist retry deadlines and reasons. Clock reversal never expires a deadline. Clear pending work and the handoff mark when the last closed rows have gone. A successful outcome on another input cannot acknowledge a stale call.
@@ -134,7 +134,7 @@ An answer of a run's call that [ended at the output limit](summarizer-backends.m
 
 - Its row, with the outcome `cut` and its tokens, is committed before anything else is sent, together with an `other_work` row that the run still holds, so a stop of the daemon during the second send loses no paid call. It counts as a reached call for the [vendor notice](#limits-setup-errors-and-notices).
 - After the [checks before every attempt](#backends-of-a-run) the same input goes to the same backend with twice the limit, at most 64,000 tokens. Should the snapshot no longer hold then, nothing is sent and the `cut` row is the record of that call, without a `stale` one beside it.
-- An answer cut again, or not there within the time limit, is `malformed` or `skipped_malformed` by the [rule for these](#input-specific-failure): its row holds the outcome of the run, not `cut`. No backend stops for it, none is tried instead and the circuit counts nothing. Any other end of the second send goes by the rule for that end.
+- An answer cut again, not there within the time limit, or refused because the model does not take the twofold limit, is `malformed` or `skipped_malformed` by the [rule for these](#input-specific-failure): its row holds the outcome of the run, not `cut`. No backend stops for it, none is tried instead and the circuit counts nothing. Any other end of the second send goes by the rule for that end.
 - When the `cut` row cannot be committed there is no second send, and the wait for a record that [cannot be written](#what-a-run-changes) applies.
 - A cut language correction or [check call](#check-call) is an unusable one, without a second send.
 
