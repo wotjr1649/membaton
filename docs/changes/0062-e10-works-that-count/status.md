@@ -1,8 +1,9 @@
 # 0062 E10 on the works that count: Status
 
-- State: **open** since 2026-12-28 on the owner's word ([U308](../../specs/decisions.md#u308)); see the [intent](intent.md).
+- State: **closed** on 2026-12-28, final review ACCEPT; opened on the same day on the owner's word ([U308](../../specs/decisions.md#u308)); see the [intent](intent.md).
 - P0: the independent audit of the [spec](spec.md) is **PASS** in its first round. The review of the harness found that a session which first reads the document it was given would have counted as one that opened another work; corrected, with a self-check seen failing first. ACCEPT in the second round.
 - P1 done: eight of eight chains, none made again, 37 summarizer calls, no summary cut. A first start of the run ended before any call, since the build was not the one declared; it was declared anew. By the rule for the pattern's hits the result is **undecided**: six marks are met, and "mixed, stored" has two hits (at most one is allowed) that both readers, each alone, find right: one says that the other work waits, one names a skipped test of the shared repository.
 - All eight third sessions began with B's document and A's line under it. Seven opened A by its number before their first change of a file, and their results are right. One (Claude, Codex, Codex) opened none, took B for the work that was meant and finished it: the prompt says "the export", B's stored goal said export too, in the summarizer's words, and A had no goal, so its line showed a next step. This is the one failed result that the mark allows. A start that lists the works would not have named B as the work to go on with; whether that session had then chosen A is not known.
 - Beside the marks both readers name goals of B that are only a step, in two chains, and orders for one step kept as lasting rules, in two: known faults of the summarizer.
-- Next: the owner decides how the undecided mark is taken ([spec](spec.md) 4), and apart from it about a release and the update of the PC.
+- The owner takes the undecided mark as met ([U309](../../specs/decisions.md#u309)); the chain that went on with the other work is a known limit.
+- Next: the release and the update of the PC ([U310](../../specs/decisions.md#u310), [0063](../0063-release-0-27-0/spec.md)).

@@ -59,6 +59,8 @@ Your words, your CLI command or cited lines that match verify an item. Nothing e
 
 ### Updating stored memories
 
+Schema 19 adds room for when a work was left for another one or opened, for which edits wrote something and for when a session came to a worktree and got its work, and two indexes. No text is added and no stored row changes: a work that was left before the update stands back only once two hours were worked on others. An older executable cannot open it.
+
 Schema 18 adds a mark for the memory items of which a session was given only the title, and an index for the list of titles at a start; no stored row changes. An older executable cannot open it.
 
 Schema 17 adds room for when an entry, a goal or the end of a work happened and for which session was on a work when, without any text. It is filled from then on: what stood there before stays as it was and counts by its stored time. An older executable cannot open it.
