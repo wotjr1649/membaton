@@ -12,6 +12,6 @@ Follow [process](../../specs/process.md); work on branch `0065-host-text-in-summ
 | P5 | The whole change, and the split if 7.6 asks for it | `cargo test` and Clippy once, the load tests once; review of the whole ACCEPT; status closed; push to main |
 
 - Arm A of the measurement is the build at the end of P2.
-- No start path of the daemon changes, so the breakaway tests and c8 are not run.
+- P1 changes `src/hookcli.rs`, so P5 also runs the breakaway tests and host-check c8 for both hosts once, from a job that allows breakaway ([process](../../specs/process.md#checks)); Claude's part needs the owner's terminal.
 - A real call to an API, a release and the update of the owner's PC are asked for apart.
 - After it, as a change of its own that the owner opens: review sessions that take up a finished work.
