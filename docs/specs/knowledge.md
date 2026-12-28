@@ -2,7 +2,7 @@
 
 The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U246](decisions.md#u246).
 
-**Status: T1 is built, and of T2 the [summarizer's items](summarizer-runs.md#items); the rest of T2 and T3 to T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
+**Status: T1 and T3 are built, and of T2 the [summarizer's items](summarizer-runs.md#items); the rest of T2, T4 and T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
 
 ## Units
 
@@ -67,23 +67,25 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
   5. The write names neither the active item's id nor its revision, and comes from another session that began before the active item was recorded and was never given it, so it did not know it, and the write is not `confirmed`: both become `conflicted`.
 - A write that says what the active item says stores nothing when it verifies nothing, or when the active item is `confirmed` and the write is not.
 - The writer supplies **search words**: one line of at most 160 characters, in English and the user's language, with the names, synonyms and terms someone would search by. They pass redaction, are indexed, and are never shown, injected or used as evidence. An item without them is stored; [doctor](distribution.md#doctor) shows the share that lacks them, and from T2 the summarizer adds them when it next handles that project, in a call it makes anyway.
-- **Recalled memory is not new knowledge.** The summarizer is told which items a session was shown. Repeating one stores nothing and verifies nothing. From T3, a turn that read another project's memory gives only the user's typed text as a source, to items and to the handoff document alike.
+- **Recalled memory is not new knowledge.** The summarizer is told which items a session was shown. Repeating one stores nothing and verifies nothing. A turn that read [another project](#another-project) gives only the user's typed text as a source, to items and to the handoff document alike ([capture](summarizer-runs.md#read-elsewhere)).
 
 ## Search
 
 - [Search](search.md) stays as it is, Korean syllables and exact identifiers included, over title, body and search words.
 - A call may give up to four wordings of one question. Each is searched alone, its first ten results are joined by reciprocal rank fusion (k = 60), and scope, state and expiry apply as always. A call with one exact identifier keeps today's exact recall.
-- A result is an index entry: id, kind, title, preview and verification, and from T3 its date. The body, origin and anchors come by id. A result is a candidate, not an answer: search also returns entries for questions the memory cannot answer.
+- A result is an index entry: id, kind, title, preview, verification and date. The body, origin and anchors come by id. A result is a candidate, not an answer: search also returns entries for questions the memory cannot answer.
 - **Vectors** ([U241](decisions.md#u241)): no index, model or runtime is built. If the owner adopts one, it is a derived index that can be deleted and rebuilt from the items, keyed by item revision and by a digest of weights, tokenizer, pooling, prefixes and dimensions. One generation is active; a new one is filled in the background and switched in one transaction, and the old one kept until then. Forgetting removes vectors in its own transaction, search works without the index, and the model runs locally on the CPU from a file pinned by digest. The question reopens when [evaluation](evaluation.md) E1 says so.
 
 ## Scope
 
 - An item belongs to one project. Injection and an ordinary search cover the session's project only.
-- **Another project, on request (T3).** `memory_recall` may name one other project when the user typed that project's name in the current session. The answer carries the project's name and each entry's date. It is read-only: nothing is copied, renewed or changed.
-  - A project's name is the final folder name of its main worktree, or of the folder that holds its `.membaton` marker, compared after NFC and without case; a name of one character never matches.
-  - It must stand in the spans that count as [typed user text](transcript.md#typed-user-text), without the length limit of a quote. The character before it and the one after it must not be a letter, a digit, `_` or `-`, except that Hangul may directly follow a name that does not itself end in Hangul, as a particle does. A name in pasted text, a tool result other than [typed user text](transcript.md#typed-user-text) or only in the call does not count.
-  - The detail of an entry by id passes the same checks in the same session. Any other id of another project stays "not found".
-- A name that is not confirmed, or that fits several projects, returns a request to ask the user and names no project the user did not type. The user can close a project to such reads, and a session with memory off has none.
+- <a id="another-project"></a>**Another project, on request** ([U239](decisions.md#u239), [U311](decisions.md#u311), [U312](decisions.md#u312)). `memory_recall` may name one other project when the user typed that project's name in the current session ([the calls](mcp-tools.md#another-project)). The answer carries the project's name and each entry's date. It is read-only: nothing is copied, renewed or changed there. A session with memory off has none.
+  - A project's name is read from the path of its `scope` row: of one that ends in `/.git` or `/.membaton` the folder before that, so a linked worktree has the name of its main one; of any other (a bare repository, a submodule, a separate git folder) the last part without a trailing `.git`. Names are compared as quotes are: sanitized, NFC, without case, white space as one space. One of one character never matches.
+  - The user must have typed it, as [transcript](transcript.md#typed-project-name) says. The character before it and the one after it must not be a letter, a digit, `_` or `-`, except that Hangul may directly follow a name that does not itself end in Hangul, as a particle does. A name inside a typed path thus counts.
+  - A name **names** a project when it is not the name of the session's own project and exactly one *open* project of that name holds a live item; one that holds none, a legacy checkpoint aside, is not counted. A name that fits several is asked back to the user, and nothing is said about a project before its name is found typed.
+  - Closing: `membaton project close` ([CLI](cli.md#memory-commands)) shuts a project to the sessions of every other one from the next call on. Its own sessions notice nothing. Open is the default. Of two projects of one name, closing one opens the way to the other.
+  - A prompt that names such a project says once that it has memory ([the line](delivery.md#the-line-on-another-project)).
+  - Known limits. What a session read stays in its context: a later turn, also one that a background agent's result opens, can repeat it, and a summary of that turn may store it in this project; an agent can record it by its own call or in a commit subject. A project with the name of the session's own one is read only after a rename.
 - **Personal items (T5)** apply to every project. They are made only by promoting an item on the user's words, keep its origin, and can be withdrawn. Nothing is promoted automatically.
 
 ## Forgetting

@@ -49,6 +49,8 @@ pub struct Core {
     mcp_eras: Mutex<HashMap<&'static str, (String, i64)>>,
     /// Per live worktree the HEAD and the standing rows whose paths the tick last checked completely (0017 spec 6); a new daemon checks them again.
     pub(crate) drift_seen: Mutex<HashMap<String, crate::review::Seen>>,
+    /// The sessions that had the line on another project, each with that project (0064 spec 7.2); a new daemon can bring it once more.
+    lines: Mutex<HashSet<(&'static str, String, String)>>,
     /// This core as the daemon shares it ([Core::shared]): for the work that runs beside a hook. Empty while it is not shared.
     me: Weak<Core>,
 }
@@ -65,7 +67,7 @@ impl Core {
             .map_err(|e| format!("cannot record the handoff retention: {e}"))?;
         crate::handoff::watch_removed(&conn).map_err(|e| format!("cannot watch the removed entries: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), sound: OnceLock::new(), mcp_eras: Mutex::default(), drift_seen: Mutex::default(), me: Weak::new() })
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), sound: OnceLock::new(), mcp_eras: Mutex::default(), drift_seen: Mutex::default(), lines: Mutex::default(), me: Weak::new() })
     }
 
     /// The core as the daemon runs it: shared, and able to do work beside a hook (the catch-up of a start).
@@ -340,13 +342,17 @@ impl Core {
                     summarizer::catch_up(self, host, &ses.session_id, &ses.project_id);
                 }
                 let drifted = self.drifted(ses, git.is_some(), w)?;
-                let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: Record { drifted: Some(&drifted), ..rec } };
+                let line = self.project_line(ses, r, w);
+                let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: Record { drifted: Some(&drifted), line: line.as_ref().map(|l| l.text.as_str()), ..rec } };
                 // room for the lost-row notice too, which the answer may carry besides
                 let wait = summarizer::wait::issue(self, ses, &crate::localtime::Zone::detect(), w, &|t| inject::host_fits(host, &inject::prompt_output(Some(&format!("{} {t}", delivery::LOST_NOTICE)), "")))?;
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
                 }
                 let a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()));
+                if let (Some(l), Ok(inject::Answer { lined: true, .. })) = (&line, &a) {
+                    self.lines.lock().unwrap_or_else(|e| e.into_inner()).insert((host.as_str(), r.session_id.clone(), l.project.clone()));
+                }
                 // an answer that was made has chosen the session's work
                 if a.is_ok() && let Err(e) = summarizer::hand_over(self, &self.conn(), ses) {
                     hooklog::append(&self.summarizer.home, host.as_str(), "prompt", &format!("the work that waits here not handed off: database error: {e}"));
@@ -369,6 +375,22 @@ impl Core {
             }
         };
         Ok(HookResponse { output, seq, doc, log, notice, lost, excluded: false })
+    }
+
+    /// The line on another project that the user's words in this prompt name (0064 spec 7). A lookup that fails costs the line alone.
+    fn project_line(&self, ses: &Session, r: &HookRequest, w: i64) -> Option<crate::elsewhere::Line> {
+        let prompt = r.prompt.as_ref().filter(|_| !r.sub)?;
+        let pieces = crate::evidence::prompt_pieces(&prompt.0, self.settings.standing_quote_text_max as usize, Some(&self.token));
+        if pieces.is_empty() {
+            return None;
+        }
+        let host = ses.host.as_str();
+        let had = |project: &str| self.lines.lock().unwrap_or_else(|e| e.into_inner()).contains(&(host, ses.session_id.clone(), project.to_string()));
+        let conn = self.conn();
+        policy::clock(&conn, w).and_then(|c| crate::elsewhere::line(&conn, &ses.project_id, &pieces, &had, c.now)).unwrap_or_else(|e| {
+            hooklog::append(&self.summarizer.home, host, "prompt", &format!("no line on another project: database error: {e}"));
+            None
+        })
     }
 
     /// The anchored items an answer to this session could carry that drifted in its worktree (0034 spec 4); their files are read with the

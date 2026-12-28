@@ -40,7 +40,7 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `limits.decisions_per_project` | `"off"` (live agent decisions and preferences; a [summary's](summarizer-runs.md#items) new decision counts the summaries' too) | No |
 | `limits.standing_per_project` / `limits.standing_per_session` | 30 live standing decisions and preferences / `"off"` | No |
 | `limits.standing_per_project_window` / `limits.standing_window` | 30 entries / `24h` | No |
-| `limits.standing_quote_text_max` | 2000 input characters | No |
+| `limits.standing_quote_text_max` | 2000 input characters, for a strong quote and for a [typed project name](transcript.md#typed-project-name) | No |
 | `limits.standing_repeat_sessions` / `limits.standing_repeat_gap` | 2 distinct sessions / `24h` | No |
 | `limits.warn_decisions_per_project` | 1000 (live agent items) | No |
 | `limits.warn_database_mib` | 512 (database and WAL) | No |

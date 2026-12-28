@@ -144,10 +144,15 @@ impl Lab {
     }
 
     pub(crate) fn prompt(&self, host: Host, sid: &str, tp: &Path, id: &str, text: &str, w: i64) {
+        self.said(host, sid, tp, id, text, w);
+    }
+
+    /// The same, with what the hook prints.
+    pub(crate) fn said(&self, host: Host, sid: &str, tp: &Path, id: &str, text: &str, w: i64) -> String {
         let mut r = self.req(host, "prompt", sid, tp);
         r.rid = rid(host, id);
         r.prompt = Some(text.into());
-        self.core.hook_at(host, &r, w);
+        self.core.hook_at(host, &r, w).output
     }
 
     /// An answer of the question tool in the turn that prompt `id` opened, as the hook captures it.

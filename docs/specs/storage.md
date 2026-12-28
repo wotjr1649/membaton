@@ -19,6 +19,7 @@ CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
   -- summary_claude_login_deleted, summary_codex_home (link target, or "fallback"), summary_catalog_src (what the Codex catalog was written from, summarizer-backends.md) (summarizer-runs.md),
   -- mcp_era_claude, mcp_era_codex, scrub_cleanup (below),
   -- exclude_session_<digest>, exclude_default_<host>_<worktree_id>, summary_mid_<digest> (scope-session.md), day_window (the notice day, cli.md#local-time),
+  -- project_closed_<project id> (closed to the sessions of other projects; knowledge.md#another-project),
   -- handoff_retention_ms (the `retention.checkpoint` the daemon loaded, in milliseconds; Handoff documents),
   -- backup_check_failed (Backups and logs)
 CREATE TABLE scope(id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('project','worktree')),
@@ -135,7 +136,7 @@ ALTER TABLE summary_log ADD COLUMN prompt_sha TEXT;   -- summarizer-runs.md#prom
 -- schema 11, turn digests and missed work
 CREATE TABLE turn(host TEXT NOT NULL, session_id TEXT NOT NULL, turn INTEGER NOT NULL,
   rid TEXT,
-  prompt TEXT, prompt_spans TEXT, answer TEXT, answer_spans TEXT, quiet INTEGER NOT NULL DEFAULT 0,
+  prompt TEXT, prompt_spans TEXT, answer TEXT, answer_spans TEXT, quiet INTEGER NOT NULL DEFAULT 0,   -- 1: it read another project (summarizer-runs.md#read-elsewhere)
   captured_ms INTEGER NOT NULL, closed_ms INTEGER, version INTEGER NOT NULL DEFAULT 0,
   worktree_id TEXT NOT NULL,
   close_gen INTEGER, close_end INTEGER, stop_worktree TEXT, stop_branch TEXT, stop_head TEXT, anchor INTEGER, anchor_path TEXT,
@@ -302,6 +303,7 @@ CREATE INDEX turn_closed ON turn(work_id, closed_ms) WHERE closed_ms IS NOT NULL
 | `git_moved` | A normal start whose head line said that git is elsewhere than where the document's last writer stopped, 0 items and 0 characters, beside the start's usual row ([injection.md](injection.md#the-mark-of-a-document)) |
 | `handoff_none:<code>` | A start or late start that carried no handoff document, 0 items and 0 characters, one of the closed codes ([injection.md](injection.md#codes-of-a-start-with-no-document)) |
 | `recent_withheld:<code>` | A normal or late start that had to withhold recent turns of other sessions, 0 items and 0 characters, beside the start's usual row ([codes](injection.md#withheld-codes)) |
+| `project_line` | A prompt answer that carries the [line on another project](delivery.md#the-line-on-another-project), 0 items, with its characters and estimated tokens |
 | `mcp:<tool name>` | One per MCP `tools/call` ([mcp-tools.md](mcp-tools.md)) |
 | `skip_rule:no:1` | Zero items for the digest [shadow verdict](summarizer-runs.md#rule-skip) on write or skip |
 | `fit:dropped`, `fit:dropped:<section>`, `fit:cut` | One each per applied or unchanged (not replayed) summarizer edit, only when their items are above 0: the items dropped (all sections, and per section) and cut by the fitting, with their characters ([summarizer-runs.md](summarizer-runs.md), Output) |

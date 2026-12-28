@@ -60,7 +60,7 @@ impl Two {
     }
 
     fn add(&self, dir: &Path, kind: &str, title: &str) -> i64 {
-        let topic = title.replace(['/', ' '], "-");
+        let topic = scope::sha256_hex(title.as_bytes())[..12].to_string();
         self.admin("item-add", dir, json!({"kind": kind, "topic": topic, "title": title, "body": format!("{MARK} body")})).unwrap()["id"].as_i64().unwrap()
     }
 
@@ -562,4 +562,260 @@ fn the_served_tools_read_another_project_for_both_hosts_only_once_its_name_was_t
         // the ordinary recall of the same session stays its own project's
         assert_eq!(call(Era::Init, "memory_recall", json!({"query": MARK})), (false, "[]".to_string()));
     }
+}
+
+#[test]
+fn an_untyped_name_is_refused_as_untyped_whatever_it_names() {
+    let host = Host::Codex;
+    let two = Two::new();
+    two.other("a/shared");
+    two.other("b/shared");
+    let (shut, _) = two.other("x/shut-box");
+    two.reads(&shut, "close");
+    two.session(host, "S", &typed(host, "S", "please carry on"));
+    let refusal = |name: &str| two.recall(host, "S", json!({"project": name})).unwrap_err();
+    let unknown = refusal("nowhere");
+    assert!(unknown.contains("has not typed"), "{unknown}");
+    for name in ["shared", "repo", "shut-box", "q", ""] {
+        assert_eq!(refusal(name), unknown, "{name}");
+    }
+}
+
+#[test]
+fn a_name_counts_beside_a_secret_and_not_inside_one() {
+    const KEY: &str = "sk-quetzal0123456789abcdefghijkl";
+    for host in HOSTS {
+        let two = Two::new();
+        two.other("x/quetzal-box");
+        two.other("x/sk-quetzal0123456789abcdefghijkl");
+        two.session(host, "S", &typed(host, "S", &format!("use {KEY} and look in quetzal-box")));
+        assert_eq!(two.read(host, "S", "quetzal-box").as_deref(), Some("quetzal-box"), "{host:?}");
+        assert!(two.recall(host, "S", json!({"project": KEY})).unwrap_err().contains("has not typed"), "{host:?}");
+        // no name is put together across what was taken out
+        two.other("x/use and look");
+        assert!(two.recall(host, "S", json!({"project": "use and look"})).unwrap_err().contains("has not typed"), "{host:?}");
+    }
+}
+
+#[test]
+fn the_date_is_the_day_that_since_filters_by() {
+    let host = Host::Codex;
+    let two = Two::new();
+    let (_, ids) = two.other("x/quetzal-box");
+    let own = two.add(&two.lab.repo, "fact", "a fact of its own");
+    two.session(host, "S", &typed(host, "S", "look in quetzal-box"));
+    let day = parse("2024-03-01");
+    two.lab.sql(&format!("UPDATE memory SET occurred_ms = {} WHERE id IN ({}, {own})", day + 23 * 3_600_000, ids[0]));
+    let dates = |v: &Value| v.as_array().unwrap().iter().map(|i| (i["id"].as_i64().unwrap(), i["date"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+    let theirs = two.recall(host, "S", json!({"project": "quetzal-box"})).unwrap();
+    assert!(dates(&theirs["items"]).contains(&(ids[0], "2024-03-01".into())), "{theirs}");
+    assert_eq!(dates(&two.recall(host, "S", json!({})).unwrap()), [(own, "2024-03-01".to_string())]);
+    let since = |d: &str| dates(&two.recall(host, "S", json!({"project": "quetzal-box", "since": d})).unwrap()["items"]).len();
+    assert_eq!((since("2024-03-01"), since("2024-03-02")), (2, 1));
+}
+
+fn parse(day: &str) -> i64 {
+    mcp::parse_since(day).unwrap()
+}
+
+#[test]
+fn a_forgotten_item_is_not_found_and_a_purged_one_no_longer_holds_back_an_answer() {
+    let host = Host::Claude;
+    let two = Two::new();
+    let (dir, ids) = two.other("x/quetzal-box");
+    let tp = two.session(host, "S", &typed(host, "S", "look in quetzal-box"));
+    let (lab, t) = (&two.lab, two.lab.t);
+    lab.prompt(host, "S", &tp, "p1", "look in quetzal-box", t + 1000);
+    two.get(host, "S", ids[0]).unwrap();
+    // the read counts as a use, as one of the own project does
+    assert_eq!(lab.n(&format!("SELECT count(*) FROM item_shown WHERE memory_id = {} AND title_only = 0", ids[0])), 1);
+    let ask = json!([{"question": "Go on?", "answer": "yes", "options": [{"label": "yes", "description": "d"}]}]);
+    lab.sql("INSERT INTO turn_mark(host, session_id, rid, expires_ms) SELECT host, session_id, rid, 9e15 FROM turn; DELETE FROM turn");
+    lab.answer("S", &tp, "p1", ask.clone(), t + 2000);
+    assert_eq!(turns(lab, "S"), []);
+    two.admin("forget", &dir, json!({"id": ids[0]})).unwrap();
+    assert_eq!(two.get(host, "S", ids[0]).unwrap_err(), format!("not found: {}", ids[0]));
+    lab.answer("S", &tp, "p1", ask.clone(), t + 3000);
+    assert_eq!(turns(lab, "S"), [], "a forgotten row is still there");
+    lab.sql(&format!("DELETE FROM memory WHERE id = {}", ids[0]));
+    lab.answer("S", &tp, "p1", ask, t + 4000);
+    assert_eq!(turns(lab, "S").len(), 1, "nothing of the other project is left that the question could hold");
+}
+
+#[test]
+fn a_marker_folder_a_bare_repository_a_submodule_and_a_linked_worktree_are_read_by_their_names() {
+    let host = Host::Codex;
+    let two = Two::new();
+    let marked = two.root().join("x/notes-box");
+    std::fs::create_dir_all(marked.join("deep")).unwrap();
+    std::fs::write(marked.join(".membaton"), "").unwrap();
+    let part = two.root().join("src/part-box");
+    let whole = two.root().join("x/whole-box");
+    new_repo(&part);
+    new_repo(&whole);
+    git(&whole, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &part.to_string_lossy().replace('\\', "/"), "inner-box"]);
+    let linked = two.root().join("x/linked-box");
+    git(&whole, &["worktree", "add", "-q", &linked.to_string_lossy()]);
+    let sub = whole.join("inner-box");
+    // a bare repository holds no files itself: its sessions are in worktrees of it
+    let (store, bare) = (two.root().join("x/bare-box.git"), two.root().join("x/checked-out"));
+    git(&whole, &["clone", "-q", "--bare", ".", &store.to_string_lossy()]);
+    git(&store, &["worktree", "add", "-q", &bare.to_string_lossy()]);
+    let ids = [(&marked.join("deep"), "notes-box"), (&bare, "bare-box"), (&sub, "inner-box"), (&whole, "whole-box")].map(|(dir, name)| (two.add(dir, "fact", &format!("{MARK} of {name}")), name));
+    // what a linked worktree wrote is its main one's
+    let by_link = two.add(&linked, "lesson", "written in the linked one");
+    two.session(host, "S", &typed(host, "S", "look in notes-box, bare-box, inner-box, whole-box and linked-box"));
+    for (id, name) in ids {
+        let v = two.recall(host, "S", json!({"project": name})).unwrap();
+        let mut got: Vec<i64> = v["items"].as_array().unwrap().iter().map(|i| i["id"].as_i64().unwrap()).collect();
+        got.sort();
+        assert_eq!((v["project"].as_str(), got), (Some(name), if name == "whole-box" { vec![id, by_link] } else { vec![id] }), "{v}");
+    }
+    assert!(two.recall(host, "S", json!({"project": "linked-box"})).unwrap_err().contains("no other open project"));
+}
+
+#[test]
+fn what_was_pasted_in_such_a_turn_does_not_choose_the_items_the_summary_is_shown() {
+    let host = Host::Claude;
+    let two = Two::new();
+    two.other("x/quetzal-box");
+    // more than the ten that are listed for a session, so that these two come by the search alone
+    let ids = [two.add(&two.lab.repo, "fact", "the gizmo calibrates at dawn"), two.add(&two.lab.repo, "fact", "the widget sleeps at noon")];
+    let tp = two.session(host, "S", &typed(host, "S", "look in quetzal-box"));
+    let (lab, t) = (&two.lab, two.lab.t);
+    lab.prompt(host, "S", &tp, "p1", "widget: look in quetzal-box <pasted_content id=\"a\">\ngizmo calibrates\n</pasted_content id=\"a\">", t + 1000);
+    lab.sql("DELETE FROM item_shown");
+    two.recall(host, "S", json!({"project": "quetzal-box"})).unwrap();
+    lab.stop(host, "S", &tp, "p1", Some("done"), t + 2000);
+    lab.check(t + 30 * MIN);
+    let sent = lab.fake.inputs().remove(0);
+    assert!(sent.contains(&format!("[{}] fact", ids[1])) && !sent.contains(&format!("[{}] fact", ids[0])), "{sent}");
+}
+
+// ---- the line at a prompt ----
+
+fn line_of(name: &str, items: i64) -> String {
+    format!("MemBaton: \"{name}\" is another project with stored memory ({items}); memory_recall with project \"{name}\" searches it.")
+}
+
+#[test]
+fn a_prompt_that_names_another_project_says_once_that_it_has_memory() {
+    for host in HOSTS {
+        let two = Two::new();
+        let (dir, _) = two.other("x/Quetzal-Box");
+        two.other("y/second");
+        let tp = two.session(host, "S", &[]);
+        let (lab, t) = (&two.lab, two.lab.t);
+        let say = |sid: &str, tp: &Path, n: i64, text: &str| lab.said(host, sid, tp, &format!("p{n}"), text, t + n * 1000);
+        assert_eq!(say("S", &tp, 1, "an ordinary request"), "", "{host:?}");
+        // the first name of the text, then the second, which had to wait, then none
+        assert_eq!(say("S", &tp, 2, "compare second with quetzal-box에서"), line_of("second", 2), "{host:?}");
+        assert_eq!(say("S", &tp, 3, "compare second with quetzal-box에서"), line_of("Quetzal-Box", 2), "{host:?}");
+        assert_eq!(say("S", &tp, 4, "compare second with quetzal-box에서"), "", "{host:?}");
+        // once for each session, with the number of now
+        two.add(&dir, "lesson", "one more");
+        let other = two.session(host, "T", &[]);
+        assert_eq!(say("T", &other, 5, "look in QUETZAL-BOX"), line_of("Quetzal-Box", 3), "{host:?}");
+        assert_eq!(lab.n("SELECT count(*) FROM metrics WHERE point = 'project_line' AND items = 0 AND est_tokens > 0"), 3, "{host:?}");
+        assert_eq!(lab.n("SELECT count(*) FROM delivery WHERE kind = 'prompt'") + lab.n("SELECT count(*) FROM item_shown"), 0, "{host:?}: no stored text was given");
+        // the prompts are captured as ever, and nothing about them is quiet
+        assert!(turns(lab, "S").len() == 4 && turns(lab, "S").iter().all(|x| !x.2), "{host:?}");
+    }
+}
+
+#[test]
+fn a_prompt_gets_no_line_when_its_typed_text_names_no_project() {
+    let paste = |inner: &str| format!("<pasted_content id=\"p1\">\n{inner}\n</pasted_content id=\"p1\">");
+    for host in HOSTS {
+        let two = Two::new();
+        two.other("x/quetzal-box");
+        two.other("copy/repo");
+        two.other("a/shared");
+        two.other("b/shared");
+        two.other("z/q");
+        let (shut, _) = two.other("x/shut-box");
+        two.reads(&shut, "close");
+        let empty = two.root().join("x/empty-box");
+        new_repo(&empty);
+        two.reads(&empty, "status");
+        let tp = two.session(host, "S", &[]);
+        let (lab, t) = (&two.lab, two.lab.t);
+        for (n, text) in [
+            format!("see {}", paste("quetzal-box")),
+            "<task-notification>\nquetzal-box\n</task-notification>".into(),
+            format!("quetzal-box {}", "word ".repeat(400)),
+            "my-quetzal-box and quetzal-boxes".into(),
+            "repo, shared, shut-box, empty-box, q and nowhere".into(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(lab.said(host, "S", &tp, &format!("p{n}"), text, t + 1000 * n as i64), "", "{host:?}: {}", text.chars().take(60).collect::<String>());
+        }
+        // a sub-agent's prompt
+        let mut r = lab.req(host, "prompt", "S", &tp);
+        (r.prompt, r.sub) = (Some("look in quetzal-box".into()), true);
+        assert_eq!(lab.core.hook_at(host, &r, t + 20_000).output, "", "{host:?}");
+        // the same words as the user's own bring it, and with memory off they do not
+        assert_eq!(lab.said(host, "S", &tp, "p8", "look in quetzal-box", t + 30_000), line_of("quetzal-box", 2), "{host:?}");
+        let off = two.session(host, "OFF", &[]);
+        let mut r = lab.req(host, "prompt", "OFF", &off);
+        (r.prompt, r.off) = (Some("memory off".into()), true);
+        lab.core.hook_at(host, &r, t + 40_000);
+        let after = lab.said(host, "OFF", &off, "p9", "look in quetzal-box", t + 41_000);
+        assert!(!after.contains("quetzal-box"), "{host:?}: {after}");
+    }
+}
+
+#[test]
+fn the_line_follows_the_rest_of_the_answer_unchanged_and_waits_when_it_has_no_room() {
+    let unnonced = |s: &str| s.split("nonce=").enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { p[p.find(['>', '\\']).unwrap()..].to_string() }).collect::<Vec<_>>().join("nonce=");
+    for host in HOSTS {
+        let two = Two::new();
+        two.other("x/quetzal-box");
+        let (lab, t) = (&two.lab, two.lab.t);
+        let (plain, named) = (two.session(host, "A", &[]), two.session(host, "B", &[]));
+        two.add(&lab.repo, "decision", "an own decision of another session");
+        let without = lab.said(host, "A", &plain, "p1", "look in the box", t + 1000);
+        let with = lab.said(host, "B", &named, "p1", "look in quetzal-box", t + 1000);
+        assert!(without.contains("an own decision"), "{host:?}: {without}");
+        assert_eq!(unnonced(&with), format!("{}\n{}", unnonced(&without), line_of("quetzal-box", 2)), "{host:?}");
+
+        // a notice that fills the host limit leaves the answer as it is, and the line is not counted as given
+        let tp = two.session(host, "C", &[]);
+        lab.said(host, "C", &tp, "p1", "an ordinary request", t + 2000);
+        let ses = two.ses(host, "C");
+        let l = line_of("quetzal-box", 2);
+        let record = membaton::delivery::Record { line: Some(&l), ..Default::default() };
+        let cx = membaton::inject::PromptCtx { session: &ses, settings: &lab.core.settings, git: None, record };
+        let filled = |n: usize| "x".repeat(n);
+        let (mut room, mut over) = (1, 200_000);
+        while over - room > 1 {
+            let n = (room + over) / 2;
+            *(if membaton::inject::host_fits(host, &membaton::inject::prompt_output(Some(&filled(n)), "")) { &mut room } else { &mut over }) = n;
+        }
+        for (left, lined) in [(5, false), (600, true)] {
+            let a = membaton::inject::prompt_answer_with(&mut lab.core.conn(), &cx, t + 3000, Some(&filled(room - left))).unwrap();
+            assert_eq!((a.lined, a.output.contains("is another project")), (lined, lined), "{host:?} {left}");
+        }
+    }
+}
+
+#[test]
+fn a_lookup_that_fails_costs_the_line_and_not_the_answer() {
+    let host = Host::Codex;
+    let two = Two::new();
+    two.other("x/quetzal-box");
+    let tp = two.session(host, "S", &[]);
+    let (lab, t) = (&two.lab, two.lab.t);
+    two.add(&lab.repo, "decision", "an own decision of another session");
+    // the count of a project's items goes by this index alone, which no other part of this answer reads
+    let index: String = lab.core.conn().query_row("SELECT sql FROM sqlite_master WHERE name = 'item_title'", [], |r| r.get(0)).unwrap();
+    lab.sql("DROP INDEX item_title");
+    let got = lab.said(host, "S", &tp, "p1", "look in quetzal-box", t + 1000);
+    lab.sql(&index);
+    assert!(got.contains("an own decision") && !got.contains("is another project"), "{got}");
+    assert!(lab.log_text().contains("no line on another project: database error"), "{}", lab.log_text());
+    // no ack came for the decision, so it comes again before the line
+    assert!(lab.said(host, "S", &tp, "p2", "look in quetzal-box", t + 2000).ends_with(&format!("\n{}", line_of("quetzal-box", 2))), "it was not counted as given");
 }

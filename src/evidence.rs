@@ -1262,6 +1262,11 @@ pub fn typed_name(b: &Bound, holds: &dyn Fn(&str) -> bool, max_input: usize, tok
     Ok(found && !conflict)
 }
 
+/// The same pieces of the text a prompt hook brings: none of a host record. The hook does not say whether its session is an interactive one.
+pub fn prompt_pieces(prompt: &str, max_input: usize, token: Option<&str>) -> Vec<String> {
+    input(0, true, vec![prompt.to_string()], &|| true).map_or_else(Vec::new, |i| typed_pieces(&i, max_input, token))
+}
+
 /// The pieces of an input's typed spans, none when the spans are longer together than `max_input` characters.
 fn typed_pieces(i: &Input, max_input: usize, token: Option<&str>) -> Vec<String> {
     if i.spans.iter().map(|s| s.text.chars().count()).sum::<usize>() > max_input {

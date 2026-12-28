@@ -171,6 +171,35 @@ pub fn holder(conn: &Connection, own: &str, id: i64, now: i64) -> rusqlite::Resu
     })
 }
 
+/// The line at a prompt that names another project (0064 spec 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub project: String,
+    pub text: String,
+}
+
+/// The line on the first project that a name in the prompt's typed `pieces` names for a session of `own`, of those that have not `had` theirs.
+pub fn line(conn: &Connection, own: &str, pieces: &[String], had: &dyn Fn(&str) -> bool, now: i64) -> rusqlite::Result<Option<Line>> {
+    let mut found: Vec<((usize, usize), String)> = open(conn, own)?
+        .into_iter()
+        .filter_map(|(_, called)| {
+            let name = evidence::normalize(&called);
+            let at = pieces.iter().enumerate().find_map(|(n, p)| stands_at(p, &name).map(|at| (n, at)))?;
+            Some((at, name))
+        })
+        .collect();
+    found.sort();
+    for (_, name) in found {
+        if let Named::One(o) = named(conn, own, &name, now)?
+            && !had(&o.id)
+        {
+            let text = format!("MemBaton: \"{0}\" is another project with stored memory ({1}); memory_recall with project \"{0}\" searches it.", o.name, o.items);
+            return Ok(Some(Line { project: o.id, text }));
+        }
+    }
+    Ok(None)
+}
+
 /// Records the items of another project that an answer gives, and marks the session's newest held turn: its answer is not stored (0064 spec 6).
 pub fn given(conn: &mut Connection, ses: &Session, ids: &[i64]) -> rusqlite::Result<()> {
     if ids.is_empty() {

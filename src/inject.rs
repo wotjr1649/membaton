@@ -1011,6 +1011,8 @@ pub struct Answer {
     pub lost: Vec<String>,
     /// The session was served: registered in this project and worktree, and not switched off. Only then is the prompt captured as a turn.
     pub served: bool,
+    /// The answer carries the line on another project.
+    pub lined: bool,
 }
 
 /// What a prompt answer needs besides the database.
@@ -1024,8 +1026,8 @@ pub struct PromptCtx<'a> {
 
 /// Every prompt, in one transaction, all within the host limit counted on the whole printed output: the notice
 /// of unshown `lost` rows, (1) a late start injection when `start_served = 0`, (2) each `missed` row rendered
-/// again from live memory under a new nonce, (3) the document when another session changed it, (4) the decision delta, only if it fits. A part
-/// that does not fit waits.
+/// again from live memory under a new nonce, (3) the document when another session changed it, (4) the decision delta, only if it fits, (5) the line on
+/// another project that the prompt names. A part that does not fit waits.
 pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite::Result<Answer> {
     prompt_answer_with(conn, cx, w, None)
 }
@@ -1448,12 +1450,18 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         record(&tx, s, ses, now, "prompt", (1, t), t0)?;
     }
     policy::record_shown(&tx, ses.host.as_str(), &ses.session_id, &given)?;
+    // (5) holds no stored text, so it stands outside a data block and has no ledger row
+    let line = cx.record.line.filter(|l| fits(&parts, l));
+    if let Some(l) = line {
+        record(&tx, s, ses, now, "project_line", (0, l), t0)?;
+        parts.push(l.to_string());
+    }
     let output = prompt_output(notice, &parts.join("\n"));
     let tx_doc: i64 = tx.query_row("SELECT doc_served FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |r| r.get(0))?;
     tx.commit()?;
     // `doc_served` is the last revision served: the document's, when it came after a line, or the list's
     let doc = echoed.or(doc_carried).map(|_| tx_doc);
-    Ok(Answer { output, seq, doc, lost, served: true })
+    Ok(Answer { output, seq, doc, lost, served: true, lined: line.is_some() })
 }
 
 /// `/hook/ack`: `cursor_seq = max(cursor_seq, min(ack, served_seq))` for a delta, and for a document revision `doc_seen = max(doc_seen, doc_served)`

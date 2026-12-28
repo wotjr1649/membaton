@@ -44,13 +44,15 @@ pub struct Record<'a> {
     pub here: Option<&'a crate::scope::GitState>,
     /// Where the session's visit to its worktree stands, by which its work is chosen (0061 spec 1.6). None: a caller with no daemon.
     pub visit: Option<&'a crate::handoff::Visit>,
+    /// The line on another project that the prompt names (0064 spec 7), found before the connection is taken.
+    pub line: Option<&'a str>,
 }
 
 impl<'a> Record<'a> {
     /// Read before the connection is taken: an absolute path and its length (0 when the file is absent).
     pub fn of(path: Option<&'a str>) -> Record<'a> {
         let path = path.and_then(crate::summarizer::transcript::path_form);
-        Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64), recent: None, drifted: None, here: None, visit: None }
+        Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64), recent: None, drifted: None, here: None, visit: None, line: None }
     }
 
     /// The daemon's home, where the exclusion markers are looked at; a caller with no daemon (no evidence) has none, and a home that does not exist

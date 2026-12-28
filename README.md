@@ -57,6 +57,12 @@ The store keeps one claim per item: a decision, a fact, a lesson, a reference (w
 
 Your words, your CLI command or cited lines that match verify an item. Nothing extends an unverified one, not rewriting, reading or a new commit, so it lives shorter in practice. `conflicted` means two items disagree and neither replaced the other, until your words or the CLI settle it; `drifted` means the cited lines changed or are gone in this worktree. A session start and a prompt leave out an ordinary decision in either state, and search still finds it with that label. `membaton show <id>` says how an item was verified, who recorded it and whether its cited lines still hold. See [knowledge](docs/specs/knowledge.md) for the model and [storage](docs/specs/storage.md) for how it is stored.
 
+### Looking into another project
+
+A session reads the memory of its own project only. To have an agent look into another one, type that project's folder name in the session, for example "how did we solve this in my-other-repo?". The agent can then search that project with `memory_recall`, and only read it. A name in a paste, a tool result or an option you picked does not count, and neither does a run without a terminal. The first time in a session that you name a project with memory, MemBaton adds one line that tells the agent so. What the agent answers in that turn is not summarized into the project you are in.
+
+If two projects have the same folder name, the agent is told to ask you. `membaton project close` in a project's folder shuts it to the sessions of all others, `open` lets them in again and `status` shows which it is. See [knowledge](docs/specs/knowledge.md#another-project) for the rules and limits.
+
 ### Updating stored memories
 
 Schema 19 adds room for when a work was left for another one or opened, for which edits wrote something and for when a session came to a worktree and got its work, and two indexes. No text is added and no stored row changes: a work that was left before the update stands back only once two hours were worked on others. An older executable cannot open it.

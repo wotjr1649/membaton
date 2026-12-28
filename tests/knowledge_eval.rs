@@ -1,6 +1,7 @@
 //! E1 to E3 of the knowledge core (docs/specs/evaluation.md): the search fixture of `eval/knowledge/` and the 105 Korean records of
 //! `eval/korean-records.json`, stored through the write path into one project and recalled through the function `memory_recall` calls, each
-//! question with its rewrites. The marks fail the test; the question alone and the questions without an answer are only reported.
+//! question with its rewrites. The marks fail the test; the question alone and the questions without an answer are only reported. Each is asked twice:
+//! by a session of that project, and by one of another project whose user typed its name (0064).
 mod common;
 
 use common::*;
@@ -110,21 +111,41 @@ struct Bed {
     /// memory id to record id, for the fixture's own records
     ids: HashMap<i64, String>,
     stored: usize,
-    _dir: TempDir,
+    /// The session is one of another project, whose user typed the name of the one that holds the records.
+    elsewhere: bool,
+    dir: TempDir,
 }
 
+/// What the project of the records is called.
+const NAME: &str = "fixture-box";
+
 impl Bed {
-    fn new() -> Bed {
+    fn new(elsewhere: bool) -> Bed {
         let dir = TempDir::new("kEval");
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let settings = Settings { decisions_per_project: Cap::Limit(1_000_000), ..Settings::default() };
         let core = Core::open(&home, "t".repeat(64), settings, loaded_git("git"), dir.path().join("user")).unwrap();
+        let own = if elsewhere { "asks" } else { "p" };
+        let tp = dir.path().join("eval.jsonl");
+        if elsewhere {
+            let said = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": format!("look in {NAME}")}]}}});
+            std::fs::write(&tp, format!("{}\n{said}\n", json!({"type": "session_meta", "payload": {"id": "eval", "originator": "codex-tui"}}))).unwrap();
+            let c = core.conn();
+            for (id, name) in [("p", NAME), ("asks", "asking")] {
+                c.execute("INSERT INTO scope(id, kind, project_id, display_path, last_seen_ms) VALUES (?1, 'project', ?1, ?2, 0)", [id, &format!("D:/work/{name}/.git")]).unwrap();
+            }
+            c.execute(
+                "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, transcript_path) VALUES ('codex', 'eval', 'w', 'asks', '', 0, 0, 0, 0, ?1)",
+                [tp.to_string_lossy()],
+            )
+            .unwrap();
+        }
         let ses = Session {
             host: Host::Codex,
             session_id: "eval".into(),
             worktree_id: "w".into(),
-            project_id: "p".into(),
+            project_id: own.into(),
             cwd: String::new(),
             host_pid: None,
             host_ctime: None,
@@ -134,7 +155,7 @@ impl Bed {
             served_seq: 0,
             hook_seq: 0,
         };
-        Bed { core, ses, ids: HashMap::new(), stored: 0, _dir: dir }
+        Bed { core, ses, ids: HashMap::new(), stored: 0, elsewhere, dir }
     }
 
     fn store(&mut self, r: &Record) {
@@ -175,15 +196,39 @@ impl Bed {
     /// The answer of `memory_recall` with the default limit of 5.
     fn recall(&self, q: &Question, rewrites: bool) -> Vec<Value> {
         let also: &[String] = if rewrites { &q.rewrites } else { &[] };
-        let args = serde_json::from_value(json!({"query": q.text, "also": also})).unwrap();
-        let answer = memory_recall_call(&self.core, &self.ses, args).unwrap();
-        serde_json::from_str(&answer).unwrap()
+        let mut args = json!({"query": q.text, "also": also});
+        if self.elsewhere {
+            args["project"] = json!(NAME);
+        }
+        let answer = memory_recall_call(&self.core, &self.ses, serde_json::from_value(args).unwrap()).unwrap();
+        let mut answer: Value = serde_json::from_str(&answer).unwrap();
+        let entries = if self.elsewhere { answer["items"].take() } else { answer };
+        serde_json::from_value(entries).unwrap()
+    }
+
+    /// Prints how long the check of the typed name takes on a transcript of about 50 MiB whose name stands in its first line. It has no mark.
+    fn report_the_check(&self) {
+        use std::io::Write;
+        let tp = self.dir.path().join("eval.jsonl");
+        let line = format!("{}\n", json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "words of the agent ".repeat(200)}]}}}));
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(&tp).unwrap());
+        (0..50 * 1024 * 1024 / line.len()).for_each(|_| f.write_all(line.as_bytes()).unwrap());
+        f.flush().unwrap();
+        let mut ms: Vec<f64> = (0..10)
+            .map(|_| {
+                let t = Instant::now();
+                assert!(matches!(membaton::elsewhere::reach(&self.core, &self.ses, NAME), Ok(Ok(_))));
+                t.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!("the check of the typed name on {} MiB: median {:.0} ms, max {:.0} ms", std::fs::metadata(&tp).unwrap().len() >> 20, ms[ms.len() / 2], ms[ms.len() - 1]);
     }
 
     /// Prints the measures and returns the marks missed.
     fn marks(&self, qs: &[Question]) -> Vec<String> {
         let mut missed = Vec::new();
-        println!("{} items", self.stored);
+        println!("{} items{}", self.stored, if self.elsewhere { " of another project" } else { "" });
         for (rewrites, arm) in [(true, "with rewrites"), (false, "question alone")] {
             // per question: the number of entries, and recall@5 as the share of its gold records among them
             let got: Vec<(&Question, usize, f64)> = qs
@@ -264,8 +309,17 @@ fn further(records: &[Record], qs: &[Question], n: usize, rng: &mut Rng) -> Vec<
 
 #[test]
 fn the_fixture_meets_its_recall_marks_alone_and_among_4000_further_records() {
+    meets_the_marks(false);
+}
+
+#[test]
+fn the_fixture_in_another_project_meets_the_same_marks_once_its_name_was_typed() {
+    meets_the_marks(true);
+}
+
+fn meets_the_marks(elsewhere: bool) {
     let (records, qs) = (records(), questions());
-    let mut bed = Bed::new();
+    let mut bed = Bed::new(elsewhere);
     bed.store_all(&records);
     let mut missed = bed.marks(&qs);
     bed.store_all(&further(&records, &qs, 4000, &mut Rng(SEED)));
@@ -282,8 +336,13 @@ fn search_latency_with_10000_records_stays_within_its_mark() {
     if cfg!(debug_assertions) {
         panic!("the latency mark is judged in a release build");
     }
+    // in another project the call reads the asking session's transcript too, here one of a few lines
+    [false, true].into_iter().for_each(latency);
+}
+
+fn latency(elsewhere: bool) {
     let (records, qs) = (records(), questions());
-    let mut bed = Bed::new();
+    let mut bed = Bed::new(elsewhere);
     bed.store_all(&records);
     bed.store_all(&further(&records, &qs, 10_000 - records.len(), &mut Rng(SEED)));
     assert_eq!(bed.stored, 10_000);
@@ -297,6 +356,9 @@ fn search_latency_with_10000_records_stays_within_its_mark() {
         .collect();
     ms.sort_by(f64::total_cmp);
     let at = |p: usize| ms[(ms.len() * p).div_ceil(100) - 1];
-    println!("{} questions with their rewrites at {} items: p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms", ms.len(), bed.stored, at(50), at(95), at(100));
+    println!("elsewhere {elsewhere}: {} questions with their rewrites at {} items: p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms", ms.len(), bed.stored, at(50), at(95), at(100));
     assert!(at(95) <= P95_MS, "p95 {:.1} ms over {P95_MS} ms", at(95));
+    if elsewhere {
+        bed.report_the_check();
+    }
 }

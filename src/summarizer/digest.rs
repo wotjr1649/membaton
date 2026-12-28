@@ -1341,7 +1341,11 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
             users.extend(entries.iter().filter(own).cloned());
             // of a turn that read another project's memory only what the user typed is a source (0064 spec 6.3)
             lines.extend(entries.iter().filter(|e| !quiet || own(e)).cloned());
-            prompts.push(text.chars().take(WORDING_CHARS).collect::<String>());
+            // a question tool's row, which has no spans, is one that was captured before the read
+            let wording = if quiet && spans.is_some() { typed.iter().filter_map(|&(a, b)| text.get(a..b)).collect::<Vec<_>>().join(" ") } else { text.clone() };
+            if !wording.trim().is_empty() {
+                prompts.push(wording.chars().take(WORDING_CHARS).collect::<String>());
+            }
             // a quote counts only inside one preserved span of the typed text of a prompt that is sent (never across a seam or an omission)
             let spans_typed = typed;
             let typed: Vec<&str> = spans_typed.iter().filter_map(|&(a, b)| text.get(a..b)).collect();

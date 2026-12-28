@@ -49,6 +49,7 @@ All parts go into one answer within the host limit of [injection.md](injection.m
 2. Each `missed` row, oldest first, rendered again from live memory under a new nonce: a `start` row as the session-start injection now; a `prompt` row with `source` `handoff` as the document now, under the changed line, or as the cleared line when the document is empty and the edit that emptied it was not this session's own; any other `prompt` row as the delta items with `from_seq < seq <= upto_seq` that are still live and not left out as [injection.md](injection.md#every-prompt) says, whatever their number. It is recorded as a `pending` row with attempt 2 and the old row becomes `resent`, or `withdrawn` when nothing of it is left to send. A document goes into an answer once: a start sent again leaves it out when the answer already carries it. A row that would carry a withheld document stays `missed`. The cursor and `served_seq` do not move.
 3. The document item, when no part above carries the document: the [handoff document](storage.md#handoff-documents) of the session's [work](scope-session.md#which-work) as another session left it, in a block of its own ([injection.md](injection.md#every-prompt)). Rules below. The [line of an end and the list](#works-at-a-prompt) are blocks of their own.
 4. The decision delta of [injection.md](injection.md), with no seq (so no ack) when it does not fit. A page of which everything is left out (conflicted or drifted) has no block and no row, and moves the cursor to its end at once. Cursors never pass unsent applicable work. With no other part in the answer it shrinks to the most items that fit, at least one, so a delta too large for the host limit does not stall the session.
+5. The [line on another project](#the-line-on-another-project), when the prompt names one.
 
 - A start part is also within `inject.session_start.max_tokens`, and is rendered with the budget left after the earlier parts and the notice ([injection.md](injection.md) reduction order). A part that does not fit stays where it is (a `start_served = 0` session, a `missed` row, the document, the delta) and waits for a later prompt, when the notice is gone.
 - Document state, on the session row: `doc_seen`, the highest revision of the document the session has been given; `doc_served`, the revision the latest answer carried; `doc_owed`, 1 while a copy is still to be sent. A start that carries the document sets `doc_seen = max(doc_seen, revision)`, `doc_served = revision` and `doc_owed = 0` when it is served, as `cursor_seq` moves. A prompt that carries a copy (a late start, a resend or the item) sets `doc_served` only; the hook's ack of that revision (below) sets `doc_seen = max(doc_seen, doc_served)` and `doc_owed = 0`, and only when the acknowledged revision equals `doc_served`, so an ack of an earlier copy, or from another worktree, matches nothing. A real move of the session to another worktree resets all three to 0.
@@ -59,6 +60,19 @@ All parts go into one answer within the host limit of [injection.md](injection.m
   - A missed document row is sent again only when its revision is one of the session's work, for an ended work as its line; a missed list as it is then, while the session has no live work.
 - The hook's ack carries, besides `shown` and the delta's `seq`, `doc`: the revision of the copy the answer carried. A start answer carries none, since a start sets `doc_seen` itself ([hosts.md](hosts.md)).
 - Count the daemon’s notices, including [summary waits](#summary-wait-notices), in the host budget before fitting memory. Hook-local start failure, install, setup and update notices remain separate.
+
+### The line on another project
+
+When the user's typed text of a main prompt holds a name that [names a project](knowledge.md#another-project), the answer to that prompt ends with one line, outside a data block since it holds no stored text:
+
+```text
+MemBaton: "<name>" is another project with stored memory (<n>); memory_recall with project "<name>" searches it.
+```
+
+- The name is looked for in the text the hook brings, by the borders, the length limit and the paste rule of a [typed project name](transcript.md#typed-project-name). The hook does not say where the session runs, so the line can come where the read is refused, as in a run without a terminal. None for a sub-agent's prompt, a host record or a session with memory off.
+- `<name>` is the folder's name, `<n>` the number of its live items, legacy checkpoints aside.
+- Once for each session and project, kept in the daemon's memory, so a restart can bring it once more. At most one line a prompt, for the name that stands first among those that have not had theirs.
+- It is left out when it does not fit the host limit, and is then not counted as given. It has no ledger row and is not sent again. Its `metrics` point is `project_line`. A lookup that fails costs the line, with one line in `hook.log`, and never the answer.
 
 ## The notice
 

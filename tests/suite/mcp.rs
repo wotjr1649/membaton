@@ -635,10 +635,10 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     let doc = |n: &str, k: &str| tool(n)["inputSchema"]["properties"][k]["description"].as_str().unwrap_or_default().to_string();
     for (n, words) in [
         ("memory_recall", &["Search or list newest.", "Exact ids/paths/numbers", "short tech terms"][..]),
-        ("memory_get", &["Body, evidence"]),
+        ("memory_get", &["Body, evidence, sources"]),
         ("decision_upsert", &["Any item kind", "one current per topic_key", "id replaces one", "Never copy repo content; cite path."]),
         ("handoff_edit", &["Handoff beyond repo", "no args reads"]),
-        ("memory_forget", &["id or topic_key", "chain+dependents", "No CLI decisions"]),
+        ("memory_forget", &["id or topic_key, not both", "chain+dependents", "No CLI decisions"]),
     ] {
         words.iter().for_each(|w| assert!(desc(n).contains(w), "{n}: {w}"));
     }
@@ -669,10 +669,10 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     assert_eq!((&prop("memory_recall", "limit")["minimum"], &prop("memory_recall", "limit")["maximum"]), (&json!(1), &json!(10)));
     assert_eq!((doc("memory_recall", "scope").as_str(), &prop("memory_recall", "scope")["default"]), ("", &json!("project")));
     // an agent sees the schema only: the texts that ask for both languages
-    assert_eq!(doc("memory_recall", "also"), "Rephrased, English and user's language");
-    assert_eq!(doc("decision_upsert", "words"), "Synonyms, English and user's language");
-    assert_eq!(doc("decision_upsert", "anchors"), "Proving file lines");
-    assert_eq!(doc("memory_recall", "project"), "Other project the user typed");
+    assert_eq!(doc("memory_recall", "also"), "Rephrased, English+user's language");
+    assert_eq!(doc("decision_upsert", "words"), "Synonyms, English+user's language");
+    assert_eq!(doc("decision_upsert", "anchors"), "Proving lines");
+    assert_eq!(doc("memory_recall", "project"), "User-typed other project");
     // the form of `since` is the schema's, the zone the text's
     assert_eq!(doc("memory_recall", "since"), "UTC");
     assert_eq!(prop("memory_recall", "since")["pattern"], json!(r"^\d{4}-\d\d-\d\d(T\d\d:\d\d:\d\dZ)?$"));

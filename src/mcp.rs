@@ -105,7 +105,7 @@ pub enum ScopeArg {
 #[serde(deny_unknown_fields)]
 pub struct RecallArgs {
     pub query: Option<String>,
-    /// Rephrased, English and user's language
+    /// Rephrased, English+user's language
     #[schemars(length(max = 3))]
     pub also: Option<Vec<String>>,
     pub kinds: Option<Vec<KindArg>>,
@@ -116,7 +116,7 @@ pub struct RecallArgs {
     /// UTC
     #[schemars(regex(pattern = r"^\d{4}-\d\d-\d\d(T\d\d:\d\d:\d\dZ)?$"))]
     pub since: Option<String>,
-    /// Other project the user typed
+    /// User-typed other project
     pub project: Option<String>,
 }
 
@@ -176,10 +176,10 @@ pub struct UpsertArgs {
     /// 240 shown
     #[schemars(length(max = 2000))]
     pub body: String,
-    /// Synonyms, English and user's language
+    /// Synonyms, English+user's language
     #[schemars(length(max = 160))]
     pub words: Option<String>,
-    /// Proving file lines
+    /// Proving lines
     #[schemars(length(max = 5))]
     pub anchors: Option<Vec<AnchorArg>>,
     /// Needs state: standing, promotion
@@ -900,7 +900,7 @@ impl Mcp {
         self.run("memory_recall", ctx, move |core, ses| memory_recall_call(core, ses, a)).await
     }
 
-    #[tool(description = "Body, evidence")]
+    #[tool(description = "Body, evidence, sources")]
     async fn memory_get(&self, Parameters(a): Parameters<GetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("memory_get", ctx, move |core, ses| memory_get_call(core, ses, a.id)).await
     }
@@ -1002,7 +1002,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Forget by id or topic_key; chain+dependents. No CLI decisions"
+        description = "Forget by id or topic_key, not both; chain+dependents. No CLI decisions"
     )]
     async fn memory_forget(&self, Parameters(Strict(a)): Parameters<Strict<ForgetArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("memory_forget", ctx, move |core, ses| {

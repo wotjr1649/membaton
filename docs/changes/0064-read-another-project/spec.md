@@ -24,7 +24,7 @@ A session may search one other project, read-only, when the user typed its name 
 7. **The line at a prompt.** When the user's typed text of a main prompt, by 2.2 and 2.3 on the text the hook brings, holds a name that names a project, the answer to that prompt ends with one line, if it has room under the host limit:
 
    ```text
-   MemBaton: "<name>" is another project with <n> memories; memory_recall with project "<name>" searches them.
+   MemBaton: "<name>" is another project with stored memory (<n>); memory_recall with project "<name>" searches it.
    ```
 
    1. None for a sub-agent's prompt, a host record, a session with memory off, or a name that names no project, the own one included (1.1).
