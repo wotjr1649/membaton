@@ -42,7 +42,7 @@ Contracts it changes: [hosts](../../specs/hosts.md) and [scope-session](../../sp
       - D clearly worse than A: the owner is asked whether today's wording goes back, and nothing is split before the answer.
       - D missed otherwise: the split into two calls is written as a further step of this spec and audited before its code.
       - C met: Haiku at `medium` is not run. C out: the owner is asked for 100 runs of it, which are not in the calls above.
-   7. Told beside it: tokens, time and list price of a run in each arm, and the default limits of 4.3 against what was used.
+   7. Told beside it: tokens, time and list price of a run in each arm, and the default output limit of 4.3 against what each arm used.
 
 ## Tests
 

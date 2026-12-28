@@ -5,4 +5,5 @@
 - Audits 1 to 4 by one auditor; the owner then gave audits and reviews to another reviewer, whose word alone counts here.
 - Audit 5, by that reviewer, of the whole spec: HOLD, 2 P2 and 12 P3; corrected, one of them by the owner's word ([U317](../../specs/decisions.md#u317)).
 - Audit 6: HOLD, 2 P2 and 3 P3; corrected, with one output limit for every backend on the owner's word ([U318](../../specs/decisions.md#u318)).
-- Next: audit 7 ([U15](../../specs/decisions.md#u15)). No product code before its PASS.
+- Audit 7: **PASS** at bb3c598 ([U15](../../specs/decisions.md#u15)); its one P3, a wording, is corrected.
+- Next: P1 of the plan.
