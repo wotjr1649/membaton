@@ -220,16 +220,8 @@ impl Core {
         self.summarizer.probe("lookup");
         let mut pre = scope::prepare(&self.scoper, &call, !known);
         let reg = loop {
-            // the guard ends with this block: a session gone since the check is prepared again without it
-            let r = {
-                let mut conn = self.conn();
-                let r = scope::register_prepared(&mut conn, &call, pre, w);
-                // known before another hook can see the row
-                if let Some(r) = r.as_ref().ok().filter(|r| r.new || r.moved) {
-                    self.summarizer.arrivals.begin(host, call.session_id, r.session.hook_seq);
-                }
-                r
-            };
+            // the guard ends with this statement: a session gone since the check is prepared again without it
+            let r = scope::register_prepared(&mut self.conn(), &call, pre, w);
             match r {
                 Err(RegisterError::Unprepared) => pre = scope::prepare(&self.scoper, &call, true),
                 r => break r,
@@ -261,10 +253,11 @@ impl Core {
             return Ok(held);
         }
         self.summarizer.probe("choose");
-        // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer. The first answer since it came
-        // here asks for the work that counts (0061 spec 1.6)
-        let gone = if self.summarizer.arrivals.waits(host, &ses.session_id) { summarizer::gone_in_turn(self, &ses.worktree_id, w)? } else { Vec::new() };
-        let visit = handoff::Visit { arrivals: &self.summarizer.arrivals, seq: ses.hook_seq, gone, chose: Default::default() };
+        // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer. The first answer since the
+        // session came to the worktree asks for the work that counts (0061 spec 1.6)
+        let to_choose = handoff::is_to_choose(&self.conn(), host.as_str(), &ses.session_id)?;
+        let gone = if to_choose { summarizer::gone_in_turn(self, &ses.worktree_id, w)? } else { Vec::new() };
+        let visit = handoff::Visit { seq: ses.hook_seq, gone };
         self.summarizer.probe("gone");
         if r.event == "session-start" || (r.event != "prompt" && (reg.new || reg.moved)) {
             let after_clear = r.event == "session-start" && r.source.as_deref() == Some("clear");
@@ -614,12 +607,11 @@ impl Core {
     /// 0016 P0 row 7: the label, head and lineage-scan entries and the git read slots keep live sessions' entries only (their
     /// worktrees' for the slots); a database error leaves both as they are, for the next tick.
     fn keep_live(&self, w: i64) {
-        // the registration counter first: a hook that registers after the snapshot below has a higher `hook_seq`, so its candidate offer and visit stay
+        // the registration counter first: a hook that registers after the snapshot below has a higher `hook_seq`, so its candidate offer stays
         let Ok(cutoff) = policy::max_seq(&self.conn()) else { return };
         let Ok(live) = summarizer::live_sessions(self, w) else { return };
-        self.summarizer.probe("live");
         let sessions: HashSet<(&str, &str)> = live.iter().map(|(h, s, _)| (h.as_str(), s.as_str())).collect();
-        self.summarizer.keep_sessions(cutoff, |h, s| sessions.contains(&(h, s)));
+        self.summarizer.keep_sessions(|h, s| sessions.contains(&(h, s)));
         self.summarizer.keep_candidates(cutoff, |h, s| sessions.contains(&(h, s)));
         let worktrees: HashSet<&str> = live.iter().map(|l| l.2.as_str()).collect();
         self.drift_seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|wt, _| worktrees.contains(wt.as_str()));

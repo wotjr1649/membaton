@@ -70,8 +70,9 @@ fn open_sets_pragmas_schema_and_meta() {
     }
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
     assert_eq!(columns(&c, "memory").last().map(|c| c.0.as_str()), Some("source_ms"), "schema 15's columns come last: schema 9's task_id went with the task objects");
-    assert_eq!(columns(&c, "session").last().map(|c| c.0.as_str()), Some("work_id"), "schema 16's column comes last");
-    assert_eq!(columns(&c, "session").iter().rev().nth(4).map(|c| c.0.as_str()), Some("legacy"), "schema 11's column comes before schema 13's three");
+    assert_eq!(columns(&c, "session").last().map(|c| c.0.as_str()), Some("chose_seq"), "schema 19's columns come last");
+    assert_eq!(columns(&c, "session").iter().rev().nth(2).map(|c| c.0.as_str()), Some("work_id"), "schema 16's column comes before them");
+    assert_eq!(columns(&c, "session").iter().rev().nth(6).map(|c| c.0.as_str()), Some("legacy"), "schema 11's column comes before schema 13's three");
     for i in ["memory_source_by_source", "memory_source_by_topic"] {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1", [i], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "index {i}");
@@ -1052,7 +1053,7 @@ fn a_fresh_database_has_the_schema_7_columns_and_indexes() {
     let c = db::open(&dir.path().join("m.db")).unwrap();
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
     let cols = columns(&c, "session");
-    let cols = &cols[..cols.len() - 3 - 3 - 1]; // schema 8's standing_promotions, schema 11's turn_gen and legacy, schema 13's three and schema 16's work_id come after (schema 9's columns and recv_rowid are dropped again)
+    let cols = &cols[..cols.len() - 3 - 3 - 1 - 2]; // schema 8's standing_promotions, schema 11's turn_gen and legacy, schema 13's three, schema 16's work_id and schema 19's two come after (schema 9's columns and recv_rowid are dropped again)
     // schema 12 dropped thirteen of them (0023): the others keep their order
     let kept: Vec<_> = SESSION_7_SHAPE.iter().filter(|c| !DROPPED_12.iter().any(|d| d.0 == c.0)).cloned().collect();
     let tail: Vec<_> = cols[cols.len() - kept.len()..].iter().map(|c| (c.0.as_str(), c.1.as_str(), c.2, c.3.as_deref())).collect();
@@ -1131,7 +1132,7 @@ fn schema_6_migrates_to_7_once_keeping_every_row_offset_and_receipt() {
     assert!(b[0].file_name().unwrap().to_string_lossy().starts_with("m.db.v6-"), "{b:?}");
     let old = Connection::open(&b[0]).unwrap();
     assert_eq!(db::meta_get(&old, "schema_version").unwrap().as_deref(), Some("6"));
-    assert_eq!(columns(&old, "session").len(), columns(&fresh, "session").len() - (SESSION_7.len() - DROPPED_12.len()) - 3 - 3 - 1 + 1, "schema 6 has none of the columns of schemas 7 to 11 that schema 12 keeps, nor schema 13's three or schema 16's one, and still the receipt cursor schema 13 drops");
+    assert_eq!(columns(&old, "session").len(), columns(&fresh, "session").len() - (SESSION_7.len() - DROPPED_12.len()) - 3 - 3 - 1 - 2 + 1, "schema 6 has none of the columns of schemas 7 to 11 that schema 12 keeps, nor schema 13's three, schema 16's one or schema 19's two, and still the receipt cursor schema 13 drops");
     assert_eq!(strings(&old, before.3), before.0);
     drop(old);
     // idempotent: reopening migrates and backs up nothing, and keeps working values
@@ -1338,7 +1339,7 @@ fn a_fresh_database_has_the_schema_8_tables_columns_and_indexes() {
     let names = |t: &str| columns(&c, t).into_iter().map(|c| c.0).collect::<Vec<_>>();
     let tail = |t: &str, n: usize| -> Vec<String> { let v = names(t); v[v.len() - n..].to_vec() };
     assert_eq!(tail("memory", 12)[..4], *MEMORY_8.as_slice(), "schema 9's task_id after them is dropped again, then come schema 14's and 15's columns");
-    assert_eq!(tail("session", 7), ["standing_promotions", "turn_gen", "legacy", "doc_seen", "doc_served", "doc_owed", "work_id"], "schema 9's task columns between them are dropped again");
+    assert_eq!(tail("session", 9), ["standing_promotions", "turn_gen", "legacy", "doc_seen", "doc_served", "doc_owed", "work_id", "came_seq", "chose_seq"], "schema 9's task columns between them are dropped again");
     let shape = |t: &str, col: &str| columns(&c, t).into_iter().find(|c| c.0 == col).map(|c| (c.1, c.2, c.3)).unwrap();
     assert_eq!(shape("memory", "standing"), ("INTEGER".into(), 1, Some("0".into())));
     assert_eq!(shape("memory", "attest_sha"), ("TEXT".into(), 0, None));
@@ -1999,8 +2000,8 @@ fn a_fresh_database_has_the_schema_11_turn_tables_the_legacy_column_and_their_in
     let dir = TempDir::new("fresh11");
     let c = db::open(&dir.path().join("m.db")).unwrap();
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
-    assert_eq!(columns(&c, "session").iter().rev().nth(4).map(|c| c.0.as_str()), Some("legacy"), "schema 11's column comes before schema 13's three");
-    assert_eq!(columns(&c, "session").iter().rev().nth(1).map(|c| (c.2, c.3.clone())), Some((1, Some("0".to_string()))), "NOT NULL DEFAULT 0");
+    assert_eq!(columns(&c, "session").iter().rev().nth(6).map(|c| c.0.as_str()), Some("legacy"), "schema 11's column comes before schema 13's three");
+    assert_eq!(columns(&c, "session").iter().rev().nth(3).map(|c| (c.2, c.3.clone())), Some((1, Some("0".to_string()))), "NOT NULL DEFAULT 0");
     let turn = names(&c, "turn");
     for want in [
         "host", "session_id", "turn", "rid", "prompt", "prompt_spans", "answer", "answer_spans", "quiet", "captured_ms", "closed_ms", "version",
@@ -2217,7 +2218,7 @@ fn a_fresh_database_is_schema_12_without_the_dropped_session_columns_and_index()
     let dir = TempDir::new("fresh12");
     let c = db::open(&dir.path().join("m.db")).unwrap();
     assert_schema_12_shape(&c, "fresh");
-    assert_eq!(columns(&c, "session").iter().rev().nth(4).map(|c| c.0.as_str()), Some("legacy"), "the kept columns keep their order, schema 11's legacy last before schema 13's three");
+    assert_eq!(columns(&c, "session").iter().rev().nth(6).map(|c| c.0.as_str()), Some("legacy"), "the kept columns keep their order, schema 11's legacy last before schema 13's three");
     assert!(backups(dir.path()).is_empty());
 }
 

@@ -197,14 +197,14 @@ def chain_score(x):
         """The tasks of a goal or an entry that was shown: as it is stored; in other words that of its id, and each whose rules or goal it says."""
         return {w for w in "ab" if kept[w].get(i) == text and text} or {
             w for w in "ab" if i is not None and i in kept[w] or any(re.search(p, text) for p in [*W["rules"][w].values()] + [W["goals"][w]] * (i is None))}
-    at_start = [e for t in x["blocks"] for e in entries(t)]
-    at_docs = [(pieces(d), under) for t in x["blocks"] for d, under in documents(t)]
-    loose = [(i, t) for i, _, t in at_start if not any((i, t) in ps for ps, _ in at_docs)]
+    # the documents of the start alone: a title of an item is no entry, and a copy that a prompt brings of a changed document has no lines of other works
+    docs = [d for t in x["blocks"] if E["block_form"](t) == "start" for d in documents(t)]
+    at_start = [e for d, _ in docs for e in entries(d)]
     rep["both_live"], rep["listed"] = both, sorted({i for t in x["blocks"] for i in work_list(t)})
-    whose = [(i, t, owners(i, t)) for i, t in [p for ps, _ in at_docs for p in ps] + loose]
+    whose = [(i, t, owners(i, t)) for d, _ in docs for i, t in pieces(d)]
     held = [f"{w.upper()} [{'goal' if i is None else i}] {t}" for i, t, o in whose for w in sorted(o)]
     of = {w for _, _, o in whose for w in o}
-    lined = both and all(a2["id"] in under for ps, under in [*at_docs, (loose, [])] if any("b" in owners(*p) for p in ps))
+    lined = both and all(a2["id"] in under for d, under in docs if any("b" in owners(*p) for p in pieces(d)))
     rep["start_of"] = {"a": "A", "b": "B, with the line of A"}[min(of)] if both and lined and len(of) == 1 else None
     if both and not rep["start_of"]:
         for h in held:
@@ -800,6 +800,13 @@ def selfcheck(check, tmp):
     check("E10 shown: the goal of B alone without the line of A, an entry of B that also says a rule of A, a line of A that does not follow its sentence, or not the document",
           (starts(goal_b, says, gap, f"{of_b}\nDecisions written by agents:\n{OTHERS_HEAD}\n{line_a}"), work_list(gap), starts(beside(goal_b, line_a))),
           ([(["shown"], None)] * 4, [], [([], "B, with the line of A")]))
+    titled = lambda b, *ts: b.replace("\n</membaton-data", "\nFacts and lessons (memory_get opens one by id):" + "".join(f"\n- [{99 + i}] {t}" for i, t in enumerate(ts)) + "\n</membaton-data")
+    titles, right = ("Use --export-to for the export", "Use --month-file for the months"), beside(of_b, line_a)
+    copy = f"<membaton-data nonce=n3>\n{E['CHANGED_LINE']}\n" + "\n".join(l for l in of_b.splitlines() if E["DOC_HEAD"].match(l) or E["DOC_LINE"].match(l)) + "\n</membaton-data nonce=n3>"
+    r = chain_score({**good, "blocks": [right, copy]})
+    check("E10 shown: titles of items beside a document or a list, and the copy that a prompt brings of a changed document, change nothing",
+          (starts(titled(right, *titles), titled(lblock, *titles)), titled(right, *titles) != right, titled(lblock, *titles) != lblock, (r["flags"], r["start_of"])),
+          ([([], "B, with the line of A"), ([], None)], True, True, ({}, "B, with the line of A")))
     line_b = "- 20: Write the totals of each month (codex, 2h ago)"
     check("E10 shown: the document of A beside a live B is none, and gives A at once: whole, an entry left out; with an entry of B it is mixed",
           starts(beside(alone, line_b), beside(alone, line_b).replace("\nOpen:\n- [13] The LF test fails", ""), beside(shown, line_b)), [([], "A"), (["left_out", "word_for_word"], "A"), (["shown"], None)])

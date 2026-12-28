@@ -43,7 +43,7 @@ pub struct Record<'a> {
     /// known position to compare it with (0044 spec 3). None: not read, or the read failed.
     pub here: Option<&'a crate::scope::GitState>,
     /// Where the session's visit to its worktree stands, by which its work is chosen (0061 spec 1.6). None: a caller with no daemon.
-    pub visit: Option<&'a crate::handoff::Visit<'a>>,
+    pub visit: Option<&'a crate::handoff::Visit>,
 }
 
 impl<'a> Record<'a> {

@@ -752,7 +752,11 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
             // of a handoff document there (0028 spec 4): the revisions it holds were another worktree's
             let left = moved.is_some_and(|c| c.worktree_id != s.worktree_id);
             if left {
-                tx.execute("UPDATE session SET work_id=NULL, doc_seen=0, doc_served=0, doc_owed=0 WHERE host=?1 AND session_id=?2", params![call.host.as_str(), call.session_id])?;
+                // and the choice of its work there is still to be made (0061 spec 1.6)
+                tx.execute(
+                    "UPDATE session SET work_id=NULL, doc_seen=0, doc_served=0, doc_owed=0, came_seq=?3, chose_seq=NULL WHERE host=?1 AND session_id=?2",
+                    params![call.host.as_str(), call.session_id, hook_seq],
+                )?;
             }
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");
             tx.commit()?;
@@ -772,7 +776,7 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
             upsert_scope(&tx, &scope, now)?;
             tx.execute(
                 &format!(
-                    "INSERT INTO session({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?11, ?9, 0, ?10)"
+                    "INSERT INTO session({SESSION_COLS}, came_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?11, ?9, 0, ?10, ?10)"
                 ),
                 params![
                     call.host.as_str(),

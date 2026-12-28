@@ -1136,7 +1136,7 @@ fn the_schema_13_objects_are_the_same_on_a_fresh_and_a_migrated_database() {
         idx(&fresh).into_iter().filter(|i| !i.starts_with("sqlite_")).collect::<Vec<_>>(),
         ["handoff_event_at", "handoff_goal_author", "handoff_item_author", "handoff_item_source", "handoff_item_work", "handoff_project", "handoff_rev_at", "handoff_rev_edit", "handoff_worktree"]
     );
-    let doc_cols: Vec<_> = cols(&fresh, "session").into_iter().rev().skip(1).take(3).map(|c| (c.0, c.1, c.2, c.3)).collect();
+    let doc_cols: Vec<_> = cols(&fresh, "session").into_iter().rev().skip(3).take(3).map(|c| (c.0, c.1, c.2, c.3)).collect();
     assert_eq!(doc_cols, [("doc_owed".to_string(), "INTEGER".to_string(), 1, Some("0".to_string())), ("doc_served".to_string(), "INTEGER".to_string(), 1, Some("0".to_string())), ("doc_seen".to_string(), "INTEGER".to_string(), 1, Some("0".to_string()))]);
     assert_eq!(cols(&fresh, "delivery").last().map(|c| (c.0.clone(), c.1.clone(), c.2)), Some(("doc_rev".to_string(), "INTEGER".to_string(), 0)));
 }

@@ -463,10 +463,13 @@ pub fn migrate_18(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
 }
 
 /// Schema 18 to 19 (0061 finished works, spec 2): when a session last went from a work to another one, when a work was last opened by its number or
-/// restored, and whether a revision put something in; with the indexes of a work's last edit by an agent and last close. The times are NULL in every
-/// row there is, and a revision there is counts as one that wrote: nothing is made up of what was left before.
+/// restored, whether a revision put something in, and which hook brought a session to its worktree and which one chose its work there; with the
+/// indexes of a work's edits by agents and of its waiting turns by time. All are NULL in every row there is, but that a revision counts as one that
+/// wrote: nothing is made up of what was left before.
 #[doc(hidden)]
-pub const MIGRATE_19: [&str; 6] = [
+pub const MIGRATE_19: [&str; 8] = [
+    "ALTER TABLE session ADD COLUMN came_seq INTEGER",
+    "ALTER TABLE session ADD COLUMN chose_seq INTEGER",
     "ALTER TABLE handoff ADD COLUMN left_ms INTEGER",
     "ALTER TABLE handoff ADD COLUMN opened_ms INTEGER",
     "ALTER TABLE handoff_rev ADD COLUMN wrote INTEGER NOT NULL DEFAULT 1",

@@ -107,6 +107,23 @@ fn once_at(lab: &Lab, step: &'static str, f: impl Fn(&Arc<Core>) + Send + Sync +
     }));
 }
 
+/// 1.4: a session that only its marker on disk says is off, or whose state cannot be read, holds no work, though it wrote nothing in it.
+#[test]
+fn a_session_whose_memory_is_off_holds_no_work() {
+    for (off, want) in [(None, '-'), (Some(false), 'B'), (Some(true), 'B')] {
+        let (lab, t, a, b) = worked(&[('A', 0), ('B', 30), ('B', 60), ('B', 90), ('B', 120)]);
+        start(&lab, C, "T", t);
+        call(&lab, C, "T", json!({"work": a})).unwrap();
+        lab.sql(&format!("UPDATE handoff SET opened_ms=NULL WHERE id={a}"));
+        prompt(&lab, C, "T", "t1", t + 110 * MIN);
+        lab.sql("DELETE FROM turn");
+        if let Some(unreadable) = off {
+            mark_off(&lab, C, "T", unreadable);
+        }
+        assert_eq!(new_session_gets(&lab, "N", t + 121 * MIN, (a, b)), want, "{off:?}");
+    }
+}
+
 /// 1.4: a session that was found gone and of which a hook comes before the choice is there.
 #[test]
 fn a_session_that_comes_back_before_the_choice_holds_its_work() {
@@ -630,31 +647,27 @@ fn a_hook_chooses_in_its_own_visit_only_and_once() {
     assert_eq!(work_of(&lab, "S"), Some(b), "the only live one, at the next prompt");
 }
 
-/// The tick keeps the visits of live sessions, and also one that began after it looked who lives.
+/// A choice that could not be written is still to be made, also after a tick that finds the session gone, a restart and a start under the same id.
 #[test]
-fn a_tick_leaves_the_choice_to_a_session_that_comes_during_it() {
-    let (lab, t, _, b, _) = a_left();
-    let start = lab.req(C, "session-start", "N", &lab.transcript("N"));
-    let (came, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    let waits: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
-    let core = Arc::downgrade(&lab.core);
-    let (came_in, go_in, waits_in) = (came.clone(), go.clone(), waits.clone());
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| match what {
-        "live" => {
-            let (core, start) = (core.upgrade().unwrap(), start.clone());
-            *waits_in.lock().unwrap() = Some(std::thread::spawn(move || drop(core.hook_at(C, &start, t + 10 * MIN))));
-            came_in.wait();
+fn a_choice_that_was_not_written_is_made_by_the_next_answer() {
+    for by_prompt in [false, true] {
+        let (mut lab, t, _, b, _) = a_left();
+        let to_choose = |lab: &Lab| lab.n("SELECT count(*) FROM session WHERE session_id='S' AND came_seq IS NOT NULL AND chose_seq IS NULL AND work_id IS NULL");
+        lab.sql("CREATE TRIGGER full BEFORE UPDATE OF doc_owed ON session WHEN NEW.work_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'full'); END");
+        let mut first = lab.req(C, if by_prompt { "prompt" } else { "session-start" }, "S", &lab.transcript("S"));
+        if by_prompt {
+            (first.rid, first.prompt) = (Some("s0".into()), Some("on".into()));
         }
-        "gone" => {
-            came_in.wait();
-            go_in.wait();
-        }
-        _ => {}
-    }));
-    lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, t + 10 * MIN);
-    go.wait();
-    waits.lock().unwrap().take().unwrap().join().unwrap();
-    assert_eq!(work_of(&lab, "N"), Some(b));
+        assert!(!lab.core.hook_at(C, &first, t + 10 * MIN).output.contains("goal B"), "{by_prompt}");
+        assert_eq!(to_choose(&lab), 1, "{by_prompt}");
+        lab.sql("DROP TRIGGER full");
+        gone(&lab, "S");
+        lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, t + 11 * MIN);
+        lab.reopen();
+        assert_eq!(to_choose(&lab), 1, "{by_prompt}");
+        start(&lab, C, "S", t + 12 * MIN);
+        assert_eq!(work_of(&lab, "S"), Some(b), "{by_prompt}");
+    }
 }
 
 /// 1.6: turns without a work from before a session went to another worktree get none when it comes back to the work that counts.
@@ -804,7 +817,9 @@ fn a_line_beside_a_document_is_of_no_author_that_is_off_and_its_item_is_recorded
         mark_off(&lab, C, "A", unreadable);
         let out = start(&lab, X, "B", t + 1000);
         assert!(out.contains("Goal: goal B\n") && !out.contains("goal A"), "{out}");
-        assert_eq!(beside(&out), [format!("Other live works here: 1. {COUNTED}")], "it is counted, {unreadable}: {out}");
+        // what the switch leaves empty is no live work any more; one whose author cannot be read is, and is counted
+        let counted = format!("Other live works here: 1. {COUNTED}");
+        assert_eq!(beside(&out), if unreadable { vec![counted.as_str()] } else { vec![] }, "{out}");
     }
     let (mut lab, t, a, _) = works_ab();
     let item = item_on_the_line_of(&lab, a);

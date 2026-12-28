@@ -739,7 +739,6 @@ pub struct State {
     /// The sessions with a prompt under way: from before its work is read until its turn is captured or found to be none, the prompt counts as an
     /// open turn on that work (0057 spec 4.3). Memory only: a daemon that starts has none.
     prompts: Mutex<Vec<Key>>,
-    pub(crate) arrivals: crate::handoff::Arrivals,
     /// The wait of a start for its catch-up, in milliseconds (debug builds only: a test sets it).
     #[cfg(debug_assertions)]
     catch_up_wait: std::sync::atomic::AtomicU64,
@@ -797,7 +796,6 @@ impl State {
             judge_after: Mutex::default(),
             running: Mutex::default(),
             prompts: Mutex::default(),
-            arrivals: Default::default(),
             #[cfg(debug_assertions)]
             catch_up_wait: std::sync::atomic::AtomicU64::new(CATCH_UP_WAIT.as_millis() as u64),
             #[cfg(debug_assertions)]
@@ -816,13 +814,11 @@ impl State {
         }
     }
 
-    /// Keeps the label, head and lineage-scan entries of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7), and the visits
-    /// that began after `cutoff`.
-    pub(crate) fn keep_sessions(&self, cutoff: i64, keep: impl Fn(&str, &str) -> bool) {
+    /// Keeps the label, head and lineage-scan entries of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7).
+    pub(crate) fn keep_sessions(&self, keep: impl Fn(&str, &str) -> bool) {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| keep(h, s));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
-        self.arrivals.keep(cutoff, &keep);
         self.judged.keep(&keep);
     }
 
@@ -844,7 +840,6 @@ impl State {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| (*h, s) != (key.0, &key.1));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        self.arrivals.keep(i64::MAX, |h, s| (h, s) != (host, session));
         self.judged.forget(host, session);
         self.candidates.forget(host, session);
     }
@@ -1844,7 +1839,8 @@ fn live_pairs(core: &Core, w: i64, only: Option<(&str, &str)>) -> rusqlite::Resu
     Ok(out)
 }
 
-/// The sessions of a worktree with an open turn that are gone: their processes and files are looked at without the connection held.
+/// The sessions of a worktree with an open turn that do not hold the work they are on: gone (their processes and files are looked at without the
+/// connection held), or with a memory that is off or cannot be read, also when only the marker on disk says so.
 pub(crate) fn gone_in_turn(core: &Core, worktree: &str, w: i64) -> rusqlite::Result<Vec<crate::handoff::Gone>> {
     type Row = (crate::handoff::Gone, i64, Option<String>, Option<i64>, Option<i64>);
     let rows: Vec<Row> = {
@@ -1852,8 +1848,13 @@ pub(crate) fn gone_in_turn(core: &Core, worktree: &str, w: i64) -> rusqlite::Res
         let mut st = conn.prepare_cached("SELECT host, session_id, hook_seq, last_seen_ms, transcript_path, host_pid, host_ctime FROM session WHERE worktree_id = ?1 AND turn_open = 1")?;
         st.query_map([worktree], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?
     };
-    let quiet = quiet_ms(core);
-    Ok(rows.into_iter().filter_map(|(gone, seen, path, pid, ct)| gone_since(quiet, w, seen, path, pid, ct).map(|_| gone)).collect())
+    let (quiet, mut out) = (quiet_ms(core), Vec::new());
+    for (session, seen, path, pid, ct) in rows {
+        if gone_since(quiet, w, seen, path, pid, ct).is_some() || exclusion::is_off(&core.conn(), &core.summarizer.home, &session.0, &session.1)? {
+            out.push(session);
+        }
+    }
+    Ok(out)
 }
 
 /// How long a session without a recorded process is live after its last sign.

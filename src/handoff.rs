@@ -14,10 +14,8 @@ use crate::summarizer::turn;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::json;
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
 
 /// The goal's limit in characters.
 pub const GOAL_CHARS: usize = 120;
@@ -381,66 +379,45 @@ pub(crate) fn the_one(live: &[Work]) -> Option<&Work> {
 /// A session that was looked at and is gone: its host, its id and its last hook then. One of which a hook came since is there again.
 pub type Gone = (String, String, i64);
 
-/// Since when each session is in its worktree, and whether it was asked there which work it goes to (0061 spec 1.6). A hook with a lower number is
-/// from before that. A restart of the daemon forgets it and a write that fails uses the choice up: such a session is then asked as any other.
-#[derive(Debug, Default)]
-pub struct Arrivals(Mutex<Visits>);
-
-/// By host and id of the session: the `hook_seq` of the hook that began its visit, and whether the choice is still to be made.
-type Visits = HashMap<(&'static str, String), (i64, bool)>;
-
-impl Arrivals {
-    fn all(&self) -> std::sync::MutexGuard<'_, Visits> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The hook with number `seq` registered the session or took it to another worktree: a visit begins.
-    pub(crate) fn begin(&self, host: Host, session: &str, seq: i64) {
-        self.all().insert((host.as_str(), session.to_string()), (seq, true));
-    }
-
-    pub(crate) fn waits(&self, host: Host, session: &str) -> bool {
-        self.all().get(&(host.as_str(), session.to_string())).is_some_and(|v| v.1)
-    }
-
-    /// Of the visits that began up to `upto` those of the sessions that `keep` names stay.
-    pub(crate) fn keep(&self, upto: i64, keep: impl Fn(&str, &str) -> bool) {
-        self.all().retain(|(h, s), (began, _)| *began > upto || keep(h, s));
-    }
-}
-
-/// What a hook brings to the choice of its session's work: its own number (`hook_seq`), the sessions with an open turn that are gone, and whether it
-/// made the choice already.
+/// What a hook brings to the choice of its session's work (0061 spec 1.6): its own number (`hook_seq`), and the sessions with an open turn that do not
+/// hold the work they are on.
 #[derive(Debug)]
-pub struct Visit<'a> {
-    pub(crate) arrivals: &'a Arrivals,
+pub struct Visit {
     pub(crate) seq: i64,
     pub(crate) gone: Vec<Gone>,
-    pub(crate) chose: Cell<bool>,
 }
 
 enum Ask<'a> {
     /// The first answer of a visit: it makes the choice, whichever hook gives it.
     First(&'a [Gone]),
     Later,
-    /// The choice was made by this hook, or before it by another one of the visit that it began, or its visit is over: it adds none.
+    /// The hook is from before the visit, began it, or made its choice: it adds none.
     Made,
 }
 
-impl Visit<'_> {
-    fn ask(&self, ses: &Session) -> Ask<'_> {
-        let mut all = self.arrivals.all();
-        // none on record: the daemon began after the visit did
-        let Some((began, waits)) = all.get_mut(&(ses.host.as_str(), ses.session_id.clone())) else { return Ask::Later };
-        if self.seq < *began || self.chose.get() {
-            return Ask::Made;
-        }
-        if std::mem::take(waits) {
-            self.chose.set(true);
-            return Ask::First(&self.gone);
-        }
-        if self.seq == *began { Ask::Made } else { Ask::Later }
+impl Visit {
+    /// The row says since which hook the session is in its worktree and which one made the choice there. In the caller's transaction: a choice that is
+    /// not written is still to be made.
+    fn ask(&self, conn: &Connection, host: &str, session: &str) -> rusqlite::Result<Ask<'_>> {
+        let row: Option<(Option<i64>, Option<i64>)> =
+            conn.query_row("SELECT came_seq, chose_seq FROM session WHERE host=?1 AND session_id=?2", [host, session], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(match row {
+            // from before schema 19
+            None | Some((None, _)) => Ask::Later,
+            Some((Some(came), _)) if self.seq < came => Ask::Made,
+            Some((Some(_), None)) => {
+                conn.execute("UPDATE session SET chose_seq=?3 WHERE host=?1 AND session_id=?2", params![host, session, self.seq])?;
+                Ask::First(&self.gone)
+            }
+            Some((Some(came), Some(chose))) if self.seq == came || self.seq == chose => Ask::Made,
+            Some(_) => Ask::Later,
+        })
     }
+}
+
+/// Whether the choice of the session's visit is still to be made.
+pub(crate) fn is_to_choose(conn: &Connection, host: &str, session: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE host=?1 AND session_id=?2 AND came_seq IS NOT NULL AND chose_seq IS NULL)", [host, session], |r| r.get(0))
 }
 
 /// So much work on others since its last moment puts a work behind.
@@ -466,12 +443,14 @@ pub const LAST_MOMENT: &str = concat!("SELECT coalesce(
          UNION ALL SELECT h.opened_ms)), ", last_written!(), "), h.left_ms
     FROM handoff h WHERE h.id = ?1");
 
-/// The moments of the works of worktree ?1, ended ones too, from ?2 on, newest first, at most ?4; one after ?3 (`:now`) is at ?3. Pinned as above.
+/// The moments of the works of worktree ?1, ended ones too, from ?2 on, newest first, at most ?4; one after ?3 (`:now`) is at ?3. The joins are held to
+/// that order: SQLite would else go through the times of every worktree's works. Pinned as above.
 pub const MOMENTS_OF: &str = concat!("SELECT min(at, ?3) AS moment FROM (
-      SELECT t.closed_ms AS at FROM handoff h JOIN work_turn t ON t.work_id = h.id WHERE h.worktree_id = ?1 AND t.closed_ms >= ?2
-      UNION ALL SELECT t.closed_ms FROM handoff h JOIN turn t INDEXED BY turn_closed ON t.work_id = h.id AND coalesce(t.stop_worktree, t.worktree_id) = h.worktree_id
-        WHERE h.worktree_id = ?1 AND t.closed_ms >= ?2
-      UNION ALL SELECT r.at_ms FROM handoff h JOIN handoff_rev r INDEXED BY handoff_rev_edit ON r.work_id = h.id WHERE h.worktree_id = ?1 AND r.actor = 'agent' AND r.wrote = 1 AND r.at_ms >= ?2
+      SELECT t.closed_ms AS at FROM handoff h CROSS JOIN work_turn t INDEXED BY work_turn_work WHERE h.worktree_id = ?1 AND t.work_id = h.id AND t.closed_ms >= ?2
+      UNION ALL SELECT t.closed_ms FROM handoff h CROSS JOIN turn t INDEXED BY turn_closed
+        WHERE h.worktree_id = ?1 AND t.work_id = h.id AND coalesce(t.stop_worktree, t.worktree_id) = h.worktree_id AND t.closed_ms >= ?2
+      UNION ALL SELECT r.at_ms FROM handoff h CROSS JOIN handoff_rev r INDEXED BY handoff_rev_edit
+        WHERE h.worktree_id = ?1 AND r.work_id = h.id AND r.actor = 'agent' AND r.wrote = 1 AND r.at_ms >= ?2
       UNION ALL SELECT h.opened_ms FROM handoff h WHERE h.worktree_id = ?1 AND h.opened_ms >= ?2
       UNION ALL SELECT ", last_written!(), " FROM handoff h WHERE h.worktree_id = ?1 AND h.opened_ms IS NULL
         AND NOT EXISTS (SELECT 1 FROM work_turn WHERE work_id = h.id)
@@ -594,12 +573,16 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
     if here == Some(false) {
         return Ok(false);
     }
-    let new = match visit.map(|v| v.ask(ses)) {
+    let on = bound(conn, host, sid)?.is_some();
+    if !on && exclusion::state(conn, home, host, sid)? != State::Normal {
+        return Ok(false);
+    }
+    let new = match visit.map(|v| v.ask(conn, host, sid)).transpose()? {
         Some(Ask::First(gone)) => Some(gone),
         Some(Ask::Later) | None => None,
         Some(Ask::Made) => return Ok(false),
     };
-    if bound(conn, host, sid)?.is_some() || exclusion::state(conn, home, host, sid)? != State::Normal {
+    if on {
         return Ok(false);
     }
     let live = live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?;
@@ -1024,15 +1007,21 @@ fn listing_of(conn: &Connection, home: &Path, (project, worktree): (&str, &str),
 /// stands for each.
 pub(crate) fn headlines(conn: &Connection, home: &Path, (project, worktree): (&str, &str), except: Option<i64>, drifted: Option<&HashSet<i64>>, max: usize, w: i64) -> rusqlite::Result<(usize, Vec<(Work, Headline)>)> {
     let now = policy::clock(conn, w)?.now;
-    let live: Vec<Work> = live_works(conn, project, worktree, now, -1)?.into_iter().filter(|h| Some(h.id) != except).collect();
-    let (count, mut shown) = (live.len(), Vec::new());
+    let read = || -> rusqlite::Result<Vec<Work>> { Ok(live_works(conn, project, worktree, now, -1)?.into_iter().filter(|h| Some(h.id) != except).collect()) };
+    let live = read()?;
+    let (mut count, mut shown, mut without) = (live.len(), Vec::new(), false);
     for h in live {
         if shown.len() == max {
             break;
         }
-        if let Some(line) = headline(conn, home, h.id, drifted, w)? {
-            shown.push((h, line));
+        match headline(conn, home, h.id, drifted, w)? {
+            Some(line) => shown.push((h, line)),
+            None => without = true,
         }
+    }
+    // the look at an author may have cut the last text of a work, which is then none that lives
+    if without {
+        count = read()?.len();
     }
     Ok((count, shown))
 }
