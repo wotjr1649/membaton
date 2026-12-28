@@ -283,7 +283,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     let (outcome, stop, mut error) = match &judged {
         Ok(_) => ("test", None, None),
         Err(Failure::InputFault) => ("setup_error", Some(backend::sample_refused(b)), None),
-        Err(Failure::Unusable) => ("setup_error", Some(backend::SAMPLE_UNUSABLE), None),
+        Err(Failure::Unusable(_)) => ("setup_error", Some(backend::SAMPLE_UNUSABLE), None),
         Err(Failure::Cut(_)) => ("setup_error", Some(backend::SAMPLE_CUT), None),
         Err(Failure::Setup(c)) => ("setup_error", Some(*c), None),
         Err(Failure::Limit(_)) => ("limited", None, None),

@@ -763,7 +763,7 @@ fn first_available<'a>(conn: &Connection, list: &'a [String], w: i64) -> rusqlit
 /// A reply with the schema check applied: an answer that does not fit the schema is unusable.
 fn judge(r: &Reply) -> Result<Answer, Failure> {
     match &r.result {
-        Ok(a) => parse_answer(&a.text).ok_or(Failure::Unusable),
+        Ok(a) => parse_answer(&a.text).ok_or(Failure::Unusable(a.usage)),
         Err(f) => Err(f.clone()),
     }
 }

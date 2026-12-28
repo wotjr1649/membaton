@@ -265,6 +265,8 @@ struct Row {
     unit: Option<i64>,
     prompt: Option<usize>,
     answer: Option<usize>,
+    /// The input shows less of the prompt than `prompt` says: it holds a paste.
+    folded: bool,
 }
 
 impl Row {
@@ -281,7 +283,8 @@ fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec
                 length(prompt) + 2 * (length(prompt) - length(replace(prompt, char(10), '')))
                   + 2 * (prompt_spans IS NULL AND prompt <> '') * (1 + length(prompt) - length(replace(prompt, char(10), ''))),
                 length(answer) + 2 * (length(answer) - length(replace(answer, char(10), ''))),
-                (SELECT h.id FROM handoff h WHERE h.id = turn.work_id AND h.worktree_id = coalesce(turn.stop_worktree, turn.worktree_id))
+                (SELECT h.id FROM handoff h WHERE h.id = turn.work_id AND h.worktree_id = coalesce(turn.stop_worktree, turn.worktree_id)),
+                prompt_spans IS NOT NULL AND instr(prompt, '<pasted_content') > 0
            FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL
              AND (work_id IS NULL OR EXISTS(SELECT 1 FROM handoff h WHERE h.id = turn.work_id)) ORDER BY turn",
     )?;
@@ -297,6 +300,7 @@ fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec
             unit: r.get(7)?,
             prompt: r.get::<_, Option<i64>>(8)?.map(|n| n as usize),
             answer: r.get::<_, Option<i64>>(9)?.map(|n| n as usize),
+            folded: r.get::<_, Option<bool>>(11)?.unwrap_or_default(),
         })
     })?;
     rows.collect()
@@ -1330,12 +1334,37 @@ struct Asked {
     sent: Option<SentLine>,
 }
 
+/// Whether the input shows an entry of a prompt: of a turn that read another project's memory only what the user typed is a source (0064 spec 6.3).
+fn shows(entry: &str, quiet: bool) -> bool {
+    !quiet || !entry.starts_with("Pasted ")
+}
+
+/// The rows for `plan`: when their lengths are over `TURNS_MAX`, a prompt with a paste counts what the input shows of it. One text is held at a time.
+fn shown_rows(conn: &Connection, c: &Call) -> rusqlite::Result<Vec<Row>> {
+    let mut rows = c.rows.clone();
+    let (.., na, np) = plan(&rows);
+    if na + np == 0 {
+        return Ok(rows);
+    }
+    let mut st = conn.prepare_cached("SELECT prompt, prompt_spans, quiet FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND prompt IS NOT NULL")?;
+    for r in rows.iter_mut().filter(|r| r.folded) {
+        let row = st.query_row(params![c.p.host.as_str(), c.p.session_id, r.turn, r.version], |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?, x.get::<_, bool>(2)?))).optional()?;
+        // a row that changed or is gone ends the run where its text is read
+        let Some((text, spans, quiet)) = row else { continue };
+        let entries = evidence::entries(&text, Some(&serde_json::from_str::<Vec<_>>(&spans).unwrap_or_default())).0;
+        let chars: usize = entries.iter().filter(|e| shows(e, quiet)).map(|e| e.chars().count() + 1).sum();
+        // `plan` adds the label and the line break of the piece
+        r.prompt = Some(chars.saturating_sub("User: ".len() + 1));
+    }
+    Ok(rows)
+}
+
 /// The turns of a call within `TURNS_MAX`, one for each row of the snapshot, with the answers and prompts that `plan` left out. None: a row of
 /// the snapshot changed or is gone (the next look builds a new snapshot).
 fn read_turns(core: &Core, c: &Call) -> rusqlite::Result<Option<Vec<Turn>>> {
-    let (keep_p, keep_a, ..) = plan(&c.rows);
-    let mut out = Vec::with_capacity(c.rows.len());
     let conn = core.conn();
+    let (keep_p, keep_a, ..) = plan(&shown_rows(&conn, c)?);
+    let mut out = Vec::with_capacity(c.rows.len());
     let mut st = conn.prepare_cached("SELECT prompt, answer, prompt_spans, quiet FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND closed_ms IS NOT NULL")?;
     for (i, r) in c.rows.iter().enumerate() {
         if !keep_p[i] && !keep_a[i] {
@@ -1354,9 +1383,7 @@ fn read_turns(core: &Core, c: &Call) -> rusqlite::Result<Option<Vec<Turn>>> {
             // only a question tool's row has no spans; spans that cannot be read preserve nothing
             let spans: Option<Vec<(usize, usize)>> = spans.map(|t| serde_json::from_str(&t).unwrap_or_default());
             let (entries, typed) = evidence::entries(&text, spans.as_deref());
-            let own = |e: &&String| !e.starts_with("Pasted ");
-            // of a turn that read another project's memory only what the user typed is a source (0064 spec 6.3)
-            let (users, lines) = (entries.iter().filter(own).cloned().collect(), entries.iter().filter(|e| !quiet || own(e)).cloned().collect());
+            let (users, lines) = (entries.iter().filter(|e| shows(e, true)).cloned().collect(), entries.iter().filter(|e| shows(e, quiet)).cloned().collect());
             // a question tool's row, which has no spans, is one that was captured before the read
             let wording = if quiet && spans.is_some() { typed.iter().filter_map(|&(a, b)| text.get(a..b)).collect::<Vec<_>>().join(" ") } else { text.clone() };
             let wording = (!quiet || !wording.trim().is_empty()).then(|| wording.chars().take(WORDING_CHARS).collect());
@@ -1402,6 +1429,11 @@ fn render(rows: &[Row], turns: Vec<Turn>, k: &input::Kept) -> Rendered {
     }
     out.text = lines.join("\n");
     out
+}
+
+/// Whether fewer than three words in ten that the user typed are in the user's language; else everything added is in it (0044 spec 5).
+fn foreign((theirs, all): (usize, usize)) -> bool {
+    theirs == 0 || theirs * 10 < all * 3
 }
 
 /// The answers and prompts of the snapshot that an input does not show.
@@ -1513,21 +1545,25 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         let line = |s: &String| input::weight(s) + input::weight("\n");
         let prompts: Vec<usize> = turns.iter().map(|t| t.prompt.iter().flat_map(|a| &a.lines).map(line).sum()).collect();
         let answers: Vec<usize> = turns.iter().map(|t| t.answer.iter().map(line).sum()).collect();
-        let stays = input::weight(&input::whole(&[("document", &doc_text), ("turns", "\n"), ("question", &first_asked), ("language", &language)])) + input::weight("\n");
+        let parts = |parts: &[(&str, &str)]| parts.iter().map(|(name, body)| input::weight(&input::part(name, body))).sum::<usize>();
+        // the turns' part without its lines; the line break after the last part is not sent
+        let stays = parts(&[("document", &doc_text), ("turns", "\n"), ("question", &first_asked)]) - 3 * input::weight("\n");
+        let words: Vec<(usize, usize)> = turns.iter().map(|t| t.prompt.as_ref().map_or((0, 0), |a| a.words)).collect();
         let sum = |costs: &[usize], kept: &[bool]| costs.iter().zip(kept).filter(|x| *x.1).map(|x| x.0).sum::<usize>();
         input::fit(whole, |k| {
             let (answers_out, prompts_out) = left_out(&c.rows, k);
             let [standing, known, facts] = lists(k);
-            let listed = [("standing_decisions", &standing), ("known_items", &known), ("git_facts", &facts)].iter().map(|(name, body)| input::weight(&input::part(name, body))).sum::<usize>();
-            stays + sum(&prompts, &k.prompts) + sum(&answers, &k.answers) + line(&marker(answers_out, prompts_out)) + listed
+            let said = words.iter().zip(&k.prompts).filter(|x| *x.1).fold((0, 0), |s, (w, _)| (s.0 + w.0, s.1 + w.1));
+            let gone = if answers_out + prompts_out > 0 { line(&marker(answers_out, prompts_out)) } else { 0 };
+            let listed = parts(&[("standing_decisions", &standing), ("known_items", &known), ("git_facts", &facts), ("language", if foreign(said) { "" } else { &language })]);
+            stays + sum(&prompts, &k.prompts) + sum(&answers, &k.answers) + gone + listed
         })
     };
     let [standing, known_part, facts_text] = lists(&k);
     drop(known_lines);
     known.iter_mut().filter(|x| x.shown).skip(k.known).for_each(|x| x.shown = false);
     let turns = render(&c.rows, turns, &k);
-    // three words in ten that the user typed are in the user's language: everything added is in it (0044 spec 5)
-    if turns.words.0 == 0 || turns.words.0 * 10 < turns.words.1 * 3 {
+    if foreign(turns.words) {
         language.clear();
     }
     let compose = |head: &str, asked: &str, note: &str| {
@@ -1611,6 +1647,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
             let limit = if again { s.max_output_tokens.saturating_mul(2).min(crate::settings::MAX_OUTPUT_TOKENS) } else { s.max_output_tokens };
             let (mut r, latency, a) = attempt(core, s, b, &*backend, host, (&instructions, &schema), input, limit, &keys);
+            core.summarizer.probe("replied");
             if a.is_some() {
                 after.set(a);
             }
@@ -1627,7 +1664,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         // goes out once more with twice the limit
         let send = |input: &str, shown: &Shown, list: &[Other], held: &mut Option<LogRow>| -> rusqlite::Result<Sent> {
             let Some((r, latency, at)) = call(input, false)? else { return Ok(Sent::Past) };
-            if !matches!(r.result, Err(Failure::Cut(_))) || core.summarizer.stopping() {
+            if !matches!(r.result, Err(Failure::Cut(_))) {
                 return Ok(Sent::Got(r, latency, at));
             }
             let rows: Vec<LogRow> = held.take().into_iter().chain([LogRow::of(core, "cut", Some(input), &r, latency).at(at)]).collect();
@@ -1638,6 +1675,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
             core.summarizer.note_stored();
             core.summarizer.probe("cut");
+            if core.summarizer.stopping() {
+                return Ok(Sent::Ended(Ran::Held));
+            }
             // the checks before every attempt; from here on nothing sends this paid input again at once
             let go = revalidate(shown, list).and_then(|rev| if matches!(rev, Rev::Ok) { recheck(core, s, b, p, now()).map(Some) } else { Ok(None) });
             Ok(match go {
@@ -1793,7 +1833,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                                 let goal = if applied.goal.is_empty() { String::new() } else { a2.goal.clone() };
                                 (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, Answer { work: applied.work, goal, ..a2 });
                             }
-                            Ok(_) | Err(Failure::Unusable | Failure::InputFault | Failure::Cut(_)) => rows.push(row2("language")),
+                            Ok(_) | Err(Failure::Unusable(_) | Failure::InputFault | Failure::Cut(_)) => rows.push(row2("language")),
                             Err(Failure::Setup(c)) => {
                                 rows.push(row2("setup_error"));
                                 stop = Some(c);
@@ -1871,7 +1911,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
             // a malformed answer, one that was cut twice among them: retried once on exactly the same turns, then skipped and counted. It is no
             // failure of the provider
-            Err(Failure::InputFault | Failure::Unusable | Failure::Cut(_)) => {
+            Err(Failure::InputFault | Failure::Unusable(_) | Failure::Cut(_)) => {
                 if c.unit {
                     Fin { take: Take::Malformed, ..Fin::new(vec![row("skipped_malformed")], Fails::Reset) }
                 } else {

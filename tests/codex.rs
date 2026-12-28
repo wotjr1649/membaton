@@ -12,7 +12,7 @@ use membaton::daemon::Home;
 use membaton::hook::HookRequest;
 use membaton::policy;
 use membaton::scope::Host;
-use membaton::summarizer::backend::{self, Failure, Keys, Reply, Request};
+use membaton::summarizer::backend::{self, Failure, Keys, Reply, Request, Usage};
 use membaton::summarizer::codex::{self, Login};
 use membaton::summarizer::{self, setup};
 use membaton::{git, settings};
@@ -1202,7 +1202,12 @@ fn a_failed_turn_is_classified_by_codex_error_info_and_the_runs_rate_limit_windo
     assert_eq!(limit(&[]), Err(Failure::Limit(None)), "no notification");
     // a turn with no final message is an unusable answer
     let silent = json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "items": []}}}]});
-    assert_eq!(result(silent), Err(Failure::Unusable));
+    assert_eq!(result(silent), Err(Failure::Unusable(Usage::default())));
+    // and one that said what it cost keeps that
+    let silent = json!({"turn": [
+        {"method": "thread/tokenUsage/updated", "params": {"threadId": "thread-1", "turnId": "turn-1", "tokenUsage": {"total": {"inputTokens": 321, "outputTokens": 45}}}},
+        {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "items": []}}}]});
+    assert_eq!(result(silent), Err(Failure::Unusable(Usage { input: Some(321), output: Some(45), ..Usage::default() })));
 }
 
 #[test]

@@ -623,8 +623,11 @@ fn envelopes(s: &str) -> Vec<(usize, usize)> {
 /// The tags of one name as pairs that stand on lines of their own; None when one does not.
 fn pairs(s: &str, tags: &[(usize, bool)]) -> Option<Vec<(usize, usize)>> {
     let blank = [' ', '\t'];
-    // a tag ends before the next one of its name
-    let end = |n: usize| s[tags[n].0..tags.get(n + 1).map_or(s.len(), |t| t.0)].find('>').map(|e| tags[n].0 + e + 1);
+    // a tag ends on its own line and before the next one of its name
+    let end = |n: usize| {
+        let rest = &s[tags[n].0..tags.get(n + 1).map_or(s.len(), |t| t.0)];
+        rest.find(['>', '\n']).filter(|&e| rest.as_bytes()[e] == b'>').map(|e| tags[n].0 + e + 1)
+    };
     let pair = |n: usize| {
         let (&(a, true), &(_, false)) = (tags.get(n)?, tags.get(n + 1)?) else { return None };
         let (inside, b) = (end(n)?, end(n + 1)?);

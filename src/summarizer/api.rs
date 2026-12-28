@@ -472,10 +472,10 @@ fn answer(api: Api, v: &Value) -> Result<Answer, Failure> {
                 return Err(Failure::Cut(usage));
             }
             if v["stop_reason"] != "end_turn" {
-                return Err(Failure::Unusable);
+                return Err(Failure::Unusable(usage));
             }
             let text = v["content"].as_array().and_then(|c| c.iter().find(|b| b["type"] == "text")).and_then(|b| b["text"].as_str());
-            text.map(tokens).ok_or(Failure::Unusable)
+            text.map(tokens).ok_or(Failure::Unusable(usage))
         }
         Api::OpenAi => {
             let output = v["output"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -484,11 +484,11 @@ fn answer(api: Api, v: &Value) -> Result<Answer, Failure> {
                 return Err(Failure::Cut(usage));
             }
             if v["status"] != "completed" || refused {
-                return Err(Failure::Unusable);
+                return Err(Failure::Unusable(usage));
             }
             let message = output.iter().find(|o| o["type"] == "message").and_then(|m| m["content"].as_array());
             let text = message.and_then(|c| c.iter().find(|x| x["type"] == "output_text")).and_then(|x| x["text"].as_str());
-            text.map(tokens).ok_or(Failure::Unusable)
+            text.map(tokens).ok_or(Failure::Unusable(usage))
         }
     }
 }

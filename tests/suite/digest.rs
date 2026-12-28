@@ -663,6 +663,17 @@ fn a_cut_answer_is_in_the_ledger_before_the_second_send() {
 }
 
 #[test]
+fn a_cut_answer_that_came_as_the_daemon_stops_is_in_the_ledger_and_its_turns_wait() {
+    let (lab, _tp, t) = malformed_lab();
+    let core = Arc::downgrade(&lab.core);
+    p2f2_at(&lab, "replied", move || core.upgrade().unwrap().summarizer.stop());
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    assert_eq!((paid(&lab), lab.fake.inputs().len()), (vec![("cut".to_string(), true, Some(10), Some(5), Some(3), Some(2), Some(1))], 1));
+    assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed<>0"), lab.edits()), (1, 0, 0));
+}
+
+#[test]
 fn a_snapshot_that_no_longer_holds_after_a_cut_answer_gets_no_second_send_and_no_stale_row() {
     let (lab, _tp, t) = malformed_lab();
     let core = Arc::downgrade(&lab.core);
@@ -737,6 +748,7 @@ fn a_malformed_answer_then_a_valid_one_writes_and_survives_a_restart_in_between(
     lab.fake.push(Step::Unusable);
     lab.check(t + 20 * MIN);
     assert_eq!(lab.n("SELECT count(*) FROM turn WHERE malformed=1"), 1);
+    assert_eq!(paid(&lab), [("malformed".to_string(), true, Some(10), Some(5), Some(3), Some(2), Some(1))], "what an answer that cannot be used cost is in the ledger");
     lab.reopen();
     lab.check(t + 21 * MIN);
     assert_eq!(lab.outcomes().iter().filter(|o| *o == "written").count(), 1, "{:?}", lab.outcomes());

@@ -144,7 +144,7 @@ pub fn classify(out: &[u8]) -> (Result<Answer, Failure>, Option<String>) {
         Some(false) => {
             let so = &v["structured_output"];
             if so.is_null() {
-                return (Err(Failure::Unusable), None);
+                return (Err(Failure::Unusable(Usage::anthropic(&v["usage"]))), None);
             }
             // spec: the input token count includes cache writes and reads (S1b: 2 input and 1,764 cache-write tokens)
             (Ok(Answer { text: so.to_string(), usage: Usage::anthropic(&v["usage"]) }), None)
@@ -168,7 +168,7 @@ pub fn classify(out: &[u8]) -> (Result<Answer, Failure>, Option<String>) {
                 _ if v["api_error"].as_str() == Some(OUTPUT_LIMIT) || (subtype == "error_max_structured_output_retries" && v["stop_reason"] == "max_tokens") => {
                     Failure::Cut(Usage::anthropic(&v["usage"]))
                 }
-                _ if subtype == "error_max_structured_output_retries" => Failure::Unusable,
+                _ if subtype == "error_max_structured_output_retries" => Failure::Unusable(Usage::anthropic(&v["usage"])),
                 // a plan usage limit that comes with api_error_status null stays here
                 _ => Failure::Transient(format!("Claude reported an error (api_error_status {shown}, subtype {subtype})")),
             };

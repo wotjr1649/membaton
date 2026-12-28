@@ -130,7 +130,7 @@ fn no_text_of_the_data_can_open_or_close_a_part() {
     assert!(input.matches("Klingon").count() >= 8, "each part was tried: {input}");
 }
 
-/// Spec 3.2: what each part costs is counted as it is sent, so an input of a token over the limit is cut and one a little under it is whole.
+/// Spec 3.2: what each part costs is counted as it is sent, so an input of exactly the limit is whole and one of a token more is cut.
 #[test]
 fn an_input_is_cut_when_it_would_pass_the_limit_by_one_token() {
     let sent = |pad: usize| {
@@ -153,15 +153,36 @@ fn an_input_is_cut_when_it_would_pass_the_limit_by_one_token() {
         r.turn(910, &format!("{}now", "x".repeat(pad)), "Done.");
         r.summarize(90, vec![]).remove(0)
     };
-    // pad that brings the whole input to a number of tokens, from one that is measured whole
     let first = sent(100);
     assert!(!first.contains("left out]") && tokens(&first) < INPUT_MAX - 100, "{}", tokens(&first));
-    let room = |to: usize| 100 + (to - tokens(&first)) * 100 / 36;
-    let whole = sent(room(INPUT_MAX - 60));
-    assert!(!whole.contains("left out]") && tokens(&whole) > INPUT_MAX - 70, "{}", tokens(&whole));
-    for over in [1, 6] {
-        let cut = sent(room(INPUT_MAX + over) + 3);
-        assert!(cut.contains("[1 earlier answers and 0 earlier prompts left out]") && tokens(&cut) <= INPUT_MAX, "{over}: {}", tokens(&cut));
+    // the longest prompt with which the input is still within the limit, by the estimate of the whole text
+    let mut whole = first;
+    let mut pad = 100;
+    while tokens(&format!("{whole}x")) <= INPUT_MAX {
+        whole.push('x');
+        pad += 1;
+    }
+    let full = sent(pad);
+    assert!(!full.contains("left out]") && tokens(&full) == INPUT_MAX, "{}", tokens(&full));
+    let cut = sent(pad + 1);
+    assert!(cut.contains("[1 earlier answers and 0 earlier prompts left out]") && tokens(&cut) < INPUT_MAX, "{}", tokens(&cut));
+}
+
+/// Spec 3.3: the cut before the texts are read counts of a prompt what the input shows: not the blanks around a pasted text, nor a paste that a turn
+/// which read another project's memory does not send.
+#[test]
+fn a_pasted_text_that_is_not_shown_takes_no_turn_out_of_the_input() {
+    for quiet in [false, true] {
+        let r = Rig::new();
+        let filler = if quiet { "x".repeat(1850) } else { " ".repeat(1850) };
+        for n in 0..14 {
+            r.turn(n + 1, &format!("Rule {n}: keep {n} copies.\n<pasted_content id=\"a{n}\">\n{filler}word\n</pasted_content id=\"a{n}\">"), "Done.");
+        }
+        r.lab.sql(&format!("UPDATE turn SET quiet = {}", i64::from(quiet)));
+        let input = r.summarize(60, vec![]).remove(0);
+        let turns = part(&input, "turns");
+        assert!((0..14).all(|n| turns.contains(&format!("Rule {n}: keep {n} copies."))) && !turns.contains("left out]"), "{quiet}: {turns}");
+        assert_eq!(turns.contains("word"), !quiet);
     }
 }
 

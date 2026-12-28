@@ -86,7 +86,7 @@ pub enum Failure {
     InputFault,
     /// An answer arrived but cannot be used (missing, not one JSON object, not matching the schema,
     /// a refusal). Handled as an input fault; never transient, since a retry could repeat paid calls.
-    Unusable,
+    Unusable(Usage),
     /// The answer ended at the output limit. A run sends its input once more with twice the limit; anywhere else it is as `Unusable`.
     Cut(Usage),
     /// Stops this backend; the cause is one of the fixed texts.
@@ -138,11 +138,11 @@ pub struct Reply {
 }
 
 impl Reply {
-    /// The tokens of the call, of a cut answer too.
+    /// The tokens of the call, of a cut or an unusable answer too.
     pub fn usage(&self) -> Usage {
         match &self.result {
             Ok(a) => a.usage,
-            Err(Failure::Cut(u)) => *u,
+            Err(Failure::Cut(u) | Failure::Unusable(u)) => *u,
             Err(_) => Usage::default(),
         }
     }
@@ -373,7 +373,7 @@ pub mod fake {
                 Step::Skip => answer(r#"{"work":-1,"_rules":[],"skip":true,"goal":"","goal_done":false,"add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[],"items":[]}"#.into()),
                 Step::BadSchema => answer(r#"{"_rules":[],"skip":false,"conflicts":[],"goal":"g"}"#.into()),
                 Step::InputFault => fail(Failure::InputFault, true),
-                Step::Unusable => fail(Failure::Unusable, true),
+                Step::Unusable => fail(Failure::Unusable(usage), true),
                 Step::Cut => fail(Failure::Cut(usage), true),
                 Step::Limit(r) => fail(Failure::Limit(r), true),
                 Step::Unreached => fail(Failure::Transient("not reached".into()), false),

@@ -547,6 +547,9 @@ fn text_of_the_host_beside_the_users_words_is_not_stored() {
     cases.extend(kept("see\n<system-note>\nx\n</system-note> is a tag"));
     cases.extend(kept("see\n<system-notes>\nx\n</system-notes>"));
     cases.extend(kept("see\n<system-note/>\nx\n</system-note>"));
+    // a tag that does not end on its line is none: the `>` of the next line is the user's
+    cases.extend(kept("review this example\n<system-note\nkeep at least > 2 copies\n</system-note>\nthen check the result"));
+    cases.extend(kept("see\n<system-note>\nkeep 2 copies\n</system-note\n>"));
     // a tag in a data block or in an envelope of another name is none of the prompt's; envelopes of two names that cross stay, both
     let lone = "<membaton-data nonce=0123456789abcdef>\n<agent-message>\n</membaton-data nonce=0123456789abcdef>";
     let real = "<agent-message>\nMARK-HOST\n</agent-message>";

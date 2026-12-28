@@ -719,7 +719,6 @@ impl Session {
             // anything else, an object-valued codexErrorInfo included
             (s, _) => return Err(Failure::Transient(format!("the turn ended {}", s.unwrap_or("without a status")))),
         }
-        let text = self.answer.take().map(|a| a.1).ok_or(Failure::Unusable)?;
         let n = |k: &str| self.usage.as_ref().and_then(|u| u["total"][k].as_i64());
         let usage = Usage {
             input: n("inputTokens"),
@@ -728,6 +727,7 @@ impl Session {
             cached: n("cachedInputTokens"),
             written: n("cacheWriteInputTokens"),
         };
+        let text = self.answer.take().map(|a| a.1).ok_or(Failure::Unusable(usage))?;
         Ok(Answer { text, usage })
     }
 }

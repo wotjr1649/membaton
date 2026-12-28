@@ -324,10 +324,10 @@ fn claude_results_are_classified_and_only_status_subtype_and_prefix_are_logged()
     assert!(claude::TOKEN_REJECTED.contains("CLAUDE_CODE_OAUTH_TOKEN"));
     assert_eq!(c(claude_err(json!(429), "x", "success")), Err(Failure::Limit(None)));
     assert_eq!(c(claude_err(json!(400), "x", "success")), Err(Failure::InputFault));
-    assert_eq!(c(claude_err(Value::Null, "x", "error_max_structured_output_retries")), Err(Failure::Unusable));
+    assert_eq!(c(claude_err(Value::Null, "x", "error_max_structured_output_retries")), Err(Failure::Unusable(Usage::default())));
     assert!(matches!(c(claude_err(json!(500), "x", "success")), Err(Failure::Transient(_))));
     assert!(matches!(c(claude_err(Value::Null, "usage limit reached", "success")), Err(Failure::Transient(_))), "a limit with status null stays transient");
-    assert_eq!(c(json!({"type": "result", "is_error": false})), Err(Failure::Unusable), "no structured_output");
+    assert_eq!(c(json!({"type": "result", "is_error": false})), Err(Failure::Unusable(Usage::default())), "no structured_output");
     for out in ["not json", "[1]", "{}{}", ""] {
         assert!(matches!(claude::classify(out.as_bytes()).0, Err(Failure::Transient(_))), "{out:?}");
     }
@@ -346,7 +346,8 @@ fn claude_results_are_classified_and_only_status_subtype_and_prefix_are_logged()
 #[test]
 fn a_cut_answer_of_claude_is_told_from_an_unusable_one() {
     let usage = json!({"input_tokens": 400, "cache_creation_input_tokens": 28, "cache_read_input_tokens": 20, "output_tokens": 2560, "output_tokens_details": {"thinking_tokens": 2400}});
-    let cut = Err(Failure::Cut(Usage { input: Some(448), output: Some(2560), reasoning: Some(2400), cached: Some(20), written: Some(28) }));
+    let whole = Usage { input: Some(448), output: Some(2560), reasoning: Some(2400), cached: Some(20), written: Some(28) };
+    let cut = Err(Failure::Cut(whole));
     let with = |mut v: Value, more: Value| {
         v["usage"] = usage.clone();
         for (k, x) in more.as_object().unwrap() {
@@ -357,7 +358,7 @@ fn a_cut_answer_of_claude_is_told_from_an_unusable_one() {
     let retries = || claude_err(Value::Null, "", "error_max_structured_output_retries");
     assert_eq!(with(retries(), json!({"stop_reason": "max_tokens"})), cut, "the tool call was cut");
     assert_eq!(with(claude_err(Value::Null, "API Error: Claude's response exceeded the 8000 output token maximum.", "success"), json!({"api_error": "max_output_tokens", "stop_reason": "stop_sequence"})), cut, "the text was cut");
-    assert_eq!(with(retries(), json!({"stop_reason": "end_turn"})), Err(Failure::Unusable));
+    assert_eq!(with(retries(), json!({"stop_reason": "end_turn"})), Err(Failure::Unusable(whole)));
     assert!(matches!(with(claude_err(Value::Null, "x", "success"), json!({"stop_reason": "max_tokens"})), Err(Failure::Transient(_))));
     assert_eq!(with(claude_err(json!(401), "x", "success"), json!({"api_error": "max_output_tokens"})), Err(Failure::Setup(claude::TOKEN_REJECTED)));
 }
@@ -716,10 +717,10 @@ fn a_refused_setting_and_a_cut_answer_of_both_apis() {
     };
     let usage = Usage { input: Some(900), output: Some(8000), reasoning: Some(8000), cached: Some(768), written: Some(128) };
     assert_eq!(c(oa, 200, cut("max_output_tokens")), Err(Failure::Cut(usage)));
-    assert_eq!(c(oa, 200, cut("content_filter")), Err(Failure::Unusable));
+    assert_eq!(c(oa, 200, cut("content_filter")), Err(Failure::Unusable(usage)), "what a filtered answer cost is known");
     let mut refused = cut("max_output_tokens");
     refused["output"] = json!([{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]);
-    assert_eq!(c(oa, 200, refused), Err(Failure::Unusable), "a refusal is no cut answer");
+    assert_eq!(c(oa, 200, refused), Err(Failure::Unusable(usage)), "a refusal is no cut answer");
 }
 
 #[test]
@@ -776,21 +777,22 @@ fn every_status_rule_and_answer_sign_of_both_apis() {
         assert!(matches!(c(an, s, json!({"error": {"type": "rate_limit_error"}})), Err(Failure::Transient(_))), "{s:?}");
         assert!(matches!(c(oa, s, json!({"error": {"code": "rate_limit_exceeded"}})), Err(Failure::Transient(_))), "{s:?}");
     }
-    // HTTP 200: the answer, or an unusable one
+    // HTTP 200: the answer, or an unusable one with what it cost
     let ok = Some(200);
+    let used = |input, output| Usage { input: Some(input), output: Some(output), ..Usage::default() };
     assert_eq!(c(an, ok, anthropic_ok(ANSWER)).map(|a| a.text), Ok(ANSWER.to_string()));
     let mut v = anthropic_ok(ANSWER);
     v["stop_reason"] = json!("refusal");
-    assert_eq!(c(an, ok, v), Err(Failure::Unusable), "refusal");
-    assert_eq!(c(an, ok, json!({"content": [{"type": "thinking", "thinking": "t"}], "stop_reason": "end_turn"})), Err(Failure::Unusable), "end_turn without a text block");
+    assert_eq!(c(an, ok, v), Err(Failure::Unusable(used(896, 319))), "refusal");
+    assert_eq!(c(an, ok, json!({"content": [{"type": "thinking", "thinking": "t"}], "stop_reason": "end_turn"})), Err(Failure::Unusable(Usage::default())), "end_turn without a text block");
     assert_eq!(c(oa, ok, openai_ok(ANSWER)).map(|a| a.text), Ok(ANSWER.to_string()));
     let mut v = openai_ok(ANSWER);
     v["status"] = json!("incomplete");
-    assert_eq!(c(oa, ok, v), Err(Failure::Unusable), "incomplete");
+    assert_eq!(c(oa, ok, v), Err(Failure::Unusable(used(391, 143))), "incomplete");
     let refusal = json!({"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]});
-    assert_eq!(c(oa, ok, refusal), Err(Failure::Unusable));
-    assert_eq!(c(oa, ok, json!({"status": "completed", "output": [{"type": "reasoning"}]})), Err(Failure::Unusable), "completed without a message item");
-    assert_eq!(api::classify(an, ok, "not json"), Err(Failure::Unusable));
+    assert_eq!(c(oa, ok, refusal), Err(Failure::Unusable(Usage::default())));
+    assert_eq!(c(oa, ok, json!({"status": "completed", "output": [{"type": "reasoning"}]})), Err(Failure::Unusable(Usage::default())), "completed without a message item");
+    assert_eq!(api::classify(an, ok, "not json"), Err(Failure::Unusable(Usage::default())));
 }
 
 #[test]
