@@ -1,0 +1,466 @@
+//! 0061: which live works count for a session that is new to a worktree, and what says that one was left or opened again.
+//! Synthetic hook inputs and the in-process fake backend; a test home per test.
+#![cfg(debug_assertions)]
+use crate::common::*;
+use crate::digest::{Lab, MIN};
+use crate::works::*;
+use membaton::hook::HookRequest;
+use membaton::scope::Host;
+use membaton::{exclusion, handoff};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+const C: Host = Host::Claude;
+const X: Host = Host::Codex;
+
+/// When a work was left and when it was opened by its number or restored.
+fn marks(lab: &Lab, work: i64) -> (Option<i64>, Option<i64>) {
+    lab.core.conn().query_row("SELECT left_ms, opened_ms FROM handoff WHERE id=?1", [work], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+/// The work that a session which starts at `w` is put on, as a letter; `-`: none, and it got the list.
+fn new_session_gets(lab: &Lab, sid: &str, w: i64, (a, b): (i64, i64)) -> char {
+    let out = start(lab, X, sid, w);
+    let on = work_of(lab, sid);
+    assert_eq!((out.contains(LIST), out.contains("Handoff document")), (on.is_none(), on.is_some()), "{out}");
+    match on {
+        None => '-',
+        Some(id) if id == a => 'A',
+        Some(id) if id == b => 'B',
+        Some(_) => '?',
+    }
+}
+
+/// The works A and B and the ended work Z with nothing on record but turns that closed so many minutes after `t`.
+fn worked(moments: &[(char, i64)]) -> (Lab, i64, i64, i64) {
+    let (lab, t, a, b) = works_ab();
+    start(&lab, X, "Z", t);
+    let z = begin(&lab, X, "Z", "goal Z");
+    lab.sql(&format!("DELETE FROM handoff_rev; UPDATE handoff SET left_ms=NULL, opened_ms=NULL; UPDATE handoff SET ended_ms=1, ended_by='user', goal_ms=1 WHERE id={z}; UPDATE handoff_item SET written_ms=1 WHERE work_id={z}"));
+    for (i, (work, at)) in moments.iter().enumerate() {
+        let id = [a, b, z]["ABZ".find(*work).unwrap()];
+        lab.sql(&format!("INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) VALUES ({id}, 'claude', 'past', {i}, {0}, {0})", t + at * MIN));
+    }
+    (lab, t, a, b)
+}
+
+// ---- 7.2: behind ----
+
+#[test]
+fn a_work_is_behind_after_two_hours_worked_on_others_and_no_pause_counts() {
+    let mut bad = Vec::new();
+    let half_hours = |from: i64, n: i64| (0..n).map(move |i| from + 30 * i);
+    let b = |at: Vec<i64>| [('A', 0)].into_iter().chain(at.into_iter().map(|m| ('B', m))).collect::<Vec<_>>();
+    for (case, moments, now, want) in [
+        ("1 h 59 min", b(vec![30, 60, 90, 119]), 120, '-'),
+        ("2 h", b(vec![30, 60, 90, 120]), 121, 'B'),
+        ("2 h, long ago", b(vec![30, 60, 90, 120]), 5 * 24 * 60, 'B'),
+        ("a night, then 1 h", b(vec![600, 630, 660]), 661, '-'),
+        ("a night, then 1 h 30 min", b(half_hours(600, 4).collect()), 691, 'B'),
+        ("ten days, then a turn", b(vec![14_400]), 14_401, '-'),
+        ("ten days with nothing after both", b(vec![10]), 14_410, '-'),
+        ("one long turn", b(vec![300]), 301, '-'),
+        ("work on an ended one", vec![('A', 0), ('Z', 30), ('Z', 60), ('Z', 90), ('B', 120)], 121, 'B'),
+        ("none counts", vec![('A', 0), ('B', 5), ('Z', 35), ('Z', 65), ('Z', 95), ('Z', 125)], 126, '-'),
+        ("several count", vec![('Z', 0), ('A', 100), ('B', 110)], 111, '-'),
+        ("moments later than now", vec![('B', 0), ('Z', 30), ('Z', 60), ('A', 600), ('A', 640), ('A', 680)], 100, '-'),
+    ] {
+        let (lab, t, a, b) = worked(&moments);
+        let got = new_session_gets(&lab, "N", t + now * MIN, (a, b));
+        if got != want {
+            bad.push(format!("{case}: {got}, not {want}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_work_older_than_the_moments_that_are_read_is_behind() {
+    for (n, want) in [(1_999, '-'), (2_000, 'B')] {
+        let (lab, t, a, b) = worked(&[('A', 0)]);
+        lab.sql(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n})
+             INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) SELECT {b}, 'codex', 'many', i, {t} + i * 1000, {t} + i * 1000 FROM n"
+        ));
+        assert_eq!(new_session_gets(&lab, "N", t + 60 * MIN, (a, b)), want, "{n} moments in 34 minutes");
+    }
+}
+
+#[test]
+fn a_work_with_an_open_turn_counts_also_when_it_was_left_or_is_behind() {
+    let mut bad = Vec::new();
+    for mark in ["behind", "left"] {
+        for (case, want) in [("no turn", 'B'), ("an open turn", '-'), ("one that is not captured yet", '-'), ("one under a pause", '-'), ("one of a session that is gone", 'B'), ("a closed turn, not on it", 'B')] {
+            let (lab, t, a, b) = worked(&[('A', 0), ('B', 30), ('B', 60), ('B', 90), ('B', if mark == "behind" { 120 } else { 91 })]);
+            if mark == "left" {
+                lab.sql(&format!("UPDATE handoff SET left_ms={} WHERE id={a}", t + 85 * MIN));
+            }
+            if case == "one under a pause" {
+                lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_anthropic', '{}')", t + 600 * MIN));
+            }
+            if case != "no turn" {
+                prompt(&lab, C, "A", "a1", t + 121 * MIN);
+            }
+            match case {
+                "one that is not captured yet" => lab.sql("DELETE FROM turn"),
+                "one of a session that is gone" => gone(&lab, "A"),
+                "a closed turn, not on it" => {
+                    lab.sql("UPDATE turn SET work_id=NULL");
+                    stop(&lab, C, "A", "a1", t + 122 * MIN);
+                }
+                _ => {}
+            }
+            let got = new_session_gets(&lab, "N", t + 123 * MIN, (a, b));
+            if got != want {
+                bad.push(format!("{mark}, {case}: {got}, not {want}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_work_said_to_be_done_does_not_count_and_the_only_other_one_does_though_it_was_left() {
+    let (lab, t, a, b) = worked(&[('A', 0), ('B', 30), ('B', 60), ('B', 90), ('B', 120)]);
+    lab.sql(&format!("UPDATE handoff SET done_ms=1, done_pos=1, done_host='codex', done_session='B' WHERE id={b}; UPDATE handoff SET left_ms={} WHERE id={a}", t + MIN));
+    assert_eq!(new_session_gets(&lab, "N", t + 121 * MIN, (a, b)), 'A');
+}
+
+/// 1.1: without a moment on record the latest goal or entry stands for it, and a deletion does not make the work count again.
+#[test]
+fn a_work_without_a_moment_counts_by_what_was_written_in_it() {
+    for (written, forgets, want) in [(0, false, 'B'), (0, true, 'B'), (60, false, '-')] {
+        let (lab, t, a, b) = worked(&[('B', 30), ('B', 60), ('B', 90), ('B', 120)]);
+        start(&lab, X, "E", t + 121 * MIN);
+        call(&lab, X, "E", json!({"work": a, "add": {"tried": ["of E"]}})).unwrap();
+        lab.sql(&format!(
+            "DELETE FROM handoff_rev; UPDATE handoff SET left_ms=NULL, opened_ms=NULL; UPDATE handoff SET goal_ms={t} WHERE id={a}; UPDATE handoff_item SET written_ms={} WHERE work_id={a}",
+            t + written * MIN
+        ));
+        if forgets {
+            exclusion::turn_off(&lab.core, "codex", "E").unwrap();
+            assert_eq!(texts(&lab, a), ["open of goal A"], "cut");
+            assert!(lab.n(&format!("SELECT updated_ms FROM handoff WHERE id={a}")) >= t + 120 * MIN, "at a later time");
+        }
+        assert_eq!(new_session_gets(&lab, "N", t + 122 * MIN, (a, b)), want, "written at {written}, {forgets}");
+    }
+}
+
+/// The entries of an ended work without a moment of its own stand between those of others.
+#[test]
+fn what_stands_for_a_moment_counts_among_those_of_the_worktree() {
+    for (between, want) in [(true, 'B'), (false, '-')] {
+        let (lab, t, a, b) = worked(&[('A', 0), ('B', 30), ('B', 60), ('B', 120), ('B', 121)]);
+        lab.sql(&format!("UPDATE handoff_item SET written_ms={0} WHERE text='open of goal Z'; UPDATE handoff SET goal_ms={0} WHERE goal='goal Z'", if between { t + 90 * MIN } else { t }));
+        assert_eq!(new_session_gets(&lab, "N", t + 122 * MIN, (a, b)), want);
+    }
+}
+
+// ---- 7.1: left, and opened again ----
+
+/// A and B as in [`works_ab`], and the Codex session C put on A, as at a start: nothing says that it was opened.
+fn c_on_a() -> (Lab, i64, i64, i64) {
+    let (lab, t, a, b) = two_on_a();
+    lab.sql("UPDATE handoff SET opened_ms=NULL");
+    assert_eq!((marks(&lab, a), marks(&lab, b)), ((None, None), (None, None)));
+    (lab, t, a, b)
+}
+
+#[test]
+fn an_outcome_that_moves_the_session_says_when_its_work_was_left_but_not_for_a_guest() {
+    let mut bad = Vec::new();
+    for (case, moves) in [("another work", true), ("a listed work", true), ("the goal of a live work", true), ("the same work", false), ("nothing to say", false)] {
+        for guest in ["no", "yes", "gone"] {
+            let (lab, t, a, b) = c_on_a();
+            if guest != "no" {
+                prompt(&lab, C, "A", "a1", t + MIN);
+            }
+            if guest == "gone" {
+                gone(&lab, "A");
+            }
+            // two turns in one group: it is left at the close of the last
+            turn(&lab, X, "C", "c1", t + 2 * MIN);
+            turn(&lab, X, "C", "c2", t + 3 * MIN);
+            let steps = match case {
+                "another work" => vec![json!({"work": 0, "goal": "goal N", "add": {"next": ["n"]}})],
+                "a listed work" => vec![json!({"work": b}), json!({"work": b, "add": {"next": ["n"]}})],
+                "the goal of a live work" => vec![json!({"work": 0, "goal": "goal B"})],
+                "the same work" => vec![json!({"add": {"next": ["n"]}})],
+                _ => vec![json!({"skip": true})],
+            };
+            steps.into_iter().for_each(|s| lab.fake.push(reply(s)));
+            lab.check(t + 20 * MIN);
+            let want = (moves && guest != "yes").then_some(t + 3 * MIN + 1000);
+            if marks(&lab, a) != (want, None) || (work_of(&lab, "C") != Some(a)) != moves || marks(&lab, b) != (None, None) {
+                bad.push(format!("{case}, guest {guest}: {:?}, not {want:?}; C on {:?}", marks(&lab, a), work_of(&lab, "C")));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_call_that_takes_the_session_to_another_work_says_so_but_not_for_a_guest() {
+    let mut bad = Vec::new();
+    for (case, moves) in [("another work", true), ("a live work", true), ("the same work", false), ("an entry", false), ("a refused one", false)] {
+        for guest in ["no", "yes", "gone"] {
+            let (lab, t, a, b) = c_on_a();
+            if guest != "no" {
+                prompt(&lab, C, "A", "a1", t + MIN);
+            }
+            prompt(&lab, X, "C", "c1", t + 2 * MIN);
+            if guest == "gone" {
+                gone(&lab, "A");
+            }
+            let args = match case {
+                "another work" => json!({"work": 0, "goal": "goal N"}),
+                "a live work" => json!({"work": b}),
+                "the same work" => json!({"work": a}),
+                "an entry" => json!({"add": {"tried": ["x"]}}),
+                _ => json!({"goal": "goal N"}),
+            };
+            assert_eq!(call(&lab, X, "C", args).is_err(), case == "a refused one");
+            let now = t + 2 * MIN;
+            let left = (moves && guest != "yes").then_some(now);
+            let to = work_of(&lab, "C").unwrap();
+            let opened = moves.then_some(now);
+            if marks(&lab, a) != (left, None) || (to != a) != moves || moves && marks(&lab, to) != (None, opened) {
+                bad.push(format!("{case}, guest {guest}: A {:?}, not {left:?}; C on {to} {:?}", marks(&lab, a), marks(&lab, to)));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The latest leaving stays, whichever comes last.
+#[test]
+fn an_earlier_leaving_that_is_told_later_takes_nothing_back() {
+    let (lab, t, a, _) = c_on_a();
+    turn(&lab, X, "C", "c1", t + 2 * MIN);
+    lab.sql(&format!("UPDATE handoff SET left_ms={} WHERE id={a}", t + 9 * MIN));
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"next": ["n"]}})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((marks(&lab, a).0, work_of(&lab, "C") != Some(a)), (Some(t + 9 * MIN), true));
+}
+
+#[test]
+fn a_work_that_was_left_counts_again_from_the_next_turn_or_opening_on() {
+    let mut bad = Vec::new();
+    for (case, want) in [
+        ("nothing after", 'B'),
+        ("a turn on it that closes after", '-'),
+        ("a turn on it that closed at that time", 'B'),
+        ("one that closed before and is summarized after", 'B'),
+        ("the agent's edit in it", '-'),
+        ("opened by its number", '-'),
+        ("opened by its number with an edit", '-'),
+        ("opened from the other work", 'A'),
+        ("ended and restored", '-'),
+    ] {
+        let (lab, t, a, b) = c_on_a();
+        let left = t + 5 * MIN;
+        if case == "one that closed before and is summarized after" {
+            turn(&lab, C, "A", "a1", t + 2 * MIN);
+        }
+        prompt(&lab, X, "C", "c1", left);
+        call(&lab, X, "C", json!({"work": b})).unwrap();
+        assert_eq!(marks(&lab, a), (Some(left), None), "setup");
+        // what C did last on B counts there, whatever comes for A
+        stop(&lab, X, "C", "c1", t + 6 * MIN);
+        lab.sql("UPDATE session SET retry_ms=9000000000000, retry_reason='transient' WHERE session_id='C'");
+        match case {
+            "a turn on it that closes after" => turn(&lab, C, "A", "a1", t + 7 * MIN),
+            "a turn on it that closed at that time" => lab.sql(&format!("INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) VALUES ({a}, 'claude', 'A', 1, {left}, {left})")),
+            "one that closed before and is summarized after" => {
+                lab.fake.push(reply(json!({"add": {"tried": ["late"]}})));
+                lab.check(t + 25 * MIN);
+                assert!(texts(&lab, a).contains(&"late".into()), "setup");
+            }
+            "the agent's edit in it" => drop(call(&lab, C, "A", json!({"add": {"tried": ["x"]}})).unwrap()),
+            "opened by its number" | "opened by its number with an edit" => {
+                start(&lab, C, "F", t + 7 * MIN);
+                assert_eq!(work_of(&lab, "F"), Some(b), "setup");
+                lab.sql("UPDATE session SET work_id=NULL WHERE session_id='F'");
+                call(&lab, C, "F", if case.ends_with("edit") { json!({"work": a, "add": {"tried": ["x"]}}) } else { json!({"work": a}) }).unwrap();
+                assert_eq!(marks(&lab, a), (None, Some(t + 7 * MIN)));
+            }
+            "opened from the other work" => drop(call(&lab, X, "C", json!({"work": a})).unwrap()),
+            "ended and restored" => {
+                cli(&lab, "end", Some(a), t + 7 * MIN).unwrap();
+                cli(&lab, "restore", Some(a), t + 8 * MIN).unwrap();
+                assert_eq!(marks(&lab, a), (None, Some(t + 8 * MIN)));
+            }
+            _ => {}
+        }
+        let got = new_session_gets(&lab, "N", t + 30 * MIN, (a, b));
+        if got != want {
+            bad.push(format!("{case}: {got}, not {want}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A turn that waits on the work its session leaves by the tool is summarized into that work and does not bring it back.
+#[test]
+fn the_sessions_own_late_group_leaves_its_former_work_left() {
+    let (lab, t, a, b) = c_on_a();
+    turn(&lab, X, "C", "c1", t + 2 * MIN);
+    prompt(&lab, X, "C", "c2", t + 5 * MIN);
+    call(&lab, X, "C", json!({"work": b})).unwrap();
+    stop(&lab, X, "C", "c2", t + 6 * MIN);
+    assert_eq!(turns_of(&lab, "C"), [Some(a), Some(b)], "setup");
+    lab.fake.push(reply(json!({"add": {"tried": ["late"]}})));
+    lab.fake.push(reply(json!({"add": {"tried": ["of B"]}})));
+    lab.check(t + 25 * MIN);
+    lab.check(t + 45 * MIN);
+    assert!(texts(&lab, a).contains(&"late".into()) && texts(&lab, b).contains(&"of B".into()), "{:?}", outcomes(&lab));
+    assert_eq!((marks(&lab, a).0, work_of(&lab, "C")), (Some(t + 5 * MIN), Some(b)));
+    assert_eq!(new_session_gets(&lab, "N", t + 46 * MIN, (a, b)), 'B');
+}
+
+/// The repository's second worktree.
+fn second(lab: &Lab) -> PathBuf {
+    let wt = lab.repo.parent().unwrap().join("wt");
+    std::fs::write(lab.repo.join("f.txt"), "f").unwrap();
+    git(&lab.repo, &["add", "f.txt"]);
+    git(&lab.repo, &["commit", "-qm", "f"]);
+    git(&lab.repo, &["worktree", "add", "-q", &wt.to_string_lossy(), "-b", "feature"]);
+    wt
+}
+
+#[test]
+fn a_session_that_moves_away_or_whose_work_the_user_ends_leaves_nothing() {
+    let (lab, t, a, _) = c_on_a();
+    let wt = second(&lab);
+    send(&lab, X, "session-start", "C", t + MIN, |r| in_dir(r, &wt));
+    assert_eq!((work_of(&lab, "C"), marks(&lab, a)), (None, (None, None)));
+    call(&lab, X, "C", json!({"goal": "goal there"})).unwrap();
+    assert_eq!(marks(&lab, a), (None, None));
+
+    let (lab, t, a, _) = c_on_a();
+    cli(&lab, "end", Some(a), t + MIN).unwrap();
+    begin(&lab, X, "C", "goal N");
+    assert_eq!(marks(&lab, a), (None, None));
+}
+
+// ---- 7.3: who is asked ----
+
+/// A was left while B counts, in a repository with a second worktree.
+fn a_left() -> (Lab, i64, i64, i64, PathBuf) {
+    let (lab, t, a, b) = c_on_a();
+    let wt = second(&lab);
+    lab.sql(&format!("UPDATE handoff SET left_ms={} WHERE id={a}", t + 5 * MIN));
+    (lab, t, a, b, wt)
+}
+
+#[test]
+fn the_choice_is_made_at_the_first_hook_of_a_session_and_at_a_move() {
+    let (lab, t, a, b, wt) = a_left();
+    let w = t + 10 * MIN;
+    // by a start, also under the new id of a fork or a resume; by a prompt, whose answer brings the document
+    start(&lab, C, "s", w);
+    send(&lab, C, "session-start", "forked", w, |r| r.source = Some("resume".into()));
+    let out = prompt(&lab, X, "p", "p1", w);
+    assert!(out.contains("Goal: goal B") && !out.contains(LIST), "{out}");
+    assert!(!prompt(&lab, X, "p", "p2", w + 1000).contains("Goal: goal B"), "once");
+    assert_eq!((work_of(&lab, "s"), work_of(&lab, "forked"), work_of(&lab, "p"), turns_of(&lab, "p")), (Some(b), Some(b), Some(b), vec![Some(b); 2]));
+    // a move by a start, a prompt and a stop
+    let there = |r: &mut HookRequest| in_dir(r, &wt);
+    for ev in ["session-start", "prompt", "stop"] {
+        let sid = format!("m-{ev}");
+        send(&lab, C, "session-start", &sid, w, there);
+        assert_eq!(work_of(&lab, &sid), None, "{ev}: elsewhere");
+        match ev {
+            "session-start" => drop(start(&lab, C, &sid, w + 1000)),
+            "prompt" => {
+                let out = prompt(&lab, C, &sid, "m1", w + 1000);
+                assert!(out.contains("Goal: goal B"), "{out}");
+            }
+            _ => stop(&lab, C, &sid, "m1", w + 1000),
+        }
+        assert_eq!(work_of(&lab, &sid), Some(b), "{ev}");
+    }
+    let _ = a;
+}
+
+/// 1.6: turns without a work from before a session went to another worktree get none when it comes back to the work that counts.
+#[test]
+fn a_session_that_comes_back_brings_no_earlier_turn_to_the_work_that_counts() {
+    let (lab, t, a, b, wt) = a_left();
+    lab.sql("UPDATE handoff SET left_ms=NULL");
+    let w = t + 10 * MIN;
+    start(&lab, C, "M", w);
+    turn(&lab, C, "M", "m1", w + 1000);
+    send(&lab, C, "session-start", "M", w + 3000, |r| in_dir(r, &wt));
+    lab.sql(&format!("UPDATE handoff SET left_ms={w} WHERE id={a}"));
+    turn(&lab, C, "M", "m2", w + 4000);
+    assert_eq!((work_of(&lab, "M"), turns_of(&lab, "M")), (Some(b), vec![None, Some(b)]));
+    // to the only live work it brings them, as ever
+    send(&lab, C, "session-start", "M", w + 6000, |r| in_dir(r, &wt));
+    cli(&lab, "end", Some(a), w + 7000).unwrap();
+    start(&lab, C, "M", w + 8000);
+    assert_eq!(turns_of(&lab, "M"), [Some(b), Some(b)]);
+}
+
+/// 1.6: who got the list stays without a work, and so do its turns, when another work is left or falls behind later.
+#[test]
+fn a_session_that_got_the_list_is_put_on_nothing_later() {
+    for behind in [false, true] {
+        let (lab, t, a, b) = if behind { worked(&[('A', 0), ('B', 30), ('B', 60), ('B', 90)]) } else { c_on_a() };
+        let w = t + 91 * MIN;
+        assert_eq!(new_session_gets(&lab, "L", w, (a, b)), '-');
+        turn(&lab, X, "L", "l1", w + 1000);
+        if behind {
+            lab.sql(&format!("INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) VALUES ({b}, 'codex', 'B', 99, {0}, {0})", t + 120 * MIN));
+        } else {
+            lab.sql(&format!("UPDATE handoff SET left_ms={w} WHERE id={a}"));
+        }
+        let w = t + 125 * MIN;
+        prompt(&lab, X, "L", "l2", w);
+        for source in ["compact", "resume"] {
+            send(&lab, X, "session-start", "L", w + 1000, |r| r.source = Some(source.into()));
+        }
+        let read = call(&lab, X, "L", json!({})).unwrap();
+        assert!(read.get("works").is_some_and(|w| !w.is_null()) || read.to_string().contains("goal A"), "{read}");
+        stop(&lab, X, "L", "l2", w + 2000);
+        assert_eq!((work_of(&lab, "L"), turns_of(&lab, "L")), (None, vec![None, None]), "behind {behind}");
+        assert_eq!(new_session_gets(&lab, "N", w + 3000, (a, b)), 'B', "another session is");
+    }
+}
+
+// ---- 7.5: the owner's case ----
+
+/// One session goes through four works by its summaries, and each session that starts then gets the document of the last.
+#[test]
+fn a_new_session_gets_the_document_of_the_last_work_of_a_chain() {
+    for host in [C, X] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        start(&lab, host, "M", t);
+        call(&lab, host, "M", json!({"goal": "goal 1", "add": {"open": ["step of 1"]}})).unwrap();
+        for i in 1..5i64 {
+            let at = t + i * 30 * MIN;
+            turn(&lab, host, "M", &format!("m{i}"), at);
+            let step: Value = if i == 1 { json!({"add": {"next": ["more of 1"]}}) } else { json!({"work": 0, "goal": format!("goal {i}"), "add": {"next": [format!("step of {i}")]}}) };
+            lab.fake.push(reply(step));
+            lab.check(at + 20 * MIN);
+            let next = start(&lab, if i % 2 == 0 { C } else { X }, &format!("n{i}"), at + 21 * MIN);
+            assert!(next.contains(&format!("Goal: goal {i}")) && !next.contains(LIST), "{i}: {next}");
+        }
+        assert_eq!(lab.n("SELECT count(*) FROM handoff WHERE ended_ms IS NULL"), 4, "nothing ended");
+    }
+}
+
+#[test]
+fn the_reads_of_the_choice_go_by_their_indexes() {
+    let (lab, ..) = works_ab();
+    let c = lab.core.conn();
+    for (sql, n) in [(handoff::LAST_MOMENT, 1), (handoff::MOMENTS_OF, 4)] {
+        let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<i64> = (0..n).collect();
+        let plan: Vec<String> = st.query_map(rusqlite::params_from_iter(args), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+        let plan = plan.join("\n");
+        assert!(["work_turn_work", "turn_work", "handoff_rev"].iter().all(|i| plan.contains(i)), "{plan}");
+        assert!(!["SCAN h", "SCAN t", "SCAN r", "SCAN work_turn", "SCAN turn", "SCAN handoff"].iter().any(|s| plan.contains(s)), "{plan}");
+    }
+}

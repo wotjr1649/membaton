@@ -253,13 +253,15 @@ impl Core {
             return Ok(held);
         }
         self.summarizer.probe("choose");
-        // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer
-        if r.event == "session-start" || (r.event != "prompt" && (reg.new || reg.moved)) {
+        // which work the session belongs to (0051 spec 1.1), before anything reads it. One that is new here is asked for the work that counts, now
+        // only (0061 spec 1.6); at a prompt of another one its answer binds
+        let new_here = if reg.new || reg.moved { Some(summarizer::gone_in_turn(self, &ses.worktree_id, w)?) } else { None };
+        if r.event == "session-start" || new_here.is_some() {
             let after_clear = r.event == "session-start" && r.source.as_deref() == Some("clear");
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = policy::rule_now(&tx, w)?;
-            handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, now)?;
+            handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, new_here.as_deref(), now)?;
             // reading: compaction is not a trigger (U29), so a compaction session-start marks no handoff
             if r.event == "session-start" && r.source.as_deref() != Some("compact") {
                 summarizer::hand_over(self, &tx, ses)?;
@@ -746,6 +748,7 @@ impl Core {
                         }
                         handoff::revive(&tx, id, &handoff::Who::USER, now).map_err(db)?;
                         handoff::goes_on(&tx, id).map_err(db)?;
+                        handoff::note_opened(&tx, id, now).map_err(db)?;
                         let live = handoff::live_works(&tx, &h.project, &h.worktree, now, -1).map_err(db)?;
                         let twin = live.iter().find(|o| o.id != id && !h.live_goal(now).is_empty() && o.live_goal(now) == h.live_goal(now));
                         twin.map_or_else(|| format!("Work {id} is live again."), |o| format!("Work {id} is live again; work {} is live here with the same goal.", o.id))

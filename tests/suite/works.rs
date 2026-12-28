@@ -31,7 +31,7 @@ fn ses(lab: &Lab, host: Host, sid: &str) -> Session {
     scope::load_session(&lab.core.conn(), host, sid).unwrap().unwrap()
 }
 
-fn call(lab: &Lab, host: Host, sid: &str, args: Value) -> Result<Value, String> {
+pub(crate) fn call(lab: &Lab, host: Host, sid: &str, args: Value) -> Result<Value, String> {
     let s = ses(lab, host, sid);
     handoff_edit_call(&lab.core, &s, serde_json::from_value(args).unwrap()).map(|t| serde_json::from_str(&t).unwrap())
 }
@@ -43,13 +43,13 @@ fn answer(goal: &str, agreed: &[&str], open: &[&str]) -> Step {
     )
 }
 
-fn texts(lab: &Lab, work: i64) -> Vec<String> {
+pub(crate) fn texts(lab: &Lab, work: i64) -> Vec<String> {
     let c = lab.core.conn();
     let mut st = c.prepare("SELECT text FROM handoff_item WHERE work_id=?1 ORDER BY id").unwrap();
     st.query_map([work], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
-fn goal(lab: &Lab, work: i64) -> String {
+pub(crate) fn goal(lab: &Lab, work: i64) -> String {
     lab.core.conn().query_row("SELECT goal FROM handoff WHERE id=?1", [work], |r| r.get(0)).unwrap()
 }
 
@@ -201,7 +201,7 @@ fn a_list_holds_no_entry_of_a_drifted_item() {
     assert!(out.contains("plain change") && !out.contains("DRIFTED-ENTRY"), "{out}");
 }
 
-fn work_of(lab: &Lab, sid: &str) -> Option<i64> {
+pub(crate) fn work_of(lab: &Lab, sid: &str) -> Option<i64> {
     lab.core.conn().query_row("SELECT work_id FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap()
 }
 
@@ -210,30 +210,30 @@ fn col(lab: &Lab, sid: &str, c: &str) -> i64 {
 }
 
 /// The works of a session's turns, oldest first.
-fn turns_of(lab: &Lab, sid: &str) -> Vec<Option<i64>> {
+pub(crate) fn turns_of(lab: &Lab, sid: &str) -> Vec<Option<i64>> {
     let c = lab.core.conn();
     let mut st = c.prepare("SELECT work_id FROM turn WHERE session_id=?1 ORDER BY turn").unwrap();
     st.query_map([sid], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
 /// A hook of a session in `cwd` (the repository when none), changed by `f`.
-fn send(lab: &Lab, host: Host, ev: &str, sid: &str, w: i64, f: impl FnOnce(&mut HookRequest)) -> HookResponse {
+pub(crate) fn send(lab: &Lab, host: Host, ev: &str, sid: &str, w: i64, f: impl FnOnce(&mut HookRequest)) -> HookResponse {
     let mut r = lab.req(host, ev, sid, &lab.transcript(sid));
     f(&mut r);
     lab.core.hook_at(host, &r, w)
 }
 
-fn start(lab: &Lab, host: Host, sid: &str, w: i64) -> String {
+pub(crate) fn start(lab: &Lab, host: Host, sid: &str, w: i64) -> String {
     send(lab, host, "session-start", sid, w, |_| {}).output
 }
 
-fn in_dir(r: &mut HookRequest, dir: &Path) {
+pub(crate) fn in_dir(r: &mut HookRequest, dir: &Path) {
     r.cwd = dir.to_string_lossy().into_owned();
     r.claude_project_dir = r.claude_project_dir.as_ref().map(|_| r.cwd.clone());
 }
 
 /// A prompt of a new turn, and the hook's ack of what its answer carried.
-fn prompt(lab: &Lab, host: Host, sid: &str, id: &str, w: i64) -> String {
+pub(crate) fn prompt(lab: &Lab, host: Host, sid: &str, id: &str, w: i64) -> String {
     let rid = hookcli::request_digest(host, &if host == Host::Claude { json!({"prompt_id": id}) } else { json!({"turn_id": id}) });
     let a = send(lab, host, "prompt", sid, w, |r| {
         r.rid = rid;
@@ -245,18 +245,18 @@ fn prompt(lab: &Lab, host: Host, sid: &str, id: &str, w: i64) -> String {
     a.output
 }
 
-fn stop(lab: &Lab, host: Host, sid: &str, id: &str, w: i64) {
+pub(crate) fn stop(lab: &Lab, host: Host, sid: &str, id: &str, w: i64) {
     lab.stop(host, sid, &lab.transcript(sid), id, Some("done"), w);
 }
 
 /// Begins a work by `sid`, which is on it from then.
-fn begin(lab: &Lab, host: Host, sid: &str, goal: &str) -> i64 {
+pub(crate) fn begin(lab: &Lab, host: Host, sid: &str, goal: &str) -> i64 {
     let a = call(lab, host, sid, json!({"goal": goal, "work": 0, "add": {"open": [format!("open of {goal}")]}})).unwrap();
     a["work"].as_i64().unwrap()
 }
 
 /// A lab with the Claude session A on a work and the Codex session B on another, in that order.
-fn works_ab() -> (Lab, i64, i64, i64) {
+pub(crate) fn works_ab() -> (Lab, i64, i64, i64) {
     let lab = Lab::new(json!({}));
     let t = lab.t;
     start(&lab, Host::Claude, "A", t);
@@ -266,7 +266,7 @@ fn works_ab() -> (Lab, i64, i64, i64) {
     (lab, t, a, b)
 }
 
-const LIST: &str = handoff::LIST_HEAD;
+pub(crate) const LIST: &str = handoff::LIST_HEAD;
 
 #[test]
 fn two_live_works_leave_a_session_unbound_with_the_list_once() {
@@ -277,6 +277,8 @@ fn two_live_works_leave_a_session_unbound_with_the_list_once() {
     let a = begin(&lab, Host::Claude, "A", "goal A");
     start(&lab, Host::Codex, "B", t);
     let b = begin(&lab, Host::Codex, "B", "goal B");
+    // B was put on the first work at its start and has left it: A goes on there, so both count (0061)
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["x"]}})).unwrap();
     let out = start(&lab, Host::Claude, "C", t + 1000);
     assert!(out.contains(LIST) && out.contains(&format!("- {a}: goal A (")) && out.contains(&format!("- {b}: goal B (")) && !out.contains("Handoff document"), "{out}");
     assert_eq!(work_of(&lab, "C"), None);
@@ -409,6 +411,9 @@ fn a_session_put_on_another_work_has_seen_nothing_of_it() {
     let b = begin(&lab, Host::Claude, "B", "goal B");
     start(&lab, Host::Claude, "A", t);
     let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "work": 0, "add": {"open": ["x"]}})).unwrap()["work"].as_i64().unwrap();
+    // A left B's work, on which its start had put it: with B going on there both count (0061)
+    call(&lab, Host::Claude, "B", json!({"add": {"tried": ["y"]}})).unwrap();
+    call(&lab, Host::Claude, "A", json!({"add": {"tried": ["z"]}})).unwrap();
     let out = start(&lab, Host::Claude, "S", t + 1000);
     assert!(out.contains(LIST), "{out}");
     call(&lab, Host::Claude, "S", json!({"work": a})).unwrap();
@@ -689,7 +694,8 @@ fn the_largest_list_and_document_in_korean_fit_both_hosts() {
     call(&lab, Host::Codex, "S", full).unwrap();
     // every line at its longest: each work's last turn was on another branch, of the most characters a line shows
     let branch = "갈".repeat(40);
-    lab.sql(&format!("UPDATE handoff SET branch='{branch}더'"));
+    // none counts as left behind on the way to the last (0061)
+    lab.sql(&format!("UPDATE handoff SET branch='{branch}더', left_ms=NULL"));
     for (host, sid) in [(Host::Claude, "c"), (Host::Codex, "x")] {
         let out = start(&lab, host, sid, t + 1000);
         assert!(out.contains(LIST) && out.contains("2 more"), "{out}");
@@ -1044,12 +1050,12 @@ fn state_of(lab: &Lab, id: i64) -> (Option<String>, String) {
 }
 
 /// A closed turn of `sid`.
-fn turn(lab: &Lab, host: Host, sid: &str, id: &str, w: i64) {
+pub(crate) fn turn(lab: &Lab, host: Host, sid: &str, id: &str, w: i64) {
     lab.turn(host, sid, &lab.transcript(sid), id, &format!("words of {id}"), "done", w);
 }
 
 /// `membaton handoff <action> [id]` as the daemon answers it, from the repository.
-fn cli(lab: &Lab, action: &str, id: Option<i64>, w: i64) -> Result<String, String> {
+pub(crate) fn cli(lab: &Lab, action: &str, id: Option<i64>, w: i64) -> Result<String, String> {
     let body = json!({"cwd": lab.repo.to_string_lossy(), "action": action, "work": id});
     lab.core.admin_memory("handoff-work", &body, w).map(|v| v["text"].as_str().map_or_else(|| v.to_string(), String::from))
 }
@@ -1375,7 +1381,7 @@ fn a_correction_a_forget_and_an_expiry_reach_an_ended_work() {
 // ---- P3: the summarizer (spec 5, 7, 8) ----
 
 /// A summary's answer; the fields not given are those of an answer that says nothing.
-fn reply(fields: Value) -> Step {
+pub(crate) fn reply(fields: Value) -> Step {
     let mut a = json!({"work": -1, "_rules": [], "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []});
     for (k, v) in fields.as_object().unwrap() {
         match k.as_str() {
@@ -1403,7 +1409,7 @@ fn works(lab: &Lab) -> i64 {
     lab.n("SELECT count(*) FROM handoff")
 }
 
-fn outcomes(lab: &Lab) -> Vec<String> {
+pub(crate) fn outcomes(lab: &Lab) -> Vec<String> {
     let c = lab.core.conn();
     let mut st = c.prepare("SELECT outcome FROM summary_log ORDER BY rowid").unwrap();
     st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
@@ -2336,7 +2342,8 @@ fn about_zero_takes_a_live_namesake_with_a_goal_and_the_shown_work_without_one()
 
 /// E10 by script (15.2): work on A, then B, then A, then B, by each host and across both. From the second work on, a start of B holds
 /// nothing of A but its line, also after turns without a work, and opening A gives its `open` and `next` word for word and its unread
-/// turns. The first session of the second work sees the first one once (U273).
+/// turns, and nothing of B. The first session of the second work sees the first one once (U273), and one that goes back to a work gets the
+/// document of the one that was left for it (U307, 0061 spec 5).
 #[test]
 fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
     let (c, x) = (Host::Claude, Host::Codex);
@@ -2350,6 +2357,7 @@ fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
         let work = |w: &str| json!({"agreed": [format!("RULE-{w} never reorder")], "open": [format!("OPEN-{w} wire the flag")], "next": [format!("NEXT-{w} run the export")]});
         // A: a turn that a summary takes and one that none has taken
         start(&lab, a1, "a1", t);
+        start(&lab, a2, "loose", t);
         let a = call(&lab, a1, "a1", json!({"goal": "GOAL-A", "add": work("A")})).unwrap()["work"].as_i64().unwrap();
         turn(&lab, a1, "a1", "a-read", t + MIN);
         lab.fake.push(reply(json!({"add": {"tried": ["read by the summary"]}})));
@@ -2359,8 +2367,7 @@ fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
         start(&lab, b1, "b1", t + 22 * MIN);
         let b = call(&lab, b1, "b1", json!({"work": 0, "goal": "GOAL-B", "add": work("B")})).unwrap()["work"].as_i64().unwrap();
         turn(&lab, b1, "b1", "b-unread", t + 23 * MIN);
-        // a session that opens neither takes turns without a work
-        start(&lab, a2, "loose", t + 24 * MIN);
+        // a session from before them that opens neither takes turns without a work
         turn(&lab, a2, "loose", "loose", t + 25 * MIN);
         for (host, sid) in [(a1, "a1"), (b1, "b1"), (a2, "loose")] {
             summarizer::judge_session(&lab.core, host, sid).unwrap();
@@ -2370,8 +2377,9 @@ fn e10_work_on_a_b_a_b_keeps_each_start_to_its_work() {
         // back on A, then back on B
         for (host, sid, other_host, work, own, other) in [(a2, "a2", a1, a, &OF_A[..], &OF_B[..]), (b2, "b2", b1, b, &OF_B[..], &OF_A[..])] {
             let at = t + if sid == "a2" { 30 * MIN } else { 40 * MIN };
-            let listed = start(&lab, host, sid, at);
-            assert!(listed.contains(LIST) && !listed.contains("Handoff document"), "{hosts:?} {sid}: {listed}");
+            let first = start(&lab, host, sid, at);
+            let left = if work == a { "GOAL-B" } else { "GOAL-A" };
+            assert!(!first.contains(LIST) && first.contains(&format!("Goal: {left}\n")) && first.contains("Other live works here: 1."), "{hosts:?} {sid}: {first}");
             let opened = call(&lab, host, sid, json!({"work": work})).unwrap();
             let (document, recent) = (opened["document"].as_str().unwrap(), opened["recent"].as_str().unwrap_or_default());
             let w = if work == a { "A" } else { "B" };
@@ -3277,7 +3285,7 @@ fn a_start_closes_no_open_turn_of_a_session_it_does_not_replace() {
 }
 
 /// Two sessions on work A of [`works_ab`]: the Claude session A and the Codex session C.
-fn two_on_a() -> (Lab, i64, i64, i64) {
+pub(crate) fn two_on_a() -> (Lab, i64, i64, i64) {
     let (lab, t, a, b) = works_ab();
     start(&lab, Host::Codex, "C", t + 10);
     call(&lab, Host::Codex, "C", json!({"work": a})).unwrap();
@@ -4609,22 +4617,23 @@ fn the_tool_looks_at_other_sessions_only_where_their_state_decides() {
 }
 
 /// 3.2: a summary looks at the other sessions only when its answer does something that their state decides, only at those with a turn beside the
-/// group on the works concerned, and at the process or transcript only of one with an open turn there.
+/// group on the works concerned, the one that the session leaves among them (0061 spec 2.1), and at the process or transcript only of one with an
+/// open turn there.
 #[test]
 fn a_summary_looks_at_other_sessions_only_where_their_state_decides() {
     let (claude, codex) = (Host::Claude, Host::Codex);
     let mut bad = Vec::new();
-    let (on_a, on_b) = (["beside A", "beside W", "beside-live A"], ["beside B", "beside-live B"]);
+    let (on_a, on_both) = (["beside A", "beside W", "beside-live A"], ["beside A", "beside B", "beside W", "beside-live A", "beside-live B"]);
     for (case, first, second, want) in [
         ("nothing to say", json!({"skip": true}), None, &[][..]),
         ("an empty answer", json!({}), None, &[]),
         ("an addition", json!({"add": {"tried": ["more"]}}), None, &on_a),
         ("a removal", json!({"remove": ["own"]}), None, &on_a),
         ("the goal done", json!({"goal_done": true}), None, &on_a),
-        ("a new work", json!({"work": 0, "goal": "goal N"}), None, &[]),
+        ("a new work", json!({"work": 0, "goal": "goal N"}), None, &on_a),
         ("a new work, and something taken from the one left", json!({"work": 0, "goal": "goal N", "remove": ["own"]}), None, &on_a),
-        ("the work of a goal", json!({"work": 0, "goal": "goal B"}), None, &on_b),
-        ("a listed work", json!({"work": "b"}), Some(json!({"work": "b", "add": {"tried": ["more"]}})), &on_b),
+        ("the work of a goal", json!({"work": 0, "goal": "goal B"}), None, &on_both),
+        ("a listed work", json!({"work": "b"}), Some(json!({"work": "b", "add": {"tried": ["more"]}})), &on_both),
     ] {
         let (lab, t, a, b) = two_on_a();
         call(&lab, codex, "C", json!({"add": {"changed": ["own"]}})).unwrap();
@@ -4716,7 +4725,7 @@ fn ended(lab: &Lab, work: i64) -> bool {
 }
 
 /// A session of whose host process nothing is left.
-fn gone(lab: &Lab, sid: &str) {
+pub(crate) fn gone(lab: &Lab, sid: &str) {
     lab.sql(&format!("UPDATE session SET host_pid=2147483644, host_ctime=7 WHERE session_id='{sid}'"));
 }
 

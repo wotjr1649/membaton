@@ -15,6 +15,7 @@ mod digest;
 mod doctor;
 mod eval;
 mod evidence;
+mod finished;
 mod first_turn;
 mod first_turn_unit;
 mod fixed_cost;

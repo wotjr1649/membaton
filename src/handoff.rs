@@ -374,6 +374,93 @@ pub(crate) fn the_one(live: &[Work]) -> Option<&Work> {
     open.next().filter(|_| open.next().is_none())
 }
 
+// ---- which works count for a session that is new here (0061 spec 1) ----
+
+/// So much work on others since its last moment puts a work behind.
+pub const BEHIND: i64 = 2 * 3_600_000;
+/// The most that lies between two moments as worked: a longer time is a pause.
+pub const PAUSE: i64 = 30 * 60_000;
+/// The moments of a worktree that are read, from the newest back.
+pub const MOMENTS: usize = 2_000;
+
+/// When a work `h` was last written, which stands for its last moment when none is on record.
+macro_rules! last_written {
+    () => {
+        "max(coalesce(h.goal_ms, 0), coalesce((SELECT max(written_ms) FROM handoff_item WHERE work_id = h.id), 0))"
+    };
+}
+
+/// The last moment of work ?1, or what stands for it, and when it was left. Pinned so a test can read its plan.
+pub const LAST_MOMENT: &str = concat!("SELECT coalesce(
+      (SELECT max(at) FROM (
+         SELECT max(closed_ms) AS at FROM work_turn WHERE work_id = h.id
+         UNION ALL SELECT max(closed_ms) FROM turn INDEXED BY turn_work WHERE work_id = h.id AND coalesce(stop_worktree, worktree_id) = h.worktree_id
+         UNION ALL SELECT max(at_ms) FROM handoff_rev WHERE work_id = h.id AND actor = 'agent'
+         UNION ALL SELECT h.opened_ms)), ", last_written!(), "), h.left_ms
+    FROM handoff h WHERE h.id = ?1");
+
+/// The moments of the works of worktree ?1, ended ones too, from ?2 on, newest first, at most ?4; one after ?3 (`:now`) is at ?3. Pinned as above.
+pub const MOMENTS_OF: &str = concat!("SELECT min(at, ?3) AS moment FROM (
+      SELECT t.closed_ms AS at FROM handoff h JOIN work_turn t ON t.work_id = h.id WHERE h.worktree_id = ?1 AND t.closed_ms >= ?2
+      UNION ALL SELECT t.closed_ms FROM handoff h JOIN turn t INDEXED BY turn_work ON t.work_id = h.id AND coalesce(t.stop_worktree, t.worktree_id) = h.worktree_id
+        WHERE h.worktree_id = ?1 AND t.closed_ms >= ?2
+      UNION ALL SELECT r.at_ms FROM handoff h JOIN handoff_rev r ON r.work_id = h.id WHERE h.worktree_id = ?1 AND r.actor = 'agent' AND r.at_ms >= ?2
+      UNION ALL SELECT h.opened_ms FROM handoff h WHERE h.worktree_id = ?1 AND h.opened_ms >= ?2
+      UNION ALL SELECT ", last_written!(), " FROM handoff h WHERE h.worktree_id = ?1 AND h.opened_ms IS NULL
+        AND NOT EXISTS (SELECT 1 FROM work_turn WHERE work_id = h.id)
+        AND NOT EXISTS (SELECT 1 FROM turn INDEXED BY turn_work WHERE work_id = h.id AND closed_ms IS NOT NULL AND coalesce(stop_worktree, worktree_id) = h.worktree_id)
+        AND NOT EXISTS (SELECT 1 FROM handoff_rev WHERE work_id = h.id AND actor = 'agent'))
+    WHERE at >= ?2 ORDER BY moment DESC LIMIT ?4");
+
+/// Whether [`BEHIND`] was worked since `last`, by the `moments` of the worktree, newest first. One older than as many as are read is behind.
+fn behind(moments: &[i64], last: i64) -> bool {
+    let since: Vec<i64> = moments.iter().copied().take_while(|m| *m > last).collect();
+    since.len() == MOMENTS || since.iter().zip(since.iter().skip(1).chain([&last])).map(|(a, b)| (a - b).min(PAUSE)).sum::<i64>() >= BEHIND
+}
+
+/// Of the `live` works the one that a session new to the worktree goes to, and whether it is the only one there was: of several that are not said to be
+/// done the one that counts, when exactly one does. One counts that was neither left nor is behind, or that a session has its turn open on, but for
+/// the `gone` ones.
+fn the_one_that_counts<'a>(conn: &Connection, worktree: &str, live: &'a [Work], gone: &[(String, String)], now: i64) -> rusqlite::Result<Option<(&'a Work, bool)>> {
+    let open: Vec<&Work> = live.iter().filter(|h| !h.done).collect();
+    if open.len() < 2 {
+        return Ok(open.first().map(|h| (*h, true)));
+    }
+    let in_turn: Vec<(String, String, i64)> = conn
+        .prepare_cached("SELECT host, session_id, work_id FROM session WHERE worktree_id = ?1 AND turn_open = 1 AND work_id IS NOT NULL")?
+        .query_map([worktree], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let held = |h: &Work| in_turn.iter().any(|(host, sid, work)| *work == h.id && !gone.iter().any(|g| g.0 == *host && g.1 == *sid));
+    let last = open
+        .iter()
+        .map(|h| conn.prepare_cached(LAST_MOMENT)?.query_row([h.id], |r| Ok((r.get::<_, i64>(0)?.min(now), r.get::<_, Option<i64>>(1)?.map(|l| l.min(now))))))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let oldest = last.iter().map(|l| l.0).min().unwrap_or(now);
+    let moments: Vec<i64> = conn.prepare_cached(MOMENTS_OF)?.query_map(params![worktree, oldest, now, MOMENTS as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let counts = |(h, (last, left)): &(&&Work, &(i64, Option<i64>))| held(h) || left.is_none_or(|l| l < *last) && !behind(&moments, *last);
+    let mut found = open.iter().zip(&last).filter(counts).map(|(h, _)| *h);
+    Ok(found.next().filter(|_| found.next().is_none()).map(|h| (h, false)))
+}
+
+/// The id of the work that counts alone, for the load test of what the choice reads.
+#[doc(hidden)]
+pub fn counting_work(conn: &Connection, project: &str, worktree: &str, now: i64) -> rusqlite::Result<Option<i64>> {
+    let live = live_works(conn, project, worktree, now, -1)?;
+    Ok(the_one_that_counts(conn, worktree, &live, &[], now)?.map(|(h, _)| h.id))
+}
+
+/// A session went from `work` to another one at `at`: the latest stays.
+pub(crate) fn note_left(conn: &Connection, work: i64, at: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE handoff SET left_ms = max(coalesce(left_ms, ?2), ?2) WHERE id = ?1", [work, at])?;
+    Ok(())
+}
+
+/// `work` was opened by its number or restored: it counts again.
+pub(crate) fn note_opened(conn: &Connection, work: i64, now: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE handoff SET opened_ms = ?2, left_ms = NULL WHERE id = ?1", [work, now])?;
+    Ok(())
+}
+
 // ---- which work a session belongs to (0051 spec 1) ----
 
 /// The work a session's row holds, also one the user ended.
@@ -421,10 +508,11 @@ pub(crate) fn before_clear(conn: &Connection, ses: &Session) -> rusqlite::Result
 }
 
 /// Binds a session that has no work, by evidence only (spec 1.1): in Claude after `/clear` the work of the session before it in the same
-/// process and worktree when that is live, else the one live work of the worktree when there is exactly one. A session with memory off or
-/// unreadable gets none and gives none. True when the session got a work, whose document it is then owed, whoever wrote it. The
+/// process and worktree when that is live, else the one live work of the worktree when there is exactly one; for a session that is `new` here,
+/// which comes with the sessions whose open turn is over because they are gone, of several the one that counts (0061 spec 1). A session with memory
+/// off or unreadable gets none and gives none. True when the session got a work, whose document it is then owed, whoever wrote it. The
 /// caller's transaction.
-pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_clear: bool, now: i64) -> rusqlite::Result<bool> {
+pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_clear: bool, new: Option<&[(String, String)]>, now: i64) -> rusqlite::Result<bool> {
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
     if bound(conn, host, sid)?.is_some() || exclusion::state(conn, home, host, sid)? != State::Normal {
         return Ok(false);
@@ -443,9 +531,16 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
         put(work)?;
         return Ok(true);
     }
-    let Some(only) = the_one(&live) else { return Ok(false) };
-    put(only.id)?;
-    give_turns(conn, ses, only.id, now)?;
+    let found = match new {
+        Some(gone) => the_one_that_counts(conn, &ses.worktree_id, &live, gone, now)?,
+        None => the_one(&live).map(|h| (h, true)),
+    };
+    let Some((work, only)) = found else { return Ok(false) };
+    put(work.id)?;
+    // turns from an earlier time here are of the other works or of none (0061 spec 1.6)
+    if only {
+        give_turns(conn, ses, work.id, now)?;
+    }
     Ok(true)
 }
 
@@ -1685,8 +1780,16 @@ pub(crate) fn call((core, w): (&Core, i64), conn: &mut Connection, ses: &Session
     // who opens a work by its number, or brings it back so, means to go on with it (0057 spec 4.4)
     if named_work.is_some() && (opened || revived.is_some()) {
         goes_on(&tx, work)?;
+        note_opened(&tx, work, now)?;
     }
     if opened {
+        // one that works on beside an earlier session leaves nothing by going (0061 spec 2.1)
+        if let Some(left) = own.as_ref().filter(|o| o.worktree == worktree) {
+            let open = turn::Stretch { work: left.id, since: i64::MAX, until: i64::MAX, stood: true };
+            if !turn::beside(&tx, (host, sid), open, &turn::others(core, &tx, (host, sid), &[open], w)?)? {
+                note_left(&tx, left.id, now)?;
+            }
+        }
         set_work(&tx, host, sid, Some(work))?;
         if binds_as_a_start {
             give_turns(&tx, ses, work, now)?;

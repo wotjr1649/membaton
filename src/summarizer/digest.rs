@@ -2250,20 +2250,19 @@ fn stretch(conn: &Connection, c: &Call, had: Option<i64>, work: i64) -> rusqlite
 }
 
 /// The look at the other sessions beside the group, before the outcome transaction, on the works whose [`Rights`] the edit will ask about them: the
-/// one it goes into, for an end also at those who came to it later, and the one left when something is removed. A rule needs none, as it takes free
-/// room only. The works are those of this moment; when the transaction finds another one, a session that was not looked at here counts as there.
+/// one it goes into, for an end also at those who came to it later, and the one the session leaves. A rule needs none, as it takes free room only. The works are those of this moment; when the transaction finds another one, a session that was not looked at here counts as there.
 fn look_beside(core: &Core, c: &Call, wr: &Write, w: i64) -> rusqlite::Result<turn::Others> {
     let (p, a) = (&c.p, &wr.answer);
     let removes = !a.remove.is_empty() || !wr.first.0.remove.is_empty();
-    if !(removes || a.goal_done || !a.goal.trim().is_empty() || Section::ALL.iter().any(|s| !a.add.of(*s).is_empty())) {
-        return Ok(turn::Others::default());
-    }
     let conn = core.conn();
     let onto = match target_of(core, &conn, p, wr, policy::clock(&conn, w)?.now)? {
         Target::Work(id) => Some(id),
         _ => None,
     };
-    let left = p.stop_work.filter(|old| removes && onto != Some(*old));
+    let left = p.stop_work.filter(|old| onto != Some(*old));
+    if left.is_none() && !(removes || a.goal_done || !a.goal.trim().is_empty() || Section::ALL.iter().any(|s| !a.add.of(*s).is_empty())) {
+        return Ok(turn::Others::default());
+    }
     let had = turns_work(&conn, c)?;
     let on = onto.into_iter().chain(left).map(|work| stretch(&conn, c, had, work)).collect::<rusqlite::Result<Vec<_>>>()?;
     let me = (p.host.as_str(), p.session_id.as_str());
@@ -2630,12 +2629,20 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn:
         )?;
         if had != Some(target) && !chosen_since {
             let new = into == Target::New;
-            tx.execute(
+            // one that works on beside an earlier session leaves nothing by going (0061 spec 2.1); judged before the turns go
+            let guest = match had {
+                Some(work) if old != had => turn::beside(tx, (h, sid), stretch(tx, c, had, work)?, others)?,
+                _ => left.guest,
+            };
+            let went = tx.execute(
                 "UPDATE session SET work_id=?4, doc_seen=CASE WHEN ?6 THEN (SELECT revision FROM handoff WHERE id=?4) ELSE 0 END, doc_served=0, doc_owed=NOT ?6
                   WHERE host=?1 AND session_id=?2 AND worktree_id=?3
                     AND (work_id IS ?5 OR ?5 IS NULL AND work_id IN (SELECT id FROM handoff WHERE ended_by = 'user'))",
                 params![h, sid, p.stop_worktree, target, had, new],
             )?;
+            if let Some(work) = had.filter(|_| went > 0 && !guest) {
+                handoff::note_left(tx, work, at.0)?;
+            }
             // only this outcome puts them there: they come to that work now, a waiting one too (0057 spec 1.2)
             tx.execute(
                 "UPDATE turn SET work_id=?4, work_ms=?6 WHERE host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?5",

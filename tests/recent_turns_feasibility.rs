@@ -942,7 +942,7 @@ fn item_5_reads_are_bounded_on_the_product_schema_and_fit_the_hook_budgets() {
         )
     };
     eprintln!("P1F load database: {sizes}; schema {}", membaton::db::SCHEMA_VERSION);
-    assert_eq!(membaton::db::SCHEMA_VERSION, "18", "the proof read bounds hold on schema 18: none of the proof reads uses the column or the index it adds");
+    assert_eq!(membaton::db::SCHEMA_VERSION, "19", "the proof read bounds hold on schema 19: none of the proof reads uses a column it adds");
     {
         let c = core.conn();
         print_plans("load, statistics as left by the open", &c, &project, &w1);

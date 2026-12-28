@@ -1567,7 +1567,7 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
     let open = t.elapsed();
     eprintln!("0012 P7 (d): the migrating open, backup included: {:.1} s", open.as_secs_f64());
     assert!(open <= Duration::from_secs(120), "the migrating open took {open:?}");
-    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("18"));
+    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("19"));
 
     // exactly the direct sources remain
     let mut want = BTreeSet::new();
@@ -3093,4 +3093,39 @@ fn memory_off_of_a_thousand_summary_items_ends_within_a_second_beside_hook_clien
     // the shortest limit the plugins give a prompt hook
     assert!(slowest_hook < Duration::from_secs(5), "a hook waited {slowest_hook:?}");
     done("memory off", t0);
+}
+
+/// 0061: what the choice for a new session reads, in a worktree of 200 live works with five entries each, 10,000 turns, a fifth of them waiting, and
+/// 2,000 edits of agents. One work was last touched before all others, so that the moments of the worktree are read to the limit.
+#[test]
+#[ignore = "0061 load test: cargo test --release --test concurrency the_work_that_counts -- --ignored --nocapture"]
+fn the_work_that_counts_is_found_among_two_hundred_within_50_ms() {
+    let _g = serial();
+    let home = TempDir::new("counts");
+    let c = membaton::db::open(&home.path().join("m.db")).unwrap();
+    let now = 1_800_000_000_000i64;
+    c.execute_batch(&format!(
+        "BEGIN;
+         INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex', 'S', 'w', 'p', 'c', 1, 1, 0, 1);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+         INSERT INTO handoff(id, worktree_id, project_id, goal, goal_ms, revision, base_rev, updated_ms, expires_ms, host) SELECT i, 'w', 'p', 'goal ' || i, 1, i, i, 1, {now} + 9000000, 'codex' FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999)
+         INSERT INTO handoff_item(id, work_id, section, text, host, written_ms) SELECT i + 1, i / 5 + 1, 'next', 'entry ' || i, 'codex', 1 FROM n;
+         CREATE TEMP TABLE m AS WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 9999)
+           SELECT i, CASE WHEN i = 0 THEN 1 WHEN i >= 9870 THEN 200 ELSE 2 + i % 198 END AS work, {now} - (10000 - i) * 60000 AS at FROM n;
+         INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) SELECT work, 'codex', 'S', i, at, at FROM m WHERE i % 5 > 0 OR i = 0;
+         INSERT INTO turn(host, session_id, turn, captured_ms, closed_ms, worktree_id, work_id) SELECT 'codex', 'S', i, at, at, 'w', work FROM m WHERE i % 5 = 0 AND i > 0;
+         INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, at_ms) SELECT work, 1000 + i, 'agent', 'codex', 'S', at FROM m WHERE i % 5 = 1;
+         COMMIT;"
+    ))
+    .unwrap();
+    membaton::db::refresh_stats(&c).unwrap();
+    let mut took = Vec::new();
+    for _ in 0..20 {
+        let t = Instant::now();
+        assert_eq!(membaton::handoff::counting_work(&c, "p", "w", now).unwrap(), Some(200));
+        took.push(t.elapsed());
+    }
+    eprintln!("0061 load: the choice among 200 works and 10,000 turns took {:?} first and {:?} at most", took[0], took.iter().max().unwrap());
+    assert!(cfg!(debug_assertions) || took.iter().all(|t| *t <= Duration::from_millis(50)), "{took:?}");
 }

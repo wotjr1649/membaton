@@ -772,7 +772,7 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
     }
     let now = policy::clock(&tx, w)?.now;
     // every start decides which work the session belongs to (0051 spec 1.1)
-    handoff::bind_session(&tx, rec.home(), cx.session, source == Some("clear"), now)?;
+    handoff::bind_session(&tx, rec.home(), cx.session, source == Some("clear"), None, now)?;
     if resume_skips(&tx, cx.session, rec, source, skip_on)? {
         record(&tx, cx.settings, cx.session, now, "session_resume_skip", (0, ""), t0)?;
         tx.commit()?;
@@ -1089,7 +1089,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         Some(h) if seen > 0 && h.revision > seen => !own_edit(&tx, ses, h.id, h.revision)?,
         _ => false,
     };
-    let newly = handoff::bind_session(&tx, cx.record.home(), ses, false, now)?;
+    let newly = handoff::bind_session(&tx, cx.record.home(), ses, false, None, now)?;
     let owed = owed || newly || back;
     let seen_then = seen;
     let seen = if newly { 0 } else { seen };
