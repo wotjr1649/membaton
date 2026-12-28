@@ -7,5 +7,6 @@
 - Audit 6: HOLD, 2 P2 and 3 P3; corrected, with one output limit for every backend on the owner's word ([U318](../../specs/decisions.md#u318)).
 - Audit 7: **PASS** at bb3c598 ([U15](../../specs/decisions.md#u15)); its one P3, a wording, is corrected.
 - P1: review ACCEPT at b00e87e; its three P3 are corrected and are reviewed with P2.
-- P2: effort, output limit, cut answers, cache marks, token parts and schema 20 are built with their contracts. Review at aa517a9: HOLD, 1 P2 (a refused twofold limit stopped the backend) and 2 P3; corrected, the names of the token fields were read in the vendors' own references.
-- Next: P2's review, then P3.
+- P2: review ACCEPT at 65ee480, after a HOLD at aa517a9 with 1 P2 and 2 P3. Arm A is that build.
+- P3: the constants of the estimate are fitted; spec 3 now measures the 5 % on the input alone, which is audited again before the code.
+- Next: P3.
