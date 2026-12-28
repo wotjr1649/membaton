@@ -9,7 +9,7 @@ Follow [process](../../specs/process.md); work on branch `0065-host-text-in-summ
 | P2 | Spec 4 to 6: effort, output limits, cache, records, schema 20; contracts | The same |
 | P3 | Spec 2 and 3: the constants of the estimate, then instruction, input, limits, golden files; contracts | The same, with the map of the old sentences |
 | P4 | Spec 7: ten new cases, scripts, stub runs, then the runs by the stages of 7.5, two readings, the count | Review of the scripts before the first paid call; the owner starts the Claude arm; the result goes to the owner |
-| P5 | The whole change, and the split if 7.5 asks for it | `cargo test` and Clippy once, the load tests once; review of the whole ACCEPT; status closed; push to main |
+| P5 | The whole change, and the split if 7.6 asks for it | `cargo test` and Clippy once, the load tests once; review of the whole ACCEPT; status closed; push to main |
 
 - Arm A of the measurement is the build at the end of P2.
 - No start path of the daemon changes, so the breakaway tests and c8 are not run.
