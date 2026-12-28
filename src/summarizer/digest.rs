@@ -265,7 +265,8 @@ struct Row {
     unit: Option<i64>,
     prompt: Option<usize>,
     answer: Option<usize>,
-    /// The input shows less of the prompt than `prompt` says: it holds a paste.
+    /// The input may show less of the prompt than `prompt` says: it holds a tag of a paste, of which the capture's cut can have left the closing one,
+    /// or it is a question tool's.
     folded: bool,
 }
 
@@ -284,7 +285,7 @@ fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec
                   + 2 * (prompt_spans IS NULL AND prompt <> '') * (1 + length(prompt) - length(replace(prompt, char(10), ''))),
                 length(answer) + 2 * (length(answer) - length(replace(answer, char(10), ''))),
                 (SELECT h.id FROM handoff h WHERE h.id = turn.work_id AND h.worktree_id = coalesce(turn.stop_worktree, turn.worktree_id)),
-                prompt_spans IS NOT NULL AND instr(prompt, '<pasted_content') > 0
+                prompt_spans IS NULL OR instr(prompt, 'pasted_content') > 0
            FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL
              AND (work_id IS NULL OR EXISTS(SELECT 1 FROM handoff h WHERE h.id = turn.work_id)) ORDER BY turn",
     )?;
@@ -1339,7 +1340,7 @@ fn shows(entry: &str, quiet: bool) -> bool {
     !quiet || !entry.starts_with("Pasted ")
 }
 
-/// The rows for `plan`: when their lengths are over `TURNS_MAX`, a prompt with a paste counts what the input shows of it. One text is held at a time.
+/// The rows for `plan`: when their lengths are over `TURNS_MAX`, one with a paste or of the question tool counts what the input shows of it. One text is held at a time.
 fn shown_rows(conn: &Connection, c: &Call) -> rusqlite::Result<Vec<Row>> {
     let mut rows = c.rows.clone();
     let (.., na, np) = plan(&rows);
@@ -1348,10 +1349,11 @@ fn shown_rows(conn: &Connection, c: &Call) -> rusqlite::Result<Vec<Row>> {
     }
     let mut st = conn.prepare_cached("SELECT prompt, prompt_spans, quiet FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND prompt IS NOT NULL")?;
     for r in rows.iter_mut().filter(|r| r.folded) {
-        let row = st.query_row(params![c.p.host.as_str(), c.p.session_id, r.turn, r.version], |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?, x.get::<_, bool>(2)?))).optional()?;
+        let row = st.query_row(params![c.p.host.as_str(), c.p.session_id, r.turn, r.version], |x| Ok((x.get::<_, String>(0)?, x.get::<_, Option<String>>(1)?, x.get::<_, bool>(2)?))).optional()?;
         // a row that changed or is gone ends the run where its text is read
         let Some((text, spans, quiet)) = row else { continue };
-        let entries = evidence::entries(&text, Some(&serde_json::from_str::<Vec<_>>(&spans).unwrap_or_default())).0;
+        let spans: Option<Vec<(usize, usize)>> = spans.map(|t| serde_json::from_str(&t).unwrap_or_default());
+        let entries = evidence::entries(&text, spans.as_deref()).0;
         let chars: usize = entries.iter().filter(|e| shows(e, quiet)).map(|e| e.chars().count() + 1).sum();
         // `plan` adds the label and the line break of the piece
         r.prompt = Some(chars.saturating_sub("User: ".len() + 1));
@@ -1660,6 +1662,24 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             seen.borrow_mut().extend(saw(&r));
             Ok(Some((r, latency, at)))
         };
+        let store_cut = |rows: &[LogRow]| {
+            let stored = store_paid(core, s, b, c, rows, now());
+            match &stored {
+                Ok(()) => core.summarizer.note_stored(),
+                Err(e) => {
+                    log(core, host, &format!("cannot store a cut answer (database error: {e}); it is not asked for again now"));
+                    core.summarizer.note_unstored(now(), None);
+                }
+            }
+            stored.is_ok()
+        };
+        // the daemon stops: of a second send that was cut too, what it cost is known only when its answer came
+        let leave = |input: &str, r: &Reply, latency: Option<i64>, at: i64| {
+            if matches!(&r.result, Err(Failure::Cut(u)) if *u != backend::Usage::default()) {
+                store_cut(&[LogRow::of(core, "cut", Some(input), r, latency).at(at)]);
+            }
+            Ok(Ran::Held)
+        };
         // a call of the run itself: an answer cut at the output limit is in the ledger, with an `other_work` row still `held`, before the same input
         // goes out once more with twice the limit
         let send = |input: &str, shown: &Shown, list: &[Other], held: &mut Option<LogRow>| -> rusqlite::Result<Sent> {
@@ -1668,12 +1688,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 return Ok(Sent::Got(r, latency, at));
             }
             let rows: Vec<LogRow> = held.take().into_iter().chain([LogRow::of(core, "cut", Some(input), &r, latency).at(at)]).collect();
-            if let Err(e) = store_paid(core, s, b, c, &rows, now()) {
-                log(core, host, &format!("cannot store a cut answer (database error: {e}); it is not asked for again now"));
-                core.summarizer.note_unstored(now(), None);
+            if !store_cut(&rows) {
                 return Ok(Sent::Ended(Ran::Held));
             }
-            core.summarizer.note_stored();
             core.summarizer.probe("cut");
             if core.summarizer.stopping() {
                 return Ok(Sent::Ended(Ran::Held));
@@ -1710,7 +1727,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             Sent::Ended(ran) => return Ok(ran),
         };
         if core.summarizer.stopping() {
-            return Ok(Ran::Held);
+            return leave(&input, &reply, latency, at1);
         }
         // an answer about a listed work: nothing of it is applied yet; the run calls once more, with that document and without the list (0051
         // spec 5.2, 5.3). `early` ends the run without that call's answer
@@ -1748,7 +1765,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 early = Some(void());
             }
             if core.summarizer.stopping() {
-                return Ok(Ran::Held);
+                return leave(&input, &reply, latency, at1);
             }
             if let Some(ran) = ended {
                 return Ok(ran);

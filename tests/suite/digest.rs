@@ -673,6 +673,26 @@ fn a_cut_answer_that_came_as_the_daemon_stops_is_in_the_ledger_and_its_turns_wai
     assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed<>0"), lab.edits()), (1, 0, 0));
 }
 
+/// The answer of the second send was cut too, or never came: only one that came is known to have cost something.
+#[test]
+fn a_second_cut_answer_that_came_as_the_daemon_stops_is_in_the_ledger_too() {
+    let row = ("cut".to_string(), true, Some(10), Some(5), Some(3), Some(2), Some(1));
+    for (step, want) in [(Step::Cut, vec![row.clone(), row.clone()]), (Step::TimeLimit, vec![row.clone()])] {
+        let (lab, _tp, t) = malformed_lab();
+        let (core, n) = (Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
+        lab.core.summarizer.set_test_probe(Arc::new(move |at: &str| {
+            if at == "replied" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                core.upgrade().unwrap().summarizer.stop();
+            }
+        }));
+        lab.fake.push(Step::Cut);
+        lab.fake.push(step);
+        lab.check(t + 20 * MIN);
+        assert_eq!((paid(&lab), lab.fake.limits()), (want, vec![8000, 16_000]));
+        assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed<>0"), lab.edits()), (1, 0, 0));
+    }
+}
+
 #[test]
 fn a_snapshot_that_no_longer_holds_after_a_cut_answer_gets_no_second_send_and_no_stale_row() {
     let (lab, _tp, t) = malformed_lab();

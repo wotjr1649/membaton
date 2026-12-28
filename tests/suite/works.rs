@@ -1567,21 +1567,24 @@ fn a_cut_answer_for_another_work_is_sent_again_and_each_paid_call_is_in_the_ledg
     }
 }
 
-/// The same call, cut as the daemon stops: both paid calls are in the ledger, and the turns wait.
+/// The same call, cut as the daemon stops, at its first or its second send: every paid call is in the ledger, and the turns wait.
 #[test]
 fn a_cut_answer_for_another_work_that_comes_as_the_daemon_stops_is_in_the_ledger_with_the_first_call() {
-    let (lab, t, _, b) = works_ab();
-    turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"work": b})));
-    lab.fake.push(Step::Cut);
-    let (core, n) = (std::sync::Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
-    lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |at: &str| {
-        if at == "replied" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            core.upgrade().unwrap().summarizer.stop();
-        }
-    }));
-    lab.check(t + 20 * MIN);
-    assert_eq!((outcomes(&lab), lab.fake.limits(), lab.rows("A")), (vec!["other_work".to_string(), "cut".into()], vec![8000, 8000], 1));
+    for (stop_at, rows, limits) in [(1, vec!["other_work", "cut"], vec![8000, 8000]), (2, vec!["other_work", "cut", "cut"], vec![8000, 8000, 16_000])] {
+        let (lab, t, _, b) = works_ab();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        lab.fake.push(reply(json!({"work": b})));
+        lab.fake.push(Step::Cut);
+        lab.fake.push(Step::Cut);
+        let (core, n) = (std::sync::Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
+        lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |at: &str| {
+            if at == "replied" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == stop_at {
+                core.upgrade().unwrap().summarizer.stop();
+            }
+        }));
+        lab.check(t + 20 * MIN);
+        assert_eq!((outcomes(&lab), lab.fake.limits(), lab.rows("A")), (rows.into_iter().map(String::from).collect::<Vec<_>>(), limits, 1));
+    }
 }
 
 #[test]

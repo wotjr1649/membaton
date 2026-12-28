@@ -186,6 +186,21 @@ fn a_pasted_text_that_is_not_shown_takes_no_turn_out_of_the_input() {
     }
 }
 
+/// The same with a paste of which the capture's cut took the opening tag: what is left of it is known by its closing tag.
+#[test]
+fn a_paste_that_the_capture_cut_takes_no_quiet_turn_out_of_the_input() {
+    let r = Rig::new();
+    for n in 0..14 {
+        let typed = format!("Rule {n}: keep {n} copies. {}", "typed ".repeat(200));
+        r.turn(n + 1, &format!("{typed}\n<pasted_content id=\"a{n}\">\n{}\n</pasted_content id=\"a{n}\">\nGo on.", "x".repeat(950)), "Done.");
+    }
+    assert_eq!(r.lab.n("SELECT count(*) FROM turn WHERE instr(prompt, '<pasted_content') = 0 AND instr(prompt, '</pasted_content') > 0"), 14, "only the closing tags are left");
+    r.lab.sql("UPDATE turn SET quiet = 1");
+    let input = r.summarize(60, vec![]).remove(0);
+    let turns = part(&input, "turns");
+    assert!((0..14).all(|n| turns.contains(&format!("Rule {n}: keep {n} copies."))) && !turns.contains("left out]") && !turns.contains("xxxx"), "{turns}");
+}
+
 /// Spec 3.4: the second call shows another work's document and is not cut again, however much longer that one is.
 #[test]
 fn a_second_call_changes_only_the_document_and_the_question() {
