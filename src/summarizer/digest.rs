@@ -2868,8 +2868,37 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn:
 
 #[cfg(test)]
 mod tests {
-    use super::grew;
+    use super::*;
     use std::time::SystemTime;
+
+    /// 0065 spec 3: the cut before the read counts what the input shows of a row, its indents and quotation marks too, so no more is ever read.
+    #[test]
+    fn the_cut_by_lengths_counts_every_indent_and_quotation_mark() {
+        let lines = "x\n".repeat(990) + "x";
+        let asked = ["Question: q\nAnswer: a\nOption: d"; 50].join("\n");
+        let short = "go on".to_string();
+        for (prompt, spans) in [(&lines, Some(vec![(0, lines.len())])), (&asked, None), (&short, Some(vec![(0, short.len())]))] {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(
+                "CREATE TABLE handoff(id, worktree_id);
+                 CREATE TABLE turn(host, session_id, turn, version, closed_ms, worktree_id, stop_worktree, stop_branch, stop_head, retry_unit, work_id, prompt, prompt_spans, answer)",
+            )
+            .unwrap();
+            for turn in 0..30 {
+                let spans = spans.as_ref().map(|s| serde_json::to_string(s).unwrap());
+                c.execute("INSERT INTO turn(host, session_id, turn, version, closed_ms, worktree_id, prompt, prompt_spans, answer) VALUES ('claude', 's', ?1, 1, 1, 'w', ?2, ?3, ?4)", params![turn, prompt, spans, lines]).unwrap();
+            }
+            let rows = closed_rows(&c, "claude", "s").unwrap();
+            let (keep_p, keep_a, na, np) = plan(&rows);
+            let one = evidence::entries(prompt, spans.as_deref()).0.join("\n");
+            assert!(rows.iter().all(|r| one.chars().count() <= r.prompt.unwrap() + 6), "a row counts at least what it shows");
+            let mut shown = vec![marker(na, np)];
+            shown.extend(keep_p.iter().filter(|k| **k).map(|_| one.clone()));
+            shown.extend(keep_a.iter().filter(|k| **k).map(|_| format!("Assistant: {}", sanitize::indent(&lines))));
+            let size = shown.join("\n").chars().count();
+            assert!(size <= TURNS_MAX && size > TURNS_MAX - 5000 && na > 0 && (np > 0) == (prompt != &short), "{size} characters, {na} and {np} left out");
+        }
+    }
 
     #[test]
     fn only_the_same_file_now_longer_has_grown_and_an_unreadable_id_or_creation_time_is_never_the_same() {

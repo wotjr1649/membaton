@@ -130,6 +130,31 @@ fn no_text_of_the_data_can_open_or_close_a_part() {
     assert!(input.matches("Klingon").count() >= 8, "each part was tried: {input}");
 }
 
+/// Spec 3.4: the second call shows another work's document and is not cut again, however much longer that one is.
+#[test]
+fn a_second_call_changes_only_the_document_and_the_question() {
+    let r = Rig::new();
+    r.turn(1, "시작", "네");
+    r.summarize(20, vec![answer(0, "버스 카드", &[], json!({}))]);
+    let b = r.lab.transcript("b");
+    r.lab.start(Host::Codex, "B", &b, r.lab.t + 21 * MIN);
+    r.lab.turn(Host::Codex, "B", &b, "q1", "다른 일", "네", r.lab.t + 22 * MIN);
+    let long: Vec<String> = (0..6).map(|i| format!("{i}{}", "글".repeat(99))).collect();
+    r.summarize(40, vec![answer(0, "시간표", &long.iter().map(String::as_str).collect::<Vec<_>>(), json!({}))]);
+    let other: i64 = r.lab.core.conn().query_row("SELECT id FROM handoff WHERE goal = '시간표'", [], |x| x.get(0)).unwrap();
+    r.standing(&[("종이", "재생지만 산다.")]);
+    r.known(&["두꺼운 종이는 걸린다"]);
+    for n in 0..5 {
+        r.turn(900 + n, &format!("요청{n} {}", "가".repeat(640)), &format!("답변{n} {}", "나".repeat(900)));
+    }
+    let inputs = r.summarize(90, vec![answer(other, "", &[], json!({})), answer(other, "", &[], json!({}))]);
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    let rest = |i: &str| ["document", "question"].iter().fold(i.to_string(), |i, n| i.replacen(part(&i, n), "", 1));
+    assert_eq!(rest(&inputs[0]), rest(&inputs[1]));
+    assert!(part(&inputs[1], "document").contains(&long[5]) && !part(&inputs[0], "document").contains(&long[5]));
+    assert!(part(&inputs[1], "turns").starts_with('[') && tokens(&inputs[0]) <= INPUT_MAX && tokens(&inputs[1]) > INPUT_MAX, "{} and {}", tokens(&inputs[0]), tokens(&inputs[1]));
+}
+
 #[test]
 fn a_long_korean_group_keeps_every_prompt_and_its_newest_answer_within_the_limit() {
     let r = Rig::new();
@@ -221,13 +246,13 @@ fn the_document_the_newest_prompt_the_question_and_the_language_fit_at_their_lim
         r.lab.turn(Host::Codex, &sid, &tp, "q1", "다른 일", "네", at + 1000);
         r.summarize(55 + 10 * i, vec![answer(0, &format!("{i:02}{}", "일".repeat(118)), &[], json!({}))]);
     }
-    r.lab.turn(Host::Claude, "A", &r.a, "p9", &"말".repeat(3000), &"답".repeat(3000), r.lab.t + 200 * MIN);
+    r.lab.turn(Host::Claude, "A", &r.a, "p9", &"말".repeat(2000), &"답".repeat(3000), r.lab.t + 200 * MIN);
     let input = r.summarize(230, vec![]).remove(0);
     let document = part(&input, "document");
     assert_eq!((document.matches('글').count(), document.matches('목').count()), (1840 - 23, 120), "a full document: {document}");
     assert_eq!(part(&input, "question").lines().count(), 13, "{input}");
     let turns = part(&input, "turns");
-    assert!(turns.starts_with("[1 earlier answers and 0 earlier prompts left out]\nUser: 말") && turns.matches('말').count() > 1700 && !turns.contains('답'), "{turns}");
+    assert!(turns.starts_with("[1 earlier answers and 0 earlier prompts left out]\nUser: 말") && turns.matches('말').count() == 2000 && !turns.contains('답'), "{turns}");
     assert_eq!(part(&input, "language"), "Language of the user: Korean");
     assert!(tokens(&input) <= INPUT_MAX, "{}", tokens(&input));
 }
