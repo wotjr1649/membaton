@@ -50,8 +50,6 @@ pub struct Other {
     pub id: String,
     /// As its folder has it.
     pub name: String,
-    /// Its live items.
-    pub items: i64,
 }
 
 /// What a name names for a session of one project.
@@ -86,11 +84,12 @@ pub fn named(conn: &Connection, own: &str, name: &str, now: i64) -> rusqlite::Re
     let mut found = Vec::new();
     for (id, called) in open(conn, own)? {
         if evidence::normalize(&called) == name {
-            let items = conn
-                .prepare_cached("SELECT count(*) FROM memory INDEXED BY item_title WHERE project_id = ?1 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?2")?
+            // the first one is enough: every recall and detail asks this, also of a project with thousands
+            let any: bool = conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM memory INDEXED BY item_title WHERE project_id = ?1 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?2)")?
                 .query_row(params![id, now], |r| r.get(0))?;
-            if items > 0 {
-                found.push(Other { id, name: called, items });
+            if any {
+                found.push(Other { id, name: called });
             }
         }
     }
@@ -193,7 +192,10 @@ pub fn line(conn: &Connection, own: &str, pieces: &[String], had: &dyn Fn(&str) 
         if let Named::One(o) = named(conn, own, &name, now)?
             && !had(&o.id)
         {
-            let text = format!("MemBaton: \"{0}\" is another project with stored memory ({1}); memory_recall with project \"{0}\" searches it.", o.name, o.items);
+            let items: i64 = conn
+                .prepare_cached("SELECT count(*) FROM memory INDEXED BY item_title WHERE project_id = ?1 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?2")?
+                .query_row(params![o.id, now], |r| r.get(0))?;
+            let text = format!("MemBaton: \"{0}\" is another project with stored memory ({items}); memory_recall with project \"{0}\" searches it.", o.name);
             return Ok(Some(Line { project: o.id, text }));
         }
     }
