@@ -1311,6 +1311,44 @@ fn the_delta_count_is_the_decision_count_and_stays_a_covering_scan() {
     }
 }
 
+// ---- 0061: the work that counts for a new session ----
+
+/// The choice stops where it is settled: turns from before the last hours cost it nothing, though a work that nobody touched since stays live.
+#[test]
+fn the_choice_of_a_work_does_the_same_steps_beside_any_number_of_older_turns() {
+    let measure = |older: usize| {
+        let d = db();
+        let at = |minutes: usize| T0 - minutes as i64 * 60_000;
+        let tx = d.conn.unchecked_transaction().unwrap();
+        for id in 1..=4 {
+            tx.execute(
+                "INSERT INTO handoff(id, worktree_id, project_id, goal, goal_ms, revision, base_rev, updated_ms, expires_ms, host) VALUES (?1, 'w', 'p', 'goal ' || ?1, 1, ?1, ?1, 1, ?2, 'codex')",
+                params![id, FAR],
+            )
+            .unwrap();
+        }
+        tx.execute("UPDATE handoff SET ended_ms=1, ended_by='user' WHERE id=4", []).unwrap();
+        let mut n = 0;
+        let mut turn = |work: i64, minutes: usize| {
+            n += 1;
+            tx.execute("INSERT INTO work_turn(work_id, host, session_id, turn, came_ms, closed_ms) VALUES (?1, 'codex', 's', ?2, ?3, ?3)", params![work, n, at(minutes)]).unwrap();
+        };
+        turn(1, 500 + older);
+        (0..older).for_each(|i| turn(4, 499 + older - i));
+        (0..200).for_each(|i| turn(2, 499 - i));
+        (0..299).for_each(|i| turn(3, 299 - i));
+        tx.commit().unwrap();
+        membaton::db::refresh_stats(&d.conn).unwrap();
+        assert_eq!(handoff::counting_work(&d.conn, "p", "w", T0).unwrap(), Some(3), "{older}");
+        let k = Steps::every(&d.conn, 1);
+        handoff::counting_work(&d.conn, "p", "w", T0).unwrap();
+        k.read()
+    };
+    let (few, many) = (measure(100), measure(20_000));
+    println!("steps of the choice: {few} beside 100 older turns, {many} beside 20000");
+    assert!(few > 0 && few == many, "{few}, {many}");
+}
+
 // ---- 0059: the list of titles at a start ----
 
 #[test]

@@ -376,6 +376,9 @@ pub(crate) fn the_one(live: &[Work]) -> Option<&Work> {
 
 // ---- which works count for a session that is new here (0061 spec 1) ----
 
+/// A session that was looked at and is gone: its host, its id and its last hook then. One of which a hook came since is there again.
+pub type Gone = (String, String, i64);
+
 /// So much work on others since its last moment puts a work behind.
 pub const BEHIND: i64 = 2 * 3_600_000;
 /// The most that lies between two moments as worked: a longer time is a pause.
@@ -421,22 +424,31 @@ fn behind(moments: &[i64], last: i64) -> bool {
 /// Of the `live` works the one that a session new to the worktree goes to, and whether it is the only one there was: of several that are not said to be
 /// done the one that counts, when exactly one does. One counts that was neither left nor is behind, or that a session has its turn open on, but for
 /// the `gone` ones.
-fn the_one_that_counts<'a>(conn: &Connection, worktree: &str, live: &'a [Work], gone: &[(String, String)], now: i64) -> rusqlite::Result<Option<(&'a Work, bool)>> {
+fn the_one_that_counts<'a>(conn: &Connection, worktree: &str, live: &'a [Work], gone: &[Gone], now: i64) -> rusqlite::Result<Option<(&'a Work, bool)>> {
     let open: Vec<&Work> = live.iter().filter(|h| !h.done).collect();
     if open.len() < 2 {
         return Ok(open.first().map(|h| (*h, true)));
     }
-    let in_turn: Vec<(String, String, i64)> = conn
-        .prepare_cached("SELECT host, session_id, work_id FROM session WHERE worktree_id = ?1 AND turn_open = 1 AND work_id IS NOT NULL")?
-        .query_map([worktree], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let in_turn: Vec<(Gone, i64)> = conn
+        .prepare_cached("SELECT host, session_id, hook_seq, work_id FROM session WHERE worktree_id = ?1 AND turn_open = 1 AND work_id IS NOT NULL")?
+        .query_map([worktree], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let held = |h: &Work| in_turn.iter().any(|(host, sid, work)| *work == h.id && !gone.iter().any(|g| g.0 == *host && g.1 == *sid));
+    let held = |h: &Work| in_turn.iter().any(|(session, work)| *work == h.id && !gone.contains(session));
     let last = open
         .iter()
         .map(|h| conn.prepare_cached(LAST_MOMENT)?.query_row([h.id], |r| Ok((r.get::<_, i64>(0)?.min(now), r.get::<_, Option<i64>>(1)?.map(|l| l.min(now))))))
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let oldest = last.iter().map(|l| l.0).min().unwrap_or(now);
-    let moments: Vec<i64> = conn.prepare_cached(MOMENTS_OF)?.query_map(params![worktree, oldest, now, MOMENTS as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    // from the newest back in growing steps, until two hours were worked, the limit or the oldest candidate is reached
+    let (oldest, newest) = last.iter().fold((now, 0), |(o, n), l| (o.min(l.0), n.max(l.0)));
+    let mut back = 3 * BEHIND;
+    let moments = loop {
+        let from = (newest - back).max(oldest);
+        let read: Vec<i64> = conn.prepare_cached(MOMENTS_OF)?.query_map(params![worktree, from, now, MOMENTS as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if from == oldest || read.len() == MOMENTS || behind(&read, from) {
+            break read;
+        }
+        back *= 4;
+    };
     let counts = |(h, (last, left)): &(&&Work, &(i64, Option<i64>))| held(h) || left.is_none_or(|l| l < *last) && !behind(&moments, *last);
     let mut found = open.iter().zip(&last).filter(counts).map(|(h, _)| *h);
     Ok(found.next().filter(|_| found.next().is_none()).map(|h| (h, false)))
@@ -449,9 +461,9 @@ pub fn counting_work(conn: &Connection, project: &str, worktree: &str, now: i64)
     Ok(the_one_that_counts(conn, worktree, &live, &[], now)?.map(|(h, _)| h.id))
 }
 
-/// A session went from `work` to another one at `at`: the latest stays.
+/// A session went from `work` to another one at `at`: the latest stays. One that the user ended has nobody on it who could leave it.
 pub(crate) fn note_left(conn: &Connection, work: i64, at: i64) -> rusqlite::Result<()> {
-    conn.execute("UPDATE handoff SET left_ms = max(coalesce(left_ms, ?2), ?2) WHERE id = ?1", [work, at])?;
+    conn.execute("UPDATE handoff SET left_ms = max(coalesce(left_ms, ?2), ?2) WHERE id = ?1 AND ended_by IS NOT 'user'", [work, at])?;
     Ok(())
 }
 
@@ -510,11 +522,16 @@ pub(crate) fn before_clear(conn: &Connection, ses: &Session) -> rusqlite::Result
 /// Binds a session that has no work, by evidence only (spec 1.1): in Claude after `/clear` the work of the session before it in the same
 /// process and worktree when that is live, else the one live work of the worktree when there is exactly one; for a session that is `new` here,
 /// which comes with the sessions whose open turn is over because they are gone, of several the one that counts (0061 spec 1). A session with memory
-/// off or unreadable gets none and gives none. True when the session got a work, whose document it is then owed, whoever wrote it. The
+/// off or unreadable gets none and gives none, and so does one that a later hook took to another worktree. True when the session got a work, whose document it is then owed, whoever wrote it. The
 /// caller's transaction.
-pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_clear: bool, new: Option<&[(String, String)]>, now: i64) -> rusqlite::Result<bool> {
+pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_clear: bool, new: Option<&[Gone]>, now: i64) -> rusqlite::Result<bool> {
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
     if bound(conn, host, sid)?.is_some() || exclusion::state(conn, home, host, sid)? != State::Normal {
+        return Ok(false);
+    }
+    let here: Option<bool> =
+        conn.query_row("SELECT worktree_id=?3 AND project_id=?4 FROM session WHERE host=?1 AND session_id=?2", params![host, sid, ses.worktree_id, ses.project_id], |r| r.get(0)).optional()?;
+    if here == Some(false) {
         return Ok(false);
     }
     let live = live_works(conn, &ses.project_id, &ses.worktree_id, now, -1)?;

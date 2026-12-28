@@ -4,11 +4,14 @@
 use crate::common::*;
 use crate::digest::{Lab, MIN};
 use crate::works::*;
+use membaton::core::Core;
 use membaton::hook::HookRequest;
 use membaton::scope::Host;
 use membaton::{exclusion, handoff};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const C: Host = Host::Claude;
 const X: Host = Host::Codex;
@@ -86,6 +89,42 @@ fn a_work_older_than_the_moments_that_are_read_is_behind() {
     }
 }
 
+/// The summarizer's pause of 0023: no backend is configured, and no turn is captured.
+fn no_backend(lab: &Lab) {
+    let path = lab.home().join("settings.json");
+    std::fs::write(&path, json!({"summarizer": {"backends": []}}).to_string()).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(later).unwrap();
+}
+
+/// Runs `f` once, when the daemon comes to `step`.
+fn once_at(lab: &Lab, step: &'static str, f: impl Fn(&Arc<Core>) + Send + Sync + 'static) {
+    let (core, done) = (Arc::downgrade(&lab.core), AtomicBool::new(false));
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == step && !done.swap(true, Ordering::SeqCst) {
+            f(&core.upgrade().unwrap());
+        }
+    }));
+}
+
+/// 1.4: a session that was found gone and of which a hook comes before the choice is there.
+#[test]
+fn a_session_that_comes_back_before_the_choice_holds_its_work() {
+    for back in [false, true] {
+        let (lab, t, a, b) = worked(&[('A', 0), ('B', 30), ('B', 60), ('B', 90), ('B', 120)]);
+        // not captured, so that the next prompt closes no turn, which would be a moment
+        prompt(&lab, C, "A", "a1", t + 60 * MIN);
+        lab.sql("DELETE FROM turn");
+        gone(&lab, "A");
+        let mut again = lab.req(C, "prompt", "A", &lab.transcript("A"));
+        (again.rid, again.prompt) = (Some("r2".into()), Some("on".into()));
+        if back {
+            once_at(&lab, "gone", move |core| drop(core.hook_at(C, &again, t + 121 * MIN)));
+        }
+        assert_eq!(new_session_gets(&lab, "N", t + 121 * MIN, (a, b)), if back { '-' } else { 'B' });
+    }
+}
+
 #[test]
 fn a_work_with_an_open_turn_counts_also_when_it_was_left_or_is_behind() {
     let mut bad = Vec::new();
@@ -96,12 +135,13 @@ fn a_work_with_an_open_turn_counts_also_when_it_was_left_or_is_behind() {
                 lab.sql(&format!("UPDATE handoff SET left_ms={} WHERE id={a}", t + 85 * MIN));
             }
             if case == "one under a pause" {
-                lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_anthropic', '{}')", t + 600 * MIN));
+                no_backend(&lab);
             }
             if case != "no turn" {
                 prompt(&lab, C, "A", "a1", t + 121 * MIN);
             }
             match case {
+                "one under a pause" => assert_eq!((turns_of(&lab, "A").len(), lab.n("SELECT turn_open FROM session WHERE session_id='A'")), (0, 1), "not captured"),
                 "one that is not captured yet" => lab.sql("DELETE FROM turn"),
                 "one of a session that is gone" => gone(&lab, "A"),
                 "a closed turn, not on it" => {
@@ -341,6 +381,39 @@ fn a_session_that_moves_away_or_whose_work_the_user_ends_leaves_nothing() {
     cli(&lab, "end", Some(a), t + MIN).unwrap();
     begin(&lab, X, "C", "goal N");
     assert_eq!(marks(&lab, a), (None, None));
+
+    // the same with a turn from before the end, which its summary puts on another work
+    let (lab, t, a, _) = c_on_a();
+    turn(&lab, X, "C", "c1", t + MIN);
+    cli(&lab, "end", Some(a), t + 2 * MIN).unwrap();
+    lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"next": ["n"]}})));
+    lab.check(t + 20 * MIN);
+    assert_eq!((outcomes(&lab), work_of(&lab, "C") != Some(a), marks(&lab, a)), (vec!["written".to_string()], true, (None, None)));
+}
+
+/// 2.1: the work that a prompt gives the session during the run is the one that its outcome leaves, judged by who is there then.
+#[test]
+fn an_outcome_leaves_the_work_that_the_session_got_during_the_run() {
+    for (other, left) in [("gone", true), ("there", false)] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        start(&lab, C, "S", t);
+        prompt(&lab, C, "S", "s1", t + MIN);
+        start(&lab, X, "B", t);
+        let b = begin(&lab, X, "B", "goal B");
+        prompt(&lab, X, "B", "b1", t + 2 * MIN);
+        if other == "gone" {
+            gone(&lab, "B");
+        }
+        stop(&lab, C, "S", "s1", t + 3 * MIN);
+        lab.fake.push(reply(json!({"work": 0, "goal": "goal N", "add": {"open": ["of N"]}})));
+        let (core, mut on) = (lab.core.clone(), lab.req(C, "prompt", "S", &lab.transcript("S")));
+        (on.rid, on.prompt) = (Some("r2".into()), Some("on".into()));
+        lab.tap(move || drop(core.hook_at(C, &on, t + 4 * MIN)));
+        lab.check(t + 20 * MIN);
+        assert!(work_of(&lab, "S").is_some_and(|w| w != b), "moved");
+        assert_eq!(marks(&lab, b).0, left.then_some(t + 3 * MIN), "{other}");
+    }
 }
 
 // ---- 7.3: who is asked ----
@@ -357,13 +430,17 @@ fn a_left() -> (Lab, i64, i64, i64, PathBuf) {
 fn the_choice_is_made_at_the_first_hook_of_a_session_and_at_a_move() {
     let (lab, t, a, b, wt) = a_left();
     let w = t + 10 * MIN;
-    // by a start, also under the new id of a fork or a resume; by a prompt, whose answer brings the document
+    // by a start, also under the new id of a fork or a resume; by a prompt, whose answer chooses and brings the document
     start(&lab, C, "s", w);
-    send(&lab, C, "session-start", "forked", w, |r| r.source = Some("resume".into()));
+    for source in ["fork", "resume"] {
+        send(&lab, C, "session-start", source, w, |r| r.source = Some(source.into()));
+        assert_eq!(work_of(&lab, source), Some(b), "{source}");
+    }
+    once_at(&lab, "serve", |core| assert_eq!(core.conn().query_row("SELECT work_id FROM session WHERE session_id='p'", [], |r| r.get::<_, Option<i64>>(0)).unwrap(), None));
     let out = prompt(&lab, X, "p", "p1", w);
     assert!(out.contains("Goal: goal B") && !out.contains(LIST), "{out}");
     assert!(!prompt(&lab, X, "p", "p2", w + 1000).contains("Goal: goal B"), "once");
-    assert_eq!((work_of(&lab, "s"), work_of(&lab, "forked"), work_of(&lab, "p"), turns_of(&lab, "p")), (Some(b), Some(b), Some(b), vec![Some(b); 2]));
+    assert_eq!((work_of(&lab, "s"), work_of(&lab, "p"), turns_of(&lab, "p")), (Some(b), Some(b), vec![Some(b); 2]));
     // a move by a start, a prompt and a stop
     let there = |r: &mut HookRequest| in_dir(r, &wt);
     for ev in ["session-start", "prompt", "stop"] {
@@ -381,6 +458,22 @@ fn the_choice_is_made_at_the_first_hook_of_a_session_and_at_a_move() {
         assert_eq!(work_of(&lab, &sid), Some(b), "{ev}");
     }
     let _ = a;
+}
+
+/// A hook that took the session to a worktree and waits puts it on nothing there once a later one took it elsewhere.
+#[test]
+fn a_hook_that_was_overtaken_by_a_move_chooses_nothing() {
+    let (lab, t, _, b, wt) = a_left();
+    for (overtaken, want) in [(false, Some(b)), (true, None)] {
+        send(&lab, C, "session-start", "M", t + 10 * MIN, |r| in_dir(r, &wt));
+        let mut away = lab.req(C, "stop", "M", &lab.transcript("M"));
+        in_dir(&mut away, &wt);
+        if overtaken {
+            once_at(&lab, "gone", move |core| drop(core.hook_at(C, &away, t + 11 * MIN)));
+        }
+        start(&lab, C, "M", t + 11 * MIN);
+        assert_eq!(work_of(&lab, "M"), want);
+    }
 }
 
 /// 1.6: turns without a work from before a session went to another worktree get none when it comes back to the work that counts.

@@ -1840,15 +1840,15 @@ fn live_pairs(core: &Core, w: i64, only: Option<(&str, &str)>) -> rusqlite::Resu
 }
 
 /// The sessions of a worktree with an open turn that are gone: their processes and files are looked at without the connection held.
-pub(crate) fn gone_in_turn(core: &Core, worktree: &str, w: i64) -> rusqlite::Result<Vec<(String, String)>> {
-    type Row = (String, String, i64, Option<String>, Option<i64>, Option<i64>);
+pub(crate) fn gone_in_turn(core: &Core, worktree: &str, w: i64) -> rusqlite::Result<Vec<crate::handoff::Gone>> {
+    type Row = (crate::handoff::Gone, i64, Option<String>, Option<i64>, Option<i64>);
     let rows: Vec<Row> = {
         let conn = core.conn();
-        let mut st = conn.prepare_cached("SELECT host, session_id, last_seen_ms, transcript_path, host_pid, host_ctime FROM session WHERE worktree_id = ?1 AND turn_open = 1")?;
-        st.query_map([worktree], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_, _>>()?
+        let mut st = conn.prepare_cached("SELECT host, session_id, hook_seq, last_seen_ms, transcript_path, host_pid, host_ctime FROM session WHERE worktree_id = ?1 AND turn_open = 1")?;
+        st.query_map([worktree], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?
     };
     let quiet = quiet_ms(core);
-    Ok(rows.into_iter().filter_map(|(h, s, seen, path, pid, ct)| gone_since(quiet, w, seen, path, pid, ct).map(|_| (h, s))).collect())
+    Ok(rows.into_iter().filter_map(|(gone, seen, path, pid, ct)| gone_since(quiet, w, seen, path, pid, ct).map(|_| gone)).collect())
 }
 
 /// How long a session without a recorded process is live after its last sign.

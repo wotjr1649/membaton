@@ -253,10 +253,11 @@ impl Core {
             return Ok(held);
         }
         self.summarizer.probe("choose");
-        // which work the session belongs to (0051 spec 1.1), before anything reads it. One that is new here is asked for the work that counts, now
-        // only (0061 spec 1.6); at a prompt of another one its answer binds
+        // which work the session belongs to (0051 spec 1.1), before anything reads it; a prompt binds in its own answer. With the hook that makes it new
+        // here it is asked for the work that counts (0061 spec 1.6)
         let new_here = if reg.new || reg.moved { Some(summarizer::gone_in_turn(self, &ses.worktree_id, w)?) } else { None };
-        if r.event == "session-start" || new_here.is_some() {
+        self.summarizer.probe("gone");
+        if r.event == "session-start" || (r.event != "prompt" && new_here.is_some()) {
             let after_clear = r.event == "session-start" && r.source.as_deref() == Some("clear");
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -280,7 +281,7 @@ impl Core {
             })
         };
         // the serving hook's record, read without the connection held (0004 section 2)
-        let rec = Record { recent: Some(&self.summarizer.judged), ..Record::of(r.transcript_path.as_deref()) };
+        let rec = Record { recent: Some(&self.summarizer.judged), new_here: new_here.as_deref(), ..Record::of(r.transcript_path.as_deref()) };
         let (output, seq, doc, lost) = match r.event.as_str() {
             "session-start" => {
                 let git = branch()?;

@@ -2259,11 +2259,12 @@ fn look_beside(core: &Core, c: &Call, wr: &Write, w: i64) -> rusqlite::Result<tu
         Target::Work(id) => Some(id),
         _ => None,
     };
-    let left = p.stop_work.filter(|old| onto != Some(*old));
-    if left.is_none() && !(removes || a.goal_done || !a.goal.trim().is_empty() || Section::ALL.iter().any(|s| !a.add.of(*s).is_empty())) {
+    let had = turns_work(&conn, c)?;
+    // the one the session leaves, which a hook during the run can have given its turns
+    let left = [p.stop_work, had.filter(|had| Some(*had) != p.stop_work)].into_iter().flatten().filter(|old| onto != Some(*old)).collect::<Vec<_>>();
+    if left.is_empty() && !(removes || a.goal_done || !a.goal.trim().is_empty() || Section::ALL.iter().any(|s| !a.add.of(*s).is_empty())) {
         return Ok(turn::Others::default());
     }
-    let had = turns_work(&conn, c)?;
     let on = onto.into_iter().chain(left).map(|work| stretch(&conn, c, had, work)).collect::<rusqlite::Result<Vec<_>>>()?;
     let me = (p.host.as_str(), p.session_id.as_str());
     let mut asked = turn::asked(core, &conn, me, &on)?;
