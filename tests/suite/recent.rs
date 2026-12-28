@@ -2613,6 +2613,12 @@ fn none_codes(fx: &Fx, sid: &str) -> Vec<String> {
     fx.points(sid).into_iter().map(|p| p.0).filter(|p| p.starts_with("handoff_none:")).collect()
 }
 
+/// The session is bound to the one work before its start and owed the document, as after an earlier start: the look before a binding, which would adopt a
+/// marker first, is then not taken.
+fn bound_before(fx: &Fx) {
+    assert_eq!(fx.d.conn.execute("UPDATE session SET work_id = (SELECT id FROM handoff), doc_owed = 1 WHERE session_id = 'me'", []).unwrap(), 1);
+}
+
 /// A worktree whose document is written by session "writer" (whose unfolded closed turn the count looks at) and by session "ok". Returns the
 /// revision of the last edit.
 fn two_authors(fx: &mut Fx) -> i64 {
@@ -2624,33 +2630,45 @@ fn two_authors(fx: &mut Fx) -> i64 {
 
 #[test]
 fn a_source_marker_adopted_while_the_count_is_read_keeps_the_excluded_writers_items_from_being_carried() {
-    // a start: the writer's local marker is not recorded yet; the read of the recent turns and the count adopts it, and the document is carried
-    // as what remains (the goal and the item of "ok"), under the revision the exclusion made
-    let mut fx = Fx::new();
-    let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    let rev = two_authors(&mut fx);
-    marker(&fx, "writer", false);
-    let out = fx.start(&me);
-    assert!(out.contains("ITEM-OF-OK") && out.contains("Goal: the goal of ok"), "{out}");
-    assert!(!out.contains("ITEM-OF-WRITER") && !out.contains("WRITER") && !out.contains("PROMPT-writer"), "{out}");
-    assert_eq!(marks(&out), None, "the writer's turn is out of the count with it: {out}");
-    assert!(membaton::exclusion::is_marked(&fx.d.conn, "claude", "writer").unwrap(), "the marker was adopted");
-    let ledger = doc_ledger(&fx, "me");
-    assert_eq!(ledger.len(), 1, "{ledger:?}");
-    assert!(ledger[0].2.unwrap() > rev, "the row records the revision the exclusion made, not the writer's: {ledger:?}");
-    assert!(none_codes(&fx, "me").is_empty());
-    // an author whose items are all that the document holds: nothing is carried and the code says absent, not budget
-    let mut fx = Fx::new();
-    let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    fx.session(Host::Claude, "writer", "w", NOW - 10 * MIN, true);
-    fx.turn(Host::Claude, "writer", "w", 5 * MIN);
-    fx.document("w");
-    marker(&fx, "writer", false);
-    let out = fx.start(&me);
-    assert!(!out.contains("Goal:") && !out.contains("Handoff document"), "{out}");
-    assert_eq!(none_codes(&fx, "me"), ["handoff_none:absent"], "not a budget failure and no other row substituted");
-    assert!(doc_ledger(&fx, "me").is_empty(), "no row for a document that was not sent");
-    assert_eq!(fx.d.conn.query_row::<(i64, i64, i64), _, _>("SELECT doc_seen, doc_served, doc_owed FROM session WHERE session_id = 'me'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap(), (0, 0, 1), "owed since the binding");
+    // a start: the writer's local marker is not recorded yet; the look before the binding adopts it, or in a session that is bound the read of the recent
+    // turns and the count, and the document is carried as what remains (the goal and the item of "ok"), under the revision the exclusion made
+    for bound in [false, true] {
+        let mut fx = Fx::new();
+        let me = fx.session(Host::Claude, "me", "w", NOW, true);
+        let rev = two_authors(&mut fx);
+        if bound {
+            bound_before(&fx);
+        }
+        marker(&fx, "writer", false);
+        let out = fx.start(&me);
+        assert!(out.contains("ITEM-OF-OK") && out.contains("Goal: the goal of ok"), "{out}");
+        assert!(!out.contains("ITEM-OF-WRITER") && !out.contains("WRITER") && !out.contains("PROMPT-writer"), "{out}");
+        assert_eq!(marks(&out), None, "the writer's turn is out of the count with it: {out}");
+        assert!(membaton::exclusion::is_marked(&fx.d.conn, "claude", "writer").unwrap(), "the marker was adopted");
+        let ledger = doc_ledger(&fx, "me");
+        assert_eq!(ledger.len(), 1, "{ledger:?}");
+        assert!(ledger[0].2.unwrap() > rev, "the row records the revision the exclusion made, not the writer's: {ledger:?}");
+        assert!(none_codes(&fx, "me").is_empty());
+    }
+    // an author whose items are all that the document holds: nothing is carried and the code says absent, not budget. The session is bound to no work
+    // that the look emptied (0061 spec 1.5); one bound before stays so and is owed what comes
+    for bound in [false, true] {
+        let mut fx = Fx::new();
+        let me = fx.session(Host::Claude, "me", "w", NOW, true);
+        fx.session(Host::Claude, "writer", "w", NOW - 10 * MIN, true);
+        fx.turn(Host::Claude, "writer", "w", 5 * MIN);
+        fx.document("w");
+        if bound {
+            bound_before(&fx);
+        }
+        marker(&fx, "writer", false);
+        let out = fx.start(&me);
+        assert!(!out.contains("Goal:") && !out.contains("Handoff document"), "{out}");
+        assert_eq!(none_codes(&fx, "me"), ["handoff_none:absent"], "not a budget failure and no other row substituted");
+        assert!(doc_ledger(&fx, "me").is_empty(), "no row for a document that was not sent");
+        let row = fx.d.conn.query_row::<(i64, i64, i64, bool), _, _>("SELECT doc_seen, doc_served, doc_owed, work_id IS NOT NULL FROM session WHERE session_id = 'me'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
+        assert_eq!(row.unwrap(), (0, 0, i64::from(bound), bound), "bound before: {bound}");
+    }
     // a document sent again after the missed copy: the same adoption is looked at where it is rendered again
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
@@ -2686,6 +2704,7 @@ fn a_document_that_stopped_being_carriable_is_gone_whatever_the_fit_and_one_that
     fx.session(Host::Claude, "writer", "w", NOW - 10 * MIN, true);
     fx.turn(Host::Claude, "writer", "w", 5 * MIN);
     fx.document("w");
+    bound_before(&fx);
     marker(&fx, "writer", false);
     let out = fx.start_notice(&me, Some(&big));
     assert!(!out.contains("Goal:"), "{out}");
