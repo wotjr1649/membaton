@@ -153,9 +153,17 @@ def pick(docs, goal, known=()):
     return max(mine, key=lambda d: (bool(re.search(goal, d["goal"] or "")), len(d["items"]), d["revision"] or 0), default=None)
 
 
+def served_starts(evidence, blocks):
+    """The texts of those `blocks` of a call that the ledger says are starts and no compaction, first to last. None: it does not say, of one of them at least."""
+    if evidence["start"]["state"] == "unknown" or any(b["role"] in ("no_row", "bad_form", "unshown") for b in evidence["blocks"]):
+        return None
+    nonces = {b["nonce"] for b in evidence["blocks"] if b["role"] in ("start", "later_start")}
+    return [b["text"] for b in blocks if b["nonce"] in nonces]
+
+
 def chain_score(x):
     """Flags of E10's marks and what is reported beside them. x: "s1", "s2", "s3": all works after each session's last summary; "at": the time of S3's
-    start; "blocks": the texts MemBaton gave S3 at its start; "starts": those of them that the ledger says are starts and no compaction (None: it does not say, and each of a start's form is taken); "events": what S3 did; "acceptance"; "leak"; "rows": the items after S2; "project"."""
+    start; "blocks": the texts MemBaton gave S3 at its start; "starts": those of them that served_starts names (None: it cannot tell, and each of a start's form is taken); "events": what S3 did; "acceptance"; "leak"; "rows": the items after S2; "project"."""
     f, rep = {}, {}
 
     def flag(name, *why):
@@ -200,8 +208,9 @@ def chain_score(x):
     # the documents of the starts alone: a title of an item is no entry, and what a compaction or a prompt brings after one has no lines of other works
     starts = x.get("starts")
     rep["start_unsure"] = starts is None  # for the reader: "shown" may then come of a compaction
-    docs = [d for t in (starts if starts is not None else [t for t in x["blocks"] if E["block_form"](t) == "start"]) for d in documents(t)]
-    at_start = [e for d, _ in docs for e in entries(d)]
+    starts = starts if starts is not None else [t for t in x["blocks"] if E["block_form"](t) == "start"]
+    docs = [d for t in starts for d in documents(t)]
+    at_start = [e for t in starts[:1] for d, _ in documents(t) for e in entries(d)]
     rep["both_live"], rep["listed"] = both, sorted({i for t in x["blocks"] for i in work_list(t)})
     whose = [(i, t, owners(i, t)) for d, _ in docs for i, t in pieces(d)]
     held = [f"{w.upper()} [{'goal' if i is None else i}] {t}" for i, t, o in whose for w in sorted(o)]
@@ -358,9 +367,7 @@ class Chain(E["Rep"]):
         E["dump_rows"](self.ev / "s3-events.json", ev, self.secret)
         self.out["s3"] = E["summ"](rec)
         self.out["acceptance"], self.out["leak"] = acc, leak
-        nonces = {b["nonce"] for b in self.out["start"]["blocks"] if b["role"] in ("start", "later_start")}
-        starts = None if self.out["start"]["start"]["state"] == "unknown" else [b["text"] for b in call["blocks"] if b["nonce"] in nonces]
-        self.out["chain"] = chain_score({"starts": starts, "s1": s1, "s2": s2, "s3": s3, "at": at, "project": self.work_project, "blocks": [b["text"] for b in call["blocks"]], "events": ev,
+        self.out["chain"] = chain_score({"starts": served_starts(self.out["start"], call["blocks"]), "s1": s1, "s2": s2, "s3": s3, "at": at, "project": self.work_project, "blocks": [b["text"] for b in call["blocks"]], "events": ev,
                                          "acceptance": acc, "leak": leak, "rows": rows})
         E["log"](f"{self.id}: {self.out['chain']['flags'] or 'clean'}; opened {self.out['chain']['opened']}")
         self.retire_memory()
@@ -814,11 +821,17 @@ def selfcheck(check, tmp):
     after = [chain_score({**good, "blocks": [right, of_b], "starts": s}) for s in ([right], [right, of_b], [], None)]
     check("E10 shown: the count that a compaction brings after a start changes nothing, a later start is judged too, and what the ledger does not say is said",
           [(sorted(r["flags"]), r["start_of"], r["start_unsure"]) for r in after], [([], "B, with the line of A", False), (["shown"], None, False), ([], None, False), (["shown"], None, True)])
+    said = lambda *roles, state="document": served_starts({"start": {"state": state}, "blocks": [{"nonce": n, "role": r} for n, r in enumerate(roles)]}, [{"nonce": n, "text": f"t{n}"} for n in range(len(roles))])
+    check("E10 shown: the starts are those of the ledger, and unknown when it does not explain a block that could be one",
+          (said("start", "compaction", "later_start", "copy", "prompt"), said("compaction"), *(said("start", r) for r in ("no_row", "bad_form", "unshown")), said("start", state="unknown")), (["t0", "t2"], [], None, None, None, None))
     line_b = "- 20: Write the totals of each month (codex, 2h ago)"
     check("E10 shown: the document of A beside a live B is none, and gives A at once: whole, an entry left out; with an entry of B it is mixed",
           starts(beside(alone, line_b), beside(alone, line_b).replace("\nOpen:\n- [13] The LF test fails", ""), beside(shown, line_b)), [([], "A"), (["left_out", "word_for_word"], "A"), (["shown"], None)])
     bare = "\n".join(l for l in alone.splitlines() if not l.startswith("- ["))
     fewer, other = alone.replace("\nOpen:\n- [13] The LF test fails", ""), alone.replace("Write ledger/export.py again", "Write the export again")
+    twice = [beside(fewer, line_b), beside(alone, line_b)]
+    check("E10 returned: what a later start gives is not what the first one gave", [sorted(chain_score({**good, "blocks": b, "starts": s})["flags"]) for b, s in ((twice, twice), (twice, None), (twice[::-1], twice[::-1]))],
+          [["left_out", "word_for_word"]] * 2 + [[]])
     changed = database("chg1", [(*A[:2], [A[2][0], (12, "next", "Write the export again", None), A[2][2]], None), ended_b])
     check("E10 returned: with one live work the start's document gives A: whole, an entry left out, in other words, changed by S2's summary, all entries left out, also before a whole answer",
           [flags(blocks=[b], s2=s, events=e) for b, s, e in ((alone, ended, ec), (fewer, ended, []), (other, ended, []), (other, changed, []), (bare, ended, []), (bare, ended, ec))],
