@@ -290,6 +290,8 @@ pub mod fake {
         Unusable,
         /// An answer that ended at the output limit.
         Cut,
+        /// The same from a backend that does not say what it cost.
+        CutUncounted,
         /// A usage limit with this reset time (ms).
         Limit(Option<i64>),
         /// A failure before the backend is reached (no process, no request): `latency_ms` NULL.
@@ -375,6 +377,7 @@ pub mod fake {
                 Step::InputFault => fail(Failure::InputFault, true),
                 Step::Unusable => fail(Failure::Unusable(usage), true),
                 Step::Cut => fail(Failure::Cut(usage), true),
+                Step::CutUncounted => fail(Failure::Cut(Usage::default()), true),
                 Step::Limit(r) => fail(Failure::Limit(r), true),
                 Step::Unreached => fail(Failure::Transient("not reached".into()), false),
                 Step::TimeLimit => fail(Failure::Transient(TIME_LIMIT.into()), true),
