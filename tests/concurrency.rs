@@ -3132,7 +3132,8 @@ fn choice_among_two_hundred(waiting: &str, apart_ms: i64) {
     let mut took = Vec::new();
     for _ in 0..20 {
         let t = Instant::now();
-        assert_eq!(membaton::handoff::counting_work(&c, "p", "w", now).unwrap(), Some(200));
+        // within three hours all but the first are within two hours of work, and several count
+        assert_eq!(membaton::handoff::counting_work(&c, "p", "w", now).unwrap(), (apart_ms == 60_000).then_some(200));
         took.push(t.elapsed());
     }
     eprintln!("0061 load: the choice among 200 works and 10,000 turns, waiting where {waiting}, {apart_ms} ms apart, took {:?} first and {:?} at most", took[0], took.iter().max().unwrap());
