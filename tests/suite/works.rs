@@ -1418,7 +1418,7 @@ pub(crate) fn outcomes(lab: &Lab) -> Vec<String> {
 /// The choice at an input's end: one line for each answer `about` can take.
 fn choice(lines: &[(i64, &str)]) -> String {
     let lines: String = lines.iter().map(|(id, text)| format!("- {id}: {text}\n")).collect();
-    format!("\n\nwork: which work are the turns on at their end?\n{lines}- 0: another task, not listed, that the turns moved on to")
+    format!("\n<question>\nwork: which work are the turns on at their end?\n{lines}- 0: another task, not listed, that the turns moved on to\n</question>")
 }
 
 #[test]
@@ -1427,7 +1427,7 @@ fn an_input_ends_with_the_choice_of_the_shown_work_each_listed_one_and_none_of_t
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
     lab.check(t + 20 * MIN);
     let input = lab.fake.inputs()[0].clone();
-    assert!(input.ends_with(&choice(&[(a, "goal A"), (b, "goal B")])) && !input.contains("Other works:") && input.contains("Git facts:\n"), "{input}");
+    assert!(input.ends_with(&choice(&[(a, "goal A"), (b, "goal B")])) && !input.contains("Other works:") && input.contains("<git_facts>\n"), "{input}");
 }
 
 #[test]
@@ -1484,8 +1484,8 @@ fn turns_without_a_work_get_the_list_and_begin_no_work_for_each_group() {
     lab.check(t + 20 * MIN);
     let input = lab.fake.inputs()[0].clone();
     assert!(input.contains(&format!("- {a}: goal A")) && input.contains(&format!("- {b}: goal B")) && !input.contains("Goal:") && !input.contains("open of goal"), "{input}");
-    let asked = input.split("work: which work are the turns on at their end?\n").nth(1).unwrap_or_default();
-    assert!(input.starts_with("Handoff document:\n(empty)\n\n") && asked.lines().count() == 3 && asked.lines().last().unwrap().starts_with("- 0: "), "{input}");
+    let asked = part(&input, "question").strip_prefix("work: which work are the turns on at their end?\n").unwrap_or_default();
+    assert!(part(&input, "document") == "Handoff document:\n(empty)" && asked.lines().count() == 3 && asked.lines().last().unwrap().starts_with("- 0: "), "{input}");
     let c = work_of(&lab, "C").expect("the session goes with its turns");
     assert_eq!((works(&lab), texts(&lab, c)), (before + 1, vec!["one of C".to_string()]));
     turn(&lab, Host::Claude, "C", "c2", t + 30 * MIN);

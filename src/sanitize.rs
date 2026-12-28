@@ -101,11 +101,11 @@ pub fn check_len(field: &'static str, s: &str, max: usize) -> Result<(), Excess>
 /// one table of [`Section::limit`].
 pub fn limits_sentence() -> String {
     let mut each = vec![format!("goal {} characters", crate::handoff::GOAL_CHARS)];
-    for s in crate::handoff::Section::ALL {
+    for (i, s) in crate::handoff::Section::ALL.into_iter().enumerate() {
         let (items, chars) = s.limit();
-        each.push(format!("{} up to {items} items, {chars} characters in all", s.name()));
+        each.push(if i == 0 { format!("{} {items} entries, {chars} characters in all", s.name()) } else { format!("{} {items}, {chars}", s.name()) });
     }
-    format!("Keep the document within its limits, using the room shown with each section: {}.", each.join("; "))
+    format!("Keep within the room shown with each section: {}.", each.join("; "))
 }
 
 /// `head_sha` accepts only 40 or 64 lowercase hex characters.

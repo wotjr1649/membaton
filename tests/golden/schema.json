@@ -2,16 +2,13 @@
   "additionalProperties": false,
   "properties": {
     "_rules": {
-      "description": "At most 20: what the user laid down for the work or its result, from the first User: entry to the last; a thing to do, now, once or next, is no rule; empty when nothing.",
       "items": {
         "additionalProperties": false,
         "properties": {
           "quote": {
-            "description": "The user's exact typed words for it, 8 to 300 characters of one User: prompt.",
             "type": "string"
           },
           "state": {
-            "description": "holds: for the whole work or its result; step: only for how one step is done that is still to be done; replaced: a later User: entry changed it; turn: it bound only that turn, or a step that is over; listed: an entry shown in the document says it.",
             "type": "string"
           }
         },
@@ -25,18 +22,15 @@
     },
     "add": {
       "additionalProperties": false,
-      "description": "Items to add to each section; only what these turns add and the document lacks.",
       "properties": {
         "agreed": {
           "items": {
             "additionalProperties": false,
             "properties": {
               "quote": {
-                "description": "The user's exact typed words for it, 8 to 300 characters of one User: prompt; else empty.",
                 "type": "string"
               },
               "step": {
-                "description": "The one step that the user's limit or order is for, in a few words; empty when it holds for the whole work or the user set no such bound.",
                 "type": "string"
               },
               "text": {
@@ -87,7 +81,6 @@
       "type": "object"
     },
     "conflicts": {
-      "description": "At most 3: the id of a listed standing decision and the user's exact words that contradict or withdraw it; empty when none.",
       "items": {
         "additionalProperties": false,
         "properties": {
@@ -95,7 +88,6 @@
             "type": "integer"
           },
           "quote": {
-            "description": "The user's exact typed words, 8 to 300 characters, copied from one User: prompt sent in this call.",
             "type": "string"
           }
         },
@@ -108,15 +100,12 @@
       "type": "array"
     },
     "goal": {
-      "description": "The work the turns are on; empty keeps it unless goal_done.",
       "type": "string"
     },
     "goal_done": {
-      "description": "Ends the document's goal.",
       "type": "boolean"
     },
     "items": {
-      "description": "At most 3: lasting knowledge a later session needs; empty when none.",
       "items": {
         "additionalProperties": false,
         "properties": {
@@ -124,15 +113,12 @@
             "type": "string"
           },
           "kind": {
-            "description": "decision, fact, lesson or reference.",
             "type": "string"
           },
           "quote": {
-            "description": "The user's exact words for a new value of a confirmed item; else empty.",
             "type": "string"
           },
           "replaces": {
-            "description": "0 for a new item; else the id of the Known item this one replaces.",
             "type": "integer"
           },
           "title": {
@@ -155,7 +141,6 @@
       "type": "array"
     },
     "remove": {
-      "description": "Ids of document items to remove: done, committed, wrong or abandoned, answered by the user, or replaced by an added item's new value; empty when none.",
       "items": {
         "type": "integer"
       },
@@ -165,7 +150,6 @@
       "type": "boolean"
     },
     "work": {
-      "description": "The id before the colon on the line that answers the question at the end of the input: the work the turns are on at their end; 0 without a question.",
       "type": "integer"
     }
   },

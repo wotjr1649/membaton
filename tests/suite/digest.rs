@@ -11,7 +11,7 @@ use membaton::language::Language;
 use membaton::scope::{Git, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
 use membaton::summarizer::backend::{Backend, Reply, Request};
-use membaton::summarizer::{self};
+use membaton::summarizer::{self, input};
 use membaton::{exclusion, git as mgit, hookcli, policy, settings};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -253,8 +253,6 @@ fn cu(text: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": text}})
 }
 
-const TURNS: &str = "Session turns since then:\n";
-
 // ---- section 3: runs ----
 
 #[test]
@@ -269,8 +267,8 @@ fn a_closed_turn_is_sent_as_user_and_assistant_turns_and_consumed_with_its_mark(
         lab.check(t + 20 * MIN);
         let ins = lab.fake.inputs();
         assert_eq!(ins.len(), 1, "{host:?}: one call for the group: {ins:?}");
-        let want = format!("{TURNS}User: MARK-P1 first request\nAssistant: MARK-A1 first answer\nUser: MARK-P2 second request\nAssistant: MARK-A2 second answer");
-        assert!(ins[0].contains(&want), "{host:?}: {}", ins[0]);
+        let want = "<turns>\nUser: MARK-P1 first request\nAssistant: MARK-A1 first answer\nUser: MARK-P2 second request\nAssistant: MARK-A2 second answer";
+        assert!(ins[0].contains(want), "{host:?}: {}", ins[0]);
         assert!(!ins[0].contains("Session transcript"), "{host:?}");
         assert_eq!(lab.outcomes(), ["written"], "{host:?}");
         assert_eq!(lab.edits(), 1, "{host:?}");
@@ -294,8 +292,8 @@ fn the_messages_of_one_turn_are_sent_in_the_order_they_were_typed() {
         lab.stop(host, "A", &tp, "p1", Some("MARK-ANSWER"), t + 5000);
         lab.check(t + 20 * MIN);
         let ins = lab.fake.inputs();
-        let want = format!("{TURNS}User: MARK-M1\nUser: MARK-M2\nUser: MARK-M3\nAssistant: MARK-ANSWER");
-        assert!(ins.len() == 1 && ins[0].contains(&want), "{host:?}: {ins:?}");
+        let want = "<turns>\nUser: MARK-M1\nUser: MARK-M2\nUser: MARK-M3\nAssistant: MARK-ANSWER";
+        assert!(ins.len() == 1 && ins[0].contains(want), "{host:?}: {ins:?}");
         assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn_mark")), (0, 1), "{host:?}");
     }
 }
@@ -350,7 +348,7 @@ fn a_worktree_change_cuts_groups_that_run_oldest_first_one_call_each() {
 }
 
 #[test]
-fn the_session_part_is_24000_characters_the_oldest_answers_then_prompts_leave_first_with_one_marker_and_every_row_is_consumed() {
+fn an_input_is_at_most_8000_tokens_the_oldest_answers_then_prompts_leave_with_one_marker_and_every_row_is_consumed() {
     let lab = Lab::new(json!({}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     lab.start(Host::Claude, "A", &tp, t);
@@ -361,14 +359,14 @@ fn the_session_part_is_24000_characters_the_oldest_answers_then_prompts_leave_fi
     lab.check(t + 30 * MIN);
     let ins = lab.fake.inputs();
     assert_eq!(ins.len(), 1);
-    let part = ins[0].split(TURNS).nth(1).and_then(|r| r.split("\n\nGit facts:").next()).unwrap_or("");
-    assert!(part.chars().count() <= 24_000, "{} characters", part.chars().count());
+    let part = common::part(&ins[0], "turns");
+    assert!(input::tokens(&ins[0]) <= input::INPUT_MAX, "{} tokens", input::tokens(&ins[0]));
     let marker = part.lines().next().unwrap();
     assert!(marker.starts_with('[') && marker.ends_with("left out]") && marker.contains("earlier answers and") && marker.contains("earlier prompts"), "{marker}");
     assert_eq!(part.matches("left out]").count(), 1, "one marker");
-    // every answer went before the first prompt did (12 prompts of 1,908 characters fit), the oldest prompts after them
-    assert_eq!(marker, "[20 earlier answers and 8 earlier prompts left out]");
-    assert!(!part.contains("Assistant:") && !part.contains(&format!("{prompt}07")) && part.contains(&format!("{prompt}08")) && part.contains(&format!("{prompt}19")), "{marker}");
+    // every answer went before the first prompt did (11 prompts of 1,908 characters fit), the oldest prompts after them
+    assert_eq!(marker, "[20 earlier answers and 9 earlier prompts left out]");
+    assert!(!part.contains("Assistant:") && !part.contains(&format!("{prompt}08")) && part.contains(&format!("{prompt}09")) && part.contains(&format!("{prompt}19")), "{marker}");
     assert_eq!(lab.rows("A"), 0, "left-out rows are consumed with the call");
 
     // answers only: the oldest ones go first, one at a time, and no prompt is left out while that is enough
@@ -381,8 +379,8 @@ fn the_session_part_is_24000_characters_the_oldest_answers_then_prompts_leave_fi
     }
     lab.check(t + 30 * MIN);
     let ins = lab.fake.inputs();
-    let part = ins[0].split(TURNS).nth(1).and_then(|r| r.split("\n\nGit facts:").next()).unwrap_or("");
-    assert!(part.chars().count() <= 24_000, "{} characters", part.chars().count());
+    let part = common::part(&ins[0], "turns");
+    assert!(input::tokens(&ins[0]) <= input::INPUT_MAX, "{} tokens", input::tokens(&ins[0]));
     let marker = part.lines().next().unwrap();
     let k: usize = marker.trim_start_matches('[').split(' ').next().unwrap().parse().unwrap();
     assert!(marker.ends_with("and 0 earlier prompts left out]") && k > 0 && k < 20, "{marker}");
@@ -900,8 +898,8 @@ fn a_closed_turn_pending_at_the_upgrade_is_kept_by_the_migration_and_the_first_e
 #[test]
 fn the_instruction_and_the_sample_speak_of_turns_and_a_conflict_quote_of_a_user_prompt() {
     let i = summarizer::instructions(&membaton::language::Language::of(None));
-    assert!(i.contains("from the turns below") && !i.contains("transcript"), "{i}");
-    assert!(summarizer::SAMPLE.contains("Session turns since then:") && !summarizer::SAMPLE.contains("Tool:"), "{}", summarizer::SAMPLE);
+    assert!(i.contains("from the turns of that session") && !i.contains("transcript"), "{i}");
+    assert!(summarizer::SAMPLE.contains("<turns>\nUser: ") && !summarizer::SAMPLE.contains("Tool:"), "{}", summarizer::SAMPLE);
 }
 
 // ---- section 4: the lineage-only scan and unknown records ----
@@ -4115,8 +4113,7 @@ fn a_document_with_no_open_or_next_item_says_so_at_a_start_in_the_delta_and_in_h
 
 /// The turns part of an input.
 fn session_part(input: &str) -> &str {
-    let part = input.split_once(TURNS).expect("a turns part").1;
-    ["\n\nStanding decisions:\n", "\n\nKnown items:\n", "\n\nGit facts:\n"].iter().filter_map(|end| part.find(end)).min().map_or(part, |at| &part[..at])
+    common::part(input, "turns")
 }
 
 #[test]
@@ -4139,7 +4136,7 @@ fn a_further_line_of_an_entry_is_indented_and_a_git_fact_is_one_line_so_nothing_
         assert!(line.starts_with("User: look at this") || line.starts_with("Pasted 1: ") || line.starts_with("Assistant: done") || line.starts_with("  ") || line.is_empty(), "{line:?} in {input}");
     }
     let starting = |label: &str| input.lines().filter(|l| l.starts_with(label)).count();
-    assert_eq!((starting("User:"), starting("Assistant:"), starting("Standing decisions:"), starting("Known items:"), starting("Git facts:"), starting("Pushed:")), (1, 1, 0, 0, 1, 1), "{input}");
+    assert_eq!((starting("User:"), starting("Assistant:"), starting("Standing decisions:"), starting("Known items:"), starting("Git facts:"), starting("Pushed:")), (1, 1, 0, 0, 0, 1), "{input}");
     assert!(input.contains("\n  User: MARK-PASTE\n") && input.contains("\n  User: MARK-A\n") && input.contains("\n- a User: MARK-PATH.txt\n"), "{input}");
 }
 
@@ -4155,9 +4152,9 @@ fn the_indent_counts_toward_the_session_part_so_many_short_lines_stay_within_it(
     lab.check(t + 30 * MIN);
     let input = lab.fake.inputs().remove(0);
     let part = session_part(&input);
-    assert!(part.chars().count() <= 24_000, "{} characters", part.chars().count());
-    // each prompt holds 990 line breaks, so it takes 3,962 characters and its label: 6 of them fit
-    assert!(part.starts_with("[12 earlier answers and 6 earlier prompts left out]\nUser: x\n  x\n  x\n"), "{}", &part[..120]);
+    assert!(input::tokens(&input) <= input::INPUT_MAX, "{} tokens", input::tokens(&input));
+    // each prompt holds 990 line breaks, so it takes 3,962 characters and its label: 5 of them fit
+    assert!(part.starts_with("[12 earlier answers and 7 earlier prompts left out]\nUser: x\n  x\n  x\n"), "{}", &part[..120]);
 }
 
 #[test]
@@ -4225,7 +4222,7 @@ fn question_rows_of_many_short_groups_stay_within_the_session_part() {
     let input = lab.fake.inputs().remove(0);
     let part = session_part(&input);
     assert!(part.contains("Agent asks: ") && part.contains("left out]"), "{part}");
-    assert!(part.chars().count() <= 24_000, "{} characters", part.chars().count());
+    assert!(input::tokens(&input) <= input::INPUT_MAX, "{} tokens", input::tokens(&input));
 }
 
 /// Words that are not the user's are no ground of a quote.
@@ -4348,13 +4345,13 @@ fn a_language_correction_ends_with_the_users_language_too() {
     lab.check(t + 30 * MIN);
     let inputs = lab.fake.inputs();
     assert_eq!(inputs.len(), 2);
-    assert!(inputs[1].contains("Your answer used Hiragana letters") && inputs[1].ends_with("\n\nLanguage of the user: Korean"), "{}", inputs[1]);
+    assert!(inputs[1].contains("Your answer used Hiragana letters") && inputs[1].ends_with("\n</correction>\n<language>\nLanguage of the user: Korean\n</language>"), "{}", inputs[1]);
 }
 
 /// 0044 spec 5: the last line names the user's language when the user typed enough words in it.
 #[test]
 fn the_input_ends_with_the_users_language_when_the_user_wrote_in_it() {
-    const LINE: &str = "\n\nLanguage of the user: ";
+    const LINE: &str = "Language of the user: ";
     let korean = Language::of(Some(("ko-KR", "Korean")));
     let pasted = "why does this fail <pasted_content id=\"aa\">\n오류가 났고 다시 시도해도 계속 같은 오류가 납니다\n</pasted_content id=\"aa\">";
     for (language, prompt, asked, want) in [
@@ -4380,7 +4377,7 @@ fn the_input_ends_with_the_users_language_when_the_user_wrote_in_it() {
         lab.check(t + 30 * MIN);
         let input = lab.fake.inputs().remove(0);
         match want {
-            Some(name) => assert!(input.ends_with(&format!("{LINE}{name}")) && input.contains("\n\nGit facts:\n"), "{prompt}: {input}"),
+            Some(name) => assert!(input.ends_with(&format!("<language>\n{LINE}{name}\n</language>")) && input.contains("\n<git_facts>\n"), "{prompt}: {input}"),
             None => assert!(!input.contains("Language of the user"), "{prompt}: {input}"),
         }
     }

@@ -836,7 +836,7 @@ pub fn current_shape(text: &str, input: &str) -> String {
     }
     let mut changed = !o.contains_key("work");
     o.entry("work").or_insert(serde_json::json!(-1));
-    let shown = input.strip_prefix("Handoff document of work ").and_then(|r| r.split(':').next()?.parse::<i64>().ok());
+    let shown = input.strip_prefix("<document>\nHandoff document of work ").and_then(|r| r.split(':').next()?.parse::<i64>().ok());
     if let Some(id) = shown.filter(|_| o["work"] == -1) {
         o.insert("work".into(), serde_json::json!(id));
         changed = true;
@@ -848,4 +848,12 @@ pub fn current_shape(text: &str, input: &str) -> String {
         }
     }
     if changed { serde_json::Value::Object(o).to_string() } else { text.to_string() }
+}
+
+/// The body of a part of a summarizer input, empty without it: a tag counts only at the start of a line (0065 spec 2.2).
+pub fn part<'a>(input: &'a str, name: &str) -> &'a str {
+    let open = format!("<{name}>\n");
+    let Some(at) = input.match_indices(&open).map(|x| x.0).find(|&i| i == 0 || input[..i].ends_with('\n')) else { return "" };
+    let body = &input[at + open.len()..];
+    body.split_once(&format!("\n</{name}>")).expect("a part is closed").0
 }

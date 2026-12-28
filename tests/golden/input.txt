@@ -1,0 +1,45 @@
+<document>
+Handoff document of work 6:
+Goal: Print the bus passes
+changed (room: 5 items, 400 characters):
+agreed (room: 5 items, 577 characters):
+- [7] (agent) Bus passes are A6 cards
+tried (room: 4 items, 300 characters):
+open (room: 4 items, 240 characters):
+next (room: 4 items, 300 characters):
+</document>
+<turns>
+User: 버스 카드 여백은 5mm로 해 줘.
+  로고는 왼쪽에 둬.
+Assistant: 여백을 5mm로 바꿨습니다.
+  로고도 옮겼습니다.
+</turns>
+<standing_decisions>
+#1 Paper: Buy recycled paper only.
+#2 Ink: Black ink only.
+</standing_decisions>
+<known_items>
+- [3] fact, given: The laser printer jams on thick card: body
+</known_items>
+<git_facts>
+Uncommitted:
+- draft.txt
+Commits in this window:
+- passes.html
+  passes.html
+- first
+  first
+Pushed: no, 2 commits are on no remote
+</git_facts>
+<question>
+work: which work are the turns on at their end?
+- 6: Print the bus passes
+- 14: Reprint the timetable
+- 0: another task, not listed, that the turns moved on to
+</question>
+<correction>
+Your answer used Katakana letters; answer again in English or Korean, keeping work and goal as they are, translated where needed.
+</correction>
+<language>
+Language of the user: Korean
+</language>

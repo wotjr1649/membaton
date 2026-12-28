@@ -1,9 +1,11 @@
+<document>
 Handoff document:
 (empty)
-
-Session turns since then:
+</document>
+<turns>
 User: Add a unit test for the date parser.
 Assistant: Added a leap-year test; cargo test passes.
-
-Standing decisions:
+</turns>
+<standing_decisions>
 #1 Test names: Name every test after the behavior it checks.
+</standing_decisions>

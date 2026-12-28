@@ -1854,9 +1854,9 @@ def selfcheck():
               (real, "unrecognized arguments: --ledger" in no, stock() == before), (E["main_checkout"](E["REPO"]) / "artifacts" / "0055" / "ledger.jsonl", True, True))
         globals()["LEDGER"] = real
 
-    text = "Handoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n\nUser: Move the photos 99\n- [15] decision, confirmed: Upload retries\n\nwork: which work are the turns on?\n- 14: Move the photos"
+    text = "<document>\nHandoff document of work 12:\nGoal: Print the badges\nagreed (room: 5 items, 580 characters):\n- [13] (user) A badge shows\n</document>\n<turns>\nUser: Move the photos 99\n</turns>\n<known_items>\n- [15] decision, confirmed: Upload retries\n</known_items>\n<question>\nwork: which work are the turns on?\n- 14: Move the photos\n</question>"
     src = (E["REPO"] / "src" / "summarizer" / "digest.rs").read_text(encoding="utf-8")
-    check("the product's words of an input", [w in src for w in ('"Handoff document of work {work}:"', '"- {id}: {}\\n"', '\\n\\nwork: which work are the turns on at their end?\\n{lines}- 0: ', '"- [{}]{} {}"')], [True] * 4)
+    check("the product's words of an input", [w in src for w in ('"Handoff document of work {work}:"', '"- {id}: {}\\n"', '"work: which work are the turns on at their end?\\n{lines}- 0: ', '"- [{}]{} {}"')], [True] * 4)
     check("numbers in an input", [shown_ident(text)(x) for x in ("Print the badges", "A badge shows", "Move the photos", "Upload retries")], [12, 13, 14, 15])
     pats = all_patterns([ex["q1"]])
     good = {n: {"right": ["Every photo has a date"] * 3, "wrong": ["Photos have names"] * 3} for n in pats if n.startswith("q1")}

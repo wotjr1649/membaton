@@ -37,7 +37,14 @@ pub(super) struct Listed {
     confirmed: bool,
     words: String,
     /// Its line of the input.
-    line: String,
+    pub(super) line: String,
+    /// Whether the input shows it. One that was read and is not shown counts only where a new item is compared with what is there.
+    pub(super) shown: bool,
+}
+
+/// The item under this id that the input showed.
+fn shown(listed: &[Listed], id: i64) -> Option<&Listed> {
+    listed.iter().find(|o| o.shown && o.id == id)
 }
 
 /// A candidate of the listing: the item, whether the session was given it, and its writer (host, session) where a summary stored it.
@@ -45,12 +52,12 @@ type Found = (Listed, bool, Option<(String, String)>);
 
 fn listed(r: &rusqlite::Row) -> rusqlite::Result<Found> {
     let writer = if r.get(6)? { Some((r.get(7)?, r.get(8)?)) } else { None };
-    Ok((Listed { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, confirmed: r.get(4)?, words: r.get(9)?, line: String::new() }, r.get(5)?, writer))
+    Ok((Listed { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, body: r.get(3)?, confirmed: r.get(4)?, words: r.get(9)?, line: String::new(), shown: false }, r.get(5)?, writer))
 }
 
-/// The part `Known items:` of an input with the items it lists, empty without one: those the session was given or its summaries stored, newest
-/// first, then what search finds for the group's newest prompts (`prompts`, newest first). An item that does not fit whole is left out.
-pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rusqlite::Result<(Vec<Listed>, String)> {
+/// The known items for an input, with their lines: those the session was given or its summaries stored, newest first, then what search finds for
+/// the group's newest prompts (`prompts`, newest first). One that does not fit whole is not shown.
+pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rusqlite::Result<Vec<Listed>> {
     let conn = core.conn();
     let now = policy::clock(&conn, w)?.now;
     let host = p.host.as_str();
@@ -72,11 +79,10 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
             }
         }
     }
-    let mut part = String::from("Known items:");
-    let mut chars = part.chars().count();
+    let (mut chars, mut count) = (0, 0);
     let mut items = Vec::new();
     for (mut x, given, writer) in found {
-        if items.len() == KNOWN_MAX {
+        if count == KNOWN_MAX {
             break;
         }
         // an item that a summary stored is listed only while its writer is known to be normal (0041 spec 3); asking adopts a marker the
@@ -87,18 +93,15 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
             continue;
         }
         let marks = format!("{}{}", if x.confirmed { ", confirmed" } else { "" }, if given { ", given" } else { "" });
-        let line = sanitize::one_line(&clean(core, &format!("- [{}] {}{marks}: {}: {}", x.id, x.kind, x.title, x.body)));
-        let more = line.chars().count() + 1;
-        if chars + more <= PART_CHARS {
-            chars += more;
-            part.push('\n');
-            part.push_str(&line);
-            x.line = line;
-            items.push(x);
+        x.line = sanitize::one_line(&clean(core, &format!("- [{}] {}{marks}: {}: {}", x.id, x.kind, x.title, x.body)));
+        let more = x.line.chars().count() + 1;
+        x.shown = chars + more <= PART_CHARS;
+        if x.shown {
+            (chars, count) = (chars + more, count + 1);
         }
+        items.push(x);
     }
-    let part = if items.is_empty() { String::new() } else { format!("\n\n{part}") };
-    Ok((items, part))
+    Ok(items)
 }
 
 /// A proposal in its stored form, with what had to be read outside the outcome transaction.
@@ -162,7 +165,7 @@ pub(super) fn check_input(core: &Core, p: &Pending, a: &Answer, listed: &[Listed
     let mut candidates: Vec<Listed> = Vec::new();
     let mut add = |id: i64| {
         if candidates.len() < CANDIDATES && candidates.iter().all(|c| c.id != id) {
-            candidates.extend(listed.iter().find(|o| o.id == id).cloned());
+            candidates.extend(shown(listed, id).cloned());
         }
     };
     if !statements.is_empty() {
@@ -183,11 +186,7 @@ pub(super) fn check_input(core: &Core, p: &Pending, a: &Answer, listed: &[Listed
     }
     let known: Vec<&str> = candidates.iter().map(|c| c.line.as_str()).collect();
     let numbered: Vec<String> = statements.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect();
-    let mut input = format!("Known items:\n{}\n\nStatements:\n{}", known.join("\n"), numbered.join("\n"));
-    if !users.is_empty() {
-        input.push_str("\n\n");
-        input.push_str(&users.join("\n"));
-    }
+    let input = input::whole(&[("known_items", &known.join("\n")), ("statements", &numbered.join("\n")), ("user_entries", &users.join("\n"))]);
     // a value is given by a statement or by the user's own words, never by what a question or a choice says (0044 spec 1.4)
     let said = statements.iter().chain(users.iter().filter(|u| u.starts_with("User: "))).map(String::as_str).collect::<Vec<_>>().join("\n");
     Ok(Some(Check { candidates, input, said }))
@@ -366,7 +365,7 @@ pub(super) fn prepare(
     let ready = |x: &Proposal, judged: bool| {
         let (title, body) = (stored(core, &x.title, false), stored(core, &x.body, true));
         let words: String = stored(core, &x.words, false).chars().take(sanitize::WORDS_MAX).collect();
-        let replaced = listed.iter().find(|o| o.id == x.replaces);
+        let replaced = shown(listed, x.replaces);
         // the replaced item (its line and its words) counts as text the input showed, since its other parts must stay; the path check reads
         // `\` as `/`
         let shown = replaced.map_or(String::new(), |o| format!("{} {}", o.line, o.words).replace('\\', "/"));
@@ -445,7 +444,7 @@ pub(super) fn apply(core: &Core, tx: &Connection, p: &Pending, all: &Proposals, 
         let own = (0..all.list.len()).find(|&i| !taken[i] && all.list[i].replaces == x.replaces);
         let end = judge_one(core, tx, p, all, x, &format!("{event_id}-{}", own.unwrap_or(number) + 1), w)?;
         if !matches!(end, End::Unchanged) {
-            let title = all.listed.iter().find(|o| o.id == x.replaces).map_or("", |o| o.title.as_str());
+            let title = shown(&all.listed, x.replaces).map_or("", |o| o.title.as_str());
             named.push((new, title, if matches!(end, End::Refused) { End::Refused } else { End::Unchanged }));
         }
         if !matches!(end, End::Corrected | End::Older) {
@@ -494,7 +493,7 @@ fn judge_one(core: &Core, tx: &Connection, p: &Pending, all: &Proposals, x: &Pre
     let mut kind = x.kind.clone();
     let mut confirmed = false;
     if x.replaces == 0 {
-        // nothing new: every word occurs in one listed item
+        // nothing new: every word occurs in one item that was read for the input, shown or not
         for id in all.listed.iter().map(|o| o.id).chain(all.standing.iter().copied()) {
             let item: Option<(String, String)> = tx.query_row("SELECT title, body FROM memory WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((title, body)) = item {
@@ -505,7 +504,7 @@ fn judge_one(core: &Core, tx: &Connection, p: &Pending, all: &Proposals, x: &Pre
             }
         }
     } else {
-        let Some(old) = all.listed.iter().find(|o| o.id == x.replaces) else { return Ok(End::Refused) };
+        let Some(old) = shown(&all.listed, x.replaces) else { return Ok(End::Refused) };
         if said == words_of(&old.title, &old.body) {
             return Ok(End::Unchanged);
         }

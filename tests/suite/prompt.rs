@@ -1,9 +1,9 @@
 //! 0020 P6: the prompt's golden files, its digest and the one limit table.
 
-use crate::common::{T0, db};
+use crate::common::{T0, db, part as common_part};
 use membaton::handoff::{self, Actor, Ctx, Edit, Outcome, Section, Who};
 use membaton::language::Language;
-use membaton::summarizer::{self, Add, Answer};
+use membaton::summarizer::{self, Add, Answer, input};
 use serde_json::{Value, json};
 
 fn golden(name: &str) -> String {
@@ -23,6 +23,30 @@ fn expected_sha(instructions: &str, schema: &Value) -> String {
 fn the_instruction_equals_the_golden_files_byte_for_byte_in_each_language_form() {
     assert_eq!(summarizer::instructions(&Language::english()), golden("instruction-en.txt"));
     assert_eq!(summarizer::instructions(&korean()), golden("instruction-ko.txt"));
+}
+
+/// The fixed part of a call: at most 4,000 estimated tokens, whatever the user's language is called (0065 spec 3.1).
+#[test]
+fn the_instruction_and_the_schema_stay_within_their_limit_in_every_language_form() {
+    let schema = summarizer::schema().to_string();
+    for l in [Language::english(), korean(), Language::of(Some(("tzm-Tfng-MA", "Central Atlas Tamazight")))] {
+        let n = input::tokens(&(summarizer::instructions(&l) + &schema));
+        assert!(n <= input::FIXED_MAX, "{:?}: {n}", l.name);
+    }
+}
+
+/// Every rule group and part the contract's table names, in its order; no placeholder is left.
+#[test]
+fn both_instructions_hold_their_parts_in_order() {
+    let all = summarizer::instructions(&korean());
+    for (text, names) in [(all.as_str(), &["role", "input_format", "rules", "examples", "output"][..]), (summarizer::CHECK_INSTRUCTIONS, &["role", "input_format", "rules", "output"])] {
+        let tags: Vec<&str> = text.lines().filter(|l| l.starts_with('<')).collect();
+        let want: Vec<String> = names.iter().flat_map(|n| [format!("<{n}>"), format!("</{n}>")]).collect();
+        assert_eq!(tags, want);
+    }
+    let groups: Vec<&str> = common_part(&all, "rules").lines().filter(|l| !l.is_empty() && !l.starts_with("- ")).collect();
+    assert_eq!(groups, ["document", "agreed", "work", "items"]);
+    assert!(!all.contains(['{', '}']), "{all}");
 }
 
 #[test]
@@ -60,7 +84,7 @@ fn one_character_of_the_instruction_or_of_the_schema_changes_the_digest() {
     let (i, schema) = (summarizer::instructions(&Language::english()), summarizer::schema());
     let base = summarizer::prompt_sha(&i, &schema);
     let (head, tail) = i.split_at(i.len() / 2);
-    for changed in [format!("{head}x{tail}"), i.replacen("You", "you", 1), i.trim_end_matches('.').to_string()] {
+    for changed in [format!("{head}x{tail}"), i.replacen("You", "you", 1), i.trim_end_matches('>').to_string()] {
         assert_ne!(summarizer::prompt_sha(&changed, &schema), base, "{changed}");
     }
     let mut s = schema.clone();
@@ -79,7 +103,7 @@ fn the_limit_table_holds_the_contract_values_and_tells_them_in_the_instruction()
     let table: Vec<(&str, usize, usize)> = Section::ALL.iter().map(|s| (s.name(), s.limit().0, s.limit().1)).collect();
     assert_eq!(table, [("changed", 5, 400), ("agreed", 6, 600), ("tried", 4, 300), ("open", 4, 240), ("next", 4, 300)]);
     assert_eq!(handoff::GOAL_CHARS, 120);
-    let told = "Keep the document within its limits, using the room shown with each section: goal 120 characters; changed up to 5 items, 400 characters in all; agreed up to 6 items, 600 characters in all; tried up to 4 items, 300 characters in all; open up to 4 items, 240 characters in all; next up to 4 items, 300 characters in all.";
+    let told = "Keep within the room shown with each section: goal 120 characters; changed 5 entries, 400 characters in all; agreed 6, 600; tried 4, 300; open 4, 240; next 4, 300.";
     for l in [Language::english(), korean()] {
         assert!(summarizer::instructions(&l).contains(told), "{}", summarizer::instructions(&l));
     }

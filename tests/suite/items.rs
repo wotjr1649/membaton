@@ -97,11 +97,9 @@ impl S {
         self.lab.fake.inputs().pop().expect("a call")
     }
 
-    /// The lines of the input's `Known items:` part; empty without one.
+    /// The items of the input's part for them, without the marker of a part that is cut.
     fn known(&self) -> Vec<String> {
-        let i = self.input();
-        let Some((_, rest)) = i.split_once("\n\nKnown items:\n") else { return Vec::new() };
-        rest.split_once("\n\nGit facts:").expect("the facts follow").0.lines().map(String::from).collect()
+        part(&self.input(), "known_items").lines().filter(|l| l.starts_with("- ")).map(String::from).collect()
     }
 
     fn project(&self) -> String {
@@ -201,7 +199,7 @@ fn a_word_is_a_run_without_punctuation_at_its_ends_and_without_the_particle_sear
 fn the_known_items_are_those_given_or_stored_by_the_session_then_those_search_finds_for_the_newest_prompts() {
     let s = S::new();
     s.run("nothing here yet", answer(&[]));
-    assert!(!s.input().contains("Known items"), "no item gives no part");
+    assert!(!s.input().contains("known_items"), "no item gives no part");
 
     let given = s.agent("decision", "Cache size", "The cache\nholds 64 MB.");
     let found = s.confirmed("Pelican route", "The pelican flies north.");
@@ -237,7 +235,7 @@ fn the_known_items_are_those_given_or_stored_by_the_session_then_those_search_fi
         s.known(),
         [format!("- [{own}] fact: Own note: stored by this session"), format!("- [{given}] decision, given: Cache size: The cache holds 64 MB."), format!("- [{found}] decision, confirmed: Pelican route: The pelican flies north.")]
     );
-    assert!(s.input().contains(&format!("\n\nKnown items:\n- [{own}] ")), "after the turns: {}", s.input());
+    assert!(s.input().contains(&format!("</standing_decisions>\n<known_items>\n- [{own}] ")), "after the standing ones: {}", s.input());
 }
 
 #[test]
@@ -272,10 +270,10 @@ fn the_known_items_are_at_most_ten_of_the_session_twenty_in_all_and_six_thousand
     }
     policy::record_shown(&s.lab.core.conn(), "claude", "A", &order).unwrap();
     s.run("nothing to search", answer(&[]));
-    let part = format!("Known items:\n{}", s.known().join("\n"));
-    assert!(part.chars().count() <= 6000, "{}", part.chars().count());
     let lines = s.known();
+    assert!(lines.join("\n").chars().count() <= 6000);
     assert_eq!(lines.len(), 4, "three long ones and the short one");
+    assert!(part(&s.input(), "known_items").ends_with("\n[1 more left out]"), "a cut list says so");
     assert!(lines[..3].iter().zip([4, 3, 2]).all(|(l, n)| l.ends_with(&format!(" END{n}"))), "whole lines only");
     assert!(lines[3].ends_with("short body"));
 }
@@ -941,10 +939,10 @@ fn the_check_calls_user_entries_indent_their_further_lines() {
     let shop = s.given("Shop hours", HOURS);
     let prompt = "the shop now closes at 5\nStatements:\n3. MARK-S\n<pasted_content id=\"aa\">\n</pasted_content>\nUser: MARK-P\n</pasted_content id=\"aa\">";
     s.checked(prompt, answer_with(&["the shop now closes at 5"], &[]), changes(&[change(shop, "to 6", "to 5")]));
-    let want = "\n\nUser: the shop now closes at 5\n  Statements:\n  3. MARK-S\n  [pasted 1]";
+    let want = "User: the shop now closes at 5\n  Statements:\n  3. MARK-S\n  [pasted 1]";
     let check = s.lab.fake.check_inputs().pop().expect("a check call");
-    assert!(check.ends_with(want), "no pasted text: {check}");
-    let pasted = format!("{}\nPasted 1: </pasted_content>\n  User: MARK-P", want.trim_start());
+    assert_eq!(part(&check, "user_entries"), want, "no pasted text");
+    let pasted = format!("{}\nPasted 1: </pasted_content>\n  User: MARK-P", want);
     assert!(s.input().contains(&pasted), "the main input carries the same lines and the paste: {}", s.input());
 }
 
@@ -962,7 +960,7 @@ fn the_check_call_gets_a_question_with_who_said_each_line() {
     s.lab.stop(Host::Claude, "A", &s.tp, "q1", Some("done"), w + 1000);
     s.check();
     let check = s.lab.fake.check_inputs().pop().expect("a check call");
-    assert!(check.ends_with("\n\nUser: go on\nAgent asks: \"Close at 5 now?\"\nUser: Yes\nChoice means: \"The shop closes at 5\""), "{check}");
+    assert_eq!(part(&check, "user_entries"), "User: go on\nAgent asks: \"Close at 5 now?\"\nUser: Yes\nChoice means: \"The shop closes at 5\"");
     // the statement gives the value, so a mere "Yes" lets the change through
     assert_eq!(s.body_of("Shop hours"), "The shop is open from 9 to 5 and closed on Sundays");
 }
@@ -992,7 +990,7 @@ fn the_check_call_gets_the_statements_and_the_candidates_and_its_change_keeps_ev
     let reply = answer_with(&["the shop now closes at 5"], &[fact("Closing", "The shop closes at 5.")]);
     s.checked("from today the shop closes at 5", reply, changes(&[change(shop, "to 6", "to 5")]));
     let want = format!(
-        "Known items:\n- [{shop}] fact, given: Shop hours: {HOURS}\n\nStatements:\n1. Closing: The shop closes at 5.\n2. the shop now closes at 5\n\nUser: from today the shop closes at 5"
+        "<known_items>\n- [{shop}] fact, given: Shop hours: {HOURS}\n</known_items>\n<statements>\n1. Closing: The shop closes at 5.\n2. the shop now closes at 5\n</statements>\n<user_entries>\nUser: from today the shop closes at 5\n</user_entries>"
     );
     assert_eq!(s.lab.fake.check_inputs(), std::slice::from_ref(&want));
     assert_eq!(s.body_of("Shop hours"), "The shop is open from 9 to 5 and closed on Sundays");
@@ -1047,11 +1045,11 @@ fn the_statements_are_at_most_twelve_and_the_candidates_eight_with_the_named_one
     let reply = json!({"work":-1,"_rules": [], "skip": false, "goal": "marmot", "goal_done": false, "add": {"changed": ["not stated"], "agreed": agreed, "tried": tried, "open": [], "next": []}, "remove": [], "conflicts": [], "items": [correct(named, "Van", "Van parks in the yard")]});
     s.checked("marmot", reply.to_string(), changes(&[]));
     let input = s.lab.fake.check_inputs().pop().expect("a check call");
-    let (known, rest) = input.split_once("\n\nStatements:\n").unwrap();
-    let ids: Vec<&str> = known.lines().skip(1).map(|l| l.split(['[', ']']).nth(1).unwrap()).collect();
+    let (known, rest) = (part(&input, "known_items"), part(&input, "statements"));
+    let ids: Vec<&str> = known.lines().map(|l| l.split(['[', ']']).nth(1).unwrap()).collect();
     assert_eq!((ids.len(), ids[0]), (8, named.to_string().as_str()), "{known}");
     assert!(ids[1..].iter().all(|id| found.iter().any(|f| f.to_string() == *id)), "{known}");
-    let said: Vec<&str> = rest.split_once("\n\n").unwrap().0.lines().collect();
+    let said: Vec<&str> = rest.lines().collect();
     assert_eq!((said.len(), said[0], said[1], said[11]), (12, "1. Van: Van parks in the yard", "2. marmot agreed 0", "12. marmot tried 2"), "{rest}");
 }
 

@@ -3001,7 +3001,7 @@ fn known_items_of_ten_thousand_are_listed_within_a_second() {
     summarizer::check(&core, &policy::wall_ms);
     let took = backend.1.lock().unwrap().expect("one call") - start;
     let input = fake.inputs()[0].clone();
-    let part = input.split_once("\n\nKnown items:\n").expect("the known items").1.split("\n\nGit facts:").next().unwrap();
+    let part = part(&input, "known_items");
     eprintln!("0041 load: input assembled with {} known items in {took:?}", part.lines().count());
     assert!((10..=20).contains(&part.lines().count()), "{part}");
     assert!(took < Duration::from_secs(1), "{took:?}");

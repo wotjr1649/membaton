@@ -25,6 +25,7 @@ mod hook_lines;
 mod hooks;
 mod independence;
 mod inject;
+mod input;
 mod items;
 mod installer;
 mod knowledge;
