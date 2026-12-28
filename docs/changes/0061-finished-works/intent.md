@@ -8,6 +8,6 @@ The owner chose this as the next change, before T3 ([U306](../../specs/decisions
 - How that and the list at a start depend on each other: whether a session that gets the list begins one more work.
 - What each way to correct it would have changed on the works and starts on record.
 
-The way to correct it is the owner's choice, made on the results. The spec, its audit and the code follow it.
+The way to correct it is the owner's choice, made on the results: [U307](../../specs/decisions.md#u307), [spec](spec.md). Its audit and the code follow it.
 
 Not in this change without the owner's word: a new instruction for the summarizer (its release needs a paid re-measurement, [evaluation](../../specs/evaluation.md)), any paid run, a release, the update of the owner's PC, a deletion of works on record, T3.
