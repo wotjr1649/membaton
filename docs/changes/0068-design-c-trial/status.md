@@ -1,6 +1,6 @@
 # 0068 A trial of design C: Status
 
-- State: result known, **no effect**; final review under way. Opened on 2026-12-30 on the owner's word ([U331](../../specs/decisions.md#u331)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- State: **closed** on 2026-12-30, **no effect**; final review ACCEPT after one HOLD. Opened on 2026-12-30 on the owner's word ([U331](../../specs/decisions.md#u331)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - What stays: the summarizer of 0065. No code of design C was written; texts, script and answers lie in ignored `artifacts/0068/`.
 - P0, P1: spec audit PASS on `a1a985a` after two rounds on HOLD; script review ACCEPT on `e0ac668`. P2: at most 48 paid calls approved ([U332](../../specs/decisions.md#u332)).
 - P3, Luna at `medium`: 31 calls of 48, none failed, every answer in its form; two blind readers, 5 points looked at again.
