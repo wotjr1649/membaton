@@ -2,3 +2,8 @@
 # crate builds bundled C code (SQLite) with /MT.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# SQLite counts its memory under one lock for the whole process, on which connections wait for each other; nothing here
+# reads the counts (docs/specs/storage.md, Data model). Read by the build script of libsqlite3-sys.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

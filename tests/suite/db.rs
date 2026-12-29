@@ -54,6 +54,15 @@ fn two_creators_share_the_compact_layout() {
     assert_eq!(pragma(&db::open(&p).unwrap(), "integrity_check"), "ok");
 }
 
+/// 0070: SQLite counts its memory under one lock for the whole process, on which connections wait for each other, and nothing here reads the counts.
+#[test]
+fn sqlite_is_built_without_its_memory_statistics() {
+    let dir = TempDir::new("memstatus");
+    let c = db::open(&dir.path().join("m.db")).unwrap();
+    let off: bool = c.query_row("SELECT sqlite_compileoption_used('DEFAULT_MEMSTATUS=0')", [], |r| r.get(0)).unwrap();
+    assert!(off, "LIBSQLITE3_FLAGS of .cargo/config.toml did not reach the build of SQLite; is the variable set in this environment?");
+}
+
 #[test]
 fn open_sets_pragmas_schema_and_meta() {
     let dir = TempDir::new("db");
