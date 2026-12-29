@@ -27,7 +27,7 @@ The contract for how MemBaton is changed, checked, reviewed and released, and wh
 
 ## Gates
 
-- An independent reviewer audits the spec until PASS ([U15](decisions.md#u15); one audit for a small change); no product code before `status.md` records that PASS. Each plan step and then the whole change are reviewed independently until ACCEPT.
+- An independent reviewer audits the spec until PASS ([U15](decisions.md#u15); one audit for a small change); no product code before `status.md` records that PASS. Each plan step and then the whole change are reviewed independently until ACCEPT. The prompt of an audit or a review begins with `memory off` on a line of its own ([U336](decisions.md#u336)): its result stands in its report.
 - Ask the user only about P0 rulings, scope changes, a release and paid evaluation runs ([U95](decisions.md#u95)). Everything else inside the open change goes ahead: commits that passed their checks and review are pushed to main ([U94](decisions.md#u94); never force-push main), audits and reviews, fixes inside an audited spec, routine checks, and read-only measurement queries on the user's database (opened read-only, printing ids, states and counts, never memory text).
 
 ## Checks
