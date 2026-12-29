@@ -1350,6 +1350,11 @@ fn a_fresh_database_has_the_schema_8_tables_columns_and_indexes() {
     assert_eq!(names("standing_event"), ["seq", "project_id", "memory_id", "kind", "at_ms"]);
     assert_eq!(names("notice_seen"), ["host", "scope_id", "kind", "mark", "held", "held_upto"]);
     assert_eq!(names("notice_issued"), ["id", "host", "session_id", "kind", "scope_id", "mark", "issued_ms"]);
+    // by their exact names, which `columns` does not tell apart from another case
+    for t in ["decision_attest", "decision_flag", "standing_event", "notice_seen", "notice_issued"] {
+        let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "table {t}");
+    }
     let idx: BTreeSet<String> = index_sql(&c).into_iter().map(|i| i.0).collect();
     for i in INDEXES_8 {
         assert!(idx.contains(i), "index {i}");
@@ -1433,9 +1438,12 @@ fn many_openers_of_a_schema_7_database_migrate_to_8_once() {
 
 #[test]
 fn every_earlier_schema_reaches_12_in_one_open_with_one_backup() {
+    let new = TempDir::new("chain8-new");
+    let fresh = db::open(&new.path().join("fresh.db")).unwrap();
+    assert_delta_index(&fresh, "fresh");
+    assert!(backups(new.path()).is_empty(), "a new database has no backup");
     for n in 1..=11u8 {
         let dir = TempDir::new("chain8");
-        let fresh = db::open(&dir.path().join("fresh.db")).unwrap();
         let p = dir.path().join("m.db");
         {
             let c = at_schema(&p, n);
@@ -1792,22 +1800,22 @@ fn a_fresh_database_has_no_task_objects_and_neither_checkpoint_index_that_no_rea
     }
 }
 
-/// U133: the prompt delta index holds only the active decisions, on a fresh store and after every upgrade, and no other index serves it.
+/// U133: the prompt delta index holds only the active decisions, and no other index serves it.
+fn assert_delta_index(c: &Connection, how: &str) {
+    let cols: Vec<String> = c.prepare("SELECT name FROM pragma_index_info('memory_delta') ORDER BY seqno").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(cols, ["project_id", "seq", "host", "session_id", "expires_ms"], "{how}");
+    let defs: Vec<String> = c.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='memory_delta'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let flat = defs.iter().map(|d| d.replace(' ', "")).collect::<Vec<_>>();
+    assert!(flat.len() == 1 && flat[0].contains("kindIN('decision','preference')") && flat[0].contains("state='active'"), "{how}: {defs:?}");
+    let on_delta: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='memory' AND sql LIKE '%host%session_id%expires_ms%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(on_delta, 1, "{how}: no second index of the same columns");
+    assert_eq!(strings(c, "PRAGMA quick_check"), ["ok"], "{how}");
+}
+
+/// After every upgrade and a reopening; a new database is looked at in `every_earlier_schema_reaches_12_in_one_open_with_one_backup`.
 #[test]
-fn memory_delta_is_one_partial_index_of_active_decisions_after_a_fresh_open_and_every_upgrade() {
+fn memory_delta_is_one_partial_index_of_active_decisions_after_every_upgrade() {
     let dir = TempDir::new("delta-index");
-    let shape = |c: &Connection, how: &str| {
-        let cols: Vec<String> = c.prepare("SELECT name FROM pragma_index_info('memory_delta') ORDER BY seqno").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-        assert_eq!(cols, ["project_id", "seq", "host", "session_id", "expires_ms"], "{how}");
-        let defs: Vec<String> = c.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='memory_delta'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-        let flat = defs.iter().map(|d| d.replace(' ', "")).collect::<Vec<_>>();
-        assert!(flat.len() == 1 && flat[0].contains("kindIN('decision','preference')") && flat[0].contains("state='active'"), "{how}: {defs:?}");
-        let on_delta: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='memory' AND sql LIKE '%host%session_id%expires_ms%'", [], |r| r.get(0)).unwrap();
-        assert_eq!(on_delta, 1, "{how}: no second index of the same columns");
-        assert_eq!(strings(c, "PRAGMA quick_check"), ["ok"], "{how}");
-    };
-    let fresh = db::open(&dir.path().join("fresh.db")).unwrap();
-    shape(&fresh, "fresh");
     for n in 1..=10u8 {
         let p = dir.path().join(format!("from{n}.db"));
         {
@@ -1818,10 +1826,10 @@ fn memory_delta_is_one_partial_index_of_active_decisions_after_a_fresh_open_and_
             }
         }
         let c = db::open(&p).unwrap();
-        shape(&c, &format!("from schema {n}"));
+        assert_delta_index(&c, &format!("from schema {n}"));
         drop(c);
         // reopening changes nothing
-        shape(&db::open(&p).unwrap(), &format!("from schema {n}, reopened"));
+        assert_delta_index(&db::open(&p).unwrap(), &format!("from schema {n}, reopened"));
     }
 }
 
@@ -1852,22 +1860,6 @@ fn seed_9_tasks(c: &Connection) {
     }
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, task_id) VALUES ('codex','s4','w','p','x',0,0,0,0,4)", []).unwrap();
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','s0','w','p','x',0,0,0,0)", []).unwrap();
-}
-
-#[test]
-fn a_fresh_database_has_the_schema_10_columns_and_no_checkpoint_index_in_work_order() {
-    let dir = TempDir::new("fresh10");
-    let c = db::open(&dir.path().join("m.db")).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
-    let names = |t: &str| columns(&c, t).into_iter().map(|c| c.0).collect::<Vec<_>>();
-    // schema 10's `prompt_sha` is followed by schema 11's `dropped_turns`, schema 15's four counts and schema 20's three
-    let log = names("summary_log");
-    assert_eq!(log[log.len() - 9], "prompt_sha", "the digest of a call's prompt");
-    assert_eq!(columns(&c, "summary_log")[log.len() - 9].1, "TEXT");
-    // schema 10's `task.touched_ms` went with the task table
-    assert!(columns(&c, "task").is_empty());
-    // schema 10's work order index went with schema 16: no read uses it
-    assert!(index_sql(&c).iter().all(|i| i.0 != "memory_ckpt_worktree"));
 }
 
 #[test]
@@ -2150,7 +2142,7 @@ fn a_fresh_schema_11_summary_log_ends_with_the_nullable_dropped_turns_integer() 
     // schema 15's four counts and schema 20's three follow it
     let dropped = &log[log.len() - 8];
     assert_eq!((dropped.0.as_str(), dropped.1.as_str(), dropped.2, dropped.3.clone()), ("dropped_turns", "INTEGER", 0, None), "one nullable INTEGER without a default, after prompt_sha: {log:?}");
-    assert_eq!(log[log.len() - 9].0, "prompt_sha");
+    assert_eq!((log[log.len() - 9].0.as_str(), log[log.len() - 9].1.as_str()), ("prompt_sha", "TEXT"), "schema 10's digest of a call's prompt");
     c.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'codex', 's', 'skipped_legacy')", []).unwrap();
     assert_eq!(count(&c, "SELECT count(*) FROM summary_log WHERE dropped_turns IS NULL"), 1, "an unrelated row leaves it NULL");
 }
@@ -2211,15 +2203,6 @@ fn assert_schema_12_shape(c: &Connection, what: &str) {
     let idx: BTreeSet<String> = index_sql(c).into_iter().map(|i| i.0).collect();
     assert!(!idx.contains("summary_log_session"), "{what}: the per-session call index is dropped");
     assert!(idx.contains("summary_log_at"), "{what}: the time index stays");
-}
-
-#[test]
-fn a_fresh_database_is_schema_12_without_the_dropped_session_columns_and_index() {
-    let dir = TempDir::new("fresh12");
-    let c = db::open(&dir.path().join("m.db")).unwrap();
-    assert_schema_12_shape(&c, "fresh");
-    assert_eq!(columns(&c, "session").iter().rev().nth(6).map(|c| c.0.as_str()), Some("legacy"), "the kept columns keep their order, schema 11's legacy last before schema 13's three");
-    assert!(backups(dir.path()).is_empty());
 }
 
 #[test]
