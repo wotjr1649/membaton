@@ -37,14 +37,15 @@ No contract changes. The summarizer stays as [0065](../0065-host-text-in-summari
    3. Texts, inputs, points, order, script and both CLIs are fixed by their hashes before the first call, after the review; nothing of them changes afterwards. The answers of a host are sealed the same way before anybody reads them, and no call for it follows.
 5. **Reading and the result**, fixed before the first call.
    1. Two readers judge alone, from shuffled answers in one common form that shows no arm. Each case has points with their grade, *serious* or *light* as in [0066 spec 11.3](../0066-numbered-sentences/spec.md); a fault that no point names is graded by the same rule. Where they differ both look once more; then the higher grade counts. An answer has the grade of its worst fault.
-   2. The *known faults* are the remark of t3 turned into a demand and the entry of w2 left as not committed, on Luna also the paper limit of t3 kept. When both answers of N are there and show none of them, the host is **void**: the trial does not repeat what 0066 did.
+   2. The *known faults* are those that 0066 showed in all its runs: in t3 the remark turned into a demand for badges that can be told apart from last year's, in w2 the entry left as not committed, on Luna also the paper limit of t3 kept as one that binds. When both answers of N can be read and show none of them, the host is **void**: the trial does not repeat what 0066 did. A known fault is *gone* when N shows it here and every answer of C in that case can be read and is free of it.
    3. C has **no effect** on a host when one of these holds:
       - more than one of its answers is serious;
       - one makes a demand of a remark, either way (t3, t8);
       - one loses a rule or limit that still holds in w3, l1, t4 or t9;
+      - one in t3, t4, t8, t9, w3 or l1 does not have the form of its schema;
       - more than 3 (Luna) or 2 (Haiku) have light faults alone;
       - it shows every known fault that N shows here, so nothing got better.
-   4. Else the host is **open** when an answer of C in t3, t4, t8, t9, w3 or l1 is missing, more than one of C is missing in all, or an answer of N is missing and the other shows no known fault. Else C has an **effect**.
+   4. Else the host is **open** when no known fault is gone, an answer of C in t3, t4, t8, t9, w3 or l1 is missing, or more than one of C is missing in all. Else C has an **effect**.
    5. *B does as much* on a host when all its answers are there, none is serious and at most one has light faults.
    6. What follows: no effect on Luna: the owner is told and the change ends. An effect on both hosts: the owner is asked whether to go on, with B recommended first when it does as much on both, since it needs no new code beyond that of 0066, else with C. The owner is told then that B was not asked in w3, l1 and t4, and that 0066, whose rows it keeps, lost no rule in the first two. An effect on Luna alone, void or open: the owner is told as it is and decides.
 6. **What it cannot show.**
