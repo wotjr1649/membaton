@@ -32,7 +32,7 @@ The contract for how MemBaton is changed, checked, reviewed and released, and wh
 
 ## Checks
 
-Both must pass with no warnings once per change, after the steps are integrated and before the push. Before a step review and in a fix round, also one after that run, Clippy and the tests that the change affects pass, chosen by filter; a failed test is run again alone after its correction. Reviewers read those logs and rerun only what they need ([U276](decisions.md#u276), [U227](decisions.md#u227)):
+Both must pass with no warnings once per change, after the steps are integrated and before the push. Before a step review and in a fix round, also one after that run, Clippy and the tests that the change affects pass, chosen by filter; a failed test is run again alone after its correction. Reviewers read those logs and rerun only what they need ([U276](decisions.md#u276), [U227](decisions.md#u227)). On a developer's computer every run has `RUST_TEST_THREADS=8` in its environment ([U326](decisions.md#u326)):
 
 ```text
 cargo test
