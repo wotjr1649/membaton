@@ -67,6 +67,8 @@ If two projects have the same folder name, the agent is told to ask you. `membat
 
 ### Updating stored memories
 
+Schema 20 adds room for the parts of the tokens of a summary call: reasoning, read from a cache and written to one. No text is added and no stored row changes. An older executable cannot open it.
+
 Schema 19 adds room for when a work was left for another one or opened, for which edits wrote something and for when a session came to a worktree and got its work, and two indexes. No text is added and no stored row changes: a work that was left before the update stands back only once two hours were worked on others. An older executable cannot open it.
 
 Schema 18 adds a mark for the memory items of which a session was given only the title, and an index for the list of titles at a start; no stored row changes. An older executable cannot open it.
