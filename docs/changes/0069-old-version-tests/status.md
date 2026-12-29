@@ -1,6 +1,6 @@
 # 0069 Tests of old versions: Status
 
-- State: work done, final review under way. Opened on 2026-12-30 on the owner's word ([U326](../../specs/decisions.md#u326), [U331](../../specs/decisions.md#u331)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- State: **closed** on 2026-12-30, final review ACCEPT. Opened on 2026-12-30 on the owner's word ([U326](../../specs/decisions.md#u326), [U331](../../specs/decisions.md#u331)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - P0: spec audit **PASS** by [U15](../../specs/decisions.md#u15): the second round had two small corrections of wording, applied and checked.
 - P1: the owner approved the list and keeps the support of every schema ([U333](../../specs/decisions.md#u333)).
 - P2: four tests gone, two of them moved into others, and two made smaller, as [spec 5](spec.md) names them. Seventeen planted defects, each caught by the test that went or changed and by the one that stays. Review **ACCEPT** at `cc4c55f`.
