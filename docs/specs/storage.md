@@ -10,7 +10,7 @@ All times are integer UTC milliseconds.
 PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
 PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
 PRAGMA cache_size=-32768; -- a database larger than SQLite's small default cache is otherwise read from the file again for each question; the cache holds at most 32 MB and grows only with the pages read
--- the bundled SQLite is compiled with SQLITE_DEFAULT_MEMSTATUS=0 ([env] of .cargo/config.toml, U334): it counts its memory under one lock for the whole process;
+-- the bundled SQLite is compiled with SQLITE_DEFAULT_MEMSTATUS=0 ([env] of .cargo/config.toml, U334), since otherwise it counts its memory under one lock for the whole process;
 -- MemBaton reads no memory statistics and sets no heap limit
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
   -- schema_version, tokenizer_version, next_seq, high_water_ms, jump_since_ms, jump_last_w_ms, prune_hold_until_ms, last_prune_ms,
