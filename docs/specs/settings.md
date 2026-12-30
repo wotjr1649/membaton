@@ -54,6 +54,7 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `summarizer.max_output_tokens` | 8000 (500-64000; [reasoning included](summarizer-backends.md#effort-and-output)) | No |
 | `summarizer.idle_minutes` | 5 (1-1440) | No |
 | `summarizer.stuck_retry_minutes` / `.limit_retry_minutes` | 360 / 60 | No |
+| `summarizer.quota_hold_percent` | 95 (10-100; [`codex` and `claude`](summarizer-backends.md#quota-hold)) | No |
 | `summarizer.timeout_seconds` | 120 (10-600) | No |
 | `summarizer.codex_path` / `.claude_path` | none (`summarizer test` fills them) | No |
 
