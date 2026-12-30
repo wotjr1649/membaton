@@ -285,7 +285,7 @@ fn detect_proposes_one_order_the_plans_first_and_an_api_last() {
         let lines: Vec<&str> = out.lines().collect();
         let from = lines.iter().position(|l| l.starts_with("summarizer.backends")).unwrap() + 1;
         assert_eq!(lines[from..lines.len() - 1], want, "{env}");
-        assert_eq!(*lines.last().unwrap(), "Put the keys into `summarizer` in ~/.membaton/settings.json, in place of those of the same name, then run `membaton summarizer test`.");
+        assert_eq!(*lines.last().unwrap(), "Put the keys into the \"summarizer\" object of ~/.membaton/settings.json, in place of those of the same name (without that object, add \"summarizer\": { } around them), then run `membaton summarizer test`.");
         // what is to be pasted is a list that the settings take
         for l in lines.iter().filter_map(|l| l.find("\"backends\"").filter(|_| !l.starts_with("summarizer")).map(|at| &l[at..])) {
             std::fs::write(home.join("settings.json"), format!("{{\"summarizer\": {{{l}}}}}")).unwrap();

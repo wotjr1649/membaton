@@ -99,7 +99,7 @@ pub fn report(home: &Path, user_codex_home: &Path, path_var: Option<&OsStr>, can
         Err(reason) => out.push(format!("summarizer.backends is invalid: {reason}")),
     }
     out.extend(order(&ready));
-    out.push("Put the keys into `summarizer` in ~/.membaton/settings.json, in place of those of the same name, then run `membaton summarizer test`.".into());
+    out.push("Put the keys into the \"summarizer\" object of ~/.membaton/settings.json, in place of those of the same name (without that object, add \"summarizer\": { } around them), then run `membaton summarizer test`.".into());
     out.join("\n")
 }
 

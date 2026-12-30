@@ -1,5 +1,9 @@
 # 0082 One order for every failure: Status
 
-- State: open since 2026-12-30 on the owner's word ([U350](../../specs/decisions.md#u350)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- State: **closed** on 2026-12-30, final review ACCEPT; opened on the same day on the owner's word ([U350](../../specs/decisions.md#u350)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - P0: the spec audit is PASS at `a78929d` after one HOLD (detect did not give the API's order as a line to paste, and three changes of behavior had no test).
-- Apart from the code: the check of [U352](../../specs/decisions.md#u352) is a script that the owner runs, since it needs the plan's token, which no agent reads. It keeps the shape of the stream and the rate-limit event only. The owner is asked again with its result.
+- P1: a backend that rests after failures is passed over like a stopped or limited one, a run whose failure leaves its backend held goes on with the next one, and detect proposes one order. The new and changed tests failed first. The first review found that a failure whose first record was lost could still move on; corrected with a failing test.
+- Amended while building: detect shows the keys for `summarizer` and not the object, since a second object in the file hides the first (spec 4.4).
+- Checks: the whole `cargo test` passed (2,416 passed, 0 failed) before that amendment, which only its own tests followed; Clippy without warnings. The load tests: at the first run one of 20 took 1.08 s against its bound of 1 s while the whole run was much slower than usual; it passed alone three times, and the whole load run after it passed with all 20. No bound was changed. One hook-line test failed once on a file that Windows still held, passed alone and in the whole run.
+- Not seen: a real outage of a vendor. In no release yet; the release is asked for apart.
+- Apart from the code: the check of [U352](../../specs/decisions.md#u352) is a script that the owner runs, since it needs the plan's token, which no agent reads. It keeps the shape of the stream and the rate-limit event only. The owner is asked again with its result. The list on the owner's PC is the owner's to set ([U351](../../specs/decisions.md#u351)).
