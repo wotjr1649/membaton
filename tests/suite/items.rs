@@ -1293,6 +1293,8 @@ fn a_shutdown_a_forget_or_memory_off_between_the_calls_applies_no_change() {
         s.checked("the shop", said("the shop closes at 5"), if ends { Step::TimeLimit } else { changes(&[change(shop, "to 6", "to 5")]) });
         assert_eq!((s.outcomes(), s.body_of("Shop hours"), s.checks()), (vec!["written".to_string()], HOURS.to_string(), usize::from(ends)), "{stage}");
         assert_eq!(s.lab.rows("A"), 0, "{stage}");
+        let counted = "SELECT count(*) FROM meta WHERE k LIKE 'summary\\_stop%' ESCAPE '\\' OR k LIKE 'summary\\_limit%' ESCAPE '\\' OR k LIKE 'summary\\_breaker%' ESCAPE '\\'";
+        assert_eq!(s.lab.n(counted), 0, "{stage}");
     }
     // a forget or memory off before the check call: it is not made, and the answer is stale; after it: both rows are
     for (stage, how, checks) in [("check", "forget", 0), ("check", "off", 0), ("apply", "forget", 1)] {

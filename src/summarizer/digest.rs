@@ -1845,7 +1845,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         log(core, host, RECHECK_FAILED);
                     }
                     // one that the stop of the daemon prevented or ended is no more than a correction that was not made
-                    void |= second.is_err() || matches!(second, Ok(None)) && !core.summarizer.stopping();
+                    void |= !matches!(second, Ok(Some(_))) && !core.summarizer.stopping();
                     if let Ok(Some((r2, l2, at2))) = second {
                         let row2 = |outcome| LogRow::of(core, outcome, Some(&again), &r2, l2).at(at2);
                         match judge(&r2) {
