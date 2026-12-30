@@ -5,6 +5,6 @@ With Luna at `medium` a summary still loses a rule that the user laid down in ab
 This change is that trial and nothing else: a text, synthetic inputs and scripts, all in private evidence, and at most 100 paid calls, approved before the first.
 
 - Without an effect the owner is told and the change ends.
-- With one the owner is asked whether to go on. That would take product code and a larger measurement, each approved apart.
+- With one a second stage on twelve more cases follows, if the owner approved it with the first; then the owner is asked whether to go on. That would take product code and a larger measurement, each approved apart.
 
 Not in this change: product code, a contract, a default model or effort, Haiku, a release, a deletion.
