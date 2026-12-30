@@ -1,0 +1,17 @@
+# 0086 Summaries with Luna at the level of Haiku: Plan
+
+Follow [process](../../specs/process.md); branch `0086-luna-accuracy`, evidence in ignored `artifacts/0086/`.
+
+| Step | Deliverable | Gate |
+| --- | --- | --- |
+| P0 | [Spec](spec.md), with the owner's marks | Independent audit PASS in [status](status.md) |
+| P1 | The eighteen cases, checked by a second reader; points, right and planted states; relay, runner, sheets, count; all of it run from freeze to count with the fake CLI | Review ACCEPT, then the files are fixed by hash |
+| P2 | The owner's approval of the screen | Asked with runs, calls, plans used and what it shows; no answer is no approval |
+| P3 | The screen: 180 runs, two readings, the count | [Spec 4](spec.md#4-what-the-screen-decides-fixed-before-the-first-call), told to the owner |
+| P4 | The winner's change of the product, with the owner's word on the decision it changes, contract and spec first | Audit PASS before code; review ACCEPT; the [checks](../../specs/process.md#checks) once |
+| P5 | The sealed set; may be written beside P1 to P4, by authors who see nothing of them | Review of the set and of the proof's script ACCEPT |
+| P6 | The owner's approval of the proof | Asked apart |
+| P7 | The proof: 640 runs, two readings, the count | [Spec 5.3](spec.md#5-the-proof) |
+| P8 | The result to the owner; proven contract text into docs/specs; status closed | Final review ACCEPT; push to main |
+
+When M wins, P4 has no code. When no arm comes through, the owner decides after P3.
