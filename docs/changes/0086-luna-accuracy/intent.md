@@ -9,6 +9,6 @@ The change has two results:
 1. Luna's summaries meet the mark that the owner sets beside Haiku, or the owner is told that they do not and by how much, and decides what Codex summaries use.
 2. A set of cases, sealed and written by somebody who has not seen the instruction, with points fixed before, by which this change and later ones are judged.
 
-It goes in this order: a screen of four candidates beside today's way (about 200 paid runs, no product code), then the spec and the code of the one that wins, then the proof on the sealed cases beside Haiku (about 640 paid runs). Each paid part is approved apart, before it starts.
+It goes in this order: a screen of three candidates beside today's way (180 paid runs, no product code), then the spec and the code of the one that wins, then the proof on the sealed cases beside Haiku (about 640 paid runs). Each paid part is approved apart, before it starts.
 
 Not in this change: a design that failed before (numbered sentences, design C, a call that only draws out rules), a release, the update of the owner's PC, a deletion, the rest of T2 and T4, and the comparison with other products.
