@@ -674,11 +674,11 @@ fn a_cut_answer_that_came_as_the_daemon_stops_is_in_the_ledger_and_its_turns_wai
 }
 
 /// The answer of the second send was cut too, whether or not the backend says what it cost, or never came; the stop comes with it or as late as
-/// right before the outcome is stored.
+/// right before the outcome is stored. What came is judged as without a stop; only a call that the stop itself ended leaves nothing (0071 spec 2).
 #[test]
 fn a_second_cut_answer_that_came_as_the_daemon_stops_is_in_the_ledger_too() {
-    let row = |n: Option<i64>| ("cut".to_string(), true, n.map(|_| 10), n.map(|_| 5), n.map(|_| 3), n.map(|_| 2), n.map(|_| 1));
-    for (step, more) in [(Step::Cut, Some(row(Some(1)))), (Step::CutUncounted, Some(row(None))), (Step::TimeLimit, None)] {
+    let row = |outcome: &str, n: Option<i64>| (outcome.to_string(), true, n.map(|_| 10), n.map(|_| 5), n.map(|_| 3), n.map(|_| 2), n.map(|_| 1));
+    for (step, cost) in [(Step::Cut, Some(1)), (Step::CutUncounted, None), (Step::TimeLimit, None)] {
         for (probe, nth) in [("replied", 1), ("judged", 0)] {
             let (lab, _tp, t) = malformed_lab();
             let (core, n) = (Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
@@ -690,11 +690,83 @@ fn a_second_cut_answer_that_came_as_the_daemon_stops_is_in_the_ledger_too() {
             lab.fake.push(Step::Cut);
             lab.fake.push(step.clone());
             lab.check(t + 20 * MIN);
-            let want: Vec<Paid> = [row(Some(1))].into_iter().chain(more.clone()).collect();
-            assert_eq!((paid(&lab), lab.fake.limits()), (want, vec![8000, 16_000]), "{probe}");
-            assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed<>0"), lab.edits()), (1, 0, 0), "{probe}");
+            let came = !(matches!(step, Step::TimeLimit) && probe == "replied");
+            let want: Vec<Paid> = [row("cut", Some(1))].into_iter().chain(came.then(|| row("malformed", cost))).collect();
+            assert_eq!((paid(&lab), lab.fake.limits()), (want, vec![8000, 16_000]), "{step:?} {probe}");
+            assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed<>0"), lab.edits()), (1, i64::from(came), 0), "{step:?} {probe}");
         }
     }
+}
+
+/// 0071 spec 2: a reply that came as the daemon stops, or before, is stored as without a stop and not paid for again.
+#[test]
+fn a_reply_that_came_as_the_daemon_stops_is_stored_once() {
+    for probe in ["replied", "judged"] {
+        for (step, outcome, edits, left) in [(fake::checkpoint("a goal"), "written", 1, 0), (Step::Skip, "skip", 0, 0), (Step::BadSchema, "malformed", 0, 1), (Step::Other, "failed", 0, 1), (Step::Setup("x"), "setup_error", 0, 1)] {
+            let (mut lab, _tp, t) = malformed_lab();
+            let core = Arc::downgrade(&lab.core);
+            p2f2_at(&lab, probe, move || core.upgrade().unwrap().summarizer.stop());
+            lab.fake.push(step);
+            lab.check(t + 20 * MIN);
+            assert_eq!((lab.outcomes(), lab.edits(), lab.rows("A")), (vec![outcome.to_string()], edits, left), "{outcome} {probe}");
+            if left == 0 {
+                lab.reopen();
+                lab.check(t + 40 * MIN);
+                assert_eq!((lab.fake.inputs().len(), lab.outcomes().len()), (1, 1), "{outcome} {probe}: not sent again");
+            }
+        }
+    }
+}
+
+/// 0071 spec 2.1: what the stop itself ended is no record of anything, and the turns are summarized after the restart.
+#[test]
+fn a_call_that_the_stop_ends_leaves_nothing() {
+    for step in [Step::TimeLimit, Step::Unreached] {
+        let (mut lab, _tp, t) = malformed_lab();
+        let core = Arc::downgrade(&lab.core);
+        p2f2_at(&lab, "replied", move || core.upgrade().unwrap().summarizer.stop());
+        lab.fake.push(step);
+        lab.check(t + 20 * MIN);
+        assert!(lab.outcomes().is_empty() && untouched(&lab) && lab.rows("A") == 1 && lab.col("A", "fails").as_deref() == Some("0"), "{:?}", lab.outcomes());
+        lab.reopen();
+        lab.check(t + 40 * MIN);
+        assert_eq!((lab.outcomes(), lab.rows("A")), (vec!["written".to_string()], 0));
+    }
+}
+
+/// 0071 spec 2.3: a language correction that the stop keeps from being made, or ends, leaves the first answer to be applied without it.
+#[test]
+fn a_stop_at_a_language_correction_applies_the_first_answer_without_it() {
+    let english = || fake::checkpoint("an english goal");
+    for (second, nth, rows, calls) in [(None, 0, vec!["written"], 1), (Some(Step::TimeLimit), 1, vec!["written"], 2), (Some(Step::Unreached), 1, vec!["written"], 1), (Some(english()), 1, vec!["language", "written"], 2)] {
+        let how = format!("{second:?}");
+        let (lab, _tp, t) = malformed_lab();
+        let (core, n) = (Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
+        lab.core.summarizer.set_test_probe(Arc::new(move |at: &str| {
+            if at == "replied" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == nth {
+                core.upgrade().unwrap().summarizer.stop();
+            }
+        }));
+        lab.fake.push(fake::checkpoint("\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}"));
+        second.into_iter().for_each(|s| lab.fake.push(s));
+        lab.check(t + 20 * MIN);
+        assert_eq!((lab.outcomes(), lab.fake.inputs().len(), lab.edits(), lab.rows("A")), (rows.into_iter().map(String::from).collect::<Vec<_>>(), calls, 1, 0), "{how}");
+        assert!(untouched(&lab), "{how}");
+    }
+}
+
+/// 0071 spec 2.5: the transcript grew while the call was out and the stop ends its judgment: the paid call is in the ledger, nothing is applied.
+#[test]
+fn an_answer_whose_transcript_grew_before_the_stop_is_stale() {
+    let (lab, tp) = p2f3_source();
+    append(&tp, &[cu("SYNTHETIC-OLD")]);
+    let core = Arc::downgrade(&lab.core);
+    lab.tap(move || {
+        append(&tp, &[cu("SYNTHETIC-APPEND")]);
+        core.upgrade().unwrap().summarizer.stop();
+    });
+    lab.check(lab.t + 20 * MIN);
+    assert_eq!((lab.outcomes(), lab.edits(), lab.rows("A")), (vec!["stale".to_string()], 0, 1));
 }
 
 #[test]

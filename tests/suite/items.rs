@@ -1,14 +1,15 @@
 //! 0041 P2: the knowledge items of a summary (spec sections 3 to 7). Synthetic data; the backend is the in-process fake.
 #![cfg(debug_assertions)]
 use crate::common::*;
-use crate::digest::{Lab, MIN, append};
+use crate::digest::{Doc, Lab, MIN, append};
 
 use membaton::core::Core;
 use membaton::exclusion;
 use membaton::policy::{self, ItemInput, Origin, Trust};
 use membaton::scope::{Host, GitState};
 use membaton::search::bigram;
-use membaton::summarizer::backend::fake::Step;
+use membaton::summarizer::backend::fake::{Fake, Step};
+use membaton::summarizer::backend::{Backend, Reply, Request};
 use membaton::summarizer::{self, parse_answer, setup};
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -1266,14 +1267,33 @@ fn a_check_call_that_ends_in_an_item_that_is_not_allowed_names_its_kind_and_coun
     assert_eq!(s.lab.log_text().matches("failed (Codex produced an item MemBaton does not allow: sleep); the summary is applied without it").count(), 3);
 }
 
+/// The fake as the backend of a daemon that stops when a check call arrives.
+struct StopsAtCheck(Arc<Fake>, std::sync::Weak<Core>);
+
+impl Backend for StopsAtCheck {
+    fn call(&self, req: &Request) -> Reply {
+        if req.schema["properties"].get("changes").is_some() {
+            self.1.upgrade().unwrap().summarizer.stop();
+        }
+        Doc(self.0.clone()).call(req)
+    }
+}
+
 #[test]
 fn a_shutdown_a_forget_or_memory_off_between_the_calls_applies_no_change() {
-    // shutdown during the check call: nothing is recorded or applied
-    let s = S::new();
-    let shop = s.given("Shop hours", HOURS);
-    s.at("attempt", 2, |core, _| core.summarizer.stop());
-    s.checked("the shop", said("the shop closes at 5"), changes(&[change(shop, "to 6", "to 5")]));
-    assert_eq!((s.outcomes(), s.body_of("Shop hours"), s.checks()), (vec![], HOURS.to_string(), 0));
+    // a shutdown before the check call, or one that ends it: the answer applies without it, and the call leaves no row (0071 spec 2.3)
+    for (ends, stage, nth) in [(false, "check", 1), (false, "attempt", 2), (true, "", 0)] {
+        let s = S::new();
+        let shop = s.given("Shop hours", HOURS);
+        if ends {
+            s.lab.core.summarizer.set_test_backend("anthropic", Arc::new(StopsAtCheck(s.lab.fake.clone(), Arc::downgrade(&s.lab.core))));
+        } else {
+            s.at(stage, nth, |core, _| core.summarizer.stop());
+        }
+        s.checked("the shop", said("the shop closes at 5"), if ends { Step::TimeLimit } else { changes(&[change(shop, "to 6", "to 5")]) });
+        assert_eq!((s.outcomes(), s.body_of("Shop hours"), s.checks()), (vec!["written".to_string()], HOURS.to_string(), usize::from(ends)), "{stage}");
+        assert_eq!(s.lab.rows("A"), 0, "{stage}");
+    }
     // a forget or memory off before the check call: it is not made, and the answer is stale; after it: both rows are
     for (stage, how, checks) in [("check", "forget", 0), ("check", "off", 0), ("apply", "forget", 1)] {
         let s = S::new();

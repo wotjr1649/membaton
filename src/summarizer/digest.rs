@@ -1636,11 +1636,13 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
         }
         let after = std::cell::Cell::new(None);
+        // the daemon stopped and this call did not come to a reply of its own: a killed one returns at the time limit
+        let ended = |r: &Reply| core.summarizer.stopping() && (!r.reached || matches!(&r.result, Err(Failure::Transient(m)) if m == backend::TIME_LIMIT));
         let seen = std::cell::RefCell::new(Vec::<Seen>::new());
         let (instructions, schema) = (instructions(&core.language), schema());
         // the last gate before the provider (the first call, a fallback, a correction): the age of the group at the very time this attempt is stamped,
         // the startup retention and the clock rule's value; none is sent for a group known to be past the interval, and nothing is charged. No
-        // connection is held into the call
+        // connection is held into the call. None too for a call that the stop of the daemon ended: it leaves no record but the vendor's episode
         let call = |input: &str, again: bool| -> rusqlite::Result<Option<_>> {
             core.summarizer.probe("attempt");
             let at = now();
@@ -1650,6 +1652,15 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             let limit = if again { s.max_output_tokens.saturating_mul(2).min(crate::settings::MAX_OUTPUT_TOKENS) } else { s.max_output_tokens };
             let (mut r, latency, a) = attempt(core, s, b, &*backend, host, (&instructions, &schema), input, limit, &keys);
             core.summarizer.probe("replied");
+            if ended(&r) {
+                if r.reached {
+                    let mut conn = core.conn();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    vendor_reached(&tx, s, b, "", now())?;
+                    tx.commit()?;
+                }
+                return Ok(None);
+            }
             if a.is_some() {
                 after.set(a);
             }
@@ -1673,16 +1684,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
             stored.is_ok()
         };
-        // the daemon stops before the outcome is stored: the answer of a second send that was cut too was paid for
-        let leave = |input: &str, r: &Reply, latency: Option<i64>, at: i64| {
-            if matches!(r.result, Err(Failure::Cut(_))) {
-                store_cut(&[LogRow::of(core, "cut", Some(input), r, latency).at(at)]);
-            }
-            Ok(Ran::Held)
-        };
         // a call of the run itself: an answer cut at the output limit is in the ledger, with an `other_work` row still `held`, before the same input
         // goes out once more with twice the limit
-        let send = |input: &str, shown: &Shown, list: &[Other], held: &mut Option<LogRow>| -> rusqlite::Result<Sent> {
+        let send = |input: &str, holds: &dyn Fn() -> rusqlite::Result<Rev>, held: &mut Option<LogRow>| -> rusqlite::Result<Sent> {
             let Some((r, latency, at)) = call(input, false)? else { return Ok(Sent::Past) };
             if !matches!(r.result, Err(Failure::Cut(_))) {
                 return Ok(Sent::Got(r, latency, at));
@@ -1696,7 +1700,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 return Ok(Sent::Ended(Ran::Held));
             }
             // the checks before every attempt; from here on nothing sends this paid input again at once
-            let go = revalidate(shown, list).and_then(|rev| if matches!(rev, Rev::Ok) { recheck(core, s, b, p, now()).map(Some) } else { Ok(None) });
+            let go = holds().and_then(|rev| if matches!(rev, Rev::Ok) { recheck(core, s, b, p, now()).map(Some) } else { Ok(None) });
             Ok(match go {
                 Ok(Some(Gate::Go)) => match call(input, true) {
                     Ok(Some((r, latency, at))) => Sent::Got(r, latency, at),
@@ -1721,14 +1725,11 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 }
             })
         };
-        let (mut reply, mut latency, mut at1) = match send(&input, &shown, list, &mut None)? {
+        let (mut reply, mut latency, mut at1) = match send(&input, &|| revalidate(&shown, list), &mut None)? {
             Sent::Got(r, l, at) => (r, l, at),
             Sent::Past => return Ok(Ran::Held),
             Sent::Ended(ran) => return Ok(ran),
         };
-        if core.summarizer.stopping() {
-            return leave(&input, &reply, latency, at1);
-        }
         // an answer about a listed work: nothing of it is applied yet; the run calls once more, with that document and without the list (0051
         // spec 5.2, 5.3). `early` ends the run without that call's answer
         let (mut before, mut first, mut early) = (None, None, None);
@@ -1736,7 +1737,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             before = Some(LogRow::of(core, "other_work", Some(&input), &reply, latency).at(at1));
             let void = || Fin { void: true, ..Fin::new(vec![], Fails::Keep) };
             // a database error from here on leaves the paid call to the ledger
-            let mut ended = None;
+            let mut gone = None;
             let mut ask = || -> rusqlite::Result<()> {
                 let live = {
                     let conn = core.conn();
@@ -1750,11 +1751,16 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         (shown, list) = (named, &[]);
                         (head, asked) = (text, choice(core, &shown, list));
                         input = compose(&head, &asked, "");
-                        let ready = live && matches!(revalidate(&shown, list)?, Rev::Ok) && matches!(recheck(core, s, b, p, now())?, Gate::Go);
-                        match if ready { send(&input, &shown, list, &mut before)? } else { Sent::Past } {
+                        // that the turns are on this work was read from the first document and the list: they must still hold too
+                        let holds = || match revalidate(&first_shown, &others.lines)? {
+                            Rev::Ok => revalidate(&shown, list),
+                            rev => Ok(rev),
+                        };
+                        let ready = live && matches!(holds()?, Rev::Ok) && matches!(recheck(core, s, b, p, now())?, Gate::Go);
+                        match if ready { send(&input, &holds, &mut before)? } else { Sent::Past } {
                             Sent::Got(r, l, at) => (reply, latency, at1) = (r, l, at),
                             Sent::Past => early = Some(void()),
-                            Sent::Ended(ran) => ended = Some(ran),
+                            Sent::Ended(ran) => gone = Some(ran),
                         }
                     }
                 }
@@ -1764,10 +1770,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 log(core, host, RECHECK_FAILED);
                 early = Some(void());
             }
-            if core.summarizer.stopping() {
-                return leave(&input, &reply, latency, at1);
-            }
-            if let Some(ran) = ended {
+            if let Some(ran) = gone {
                 return Ok(ran);
             }
             first = Some(a);
@@ -1837,12 +1840,13 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                     let again = compose(&head, &asked, &core.language.note(script));
                     // a correction for a group that expired meanwhile, or whose last gate could not be read, is not made: the reached first reply is
                     // recorded once and nothing of it is applied
-                    let second = call(&again, false).unwrap_or_else(|_| {
+                    let second = call(&again, false);
+                    if second.is_err() {
                         log(core, host, RECHECK_FAILED);
-                        None
-                    });
-                    void |= second.is_none();
-                    if let Some((r2, l2, at2)) = second {
+                    }
+                    // one that the stop of the daemon prevented or ended is no more than a correction that was not made
+                    void |= second.is_err() || matches!(second, Ok(None)) && !core.summarizer.stopping();
+                    if let Ok(Some((r2, l2, at2))) = second {
                         let row2 = |outcome| LogRow::of(core, outcome, Some(&again), &r2, l2).at(at2);
                         match judge(&r2) {
                             Ok(a2) if !a2.skip => {
@@ -1901,7 +1905,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         }
                         // its failure, stop and limit are its own: nothing of them reaches the session or the backend's state
                         let (r, latency, _) = attempt(core, s, b, &*backend, host, (CHECK_INSTRUCTIONS, &check_schema()), input, s.max_output_tokens, &keys);
-                        Some((r, latency, at))
+                        (!ended(&r)).then_some((r, latency, at))
                     };
                     match items::check_input(core, p, &answer, &known, &turns.users, now()).and_then(|found| match found {
                         Some(asked) => check_call(core, p, &eid, &asked, &ready, &check),
@@ -1953,6 +1957,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         fin.seen = seen.take();
         // the shown document is the snapshot of the whole input: every outcome (a skip, a malformed answer, a failure) is judged against it
         fin.shown = Some(shown.clone());
+        fin.before = named.is_some().then(|| first_shown.clone());
         // the source can have changed while the call was out: a newly observable excluding or uncertain lineage record voids the result (one stale
         // row, nothing of it applied); a plain append is judged and the result applies. A judgment that cannot finish voids it too; the reached
         // call's accounting is recorded exactly once either way
@@ -1967,9 +1972,6 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
         let after = after.get().filter(|_| fin.stop.is_none());
         core.summarizer.probe("judged");
-        if core.summarizer.stopping() {
-            return leave(&input, &reply, latency, at1);
-        }
         let (rows, seen_all, hint_all) = (fin.rows.clone(), fin.seen.clone(), fin.hint);
         // the provider's deadline, which an unstored wait or pause would lose
         let given = hint_all.max(fin.limit.flatten());
@@ -2058,6 +2060,8 @@ pub(super) struct Fin {
     pub(super) void: bool,
     /// The document the input showed (0028 spec 3): the outcome is stale when it no longer holds, whatever the outcome is.
     pub(super) shown: Option<Shown>,
+    /// The document of the first input when a second call showed another: the outcome is stale when it no longer holds either.
+    before: Option<Shown>,
     /// The authors of the texts in the input's list and the listed work a second call showed (0051 spec 5.7): the outcome is stale when one of
     /// them is no longer normal, or that work no longer live.
     listed: Vec<(String, String)>,
@@ -2066,7 +2070,7 @@ pub(super) struct Fin {
 
 impl Fin {
     pub(super) fn new(rows: Vec<LogRow>, fails: Fails) -> Fin {
-        Fin { take: Take::Keep, fails, rows, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0, seen: vec![], hint: None, defer: None, void: false, shown: None, listed: vec![], named: None }
+        Fin { take: Take::Keep, fails, rows, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0, seen: vec![], hint: None, defer: None, void: false, shown: None, before: None, listed: vec![], named: None }
     }
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
         Fin { stop: Some(cause), ..Fin::new(rows, Fails::Keep) }
@@ -2129,6 +2133,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                     true
                 })
                 && f.shown.as_ref().or(f.write.as_ref().map(|wr| &wr.shown)).map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))?
+                && f.before.as_ref().map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))?
                 && authors_normal(core, &tx, &f.listed)?
                 // a work that the turns did not have must be live
                 && f.named.map_or(Ok(true), |id| -> rusqlite::Result<bool> {
@@ -2242,8 +2247,10 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         None if rows.iter().any(|r| r.latency_ms.is_some()) => end_pause(&tx, b)?,
         None => {}
     }
-    if let Some(r) = rows.get(f.fin_row).filter(|r| r.latency_ms.is_some()) {
-        vendor_reached(&tx, s, b, r.outcome, w)?;
+    // any reached call starts the vendor's episode; only the final outcome, when it is one of a reached call, ends it
+    let reached = |r: &&LogRow| r.latency_ms.is_some();
+    if rows.iter().any(|r| reached(&r)) {
+        vendor_reached(&tx, s, b, rows.get(f.fin_row).filter(reached).map_or("", |r| r.outcome), w)?;
     }
     breaker_apply(&tx, b, &f.seen, w)?;
     items_apply(core, &tx, h, b, &f.seen, w)?;

@@ -257,7 +257,12 @@ pub(crate) fn begin(lab: &Lab, host: Host, sid: &str, goal: &str) -> i64 {
 
 /// A lab with the Claude session A on a work and the Codex session B on another, in that order.
 pub(crate) fn works_ab() -> (Lab, i64, i64, i64) {
-    let lab = Lab::new(json!({}));
+    works_ab_with(json!({}))
+}
+
+/// The same with these summarizer settings.
+fn works_ab_with(settings: Value) -> (Lab, i64, i64, i64) {
+    let lab = Lab::new(settings);
     let t = lab.t;
     start(&lab, Host::Claude, "A", t);
     start(&lab, Host::Codex, "B", t);
@@ -1570,7 +1575,7 @@ fn a_cut_answer_for_another_work_is_sent_again_and_each_paid_call_is_in_the_ledg
 /// The same call, cut as the daemon stops, at its first or its second send: every paid call is in the ledger, and the turns wait.
 #[test]
 fn a_cut_answer_for_another_work_that_comes_as_the_daemon_stops_is_in_the_ledger_with_the_first_call() {
-    for (stop_at, rows, limits) in [(1, vec!["other_work", "cut"], vec![8000, 8000]), (2, vec!["other_work", "cut", "cut"], vec![8000, 8000, 16_000])] {
+    for (stop_at, rows, limits) in [(1, vec!["other_work", "cut"], vec![8000, 8000]), (2, vec!["other_work", "cut", "malformed"], vec![8000, 8000, 16_000])] {
         let (lab, t, _, b) = works_ab();
         turn(&lab, Host::Claude, "A", "p1", t + 1000);
         lab.fake.push(reply(json!({"work": b})));
@@ -4505,19 +4510,27 @@ fn a_later_entry_that_goes_along_keeps_its_place_in_the_new_work() {
     assert_eq!((texts(&lab, work_of(&lab, "A").unwrap()), texts(&lab, a)), (four.map(String::from).to_vec(), vec!["open of goal A".to_string()]));
 }
 
-/// The work the turns had can be gone when a second call's answer, which was shown another one, is stored.
+/// The work the turns had can be gone before the second call or its outcome: that the turns are on another one was read from it (0071 spec 1).
 #[test]
-fn an_answer_is_stored_also_when_the_work_that_the_turns_leave_is_gone() {
-    let (lab, t, a, b) = works_ab();
-    turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"work": b})));
-    lab.fake.push(reply(json!({"work": b, "add": {"tried": ["by the summary"]}})));
-    let core = lab.core.clone();
-    lab.tap(move || {
-        core.conn().execute_batch(&format!("UPDATE turn SET work_id=NULL; UPDATE session SET work_id=NULL WHERE work_id={a}; DELETE FROM handoff_rev; DELETE FROM handoff_event; DELETE FROM handoff_item WHERE work_id={a}; DELETE FROM handoff WHERE id={a}")).unwrap();
-    });
-    lab.check(t + 20 * MIN);
-    assert_eq!((outcomes(&lab).last().map(String::as_str), texts(&lab, b)), (Some("written"), vec!["open of goal B".to_string(), "by the summary".into()]), "{:?}", outcomes(&lab));
+fn an_answer_for_another_work_is_stale_when_the_work_that_the_turns_leave_is_gone() {
+    for nth in [0, 1] {
+        let (lab, t, a, b) = works_ab();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        lab.fake.push(reply(json!({"work": b})));
+        if nth == 1 {
+            lab.fake.push(reply(json!({"work": b, "add": {"tried": ["by the summary"]}})));
+        }
+        when(&lab, "replied", nth, move |core| {
+            core.conn().execute_batch(&format!("UPDATE turn SET work_id=NULL; UPDATE session SET work_id=NULL WHERE work_id={a}; DELETE FROM handoff_rev; DELETE FROM handoff_event; DELETE FROM handoff_item WHERE work_id={a}; DELETE FROM handoff WHERE id={a}")).unwrap();
+        });
+        lab.check(t + 20 * MIN);
+        assert_eq!((outcomes(&lab), texts(&lab, b)), (vec!["stale".to_string(); nth + 1], vec!["open of goal B".to_string()]), "{nth}");
+        // the next look has no document to show, and the turns still get to their work
+        lab.fake.push(reply(json!({"work": b})));
+        lab.fake.push(reply(json!({"work": b, "add": {"tried": ["by the summary"]}})));
+        lab.check(t + 40 * MIN);
+        assert_eq!((texts(&lab, b), turns_of(&lab, "A").len()), (vec!["open of goal B".to_string(), "by the summary".into()], 0), "{nth}");
+    }
 }
 
 /// 3.3: beside the open turn of a session that was there before, the tool takes another session's entry only for a call that names the work.
@@ -5392,4 +5405,123 @@ fn an_outcome_that_is_rolled_back_leaves_no_mark() {
     lab.fake.push(finished(&[]));
     lab.check(t + 60 * MIN);
     assert!(mark_of(&lab, a).is_some() && ended(&lab, a), "{:?}", outcomes(&lab));
+}
+
+// ---- 0071: the document shown first, a stop of the daemon and the vendor notice ----
+
+/// Runs `f` when the daemon reaches `stage` for the `nth` time, from 0.
+fn when(lab: &Lab, stage: &'static str, nth: usize, f: impl Fn(&membaton::core::Core) + Send + Sync + 'static) {
+    let (core, n) = (std::sync::Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
+    lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |at: &str| {
+        if at == stage && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == nth {
+            f(&core.upgrade().unwrap());
+        }
+    }));
+}
+
+/// A stop, pause or circuit count of any backend.
+fn held_calls(lab: &Lab) -> i64 {
+    lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary\\_stop%' ESCAPE '\\' OR k LIKE 'summary\\_limit%' ESCAPE '\\' OR (k LIKE 'summary\\_breaker%' ESCAPE '\\' AND json_extract(v, '$.streak')<>0)")
+}
+
+/// Spec 1: a summary goes to another work only while what the first answer was read from still holds, up to the outcome.
+#[test]
+fn a_first_document_or_list_that_changes_keeps_the_summary_from_another_work() {
+    for (change, stage, nth, rows, calls) in [
+        ("entry", "replied", 0, vec!["stale"], 1),
+        ("title", "replied", 0, vec!["stale"], 1),
+        ("entry", "cut", 0, vec!["other_work", "cut"], 2),
+        ("title", "cut", 0, vec!["other_work", "cut"], 2),
+        ("entry", "replied", 1, vec!["stale", "stale"], 2),
+        ("addition", "replied", 0, vec!["other_work", "written"], 2),
+        ("addition", "replied", 1, vec!["other_work", "written"], 2),
+    ] {
+        let how = format!("{change} at {stage} {nth}");
+        let (lab, t, a, b) = works_ab();
+        start(&lab, Host::Codex, "S3", t + 100);
+        let c = begin(&lab, Host::Codex, "S3", "goal C");
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        let (edit, s) = match change {
+            "entry" => (json!({"work": a, "remove": [entry(&lab, "open of goal A")]}), ses(&lab, Host::Codex, "B")),
+            "addition" => (json!({"work": a, "add": {"next": ["more in A"]}}), ses(&lab, Host::Codex, "B")),
+            _ => (json!({"work": c, "goal": "goal C, reworded"}), ses(&lab, Host::Codex, "S3")),
+        };
+        when(&lab, stage, nth, move |core| {
+            handoff_edit_call(core, &s, serde_json::from_value(edit.clone()).unwrap()).unwrap();
+        });
+        lab.fake.push(reply(json!({"work": b})));
+        if stage == "cut" {
+            lab.fake.push(Step::Cut);
+        }
+        if calls == 2 && stage == "replied" {
+            lab.fake.push(reply(json!({"add": {"next": ["for B"]}})));
+        }
+        lab.check(t + 20 * MIN);
+        assert_eq!((outcomes(&lab), lab.fake.inputs().len()), (rows.iter().map(|r| r.to_string()).collect::<Vec<_>>(), calls), "{how}");
+        let applied = change == "addition";
+        assert_eq!((texts(&lab, b).contains(&"for B".into()), turns_of(&lab, "A").len()), (applied, usize::from(!applied)), "{how}");
+        if !applied {
+            // the next look starts over with what the document is now
+            lab.fake.push(reply(json!({"work": b})));
+            lab.fake.push(reply(json!({"add": {"next": ["for B"]}})));
+            lab.check(t + 40 * MIN);
+            assert_eq!((texts(&lab, b).contains(&"for B".into()), work_of(&lab, "A"), turns_of(&lab, "A").len()), (true, Some(b), 0), "{how}");
+        }
+    }
+}
+
+/// Spec 2.4: the second call cannot be done without. The first is in the ledger, nothing is applied, and the turns are summarized after the restart.
+#[test]
+fn a_stop_before_or_during_the_second_call_records_the_first_and_applies_nothing() {
+    for (second, nth, calls) in [(None, 0, 1), (Some(Step::TimeLimit), 1, 2), (Some(Step::Unreached), 1, 1)] {
+        let how = format!("{second:?}");
+        let (mut lab, t, a, b) = works_ab();
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        when(&lab, "replied", nth, |core| core.summarizer.stop());
+        lab.fake.push(reply(json!({"work": b, "add": {"next": ["of the first answer"]}})));
+        second.into_iter().for_each(|s| lab.fake.push(s));
+        lab.check(t + 20 * MIN);
+        assert_eq!((outcomes(&lab), lab.fake.inputs().len(), held_calls(&lab)), (vec!["stale".to_string()], calls, 0), "{how}");
+        assert_eq!((texts(&lab, a).len(), texts(&lab, b).len(), turns_of(&lab, "A"), lab.n("SELECT fails FROM session WHERE session_id='A'")), (1, 1, vec![Some(a)], 0), "{how}");
+        lab.fake = membaton::summarizer::backend::fake::Fake::new([]);
+        lab.reopen();
+        lab.fake.push(reply(json!({"work": b})));
+        lab.fake.push(reply(json!({"add": {"next": ["for B"]}})));
+        lab.check(t + 40 * MIN);
+        assert_eq!((texts(&lab, b).contains(&"for B".into()), turns_of(&lab, "A").len(), outcomes(&lab)), (true, 0, ["stale", "other_work", "written"].map(String::from).to_vec()), "{how}");
+    }
+}
+
+/// Spec 3: the text went to another vendor with every call that reached it, whatever the row of the outcome is.
+#[test]
+fn every_reached_call_of_another_vendor_starts_its_episode() {
+    for (how, rows) in [("withheld", vec!["setup_error", "stale", "failed"]), ("unreached", vec!["setup_error", "other_work", "failed"]), ("stopped", vec!["setup_error"])] {
+        let (lab, t, _, b) = works_ab_with(json!({"backends": ["claude", "openai"], "cross_vendor": true}));
+        turn(&lab, Host::Claude, "A", "p1", t + 1000);
+        lab.fake.push(Step::Setup("x"));
+        match how {
+            "withheld" => {
+                lab.sql(&format!("UPDATE handoff SET goal_host='codex', goal_session='Z' WHERE id={b}; UPDATE handoff_item SET host='codex', session_id='Z' WHERE work_id={b}"));
+                let marker = exclusion::marker_path(&lab.home(), Host::Codex, "Z");
+                when(&lab, "replied", 1, move |_| {
+                    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+                    std::fs::write(&marker, "x").unwrap();
+                });
+                lab.fake.push(reply(json!({"work": b})));
+            }
+            "unreached" => {
+                lab.fake.push(reply(json!({"work": b})));
+                lab.fake.push(Step::Unreached);
+            }
+            _ => {
+                when(&lab, "replied", 1, |core| core.summarizer.stop());
+                lab.fake.push(Step::TimeLimit);
+            }
+        }
+        lab.check(t + 20 * MIN);
+        assert_eq!(outcomes(&lab), rows, "{how}");
+        assert_eq!(lab.n("SELECT count(*) FROM meta WHERE k='summary_vendor_open'"), 1, "{how}: the episode");
+        assert_eq!(lab.n("SELECT count(*) FROM meta WHERE k='summary_vendor_backend' AND v='openai'"), 1, "{how}");
+        assert_eq!(turns_of(&lab, "A").len(), 1, "{how}");
+    }
 }
