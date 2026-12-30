@@ -1,5 +1,10 @@
 # 0078 Release 0.29.0: Status
 
-- State: open, P1. Opened on 2026-12-30 on the owner's word ([U345](../../specs/decisions.md#u345)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
-- P0: no dependency and no host has moved. The spec audit is PASS at `489132d` after one HOLD (the notes told of works that lived on too long, which never happened to a user).
-- Next: P1, commit A and its checks.
+- State: **closed** on 2026-12-30, final review ACCEPT; opened on the same day on the owner's word ([U345](../../specs/decisions.md#u345)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- P0: no dependency and no host had moved, nor right before commit A. The spec audit is PASS at `489132d` after one HOLD (the notes told of works that lived on too long, which never happened to a user).
+- P1: at commit A, `25d93e0`, all passed at the first run: Clippy without warnings, the whole `cargo test` with the workflow's toolchain and an English locale (2,402 passed, 0 failed), `release.py --check`, and the update from 0.28.1 with the way back, `summarizer status` in it. Review ACCEPT.
+- P2: `audit.yml` and the release workflow passed on A at the first try; `release.py` verified the hash, the installer and the build attestation and made commit B `ceb5ee7`; [v0.29.0](https://github.com/wotjr1649/membaton/releases/tag/v0.29.0) was published on B with its notes, its files checked again after the publication, and both [catalogs](https://github.com/wotjr1649/marketplace/commit/0c00f2fc97232afdc4cd9cf514db2fb6669d8017) pin it at B. The review of these results is ACCEPT.
+- P3: `membaton update` updated both plugins and the exe on 2026-12-30 with the attestation verified. Doctor: 0.29.0, API 3, schema 20, integrity ok. Every count of sessions, turns, items, documents and entries is as before, and no copy was made. `membaton summarizer status` agrees with doctor's lines of the same moment and with the pending sessions of the count.
+- Not run: the load tests at A, which ran on the same sources in 0077; the local toolchain and locale, the breakaway tests, c8 and `codex_tools.py` (spec 3). Not seen yet on the PC: a new session or a summary by the new version.
+- Seen on the PC: the age of the oldest waiting session also counts a session whose turn still runs, so it can look like a delay that it is not. That is the contract's count, as doctor's; it is looked at in the next change.
+- Next: the answer that [U346](../../specs/decisions.md#u346) asks for, then the monthly cap of an API and the hold of Codex ([U344](../../specs/decisions.md#u344)). Due apart: the count of *after* of [0059 spec](../0059-memory-in-sight/spec.md) 6.2, at the latest on 2027-01-11, which names this update too.
