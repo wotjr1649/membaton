@@ -195,7 +195,7 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     sql(&format!("UPDATE meta SET v='{}' WHERE k='summary_stop_ms_claude'; DELETE FROM session;", now - 3_600_000));
     let (_, out) = status(&home);
     assert!(out.contains("1. claude (haiku, low): stopped, tried again at the next look: the token was rejected; also at its usage limit until "), "{out}");
-    assert!(out.starts_with("The next summary waits for anthropic") && out.trim_end().ends_with("\nNo session waits."), "{out}");
+    assert!(out.starts_with("The next summary waits for anthropic") && out.trim_end().ends_with("\nNo session has work waiting."), "{out}");
     sql("DELETE FROM meta WHERE k='summary_limit_until_claude'");
     assert!(status(&home).1.starts_with("The next summary goes to claude (haiku, low)."), "{}", status(&home).1);
     // only held ones
@@ -215,7 +215,7 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     let bare = TempDir::new("status-bare");
     std::fs::write(bare.path().join("settings.json"), json!({"summarizer": {"backends": ["claude"]}}).to_string()).unwrap();
     let (code, out) = status(bare.path());
-    assert_eq!((code, out.trim_end()), (Some(0), "The next summary goes to claude (haiku, low).\n1. claude (haiku, low): ready. No summary call in the last 30 days.\nNo session waits."));
+    assert_eq!((code, out.trim_end()), (Some(0), "The next summary goes to claude (haiku, low).\n1. claude (haiku, low): ready. No summary call in the last 30 days.\nNo session has work waiting."));
     assert!(!bare.path().join("membaton.db").exists());
     // a file that is no database
     std::fs::write(bare.path().join("membaton.db"), "no database at all, but long enough to be looked at as one".repeat(40)).unwrap();

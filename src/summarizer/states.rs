@@ -55,20 +55,20 @@ impl<'a> Route<'a> {
     }
 }
 
-/// The first backend of the list that is neither stopped nor limited.
+/// The route over the list, from the holds as they are stored.
 pub fn route<'a>(conn: &Connection, list: &'a [String], w: i64) -> rusqlite::Result<Route<'a>> {
-    for b in list {
-        let h = holds(conn, b, w)?;
+    over(list.iter().map(|b| holds(conn, b, w).map(|h| (b.as_str(), h))))
+}
+
+/// The first backend that is neither stopped nor limited.
+fn over<'a>(held: impl IntoIterator<Item = rusqlite::Result<(&'a str, Holds)>>) -> rusqlite::Result<Route<'a>> {
+    for x in held {
+        let (b, h) = x?;
         if !h.passed_over() {
-            return Ok(leads(b, &h));
+            return Ok(h.rest.map_or(Route::To(b), |u| Route::Wait(b, u)));
         }
     }
     Ok(Route::Closed)
-}
-
-/// The route when it reaches a backend that is not passed over.
-fn leads<'a>(b: &'a str, h: &Holds) -> Route<'a> {
-    h.rest.map_or(Route::To(b), |u| Route::Wait(b, u))
 }
 
 /// A backend with its model and effort, as the user is told them.
@@ -84,7 +84,8 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
     let unread = |e: rusqlite::Error| format!("the database cannot be read: {e}");
     let conn = if path.is_file() { Some(Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(unread)?) } else { None };
     let mut lines = Vec::new();
-    let mut route = Route::Closed;
+    // the holds as the daemon's next look finds them: a stop that it lifts is gone
+    let mut next = Vec::new();
     for (i, b) in s.list().iter().enumerate() {
         let (h, lifted, last) = match &conn {
             None => (Holds::default(), false, None),
@@ -93,9 +94,7 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
                 (holds(c, b, now).map_err(unread)?, since.is_some_and(|t| files_changed(home, t)), last_call(c, b, now).map_err(unread)?)
             }
         };
-        if route == Route::Closed && (h.stop.is_none() || lifted) && h.limit.is_none() {
-            route = leads(b, &h);
-        }
+        next.push(Ok((b.as_str(), Holds { stop: h.stop.clone().filter(|_| !lifted), ..h })));
         let mut held = Vec::new();
         match &h.stop {
             Some(cause) if lifted => held.push(format!("stopped, tried again at the next look: {cause}")),
@@ -113,7 +112,7 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
         Err(reason) => format!("MemBaton's summarizer is stopped: {reason}."),
         Ok(l) if l.is_empty() => NO_BACKEND.to_string(),
         Ok(_) if s.leftover_daily_stop => wait::LEFTOVER_TEXT.to_string(),
-        Ok(_) => match route {
+        Ok(_) => match over(next).map_err(unread)? {
             Route::To(b) => format!("The next summary goes to {}.", named(&s, b)),
             Route::Wait(b, u) => format!("The next summary waits for {} until {}, after repeated failures.", named(&s, b), zone.at(u)),
             Route::Closed => "Summaries wait: no listed backend is available.".to_string(),
@@ -121,7 +120,7 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
     };
     lines.insert(0, head);
     lines.push(match &conn {
-        None => "No session waits.".to_string(),
+        None => "No session has work waiting.".to_string(),
         Some(c) => waiting(c, zone, now).map_err(unread)?,
     });
     Ok(lines.join("\n"))
@@ -140,7 +139,7 @@ fn last_call(conn: &Connection, b: &str, now: i64) -> rusqlite::Result<Option<(i
 fn waiting(conn: &Connection, zone: &Zone, now: i64) -> rusqlite::Result<String> {
     let (pending, oldest, delayed, next, ..) = crate::doctor::wait_counts(conn, now)?;
     let mut out = match (pending, oldest) {
-        (0, _) | (_, None) => "No session waits".to_string(),
+        (0, _) | (_, None) => "No session has work waiting".to_string(),
         (n, Some(t)) => format!("Waiting: {n} session{}, the oldest for {} min", if n == 1 { "" } else { "s" }, (now - t).max(0) / 60_000),
     };
     if let Some(t) = next {
