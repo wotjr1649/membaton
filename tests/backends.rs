@@ -152,7 +152,7 @@ impl Rig {
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = backend::read_env(&self.home);
-        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), max_output: 8000, timeout, keys: &keys, reserve: false };
+        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), max_output: 8000, timeout, keys: &keys, hold_at: None };
         claude::prepare(&self.core, &s).call(&req)
     }
 
@@ -249,7 +249,7 @@ fn claude_runs_the_section_16_command_line_in_its_own_folder_with_only_the_token
     let schema = summarizer::schema().to_string();
     let want = [
         "-p", "--model", "haiku", "--effort", "low", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#,
-        "--no-session-persistence", "--output-format", "json", "--json-schema", &schema, "--system-prompt", &instr(),
+        "--no-session-persistence", "--output-format", "stream-json", "--verbose", "--json-schema", &schema, "--system-prompt", &instr(),
     ];
     assert_eq!(argv[1..], want);
     assert_eq!(l["config_dir"], json!(claude::claude_home(&rig.home).to_string_lossy()), "always MemBaton's Claude folder");
@@ -268,7 +268,7 @@ fn claude_runs_the_section_16_command_line_in_its_own_folder_with_only_the_token
 #[test]
 fn claude_without_the_token_is_the_setup_error_and_starts_no_process() {
     let rig = Rig::new(json!({}));
-    let no_token = Reply { result: Err(Failure::Setup(claude::NO_TOKEN)), reached: false };
+    let no_token = Reply { result: Err(Failure::Setup(claude::NO_TOKEN)), reached: false, quota: None };
     assert_eq!(rig.call(), no_token, "no .env");
     rig.env_file("ANTHROPIC_API_KEY=sk-ant-other\n");
     assert_eq!(rig.call(), no_token, "another key only");
@@ -328,9 +328,13 @@ fn claude_results_are_classified_and_only_status_subtype_and_prefix_are_logged()
     assert!(matches!(c(claude_err(json!(500), "x", "success")), Err(Failure::Transient(_))));
     assert!(matches!(c(claude_err(Value::Null, "usage limit reached", "success")), Err(Failure::Transient(_))), "a limit with status null stays transient");
     assert_eq!(c(json!({"type": "result", "is_error": false})), Err(Failure::Unusable(Usage::default())), "no structured_output");
-    for out in ["not json", "[1]", "{}{}", ""] {
+    for out in ["not json", "[1]", "{}{}", "", "{\"type\":\"system\"}\n{\"type\":\"rate_limit_event\"}\n", "{\"is_error\":false,\"structured_output\":{}}"] {
         assert!(matches!(claude::classify(out.as_bytes()).0, Err(Failure::Transient(_))), "{out:?}");
     }
+    // 0084: the last result line counts, whatever stands around it
+    let line = |v: i64| json!({"type": "result", "is_error": false, "structured_output": {"n": v}}).to_string();
+    let out = format!("Warning: x\n{}\r\n{}\n[2]\n{}\n{{\"type\": \"result\"\n", json!({"type": "system", "is_error": true}), line(1), line(2));
+    assert_eq!(claude::classify(out.as_bytes()).0.unwrap().text, r#"{"n":2}"#);
     let (_, note) = claude::classify(claude_err(Value::Null, "Failed to authenticate: CANARY-7731", "success").to_string().as_bytes());
     assert_eq!(note.as_deref(), Some("claude result is_error: api_error_status null, subtype success, prefix Failed to authenticate"));
     // through the fake: the log names the status, never the result text
@@ -373,7 +377,7 @@ fn an_effort_or_limit_that_claude_does_not_take_is_its_setup_error() {
     // a word the CLI would run at its default is refused before a process starts
     let rig = Rig::new(json!({"claude": {"effort": "minimal"}}));
     rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
-    assert_eq!(rig.call(), Reply { result: Err(Failure::Setup(claude::WRONG_EFFORT)), reached: false });
+    assert_eq!(rig.call(), Reply { result: Err(Failure::Setup(claude::WRONG_EFFORT)), reached: false, quota: None });
     assert!(rig.launches().is_empty());
     for effort in claude::EFFORTS {
         let rig = Rig::new(json!({"claude": {"effort": effort}}));
@@ -603,7 +607,7 @@ fn call_api(api: Api, base: &str, input: &str, effort: &str) -> Reply {
     let keys = backend::parse_env("ANTHROPIC_API_KEY=sk-ant-k1\nOPENAI_API_KEY=sk-oa-k2\n");
     let schema = summarizer::schema();
     let model = if api == Api::Anthropic { "claude-haiku-5-5" } else { "gpt-6-luna" };
-    let req = Request { instructions: &instr(), input, schema: &schema, model, effort, max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, reserve: false };
+    let req = Request { instructions: &instr(), input, schema: &schema, model, effort, max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, hold_at: None };
     api::with_base(api, base).call(&req)
 }
 
@@ -641,7 +645,7 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
         let r = call_api(api, &stub.url, input, effort);
         let tokens = if api == Api::Anthropic { (896, 319) } else { (391, 143) };
         let usage = Usage { input: Some(tokens.0), output: Some(tokens.1), ..Usage::default() };
-        assert_eq!(r, Reply { result: Ok(Answer { text: ANSWER.into(), usage }), reached: true }, "{api:?} {effort}");
+        assert_eq!(r, Reply { result: Ok(Answer { text: ANSWER.into(), usage }), reached: true, quota: None }, "{api:?} {effort}");
         let g = stub.got().pop().unwrap();
         assert_eq!(String::from_utf8(g.body.clone()).unwrap(), body.to_string(), "{api:?} {effort}: the body byte for byte");
         let head = g.head.to_ascii_lowercase();
@@ -664,7 +668,7 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
 fn the_effort_the_limit_and_the_cache_mark_of_a_request() {
     let schema = json!({"type": "object"});
     let keys = backend::parse_env("");
-    let body = |api, model: &str, effort: &str, max_output| api::body(api, &Request { instructions: "I", input: "X", schema: &schema, model, effort, max_output, timeout: Duration::from_secs(30), keys: &keys, reserve: false });
+    let body = |api, model: &str, effort: &str, max_output| api::body(api, &Request { instructions: "I", input: "X", schema: &schema, model, effort, max_output, timeout: Duration::from_secs(30), keys: &keys, hold_at: None });
     let a = body(Api::Anthropic, "m", "xhigh", 16_000);
     assert_eq!((&a["output_config"]["effort"], &a["max_tokens"], a.get("thinking")), (&json!("xhigh"), &json!(16_000), None));
     let a = body(Api::Anthropic, "m", "none", 500);
@@ -685,7 +689,7 @@ fn an_effort_that_is_no_word_reaches_no_api() {
     let stub = Stub::start();
     for api in [Api::Anthropic, Api::OpenAi] {
         for effort in ["", "High", "x-high", "abcdefghijklmnopq"] {
-            assert_eq!(call_api(api, &stub.url, "x", effort), Reply { result: Err(Failure::Setup(api.wrong_effort())), reached: false }, "{effort}");
+            assert_eq!(call_api(api, &stub.url, "x", effort), Reply { result: Err(Failure::Setup(api.wrong_effort())), reached: false, quota: None }, "{effort}");
         }
     }
     assert!(stub.got().is_empty());
@@ -748,8 +752,8 @@ fn the_status_comes_from_the_write_out_line_and_the_rules_apply_in_order() {
     let schema = summarizer::schema();
     for (api, text) in [(oa, ""), (an, "ANTHROPIC_API_KEY=\" \"\n"), (oa, "OPENAI_API_KEY=''\n"), (an, "ANTHROPIC_API_KEY=\n")] {
         let keys = backend::parse_env(text);
-        let req = Request { instructions: "i", input: "x", schema: &schema, model: "m", effort: "low", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, reserve: false };
-        assert_eq!(api::with_base(api, &stub.url).call(&req), Reply { result: Err(Failure::Setup(api.no_key())), reached: false });
+        let req = Request { instructions: "i", input: "x", schema: &schema, model: "m", effort: "low", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, hold_at: None };
+        assert_eq!(api::with_base(api, &stub.url).call(&req), Reply { result: Err(Failure::Setup(api.no_key())), reached: false, quota: None });
     }
 }
 
@@ -1017,7 +1021,7 @@ fn claude_answers_although_a_grandchild_holds_stdout_and_its_tree_ends_after_the
     rig.script(json!({"grandchild": true, "hang": true}));
     let t0 = std::time::Instant::now();
     let r = rig.call_for(Duration::from_secs(3));
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     let (pid, gc) = pids(rig.launches().last().unwrap());
     assert!(ends(pid) && ends(gc), "the tree ({pid}, {gc}) outlived the limit");
@@ -1039,7 +1043,7 @@ fn fake_curl(dir: &Path, more: Value) -> PathBuf {
 fn curl_call(curl: &Path, timeout: Duration) -> Reply {
     let keys = backend::parse_env("ANTHROPIC_API_KEY=sk-ant-k1\n");
     let schema = summarizer::schema();
-    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "claude-haiku-5-5", effort: "low", max_output: 8000, timeout, keys: &keys, reserve: false };
+    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "claude-haiku-5-5", effort: "low", max_output: 8000, timeout, keys: &keys, hold_at: None };
     api::with_curl(Api::Anthropic, "http://127.0.0.1:9", curl).call(&req)
 }
 
@@ -1061,7 +1065,7 @@ fn curl_answers_although_a_grandchild_holds_stdout_and_its_tree_ends_after_the_c
     assert!(ends(gc), "the grandchild {gc} outlived the call");
     fake_curl(&bin, json!({"grandchild": true, "hang": true}));
     let r = curl_call(&curl, Duration::from_secs(3));
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     let (pid, gc) = pids(fake_launches(&bin).last().unwrap());
     assert!(ends(pid) && ends(gc), "the tree ({pid}, {gc}) outlived the limit");
 }
@@ -1615,4 +1619,68 @@ fn claude_usage_limits_follow_authentication_and_spend_checks_and_a_warning_neve
     // the log line names the status, subtype and prefix only
     let (_, note) = claude::classify(err(Value::Null, limit, "CANARY-RESULT-TEXT").to_string().as_bytes());
     assert_eq!(note.as_deref(), Some("claude result is_error: api_error_status null, subtype success, prefix none"));
+}
+
+/// A `rate_limit_event` line with these windows.
+fn windows(w: Value) -> String {
+    json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "seven_day", "unifiedWindows": w}}).to_string() + "\n"
+}
+
+/// 0084 spec 7.2: what an output says of the quota, and the hold that follows.
+#[test]
+fn the_windows_of_claude_hold_from_the_share_until_the_latest_reset() {
+    let (now, a, b) = (1_900_000_000_000, 1_900_001_000, 1_900_600_000);
+    let held = |share: u32, out: &str| claude::quota(out.as_bytes(), share, now);
+    let some = |t: i64| Some(Some(t * 1000));
+    let both = |five: f64, seven: f64| windows(json!({"five_hour": {"utilization": five, "resetsAt": a}, "seven_day": {"utilization": seven, "resetsAt": b, "status": "allowed"}}));
+    for (five, seven, want) in [(0.94, 0.94, None), (0.95, 0.94, some(a)), (0.94, 0.95, some(b)), (0.95, 1.0, some(b)), (1.0, 0.0, some(a)), (1.2, 0.0, some(a))] {
+        assert_eq!(held(95, &both(five, seven)), want, "{five} {seven}");
+    }
+    // a fraction that is not exact in binary meets its own share
+    for (share, used, below) in [(10, 0.1, 0.09), (29, 0.29, 0.28), (57, 0.57, 0.56), (100, 1.0, 0.99)] {
+        assert_eq!((held(share, &both(0.0, used)), held(share, &both(0.0, below))), (some(b), None), "{share}");
+    }
+    let one = |used: Value, at: Value| held(95, &windows(json!({"seven_day": {"utilization": used, "resetsAt": at}})));
+    assert_eq!(one(json!(1), json!(b)), some(b));
+    assert_eq!(one(json!(0.96), json!(now / 1000)), None, "it has turned");
+    for at in [json!(null), json!("1900600000"), json!(0), json!(-5), json!(i64::MAX)] {
+        assert_eq!(one(json!(0.96), at.clone()), Some(None), "no valid time: {at}");
+    }
+    for used in [json!(null), json!("0.96"), json!([0.96])] {
+        assert_eq!(one(used.clone(), json!(b)), None, "no number: {used}");
+    }
+    for w in [json!(null), json!([]), json!("x"), json!({"seven_day": null, "five_hour": 1}), json!({"seven_day_opus": {"utilization": 1, "resetsAt": b}})] {
+        assert_eq!(held(95, &windows(w.clone())), None, "{w}");
+    }
+    // the value beside the windows is not read, and other lines are none of the event
+    let alone = json!({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "seven_day", "utilization": 1, "resetsAt": b}}).to_string();
+    for out in ["", "x", alone.as_str(), r#"{"type":"rate_limit_event"}"#, r#"{"type":"result","is_error":false}"#] {
+        assert_eq!(held(95, out), None, "{out}");
+    }
+    // the last event counts
+    assert_eq!(held(95, &(both(0.0, 1.0) + &both(0.0, 0.1))), None);
+    assert_eq!(held(95, &("Warning\n".to_string() + &both(0.0, 0.1) + &both(1.0, 0.1) + "{}\n")), some(a));
+}
+
+/// 0084 spec 7.4, 7.5: a run stores the hold beside its answer; an explicit test reads none and lifts it.
+#[test]
+fn a_run_with_claude_holds_at_the_share_and_an_explicit_test_does_not() {
+    let rig = Rig::new(json!({"quota_hold_percent": 60}));
+    rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
+    let end = rig.t / 1000 + 7200;
+    let marks = || (rig.meta("summary_limit_until_claude").and_then(|v| v.parse::<i64>().ok()), rig.meta("summary_limit_reserve_claude"));
+    let test = || assert_eq!(setup::admin_test(&rig.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap()["ok"], json!(true));
+    let used = |u: f64| json!({"limits": {"unifiedWindows": {"seven_day": {"utilization": u, "resetsAt": end}}}});
+    rig.script(used(0.59));
+    rig.pending("A", rig.t);
+    rig.check(rig.t + 6 * MIN);
+    assert_eq!((rig.outcomes(), marks()), (vec!["written".to_string()], (None, None)));
+    rig.script(used(0.6));
+    test();
+    assert_eq!(marks(), (None, None), "a test reads nothing");
+    rig.pending("B", rig.t + 10 * MIN);
+    rig.check(rig.t + 16 * MIN);
+    assert_eq!((rig.outcomes().last().map(String::as_str), marks()), (Some("written"), (Some(end * 1000), Some("60".to_string()))));
+    test();
+    assert_eq!(marks(), (None, None), "a test lifts the hold");
 }

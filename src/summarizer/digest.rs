@@ -1510,7 +1510,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
     if exclusion::gate(core, p.host, &p.session_id)? {
         return Ok(Ran::Held);
     }
-    let first = states::route(&core.conn(), list, w)?.backend().unwrap_or(&list[0]).to_string();
+    let first = states::route(&core.conn(), list, s.quota_hold_percent, w)?.backend().unwrap_or(&list[0]).to_string();
     core.summarizer.probe("snapshot");
     // before dispatch every row must exist with the version it had, and no forget or purge may have run in the project (its text is not sent to
     // a model): otherwise this is no call and nothing is written
@@ -1626,7 +1626,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         Ok(Rev::Ok)
     };
     for b in list {
-        if states::holds(&core.conn(), b, now())?.passed_over() {
+        if states::holds(&core.conn(), b, s.quota_hold_percent, now())?.passed_over() {
             continue;
         }
         let Some(backend) = backend_for(core, s, b) else { continue };
@@ -1646,6 +1646,8 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         // the daemon stopped and this call did not come to a reply of its own: a killed one returns at the time limit
         let ended = |r: &Reply| core.summarizer.stopping() && (!r.reached || matches!(&r.result, Err(Failure::Transient(m)) if m == backend::TIME_LIMIT));
         let seen = std::cell::RefCell::new(Vec::<Seen>::new());
+        // the latest end of the holds that the calls of this run ask for (claude, 0084)
+        let quota = std::cell::Cell::new(None::<Option<i64>>);
         let (instructions, schema) = (instructions(&core.language), schema());
         // the last gate before the provider (the first call, a fallback, a correction): the age of the group at the very time this attempt is stamped,
         // the startup retention and the clock rule's value; none is sent for a group known to be past the interval, and nothing is charged. No
@@ -1669,6 +1671,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
                 }
                 return Ok(None);
             }
+            quota.set(quota.get().max(r.quota));
             // a login that could not be deleted after the call stops the backend before anything else of the run is sent
             if let Some(cause) = a
                 && let Err(e) = stop_now(core, host, b, cause, now())
@@ -1982,13 +1985,15 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             fin.void = true;
         }
         let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
+        // the provider's deadline, which an unstored wait or pause would lose; not the end of a hold, which is read again: that wait stops every backend
+        let given = fin.hint.max(fin.limit.and_then(|l| l.0));
+        // a hold read with the calls begins with their outcome, whatever that is, and sends these turns nowhere; a limit that was reached stands for itself
+        fin.limit = fin.limit.or(quota.get().map(|end| (end, true)));
         let mut end = Ran::Done;
         let mut failed = matches!(fin.fails, Fails::Bump);
         core.summarizer.probe("judged");
         let (rows, seen_all, hint_all, stop, limit) = (fin.rows.clone(), fin.seen.clone(), fin.hint, fin.stop, fin.limit);
         let void = fin.void;
-        // the provider's deadline, which an unstored wait or pause would lose
-        let given = hint_all.max(fin.limit.and_then(|l| l.0));
         let reached = rows.iter().any(|r| r.latency_ms.is_some());
         let r = match finish(core, s, b, c, fin, now()) {
             // a call that reached the backend still backs off, so a repeating database error cannot resend paid calls; when that record
@@ -2021,13 +2026,13 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         // a failure that leaves its backend held goes on like a limit, when another one can take it (U350)
         if failed && !next {
             let conn = core.conn();
-            next = states::holds(&conn, b, now())?.passed_over() && matches!(states::route(&conn, s.list(), now())?, Route::To(_));
+            next = states::holds(&conn, b, s.quota_hold_percent, now())?.passed_over() && matches!(states::route(&conn, s.list(), s.quota_hold_percent, now())?, Route::To(_));
         }
         if !next {
             return Ok(end);
         }
     }
-    let route = states::route(&core.conn(), list, now())?;
+    let route = states::route(&core.conn(), list, s.quota_hold_percent, now())?;
     let Route::Wait(b, until) = route else { return Ok(Ran::Held) };
     // the switch of the session's lineage may land between the route and its record: the record judges it again
     core.summarizer.probe("defer");

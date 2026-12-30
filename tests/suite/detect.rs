@@ -192,10 +192,16 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     assert!(std::fs::metadata(home.join("membaton.db-wal")).is_ok_and(|m| m.len() == 0), "no change in the log either");
     assert!(!launched(&[&bin]), "nothing started");
     // 0080: a hold at the share has words of its own, and open turns are said
-    sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_reserve_codex', '1'); UPDATE session SET turn_open=1 WHERE session_id='MARKER-s1';
+    sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_reserve_codex', '95'); UPDATE session SET turn_open=1 WHERE session_id='MARKER-s1';
          INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome) VALUES ({now}, 'codex', 'MARKER-s1', 'codex', 'm', 'limited')"));
     let (_, out) = status(&home);
-    assert!(out.contains(&format!("2. codex (gpt-6-luna, medium): holding at 85 percent of its quota until {at}. No summary call in the last 30 days.")), "a hold is no call: {out}");
+    assert!(out.contains(&format!("2. codex (gpt-6-luna, medium): holding at 95 percent of its quota until {at}. No summary call in the last 30 days.")), "a hold is no call: {out}");
+    // 0084: a hold made at another share is none, also before the daemon's next look; `1` is the mark of the fixed 85 percent
+    for (mark, held) in [("80", false), ("1", false), ("95", true)] {
+        sql(&format!("UPDATE meta SET v='{mark}' WHERE k='summary_limit_reserve_codex'"));
+        let (_, out) = status(&home);
+        assert_eq!((out.contains("percent of its quota"), out.contains("2. codex (gpt-6-luna, medium): ready.")), (held, !held), "{mark}: {out}");
+    }
     assert!(out.trim_end().ends_with(&format!("\nWaiting: 2 sessions, the oldest for 12 min; 1 of them with an open turn; 1 delayed, the next retry at {at}.")), "{out}");
     // a stop from before the last change of the files: the next look lifts it, so the route takes it; the limit beside it still holds
     sql(&format!("UPDATE meta SET v='{}' WHERE k='summary_stop_ms_claude'; DELETE FROM session;", now - 3_600_000));

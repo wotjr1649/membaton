@@ -742,11 +742,11 @@ fn set_pause(core: &Core, conn: &Connection, host: &str, b: &str, reset: Option<
     meta_put(conn, &k, &until.to_string())?;
     let mark = format!("summary_limit_reserve_{b}");
     if reserve {
-        meta_put(conn, &mark, "1")?;
+        meta_put(conn, &mark, &s.quota_hold_percent.to_string())?;
     } else {
         conn.execute("DELETE FROM meta WHERE k=?1", [mark])?;
     }
-    let why = if reserve { "85 percent of the quota is used" } else { "usage limit" };
+    let why = if reserve { format!("{} percent of the quota is used", s.quota_hold_percent) } else { "usage limit".to_string() };
     log(core, host, &format!("{why}, backend {b} paused until {} UTC", utc(until)));
     Ok(until)
 }
@@ -1446,7 +1446,7 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
         _ => {}
     }
     let list = s.list();
-    let rest = match states::route(&tx, list, w)? {
+    let rest = match states::route(&tx, list, s.quota_hold_percent, w)? {
         Route::To(c) => format!("Summaries continue with {}.", states::named(&s, c)),
         Route::Wait(c, until) => format!("Summaries wait for {c} until {}.", clock_or_full(zone, until, w)),
         Route::Closed => "No other backend is available, so summaries wait.".into(),
@@ -1466,13 +1466,13 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
     // once per host for each pause: `set_pause` clears these marks when a new pause starts
     for b in list {
         let k = key(&format!("limit_{b}"));
-        let h = states::holds(&tx, b, w)?;
+        let h = states::holds(&tx, b, s.quota_hold_percent, w)?;
         if let Some(until) = h.limit
             && !covers.backends
             && db::meta_get(&tx, &k)?.is_none()
         {
             let at = clock_or_full(zone, until, w);
-            let why = if h.reserve { format!("leaves the rest of the {b} quota to your own work, since 85 percent or more is used") } else { format!("reached the {b} usage limit") };
+            let why = h.reserve.map_or_else(|| format!("reached the {b} usage limit"), |n| format!("leaves the rest of the {b} quota to your own work, since {n} percent or more is used"));
             out.push(format!("MemBaton's summarizer {why}; {b} is used again after {at}. {rest}"));
             meta_put(&tx, &k, &w.to_string())?;
         }
@@ -1558,7 +1558,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let s = core.summarizer.settings();
     // the budget of the background judgment of this check, before anything of it runs (the stand-in closes below judge their sources from it too)
     core.summarizer.judge_left.store(JUDGE_BYTES, std::sync::atomic::Ordering::SeqCst);
-    lift_stops(core, now())?;
+    lift_stops(core, s.quota_hold_percent, now())?;
     // the hourly limit is gone (0023): a future hourly retry of a session that is not flagged ends at the first look, before the sweep and the selection
     core.conn().execute("UPDATE session SET retry_ms=NULL, retry_reason=NULL WHERE legacy=0 AND retry_reason='hourly' AND retry_ms > ?1", [now()])?;
     // a wait that ended since the last hook ends its episode, so a later one is told anew
@@ -1590,7 +1590,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     // the sessions this check did not look at itself are judged for the recent turns now (the ones it did were scanned by its own look)
     let judged = judge_pass(core, &s);
     // the round ends when no pending session is left that it has not examined, whatever ended the check (spec 3)
-    if calls_open(core, list, now()).and_then(|c| digest::next_key(core, |k| round.contains(k), c)).is_ok_and(|k| k.is_none()) {
+    if calls_open(core, &s, list, now()).and_then(|c| digest::next_key(core, |k| round.contains(k), c)).is_ok_and(|k| k.is_none()) {
         round.clear();
     }
     *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()) = round;
@@ -1792,7 +1792,7 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
     // the delivery check above, again between runs once 30 s have passed (0016 P0 row 5)
     let mut delivered = now();
     // the round ends when no session is left that it has not examined; the next check then starts a new one
-    if digest::next_key(core, |k| round.contains(k), calls_open(core, list, delivered)?)?.is_none() {
+    if digest::next_key(core, |k| round.contains(k), calls_open(core, s, list, delivered)?)?.is_none() {
         round.clear();
     }
     let mut check = digest::Check::new(core);
@@ -1827,7 +1827,7 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
             delivered = w;
         }
         // a call needs an available backend; the flagged work of before 0022 does not (it is no call)
-        let calls = kept && calls_open(core, list, w)?;
+        let calls = kept && calls_open(core, s, list, w)?;
         let Some(work) = digest::next_due(core, s, w, round, &mut check, calls)? else { return Ok(()) };
         let key: Key = match &work {
             digest::Work::Legacy(host, sid) => (host.as_str(), sid.clone()),
@@ -1845,12 +1845,12 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
 }
 
 /// Whether a call may be made now: a listed backend is available.
-fn calls_open(core: &Core, list: &[String], w: i64) -> rusqlite::Result<bool> {
+fn calls_open(core: &Core, s: &SummarizerSettings, list: &[String], w: i64) -> rusqlite::Result<bool> {
     if list.is_empty() || core.summarizer.unstored_holds(w) {
         return Ok(false);
     }
     let conn = core.conn();
-    Ok(states::route(&conn, list, w)?.backend().is_some())
+    Ok(states::route(&conn, list, s.quota_hold_percent, w)?.backend().is_some())
 }
 
 /// `settings.json` or `.env` was modified after `since`.
@@ -1860,13 +1860,17 @@ fn files_changed(home: &Path, since: i64) -> bool {
 
 /// A backend's stop is lifted when `settings.json` or `.env` was modified after it, and one for a spend limit also when the month has turned
 /// (`states::tried_again`), whether or not it is listed. A usage-limit
-/// pause is not: a timestamp change cannot shorten a wait (0018 spec 5); a successful `summarizer test` lifts it.
-fn lift_stops(core: &Core, w: i64) -> rusqlite::Result<()> {
+/// pause is not: a timestamp change cannot shorten a wait (0018 spec 5); a successful `summarizer test` lifts it. A hold at another `share` of the
+/// quota than the one that is set goes (0084).
+fn lift_stops(core: &Core, share: u32, w: i64) -> rusqlite::Result<()> {
     let conn = core.conn();
     for b in BACKENDS {
         let cause = db::meta_get(&conn, &format!("summary_stop_cause_{b}"))?;
         if meta_i64(&conn, &format!("summary_stop_ms_{b}"))?.is_some_and(|since| states::lifted(&core.summarizer.home, cause.as_deref(), since, w)) {
             lift_stop(&conn, b)?;
+        }
+        if states::outdated(&conn, b, share)? {
+            end_pause(&conn, b)?;
         }
     }
     Ok(())
@@ -2900,7 +2904,7 @@ fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, w: i64) ->
     if exclusion::is_off(&conn, &core.summarizer.home, p.host.as_str(), &p.session_id)? {
         return Ok(Gate::No);
     }
-    Ok(if states::holds(&conn, b, w)?.passed_over() { Gate::No } else { Gate::Go })
+    Ok(if states::holds(&conn, b, s.quota_hold_percent, w)?.passed_over() { Gate::No } else { Gate::Go })
 }
 
 /// Delay after the `n`th failure in a row: 5, 15 and 60 minutes, from the eighth `summarizer.stuck_retry_minutes`.
@@ -2923,7 +2927,7 @@ pub fn event_id_at(host: Host, session_id: &str, offset: u64, item: i64, input: 
 /// The last value is the setup cause when a `.credentials.json` could not be deleted after the call.
 #[allow(clippy::too_many_arguments)]
 fn attempt(core: &Core, s: &SummarizerSettings, b: &str, backend: &dyn Backend, host: &str, prompt: (&str, &Value), input: &str, max_output: u32, keys: &backend::Keys) -> (Reply, Option<i64>, Option<&'static str>) {
-    let stopping = || (Reply { result: Err(Failure::Transient("the daemon is stopping".into())), reached: false }, None, None);
+    let stopping = || (Reply { result: Err(Failure::Transient("the daemon is stopping".into())), reached: false, quota: None }, None, None);
     if core.summarizer.stopping() {
         return stopping();
     }
@@ -2931,7 +2935,7 @@ fn attempt(core: &Core, s: &SummarizerSettings, b: &str, backend: &dyn Backend, 
     if b == "claude"
         && let Err(c) = clear_claude(core, host)
     {
-        return (Reply { result: Err(Failure::Setup(c)), reached: false }, None, None);
+        return (Reply { result: Err(Failure::Setup(c)), reached: false, quota: None }, None, None);
     }
     // read again right before the call: the preparation takes time
     if core.summarizer.stopping() {
@@ -2946,7 +2950,7 @@ fn attempt(core: &Core, s: &SummarizerSettings, b: &str, backend: &dyn Backend, 
         max_output,
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)),
         keys,
-        reserve: true,
+        hold_at: Some(s.quota_hold_percent),
     };
     let t = Instant::now();
     let r = backend.call(&req);

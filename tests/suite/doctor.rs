@@ -2127,13 +2127,16 @@ fn a_hold_at_the_share_of_the_quota_is_told_apart_and_is_no_last_failure() {
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
     let now = membaton::auth::now_ms();
     conn.execute_batch(&format!(
-        "INSERT INTO meta(k, v) VALUES ('summary_limit_until_codex', '{}'), ('summary_limit_reserve_codex', '1');
+        "INSERT INTO meta(k, v) VALUES ('summary_limit_until_codex', '{}'), ('summary_limit_reserve_codex', '95');
          INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome) VALUES ({now}, 'codex', 's', 'codex', 'm', 'limited');",
         now + 3_600_000
     ))
     .unwrap();
     let r = lab.run();
-    assert!(has(&r, "[warn] summarizer:", "codex holds at 85 percent of its quota until "), "{}", r.text());
+    assert!(has(&r, "[warn] summarizer:", "codex holds at 95 percent of its quota until "), "{}", r.text());
+    // 0084: made at another share it is none
+    conn.execute_batch("UPDATE meta SET v='1' WHERE k='summary_limit_reserve_codex'").unwrap();
+    assert!(!lab.run().text().contains("percent of its quota"));
     assert!(!r.text().contains("last failure") && !r.text().contains("reached its usage limit"), "{}", r.text());
     conn.execute_batch("UPDATE summary_log SET latency_ms=5; DELETE FROM meta WHERE k='summary_limit_reserve_codex'").unwrap();
     let r = lab.run();

@@ -520,13 +520,13 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     }
     let list = s.summarizer.backends.clone().unwrap_or_default();
     for b in &list {
-        let h = states::holds(&conn, b, now).unwrap_or_default();
+        let h = states::holds(&conn, b, s.summarizer.quota_hold_percent, now).unwrap_or_default();
         if let Some(cause) = h.stop {
             r.error("summarizer", format!("{b} is stopped: {cause}; fix it, then run `membaton summarizer test --backend {b}`"));
         }
         if let Some(until) = h.limit {
             let at = zone.at(until);
-            r.warn("summarizer", if h.reserve { format!("{b} holds at 85 percent of its quota until {at}, so that the rest is left to your own work") } else { format!("{b} reached its usage limit and is paused until {at}") });
+            r.warn("summarizer", h.reserve.map_or_else(|| format!("{b} reached its usage limit and is paused until {at}"), |n| format!("{b} holds at {n} percent of its quota until {at}, so that the rest is left to your own work")));
         }
     }
     // U139: the seven calendar dates ending today in the current zone (UTC while it cannot be read), read-only, counting the raw UTC timestamps in half-open ranges

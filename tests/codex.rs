@@ -185,23 +185,23 @@ impl Rig {
     }
 
     fn call_input(&self, input: &str, timeout: Duration) -> Reply {
-        self.call_as(input, timeout, false)
+        self.call_as(input, timeout, None)
     }
 
-    /// `reserve`: with the reading of the quota, as every call of a run has it.
-    fn call_as(&self, input: &str, timeout: Duration, reserve: bool) -> Reply {
+    /// `hold_at`: with the reading of the quota, as every call of a run has it.
+    fn call_as(&self, input: &str, timeout: Duration, hold_at: Option<u32>) -> Reply {
         self.core.summarizer.reload();
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = Keys::default();
-        let req = Request { instructions: &instr(), input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), max_output: 8000, timeout, keys: &keys, reserve };
+        let req = Request { instructions: &instr(), input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), max_output: 8000, timeout, keys: &keys, hold_at };
         codex::prepare(&self.core, &s).call(&req)
     }
 
     /// The call ends with this setup error and without a turn: none of the causes tested with it comes after step 5.
     fn setup_error(&self, cause: &'static str, reached: bool) {
         let turns = self.turns();
-        assert_eq!(self.call(Duration::from_secs(30)), Reply { result: Err(Failure::Setup(cause)), reached });
+        assert_eq!(self.call(Duration::from_secs(30)), Reply { result: Err(Failure::Setup(cause)), reached, quota: None });
         assert_eq!(self.turns(), turns, "a turn was started: {cause}");
     }
 
@@ -375,7 +375,7 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
         ],
     }));
     let r = rig.call(Duration::from_secs(30));
-    assert_eq!(r, Reply { result: Ok(backend::Answer { text: ANSWER.into(), usage: backend::Usage { input: Some(321), output: Some(45), reasoning: Some(21), cached: Some(300), written: Some(0) } }), reached: true });
+    assert_eq!(r, Reply { result: Ok(backend::Answer { text: ANSWER.into(), usage: backend::Usage { input: Some(321), output: Some(45), reasoning: Some(21), cached: Some(300), written: Some(0) } }), reached: true, quota: None });
     let start = &rig.starts()[0];
     let work = codex::work_dir(&rig.home);
     let argv: Vec<String> = serde_json::from_value(start["argv"].clone()).unwrap();
@@ -512,7 +512,7 @@ fn one_time_limit_holds_over_both_thread_starts() {
     rig.script(json!({"first_start_error": {"message": MANAGED_HOOKS, "delay_ms": 3000}, "second_start_delay_ms": 5000}));
     let t0 = Instant::now();
     let r = rig.call(Duration::from_secs(6));
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     assert!(t0.elapsed() < Duration::from_millis(7500), "{:?}", t0.elapsed());
     assert_eq!((rig.all_sent("thread/start").len(), rig.turns()), (2, 0));
 }
@@ -569,7 +569,7 @@ fn an_item_that_is_not_allowed_fails_its_call_and_only_its_kind_is_named() {
         for script in [said("item/started"), said("item/completed"), ended] {
             rig.script(script.clone());
             let want = Failure::Item(format!("Codex produced an item MemBaton does not allow: {kind}"));
-            assert_eq!(rig.call(Duration::from_secs(30)), Reply { result: Err(want), reached: true }, "{script}");
+            assert_eq!(rig.call(Duration::from_secs(30)), Reply { result: Err(want), reached: true, quota: None }, "{script}");
         }
     }
 }
@@ -581,7 +581,7 @@ fn the_app_server_is_killed_at_the_time_limit() {
     rig.script(json!({"before": [{"hang": true}]}));
     let t0 = Instant::now();
     let r = rig.call(Duration::from_secs(2));
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
     assert!(gone(rig.starts()[0]["pid"].as_i64().unwrap()), "the hanging app-server was killed");
 }
@@ -602,7 +602,7 @@ fn a_child_that_stops_reading_stdin_is_killed_at_the_time_limit() {
     rig.script(json!({"hang_after": "mcpServerStatus/list"}));
     let t0 = Instant::now();
     let r = rig.call_input(&"x".repeat(8 * 1024 * 1024), Duration::from_secs(2));
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
     assert!(gone(rig.starts()[0]["pid"].as_i64().unwrap()), "the child was killed");
     assert!(rig.received().iter().all(|m| m["method"] != "turn/start"), "the fake never read turn/start");
@@ -740,7 +740,7 @@ fn a_flooding_app_server_ends_at_the_time_limit() {
     rig.script(json!({"flood": 16 * 1024 * 1024 - 1}));
     let t0 = Instant::now();
     let r = rig.call(Duration::from_secs(3));
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     assert!(gone(rig.starts()[0]["pid"].as_i64().unwrap()), "the flooding app-server was killed");
 }
@@ -762,7 +762,7 @@ fn flood_stop_child() {
     });
     let t0 = Instant::now();
     let r = rig.call(Duration::from_secs(60));
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     assert!(gone(rig.starts()[0]["pid"].as_i64().unwrap()), "the flooding app-server was killed");
 }
@@ -970,8 +970,8 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
     rig.core.summarizer.reload();
     let s = rig.core.summarizer.settings();
     let (schema, keys) = (summarizer::schema(), Keys::default());
-    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "other-model", effort: "none", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, reserve: false };
-    assert_eq!(codex::prepare(&rig.core, &s).call(&req), Reply { result: Err(Failure::Setup(codex::PAIR)), reached: false });
+    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "other-model", effort: "none", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, hold_at: None };
+    assert_eq!(codex::prepare(&rig.core, &s).call(&req), Reply { result: Err(Failure::Setup(codex::PAIR)), reached: false, quota: None });
     assert_eq!(rig.starts().len(), started + 3);
 }
 
@@ -1294,7 +1294,7 @@ fn the_app_server_tree_ends_after_the_call_and_at_the_time_limit() {
     assert!(gone(gc), "the app-server's grandchild {gc} outlived the call");
     rig.script(json!({"grandchild": true, "before": [{"hang": true}]}));
     let r = rig.call(Duration::from_secs(2));
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     let s = &rig.starts()[1];
     let (pid, gc) = (s["pid"].as_i64().unwrap(), s["grandchild"].as_i64().unwrap());
     assert!(gone(pid) && gone(gc), "the tree ({pid}, {gc}) outlived the limit");
@@ -1321,7 +1321,7 @@ fn an_app_server_exiting_before_initialize_while_a_descendant_holds_its_pipe_is_
     rig.script(json!({"grandchild": true, "exit_at_start": 3}));
     let t0 = Instant::now();
     let r = rig.call(Duration::from_secs(30));
-    assert_eq!(r, Reply { result: Err(Failure::Setup(codex::REFUSED)), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Setup(codex::REFUSED)), reached: true, quota: None });
     assert!(t0.elapsed() < Duration::from_secs(10), "not the whole limit: {:?}", t0.elapsed());
     let gc = rig.starts()[0]["grandchild"].as_i64().unwrap();
     assert!(gone(gc), "the grandchild {gc} outlived the call");
@@ -1335,7 +1335,7 @@ fn a_hanging_app_server_ends_at_the_limit_without_a_further_grace() {
     let t0 = Instant::now();
     let r = rig.call(Duration::from_secs(3));
     let took = t0.elapsed();
-    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true, quota: None });
     // the deadline covers the start and the end: no 1 s grace after the limit
     assert!(took < Duration::from_millis(3800), "{took:?}");
     let pid = rig.starts()[0]["pid"].as_i64().unwrap();
@@ -1523,38 +1523,43 @@ fn p6r_the_admin_endpoint_and_the_cli_never_return_or_print_a_rejected_sample_an
     assert!(!all.contains(M), "no marker in the log");
 }
 
-// ---- 0080: summaries hold at 85 percent of the quota ----
+// ---- 0080, 0084: summaries hold at a share of the quota ----
 
 #[test]
-fn the_windows_of_the_plans_own_quota_hold_from_85_percent_until_the_latest_reset() {
+fn the_windows_of_the_plans_own_quota_hold_from_the_share_until_the_latest_reset() {
     let now = 1_900_000_000_000;
+    // every share is met by itself and missed by one less
+    for share in [10, 29, 57, 95, 100] {
+        let used = |u: u32| codex::reserve(&json!({"rateLimits": bucket(None, &[("primary", json!(u), json!(A))])}), share, now);
+        assert_eq!((used(share), used(share - 1)), (Some(Some(A * 1000)), None), "{share}");
+    }
     let (some, both) = (|t: i64| Some(Some(t * 1000)), |p: i64, s: i64| json!({"rateLimits": bucket(Some("codex"), &[("primary", json!(p), json!(A)), ("secondary", json!(s), json!(B))])}));
-    for (p, s, want) in [(84, 84, None), (85, 84, some(A)), (84, 85, some(B)), (85, 100, some(B)), (100, 0, some(A))] {
-        assert_eq!(codex::reserve(&both(p, s), now), want, "{p} {s}");
+    for (p, s, want) in [(94, 94, None), (95, 94, some(A)), (94, 95, some(B)), (95, 100, some(B)), (100, 0, some(A))] {
+        assert_eq!(codex::reserve(&both(p, s), 95, now), want, "{p} {s}");
     }
-    let one = |used: Value, at: Value| codex::reserve(&json!({"rateLimits": bucket(None, &[("primary", used, at)])}), now);
-    assert_eq!(one(json!(90), json!(A)), some(A), "a view without an id");
-    assert_eq!(one(json!(90), json!(now / 1000)), None, "it has turned");
+    let one = |used: Value, at: Value| codex::reserve(&json!({"rateLimits": bucket(None, &[("primary", used, at)])}), 95, now);
+    assert_eq!(one(json!(96), json!(A)), some(A), "a view without an id");
+    assert_eq!(one(json!(96), json!(now / 1000)), None, "it has turned");
     for at in [json!(null), json!("2000000000"), json!(0), json!(-5), json!(i64::MAX)] {
-        assert_eq!(one(json!(90), at.clone()), Some(None), "no valid time: {at}");
+        assert_eq!(one(json!(96), at.clone()), Some(None), "no valid time: {at}");
     }
-    for used in [json!(null), json!("90"), json!([90])] {
+    for used in [json!(null), json!("96"), json!([96])] {
         assert_eq!(one(used.clone(), json!(A)), None, "no number: {used}");
     }
     // the entry of the view's id comes first, window by window; every other entry is a quota of its own
     let with = |entry: Value, key: &str| {
-        let mut v = both(90, 90);
+        let mut v = both(96, 96);
         v["rateLimitsByLimitId"] = json!({key: entry});
-        codex::reserve(&v, now)
+        codex::reserve(&v, 95, now)
     };
     assert_eq!(with(bucket(Some("codex"), &[("primary", json!(10), json!(A)), ("secondary", json!(10), json!(B))]), "codex"), None);
     assert_eq!(with(bucket(Some("codex"), &[("secondary", json!(10), json!(B))]), "codex"), some(A), "the view fills the missing window");
     assert_eq!(with(bucket(Some("other"), &[("primary", json!(10), json!(A)), ("secondary", json!(10), json!(B))]), "codex"), some(B), "a conflicting identity is ignored");
     let mut other = both(10, 10);
     other["rateLimitsByLimitId"] = json!({"other": bucket(Some("other"), &[("primary", json!(100), json!(A))])});
-    assert_eq!(codex::reserve(&other, now), None, "another quota");
+    assert_eq!(codex::reserve(&other, 95, now), None, "another quota");
     for bad in [json!(null), json!("x"), json!({}), json!({"rateLimits": null, "rateLimitsByLimitId": null}), json!({"rateLimits": {"primary": null, "secondary": null}})] {
-        assert_eq!(codex::reserve(&bad, now), None, "{bad}");
+        assert_eq!(codex::reserve(&bad, 95, now), None, "{bad}");
     }
 }
 
@@ -1563,28 +1568,28 @@ fn a_run_call_reads_the_quota_before_its_input_and_a_failed_reading_holds_nothin
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
     let used = |p: i64| json!({"rateLimits": bucket(Some("codex"), &[("primary", json!(p), json!(A))])});
-    let go = |script: Value, reserve: bool| {
+    let go = |script: Value, hold_at: Option<u32>| {
         let _ = std::fs::remove_file(rig.bin.join("fake_codex.log"));
         rig.script(script);
         let t = Instant::now();
-        (rig.call_as("INPUT", Duration::from_secs(30), reserve), t.elapsed())
+        (rig.call_as("INPUT", Duration::from_secs(30), hold_at), t.elapsed())
     };
     let methods = || rig.received().iter().filter_map(|m| m["method"].as_str().map(String::from)).collect::<Vec<_>>();
     // held: nothing after the reading, and nothing was reached
-    assert_eq!(go(json!({"rate_limits_read": used(85)}), true).0, Reply { result: Err(Failure::Reserve(Some(A * 1000))), reached: false });
+    assert_eq!(go(json!({"rate_limits_read": used(95)}), Some(95)).0, Reply { result: Err(Failure::Reserve(Some(A * 1000))), reached: false, quota: None });
     assert_eq!(methods(), ["initialize", "initialized", "config/read", "account/rateLimits/read"]);
     assert_eq!(rig.sent("account/rateLimits/read")["params"], json!({"excludeResetCreditDetails": true}));
     // below the share the call goes on; a call that does not ask (the explicit test) sends whatever is used
-    assert!(go(json!({"rate_limits_read": used(84)}), true).0.result.is_ok());
+    assert!(go(json!({"rate_limits_read": used(94)}), Some(95)).0.result.is_ok());
     assert_eq!(rig.all_sent("account/rateLimits/read").len(), 1);
-    assert!(go(json!({"rate_limits_read": used(100)}), false).0.result.is_ok());
+    assert!(go(json!({"rate_limits_read": used(100)}), None).0.result.is_ok());
     assert_eq!(rig.all_sent("account/rateLimits/read").len(), 0);
     // unsupported, an error, malformed: the call goes on
     for script in [json!({}), json!({"rate_limits_read": {}, "error": {"method": "account/rateLimits/read"}}), json!({"rate_limits_read": "x"}), json!({"rate_limits_read": null})] {
-        assert!(go(script.clone(), true).0.result.is_ok(), "{script}");
+        assert!(go(script.clone(), Some(95)).0.result.is_ok(), "{script}");
     }
     // a late answer: the call goes on after the short wait, with the rest of its own time
-    let (r, took) = go(json!({"rate_limits_read": used(100), "rate_limits_read_delay_ms": 12_000}), true);
+    let (r, took) = go(json!({"rate_limits_read": used(100), "rate_limits_read_delay_ms": 12_000}), Some(95));
     assert!(r.result.is_ok() && took >= Duration::from_secs(10), "{r:?} {took:?}");
 }
 
@@ -1595,7 +1600,7 @@ fn a_held_run_keeps_its_input_until_the_time_and_a_test_or_a_real_limit_ends_the
     let t = rig.t;
     let end = t / 1000 + 7200;
     let marks = || (rig.meta("summary_limit_until_codex").and_then(|v| v.parse::<i64>().ok()), rig.meta("summary_limit_reserve_codex").is_some());
-    let full = json!({"rate_limits_read": {"rateLimits": bucket(Some("codex"), &[("primary", json!(85), json!(end))])}});
+    let full = json!({"rate_limits_read": {"rateLimits": bucket(Some("codex"), &[("primary", json!(95), json!(end))])}});
     rig.pending("A", t);
     rig.script(full.clone());
     summarizer::check(&rig.core, &|| t + 6 * MIN);

@@ -262,12 +262,12 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         max_output: s.max_output_tokens,
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)).min(left),
         keys: &keys,
-        reserve: false,
+        hold_at: None,
     };
     // the row carries the attempt's own start time: the daily count belongs to the window the call was sent in
     let (at, t) = (policy::wall_ms(), Instant::now());
     let r = match before {
-        Err(c) => backend::Reply { result: Err(Failure::Setup(c)), reached: false },
+        Err(c) => backend::Reply { result: Err(Failure::Setup(c)), reached: false, quota: None },
         Ok(_) => bk.call(&req),
     };
     let latency = r.reached.then(|| t.elapsed().as_millis() as i64);

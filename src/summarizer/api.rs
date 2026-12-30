@@ -193,7 +193,7 @@ struct Http {
 
 impl Backend for Http {
     fn call(&self, req: &Request) -> Reply {
-        let unreached = |f| Reply { result: Err(f), reached: false };
+        let unreached = |f| Reply { result: Err(f), reached: false, quota: None };
         let Some(key) = req.keys.get(self.api.key_name()) else { return unreached(Failure::Setup(self.api.no_key())) };
         if !effort_word(req.effort) {
             return unreached(Failure::Setup(self.api.wrong_effort()));
@@ -223,7 +223,7 @@ impl Backend for Http {
             }
             classify_with(self.api, status, &headers, crate::policy::wall_ms(), body)
         });
-        Reply { result, reached: true }
+        Reply { result, reached: true, quota: None }
     }
 }
 

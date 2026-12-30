@@ -38,8 +38,8 @@ pub struct Request<'a> {
     /// `summarizer.timeout_seconds`: at the limit the child is killed and the call fails.
     pub timeout: Duration,
     pub keys: &'a Keys,
-    /// codex: ask what of the quota is used and hold at the share (0080). An explicit test does not.
-    pub reserve: bool,
+    /// A plan backend: the percentage of its quota at which summaries hold (0084). None, an explicit test: what is used is not read.
+    pub hold_at: Option<u32>,
 }
 
 /// The tokens of one call as the backend reports them; None: it does not say.
@@ -129,6 +129,16 @@ pub fn deadline_after(base: i64, delay: i64) -> Option<i64> {
     base.checked_add(delay).filter(|d| (1..=MAX_DEADLINE_MS).contains(d))
 }
 
+/// The hold that windows of a quota ask for at `share` percent, each with the fraction used and its reset (Unix seconds): its end (ms) when one of
+/// them names one, the latest. A window that has turned asks for none.
+pub fn quota_hold(windows: impl Iterator<Item = (Option<f64>, Option<i64>)>, share: u32, now: i64) -> Option<Option<i64>> {
+    windows
+        .filter(|(used, _)| used.is_some_and(|u| u >= f64::from(share) / 100.0))
+        .map(|(_, reset)| reset.and_then(deadline_at_secs))
+        .filter(|end| end.is_none_or(|t| t > now))
+        .max()
+}
+
 /// Unix seconds as a deadline in ms, with the same checks.
 pub fn deadline_at_secs(secs: i64) -> Option<i64> {
     secs.checked_mul(1000).filter(|d| (1..=MAX_DEADLINE_MS).contains(d))
@@ -140,6 +150,8 @@ pub struct Reply {
     /// A process was started or a request sent: the call is a reached one and its
     /// `summary_log` row has a latency. A hold of codex at the share of its quota is none.
     pub reached: bool,
+    /// claude: the hold that the quota read with this call asks for, with its end (ms) when a window names one.
+    pub quota: Option<Option<i64>>,
 }
 
 impl Reply {
@@ -166,7 +178,7 @@ struct Unreached(Failure);
 
 impl Backend for Unreached {
     fn call(&self, _: &Request) -> Reply {
-        Reply { result: Err(self.0.clone()), reached: false }
+        Reply { result: Err(self.0.clone()), reached: false, quota: None }
     }
 }
 
@@ -310,6 +322,8 @@ pub mod fake {
         /// An item that is not allowed, with the failure's text.
         Item(&'static str),
         Setup(&'static str),
+        /// Another step whose reply comes with the hold of claude at the share of its quota.
+        Held(Box<Step>, Option<i64>),
     }
 
     /// An edit answer with this goal and one added item in each section.
@@ -374,10 +388,11 @@ pub mod fake {
                     self.limits.lock().unwrap().push(req.max_output);
                 }
             }
+            let (step, quota) = if let Step::Held(s, end) = step { (*s, req.hold_at.map(|_| end)) } else { (step, None) };
             let usage = Usage { input: Some(10), output: Some(5), reasoning: Some(3), cached: Some(2), written: Some(1) };
-            let answer = |text: String| Reply { result: Ok(Answer { text, usage }), reached: true };
-            let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached };
-            match step {
+            let answer = |text: String| Reply { result: Ok(Answer { text, usage }), reached: true, quota: None };
+            let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached, quota: None };
+            let r = match step {
                 Step::Answer(t) => answer(t),
                 Step::Skip => answer(r#"{"work":-1,"_rules":[],"skip":true,"goal":"","goal_done":false,"add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[],"items":[]}"#.into()),
                 Step::BadSchema => answer(r#"{"_rules":[],"skip":false,"conflicts":[],"goal":"g"}"#.into()),
@@ -393,7 +408,9 @@ pub mod fake {
                 Step::Delayed(t) => fail(Failure::Delayed("HTTP 503".into(), t), true),
                 Step::Item(m) => fail(Failure::Item(m.into()), true),
                 Step::Setup(c) => fail(Failure::Setup(c), true),
-            }
+                Step::Held(..) => unreachable!("one reading for each reply"),
+            };
+            Reply { quota, ..r }
         }
     }
 }

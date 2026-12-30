@@ -18,8 +18,8 @@ pub struct Holds {
     pub stop: Option<String>,
     /// The end of a usage limit.
     pub limit: Option<i64>,
-    /// The limit is the hold at the share of codex's quota that is left to the user's own work, not one that was reached.
-    pub reserve: bool,
+    /// The limit is the hold at this percentage of a plan's quota, so that the rest is left to the user's own work, not one that was reached.
+    pub reserve: Option<u32>,
     /// The end of an open circuit.
     pub rest: Option<i64>,
 }
@@ -31,12 +31,24 @@ impl Holds {
     }
 }
 
-/// The holds of backend `b` at `w`, as they are stored.
-pub fn holds(conn: &Connection, b: &str, w: i64) -> rusqlite::Result<Holds> {
+/// The percentage that the mark of a hold names. Before the share could be set the mark was `1` and the share 85.
+fn marked(conn: &Connection, b: &str) -> rusqlite::Result<Option<u32>> {
+    Ok(db::meta_get(conn, &format!("summary_limit_reserve_{b}"))?.map(|v| v.parse().ok().filter(|&n| n > 1).unwrap_or(85)))
+}
+
+/// Whether `b` is held at another share than the one that is set: no hold any more, and the daemon's next look removes it.
+pub fn outdated(conn: &Connection, b: &str, share: u32) -> rusqlite::Result<bool> {
+    Ok(marked(conn, b)?.is_some_and(|n| n != share))
+}
+
+/// The holds of backend `b` at `w` as they are stored, with the `share` that is set.
+pub fn holds(conn: &Connection, b: &str, share: u32, w: i64) -> rusqlite::Result<Holds> {
+    let reserve = marked(conn, b)?;
+    let ended = reserve.is_some_and(|n| n != share);
     Ok(Holds {
         stop: db::meta_get(conn, &format!("summary_stop_cause_{b}"))?,
-        limit: meta_i64(conn, &format!("summary_limit_until_{b}"))?.filter(|&u| u > w),
-        reserve: db::meta_get(conn, &format!("summary_limit_reserve_{b}"))?.is_some(),
+        limit: meta_i64(conn, &format!("summary_limit_until_{b}"))?.filter(|&u| u > w && !ended),
+        reserve: reserve.filter(|_| !ended),
         rest: breaker(conn, b)?.map(|c| c.until).filter(|&u| u > w),
     })
 }
@@ -80,8 +92,8 @@ impl<'a> Route<'a> {
 }
 
 /// The route over the list, from the holds as they are stored.
-pub fn route<'a>(conn: &Connection, list: &'a [String], w: i64) -> rusqlite::Result<Route<'a>> {
-    over(list.iter().map(|b| holds(conn, b, w).map(|h| (b.as_str(), h))))
+pub fn route<'a>(conn: &Connection, list: &'a [String], share: u32, w: i64) -> rusqlite::Result<Route<'a>> {
+    over(list.iter().map(|b| holds(conn, b, share, w).map(|h| (b.as_str(), h))))
 }
 
 /// The first backend without a hold; else, when one of them only rests, the one that is due first of those that are not stopped.
@@ -124,7 +136,7 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
             None => (Holds::default(), None, None),
             Some(c) => {
                 let since = meta_i64(c, &format!("summary_stop_ms_{b}")).map_err(unread)?;
-                (holds(c, b, now).map_err(unread)?, since, last_call(c, b, now).map_err(unread)?)
+                (holds(c, b, s.quota_hold_percent, now).map_err(unread)?, since, last_call(c, b, now).map_err(unread)?)
             }
         };
         let lifted = since.is_some_and(|t| lifted(home, h.stop.as_deref(), t, now));
@@ -136,7 +148,7 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
             Some(cause) => held.push(format!("stopped: {cause}{}", again.map_or_else(String::new, |t| format!("; tried again after {}", zone.at(t))))),
             None => {}
         }
-        let at = if h.reserve { "holding at 85 percent of its quota" } else { "at its usage limit" };
+        let at = h.reserve.map_or_else(|| "at its usage limit".to_string(), |n| format!("holding at {n} percent of its quota"));
         held.extend(h.limit.map(|u| format!("{at} until {}", zone.at(u))));
         held.extend(h.rest.map(|u| format!("resting until {}, after repeated failures", zone.at(u))));
         let state = if held.is_empty() { "ready".to_string() } else { held.join("; also ") };

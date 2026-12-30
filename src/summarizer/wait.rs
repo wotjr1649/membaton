@@ -107,19 +107,19 @@ impl Machine {
             m.settings = Some(global("setting", Covers { list: true, ..Covers::default() }, LEFTOVER_TEXT.into()));
             return Ok(m);
         }
-        if route(conn, list, w)? == Route::Closed {
+        if route(conn, list, s.quota_hold_percent, w)? == Route::Closed {
             // a stop and a usage pause are independent states of one backend (a failed explicit test stores a stop and leaves the
             // pause), so each is named; the set of causes is the reason, so a new cause is a new episode
             let (mut parts, mut causes, mut stopped) = (Vec::new(), Vec::new(), false);
             for b in list {
-                let h = holds(conn, b, w)?;
+                let h = holds(conn, b, s.quota_hold_percent, w)?;
                 if let Some(cause) = h.stop {
                     stopped = true;
                     parts.push(format!("{b} is stopped: {cause}"));
                     causes.push(format!("{b}+stop"));
                 }
                 if let Some(until) = h.limit {
-                    let why = if h.reserve { "holds at 85 percent of its quota" } else { "reached its usage limit" };
+                    let why = h.reserve.map_or_else(|| "reached its usage limit".to_string(), |n| format!("holds at {n} percent of its quota"));
                     parts.push(format!("{b} {why} and is used again after {}", zone.at(until)));
                     causes.push(format!("{b}+limit"));
                 }

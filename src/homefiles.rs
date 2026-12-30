@@ -70,6 +70,7 @@ pub fn example() -> serde_json::Value {
             "max_output_tokens": 8000,
             "stuck_retry_minutes": 360,
             "limit_retry_minutes": 60,
+            "quota_hold_percent": 95,
             "codex_path": null,
             "claude_path": null
         }

@@ -3058,10 +3058,10 @@ fn the_route_over_every_hold_of_the_first_backend_is_what_a_run_does() {
         if rest > 0 {
             lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_breaker_claude', '{}')", json!({"streak": 3, "until": end(rest), "reason": "transient"})));
         }
-        let h = holds(&lab.core.conn(), "claude", w).unwrap();
+        let h = holds(&lab.core.conn(), "claude", 95, w).unwrap();
         assert_eq!((h.stop.is_some(), h.limit, h.rest), (stop, (limit == 1).then_some(end(1)), (rest == 1).then_some(end(1))), "case {case}");
         let want = if stop || limit == 1 || rest == 1 { Route::To("anthropic") } else { Route::To("claude") };
-        assert_eq!(route(&lab.core.conn(), &list, w).unwrap(), want, "case {case}");
+        assert_eq!(route(&lab.core.conn(), &list, 95, w).unwrap(), want, "case {case}");
         work(&lab, "A", lab.t);
         lab.check(w);
         assert_eq!((c.inputs().len(), a.inputs().len()), (usize::from(want == Route::To("claude")), usize::from(want == Route::To("anthropic"))), "case {case}: {want:?}");
@@ -3100,7 +3100,7 @@ fn the_route_over_two_held_backends_waits_for_the_one_that_is_due_first() {
                 Some((b, h)) if only_rests(one) || only_rests(two) => Route::Wait(b, w + h.1.max(h.2) * MIN),
                 _ => Route::Closed,
             };
-            assert_eq!(route(&lab.core.conn(), &list, w).unwrap(), want, "{x} {y}");
+            assert_eq!(route(&lab.core.conn(), &list, 95, w).unwrap(), want, "{x} {y}");
             work(&lab, "A", lab.t);
             lab.check(w);
             assert_eq!((c.inputs().len(), a.inputs().len()), (usize::from(want == Route::To("claude")), usize::from(want == Route::To("anthropic"))), "{x} {y}: {want:?}");
@@ -3428,7 +3428,7 @@ fn a_hold_of_codex_passes_the_input_on_and_is_told_apart_from_the_limit() {
     assert_eq!((x.inputs().len(), c.inputs().len(), mark()), (0, 1, (Some(until.to_string()), true)));
     assert_eq!(lab.meta("summary_breaker_codex"), Some(streak), "the circuit is as it was");
     let n = start("n1", t + 7 * MIN);
-    assert!(n.contains("MemBaton's summarizer leaves the rest of the codex quota to your own work, since 85 percent or more is used; codex is used again after ") && n.contains(" UTC. Summaries continue with claude (haiku, low). See "), "{n}");
+    assert!(n.contains("MemBaton's summarizer leaves the rest of the codex quota to your own work, since 95 percent or more is used; codex is used again after ") && n.contains(" UTC. Summaries continue with claude (haiku, low). See "), "{n}");
     assert!(!n.contains("usage limit"), "{n}");
     assert!(!start("n2", t + 8 * MIN).contains("codex quota"), "once");
     // still at the share when the time has come: the same pause, without another notice
@@ -3452,11 +3452,158 @@ fn a_hold_of_codex_passes_the_input_on_and_is_told_apart_from_the_limit() {
     assert_eq!((outs(&lab), lab.meta("summary_vendor_since"), lab.ses(Host::Codex, "A").pending.is_some()), (vec!["limited".to_string()], None, true));
     let p = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 7 * MIN);
     let m = system_message(&p).expect("a wait notice");
-    assert!(m.contains(&format!("claude reached its usage limit and is used again after {} UTC; codex holds at 85 percent of its quota and is used again after {} UTC", summarizer::utc(t + 300 * MIN), summarizer::utc(t + 120 * MIN))), "{m}");
+    assert!(m.contains(&format!("claude reached its usage limit and is used again after {} UTC; codex holds at 95 percent of its quota and is used again after {} UTC", summarizer::utc(t + 300 * MIN), summarizer::utc(t + 120 * MIN))), "{m}");
     // the prompt opened a turn, which ends before the hold does
     lab.stop(Host::Codex, "A", &tp, t + 8 * MIN);
     lab.check(t + 121 * MIN);
     assert_eq!(outs(&lab), ["limited", "written"], "nothing was lost");
+}
+
+/// A reply of claude that says its quota is used up to the share until then.
+fn full(s: Step, end: i64) -> Step {
+    Step::Held(Box::new(s), Some(end))
+}
+
+/// The end and the mark of the pause of `b`.
+fn pause(lab: &Lab, b: &str) -> (Option<i64>, Option<String>) {
+    (lab.meta(&format!("summary_limit_until_{b}")).map(|v| v.parse().unwrap()), lab.meta(&format!("summary_limit_reserve_{b}")))
+}
+
+/// 0084 spec 3.1: the answer that came at the share is written once, the next run goes to the next backend, and claude is used again after the reset.
+#[test]
+fn a_hold_of_claude_keeps_the_answer_it_came_with_and_passes_the_next_input_on() {
+    let _zone = common::utc_labels();
+    let lab = Lab::new(json!({"backends": ["claude", "codex"], "cross_vendor": true, "quota_hold_percent": 80}));
+    let [c, x] = own_fakes(&lab, ["claude", "codex"]);
+    let (t, until) = (lab.t, lab.t + 120 * MIN);
+    c.push(full(fake::checkpoint("one"), until));
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(rows(&lab), [row("claude", "haiku", "written", true)]);
+    assert_eq!((x.inputs().len(), pause(&lab, "claude")), (0, (Some(until), Some("80".to_string()))));
+    let n = lab.hook(Host::Claude, "session-start", "n1", None, t + 7 * MIN).notice.unwrap_or_default();
+    assert!(n.contains("MemBaton's summarizer leaves the rest of the claude quota to your own work, since 80 percent or more is used; claude is used again after ") && n.contains(" UTC. Summaries continue with codex (gpt-6-luna, medium). See "), "{n}");
+    work(&lab, "B", t + 10 * MIN);
+    lab.check(t + 16 * MIN);
+    work(&lab, "C", until);
+    lab.check(until + 6 * MIN);
+    assert_eq!(rows(&lab)[1..], [row("codex", "gpt-6-luna", "written", true), row("claude", "haiku", "written", true)]);
+    assert_eq!((c.inputs().len(), x.inputs().len(), pause(&lab, "claude")), (2, 1, (None, None)));
+    let log = std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(log.contains("80 percent of the quota is used, backend claude paused until"), "{log}");
+}
+
+/// 0084 spec 3.2 to 3.4: the hold begins whatever came of the call, and only what held or failed the backend before asks the next one at once.
+#[test]
+fn a_hold_of_claude_beside_every_other_outcome() {
+    let end = |t: i64| t + 300 * MIN;
+    let limit = |t: i64| t + 90 * MIN;
+    let cases: [(Step, &[&str], bool); 6] = [
+        (Step::Skip, &["skip"], false),
+        (Step::Unusable, &["malformed"], false),
+        (Step::BadSchema, &["malformed"], false),
+        (Step::Other, &["failed", "written"], true),
+        (Step::Setup("x"), &["setup_error", "written"], true),
+        (Step::Limit(Some(0)), &["limited", "written"], true),
+    ];
+    for (step, want, moved) in cases {
+        let lab = Lab::new(json!({"backends": ["claude", "codex"], "cross_vendor": true}));
+        let [c, x] = own_fakes(&lab, ["claude", "codex"]);
+        let t = lab.t;
+        let reached = matches!(step, Step::Limit(_));
+        c.push(full(if reached { Step::Limit(Some(limit(t))) } else { step }, end(t)));
+        work(&lab, "A", t);
+        lab.check(t + 6 * MIN);
+        assert_eq!((outs(&lab), x.inputs().len()), (want.iter().map(|s| s.to_string()).collect(), usize::from(moved)));
+        assert_eq!(pause(&lab, "claude"), if reached { (Some(limit(t)), None) } else { (Some(end(t)), Some("95".to_string())) }, "{want:?}");
+        assert_eq!(lab.meta("summary_stop_cause_claude").is_some(), want[0] == "setup_error");
+        // a malformed answer keeps its one retry, which the next backend gets
+        if want == ["malformed"] {
+            lab.check(t + 7 * MIN);
+            assert_eq!((c.inputs().len(), outs(&lab)), (1, vec!["malformed".to_string(), "written".to_string()]));
+        }
+    }
+    // a result that is void when it comes: nothing is written, and the hold begins all the same
+    let lab = Lab::new(json!({"backends": ["claude", "codex"], "cross_vendor": true}));
+    let [c, x] = own_fakes(&lab, ["claude", "codex"]);
+    let core = Arc::downgrade(&lab.core);
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "replied" {
+            core.upgrade().unwrap().conn().execute("DELETE FROM turn", []).unwrap();
+        }
+    }));
+    c.push(full(fake::checkpoint("one"), end(lab.t)));
+    work(&lab, "A", lab.t);
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!((outs(&lab).contains(&"written".to_string()), x.inputs().len(), pause(&lab, "claude").0), (false, 0, Some(end(lab.t))));
+}
+
+/// 0084 spec 3.5: the second call of a run still goes to claude, and of two readings the latest end stands.
+#[test]
+fn a_run_ends_its_calls_with_claude_before_the_hold_begins() {
+    for (first, second) in [(200, 100), (100, 200)] {
+        let lab = Lab::new(json!({"backends": ["claude", "codex"], "cross_vendor": true}));
+        let [c, x] = own_fakes(&lab, ["claude", "codex"]);
+        let t = lab.t;
+        c.push(full(Step::Cut, t + first * MIN));
+        c.push(full(fake::checkpoint("one"), t + second * MIN));
+        work(&lab, "A", t);
+        lab.check(t + 6 * MIN);
+        assert_eq!((outs(&lab), c.inputs().len(), x.inputs().len()), (vec!["cut".to_string(), "written".to_string()], 2, 0));
+        assert_eq!(pause(&lab, "claude"), (Some(t + 200 * MIN), Some("95".to_string())));
+    }
+}
+
+/// 0084 spec 3.6: a hold is stored with the failed rows; one that cannot be stored is read again and is no wait of every backend.
+#[test]
+fn a_hold_of_claude_whose_outcome_cannot_be_stored() {
+    let lab = Lab::new(json!({"backends": ["claude", "codex"], "cross_vendor": true}));
+    let [c, x] = own_fakes(&lab, ["claude", "codex"]);
+    let (t, end) = (lab.t, lab.t + 300 * MIN);
+    lab.sql(NO_LEDGER);
+    let (core, applies) = (Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "apply" && applies.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            core.upgrade().unwrap().conn().execute_batch("DROP TRIGGER no_ledger").unwrap();
+        }
+    }));
+    c.push(full(fake::checkpoint("one"), end));
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!((outs(&lab), x.inputs().len(), pause(&lab, "claude").0), (vec!["failed".to_string()], 0, Some(end)), "stored at the second try");
+
+    let lab = Lab::new(json!({"backends": ["claude", "codex"], "cross_vendor": true}));
+    let [c, x] = own_fakes(&lab, ["claude", "codex"]);
+    let (t, end) = (lab.t, lab.t + 300 * MIN);
+    lab.sql(NO_LEDGER);
+    c.push(full(fake::checkpoint("one"), end));
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!((c.inputs().len(), x.inputs().len(), pause(&lab, "claude").0), (1, 0, None));
+    lab.sql("DROP TRIGGER no_ledger");
+    lab.check(t + 12 * MIN);
+    assert_eq!((c.inputs().len(), outs(&lab)), (2, vec!["written".to_string()]), "after the short wait, long before the reset");
+}
+
+/// 0084 spec 4: a hold made at another share is none for any reader and goes at the next look; a reached limit stays.
+#[test]
+fn a_changed_share_ends_the_holds_that_were_made_at_another_one() {
+    use summarizer::states::{Route, holds, route};
+    for b in ["claude", "codex"] {
+        for (mark, share, held) in [("95", 95, true), ("80", 95, false), ("95", 80, false), ("1", 95, false), ("1", 85, true), ("", 95, true)] {
+            let lab = Lab::new(json!({"backends": [b], "quota_hold_percent": share}));
+            let w = lab.t + 6 * MIN;
+            lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_{b}', '{}')", w + 60 * MIN));
+            if !mark.is_empty() {
+                lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_reserve_{b}', '{mark}')"));
+            }
+            let h = holds(&lab.core.conn(), b, share, w).unwrap();
+            assert_eq!((h.limit.is_some(), h.reserve), (held, (held && !mark.is_empty()).then_some(share)), "{b} {mark} {share}");
+            assert_eq!(route(&lab.core.conn(), &[b.to_string()], share, w).unwrap(), if held { Route::Closed } else { Route::To(b) });
+            lab.check(w);
+            assert_eq!(pause(&lab, b), if held { (Some(w + 60 * MIN), (!mark.is_empty()).then(|| mark.to_string())) } else { (None, None) }, "{b} {mark} {share}");
+        }
+    }
 }
 
 /// (backend, model, outcome, reached) of every summary_log row, oldest first.
@@ -4397,12 +4544,12 @@ fn gate(lab: &Lab, b: &str) -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::s
 
 fn answered() -> Reply {
     let text = json!({"work": -1, "_rules": [], "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
-    Reply { result: Ok(backend::Answer { text, usage: backend::Usage::default() }), reached: true }
+    Reply { result: Ok(backend::Answer { text, usage: backend::Usage::default() }), reached: true, quota: None }
 }
 
 /// A call whose tree the shutdown or the time limit ended.
 fn killed() -> Reply {
-    Reply { result: Err(backend::Failure::Transient("time limit".into())), reached: true }
+    Reply { result: Err(backend::Failure::Transient("time limit".into())), reached: true, quota: None }
 }
 
 fn test_body(b: &str, wait_ms: Value) -> Vec<u8> {
@@ -4458,7 +4605,7 @@ fn a_summarizer_test_ended_by_shutdown_answers_the_daemon_is_stopping_and_writes
     let test = std::thread::spawn(move || summarizer::setup::admin_test(&core, &test_body("anthropic", json!(1_830_000))));
     entered.recv_timeout(Duration::from_secs(30)).unwrap();
     lab.core.summarizer.stop();
-    reply.send(Reply { result: Err(backend::Failure::Limit(None)), reached: true }).unwrap();
+    reply.send(Reply { result: Err(backend::Failure::Limit(None)), reached: true, quota: None }).unwrap();
     let v = test.join().unwrap().unwrap();
     assert_eq!((&v["ok"], &v["error"]), (&json!(false), &json!("the daemon is stopping")), "{v}");
     assert_eq!(lab.log(), [], "no summary_log row");
@@ -6873,7 +7020,7 @@ fn p6_no_conflict_quote_reaches_a_debug_text_the_admin_answer_a_log_or_any_store
     // (the fake scripts the retired shape; the backend adapter puts it into the document edit before the summarizer reads it)
     let text = crate::common::current_shape(&reshape(&text), "");
     let parsed = summarizer::parse_answer(&text).unwrap();
-    let reply = Reply { result: Ok(backend::Answer { text: text.clone(), usage: backend::Usage::default() }), reached: true };
+    let reply = Reply { result: Ok(backend::Answer { text: text.clone(), usage: backend::Usage::default() }), reached: true, quota: None };
     for shown in [format!("{parsed:?}"), format!("{reply:?}"), format!("{:?}", reply.result), format!("{:#?}", parsed)] {
         assert!(!shown.contains(MARKER), "{shown}");
     }

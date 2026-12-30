@@ -330,17 +330,17 @@ impl Codex {
 impl Backend for Codex {
     fn call(&self, req: &Request) -> Reply {
         if (req.model, req.effort) != (self.pair.0.as_str(), self.pair.1.as_str()) {
-            return Reply { result: Err(Failure::Setup(PAIR)), reached: false };
+            return Reply { result: Err(Failure::Setup(PAIR)), reached: false, quota: None };
         }
         // one deadline for the whole call, its end included (0016 spec 3)
         let until = Instant::now() + req.timeout;
         let Ok(env) = backend::child_env() else {
-            return Reply { result: Err(Failure::Transient("cannot build the minimal environment".into())), reached: false };
+            return Reply { result: Err(Failure::Transient("cannot build the minimal environment".into())), reached: false, quota: None };
         };
         let mut cmd = self.command(env);
         let mut sp = match crate::proc::spawn(&mut cmd) {
             Ok(sp) => sp,
-            Err(e) => return Reply { result: Err(backend::not_started(e, NO_EXE)), reached: false },
+            Err(e) => return Reply { result: Err(backend::not_started(e, NO_EXE)), reached: false, quota: None },
         };
         let rx = match sp.child.stdout.take() {
             Some(out) => Lines::start(out, QUEUE_BYTES),
@@ -363,7 +363,7 @@ impl Backend for Codex {
         s.end();
         // a hold sent nothing of the input: the one call that reached nothing though its process started
         let reached = !matches!(result, Err(Failure::Reserve(_)));
-        Reply { result, reached }
+        Reply { result, reached, quota: None }
     }
 }
 
@@ -643,8 +643,8 @@ impl Session {
         }
         let mut servers: Vec<String> = cfg["config"]["mcp_servers"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
         servers.sort();
-        if req.reserve
-            && let Some(until) = self.held()
+        if let Some(share) = req.hold_at
+            && let Some(until) = self.held(share)
         {
             return Err(Failure::Reserve(until));
         }
@@ -790,12 +790,12 @@ impl Session {
 
     /// The hold at the share of the quota, read before anything of the input is sent. A reading that fails or does not come within the short wait is
     /// no hold, and the call keeps the rest of its time.
-    fn held(&mut self) -> Option<Option<i64>> {
+    fn held(&mut self, share: u32) -> Option<Option<i64>> {
         let whole = self.until;
         self.until = whole.min(Instant::now() + READ_WAIT);
         let r = self.request("account/rateLimits/read", json!({"excludeResetCreditDetails": true}), REFUSED);
         self.until = whole;
-        reserve(&r.ok()?, crate::policy::wall_ms())
+        reserve(&r.ok()?, share, crate::policy::wall_ms())
     }
 
     /// One optional `account/rateLimits/read` on this connection, within the call's deadline and a short wait. An error, an
@@ -808,22 +808,14 @@ impl Session {
     }
 }
 
-/// Summaries hold when this percentage of the plan's quota is used, so that the rest is left to the user's own work (U344).
-const SHARE: f64 = 85.0;
-
 /// The hold that an `account/rateLimits/read` result asks for, with its end (ms) when a window names one: the windows of the plan's own quota
-/// (`rateLimits`, each from the entry of its id when that has it) that are used up to `SHARE` and have not turned. Other entries are quotas of
+/// (`rateLimits`, each from the entry of its id when that has it) that are used up to `share` percent and have not turned. Other entries are quotas of
 /// their own.
-pub fn reserve(r: &Value, now: i64) -> Option<Option<i64>> {
+pub fn reserve(r: &Value, share: u32, now: i64) -> Option<Option<i64>> {
     let view = &r["rateLimits"];
     let entry = view["limitId"].as_str().and_then(|id| r["rateLimitsByLimitId"].get(id).filter(|e| e["limitId"].as_str().is_none_or(|x| x == id)));
-    ["primary", "secondary"]
-        .iter()
-        .map(|k| entry.map(|e| &e[k]).filter(|w| w.is_object()).unwrap_or(&view[k]))
-        .filter(|w| w["usedPercent"].as_f64().is_some_and(|u| u >= SHARE))
-        .map(|w| w["resetsAt"].as_i64().and_then(backend::deadline_at_secs))
-        .filter(|at| at.is_none_or(|t| t > now))
-        .max()
+    let windows = ["primary", "secondary"].iter().map(|k| entry.map(|e| &e[k]).filter(|w| w.is_object()).unwrap_or(&view[k]));
+    backend::quota_hold(windows.map(|w| (w["usedPercent"].as_f64().map(|u| u / 100.0), w["resetsAt"].as_i64())), share, now)
 }
 
 fn best_reset<'a>(w: impl Iterator<Item = &'a Value>) -> Option<i64> {

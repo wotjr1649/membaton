@@ -698,13 +698,13 @@ impl Backend for Gate {
     fn call(&self, _req: &Request) -> Reply {
         *self.calls.lock().unwrap() += 1;
         let _ = self.entered.lock().unwrap().send(());
-        self.replies.lock().unwrap().recv().unwrap_or_else(|_| Reply { result: Err(backend::Failure::Transient("released".into())), reached: true })
+        self.replies.lock().unwrap().recv().unwrap_or_else(|_| Reply { result: Err(backend::Failure::Transient("released".into())), reached: true, quota: None })
     }
 }
 
 fn answered() -> Reply {
     let text = json!({"work": -1, "_rules": [], "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
-    Reply { result: Ok(backend::Answer { text, usage: backend::Usage::default() }), reached: true }
+    Reply { result: Ok(backend::Answer { text, usage: backend::Usage::default() }), reached: true, quota: None }
 }
 
 fn gated(lab: &Lab) -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<Reply>) {

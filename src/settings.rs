@@ -121,6 +121,8 @@ pub struct SummarizerSettings {
     /// The retry delay from the eighth failure, and the wait for a usage limit that gave no reset time.
     pub stuck_retry_minutes: u32,
     pub limit_retry_minutes: u32,
+    /// The percentage of the quota of codex or claude at which summaries hold (0084).
+    pub quota_hold_percent: u32,
 }
 
 impl Default for SummarizerSettings {
@@ -138,6 +140,7 @@ impl Default for SummarizerSettings {
             claude_path: None,
             stuck_retry_minutes: 360,
             limit_retry_minutes: 60,
+            quota_hold_percent: 95,
         }
     }
 }
@@ -290,6 +293,7 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.timeout_seconds", Kind::Between { min: 10, max: 600 }, false),
     ("summarizer.stuck_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
     ("summarizer.limit_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
+    ("summarizer.quota_hold_percent", Kind::Between { min: 10, max: 100 }, false),
     ("summarizer.codex_path", Kind::Exe, false),
     ("summarizer.claude_path", Kind::Exe, false),
 ];
@@ -443,6 +447,7 @@ impl Settings {
             "summarizer.timeout_seconds" => self.summarizer.timeout_seconds = num(),
             "summarizer.stuck_retry_minutes" => self.summarizer.stuck_retry_minutes = num(),
             "summarizer.limit_retry_minutes" => self.summarizer.limit_retry_minutes = num(),
+            "summarizer.quota_hold_percent" => self.summarizer.quota_hold_percent = num(),
             "summarizer.codex_path" => self.summarizer.codex_path = v.as_str().map(String::from),
             "summarizer.claude_path" => self.summarizer.claude_path = v.as_str().map(String::from),
             _ => {}

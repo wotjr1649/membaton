@@ -74,7 +74,7 @@ pub fn args(req: &Request) -> Vec<String> {
     let schema = req.schema.to_string();
     [
         "-p", "--model", req.model, "--effort", req.effort, "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config",
-        r#"{"mcpServers":{}}"#, "--no-session-persistence", "--output-format", "json", "--json-schema", &schema, "--system-prompt", req.instructions,
+        r#"{"mcpServers":{}}"#, "--no-session-persistence", "--output-format", "stream-json", "--verbose", "--json-schema", &schema, "--system-prompt", req.instructions,
     ]
     .map(String::from)
     .to_vec()
@@ -100,7 +100,7 @@ pub struct Claude {
 
 impl Backend for Claude {
     fn call(&self, req: &Request) -> Reply {
-        let unreached = |f| Reply { result: Err(f), reached: false };
+        let unreached = |f| Reply { result: Err(f), reached: false, quota: None };
         // the token is the only login; the user's own Claude folder is never used
         let Some(token) = req.keys.get(TOKEN) else { return unreached(Failure::Setup(NO_TOKEN)) };
         if !EFFORTS.contains(&req.effort) {
@@ -124,6 +124,7 @@ impl Backend for Claude {
             Ok(o) => o,
             Err(f) => return unreached(f),
         };
+        let quota = req.hold_at.zip(out.as_ref().ok()).and_then(|(share, out)| quota(out, share, crate::policy::wall_ms()));
         let result = out.and_then(|out| {
             let (r, note) = classify(&out);
             if let Some(n) = note {
@@ -131,15 +132,26 @@ impl Backend for Claude {
             }
             r
         });
-        Reply { result, reached: true }
+        Reply { result, reached: true, quota }
     }
 
+}
+
+/// The last line of the output that is a JSON object of this type; what else stands there is passed over.
+fn last(out: &[u8], kind: &str) -> Option<Value> {
+    out.split(|&b| b == b'\n').rev().filter_map(|l| serde_json::from_slice::<Value>(l).ok()).find(|v| v["type"] == kind)
+}
+
+/// The hold that the reading of the plan's quota in the output asks for (0084), as `codex::reserve`.
+pub fn quota(out: &[u8], share: u32, now: i64) -> Option<Option<i64>> {
+    let w = &last(out, "rate_limit_event")?["rate_limit_info"]["unifiedWindows"];
+    backend::quota_hold(["five_hour", "seven_day"].iter().map(|k| (w[k]["utilization"].as_f64(), w[k]["resetsAt"].as_i64())), share, now)
 }
 
 /// Claude's result object. The second value is the log line of an `is_error` result: `api_error_status`, the
 /// subtype and which fixed prefix matched, never the `result` text.
 pub fn classify(out: &[u8]) -> (Result<Answer, Failure>, Option<String>) {
-    let v: Value = serde_json::from_slice(out).unwrap_or(Value::Null);
+    let v = last(out, "result").unwrap_or(Value::Null);
     match v["is_error"].as_bool() {
         Some(false) => {
             let so = &v["structured_output"];
@@ -174,6 +186,6 @@ pub fn classify(out: &[u8]) -> (Result<Answer, Failure>, Option<String>) {
             };
             (Err(f), Some(note))
         }
-        _ => (Err(Failure::Transient("Claude's output is not one JSON result object".into())), None),
+        _ => (Err(Failure::Transient("Claude's output has no result line".into())), None),
     }
 }

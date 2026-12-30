@@ -1276,6 +1276,16 @@ fn a_failed_check_call_asks_no_other_backend() {
     assert_eq!((s.outcomes(), other.inputs().len()), (vec!["written".to_string(), "items_failed".to_string()], 0));
 }
 
+/// 0084 spec 7.5: what the check call says of the quota holds nothing; the run's own call does.
+#[test]
+fn the_quota_read_with_a_check_call_holds_nothing() {
+    let s = S::new();
+    s.given("Shop hours", HOURS);
+    let marks = || s.lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary\\_limit%' ESCAPE '\\'");
+    s.checked("shop", said("the shop closes at 5"), Step::Held(Box::new(changes(&[])), Some(4_000_000_000_000)));
+    assert_eq!((s.outcomes(), marks()), (vec!["written".to_string(), "items".to_string()], 0));
+}
+
 #[test]
 fn a_check_call_that_ends_in_an_item_that_is_not_allowed_names_its_kind_and_counts_nowhere() {
     let s = S::new();

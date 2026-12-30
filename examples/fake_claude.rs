@@ -3,6 +3,7 @@
 //! array with one object per launch (the last repeats). Keys, all optional:
 //! - `result`: the object written to stdout (default: a success whose `structured_output` is a checkpoint);
 //!   `print`: a text written instead;
+//! - `limits`: the `rate_limit_info` of an event line before the result, as `--output-format stream-json` prints it;
 //! - `write_cred`: before answering, write a regular `.credentials.json` in `CLAUDE_CONFIG_DIR`, as Claude saving a
 //!   login there would;
 //! - `grandchild`: before answering, start a copy of itself that inherits stdout and sleeps 120 s (its pid recorded);
@@ -65,7 +66,17 @@ fn main() {
         (None, Some(r)) => r.to_string(),
         (None, None) => ok.to_string(),
     };
-    print!("{out}");
+    // the lines around the result in stream mode
+    if std::env::args().any(|a| a == "stream-json") && script["print"].is_null() {
+        println!("{}", json!({"type": "system", "subtype": "init"}));
+        println!("{}", json!({"type": "assistant", "message": {"content": []}}));
+        if let Some(info) = script.get("limits") {
+            println!("{}", json!({"type": "rate_limit_event", "rate_limit_info": info}));
+        }
+        println!("{out}");
+    } else {
+        print!("{out}");
+    }
     if script["hang"] == true {
         std::io::stdout().flush().unwrap();
         loop {

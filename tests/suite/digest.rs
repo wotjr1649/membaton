@@ -4530,7 +4530,7 @@ pub(crate) struct Refuses;
 
 impl Backend for Refuses {
     fn call(&self, _: &Request) -> Reply {
-        Reply { result: Err(Failure::Setup("no key")), reached: false }
+        Reply { result: Err(Failure::Setup("no key")), reached: false, quota: None }
     }
 }
 

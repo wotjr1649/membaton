@@ -650,6 +650,26 @@ fn the_0018_policy_keys_have_defaults_ranges_and_are_file_only() {
     assert_eq!(l.settings, Settings::default());
 }
 
+/// 0084 spec 1.
+#[test]
+fn the_share_of_the_quota_is_a_file_setting_from_10_to_100() {
+    let d = TempDir::new("set");
+    assert_eq!(load(d.path(), &no_env).settings.summarizer.quota_hold_percent, 95);
+    assert_eq!(membaton::homefiles::example()["summarizer"]["quota_hold_percent"], serde_json::json!(95));
+    for n in [10, 85, 100] {
+        put(&d, format!("{{\"summarizer\": {{\"quota_hold_percent\": {n}}}}}").as_bytes());
+        let l = load(d.path(), &no_env);
+        assert!(l.errors.is_empty() && l.warnings.is_empty(), "{:?} {:?}", l.errors, l.warnings);
+        assert_eq!(l.settings.summarizer.quota_hold_percent, n);
+    }
+    for v in ["9", "101", "0", "-1", "95.5", "\"95\"", "[95]", "\"off\""] {
+        put(&d, format!("{{\"summarizer.quota_hold_percent\": {v}}}").as_bytes());
+        let l = load(d.path(), &no_env);
+        assert!(l.errors.len() == 1 && l.errors[0].starts_with("summarizer.quota_hold_percent"), "{v}: {:?}", l.errors);
+        assert_eq!(l.settings, Settings::default(), "{v}");
+    }
+}
+
 #[test]
 fn the_removed_summarizer_keys_only_warn() {
     let d = TempDir::new("set");
