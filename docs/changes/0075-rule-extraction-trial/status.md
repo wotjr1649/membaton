@@ -1,4 +1,6 @@
 # 0075 A trial of a rule extraction of its own: Status
 
-- State: open, P0. Opened on 2026-12-30 on the owner's word ([U340](../../specs/decisions.md#u340)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
-- Next: the audit of the spec. No paid call is made before the owner approves it.
+- State: open, P1. Opened on 2026-12-30 on the owner's word ([U340](../../specs/decisions.md#u340)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- P0: spec audit PASS at `4ea9af0` after two rounds on HOLD (the count of light faults, faults outside the agreed entries, runs without an answer, where the entries from before are taken from).
+- P1: the inputs, points and scripts are written; the self-check and a run of all of it with the fake CLI pass.
+- Next: the review of the scripts, then the owner is asked for the paid calls. None is made before.
