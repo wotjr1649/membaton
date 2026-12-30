@@ -3215,10 +3215,10 @@ fn store_of(n: u8, p: &std::path::Path) -> Connection {
 #[test]
 fn a_step_to_schema_18_19_or_20_that_fails_at_open_leaves_16_and_its_recovery_copy() {
     // what stands in the way of the last object of a step, after a whole step before it has run, and how it goes away
-    for (step, block, undo) in [
-        (18, "CREATE TABLE memory_titles(x)", "DROP TABLE memory_titles"),
-        (19, "CREATE TABLE turn_closed(x)", "DROP TABLE turn_closed"),
-        (20, "ALTER TABLE summary_log ADD COLUMN written_tokens INTEGER", "ALTER TABLE summary_log DROP COLUMN written_tokens"),
+    for (step, last, block, undo) in [
+        (18, "memory_titles", "CREATE TABLE memory_titles(x)", "DROP TABLE memory_titles"),
+        (19, "turn_closed", "CREATE TABLE turn_closed(x)", "DROP TABLE turn_closed"),
+        (20, "written_tokens", "ALTER TABLE summary_log ADD COLUMN written_tokens INTEGER", "ALTER TABLE summary_log DROP COLUMN written_tokens"),
     ] {
         let dir = TempDir::new("fail-late");
         let p = dir.path().join("m.db");
@@ -3226,7 +3226,8 @@ fn a_step_to_schema_18_19_or_20_that_fails_at_open_leaves_16_and_its_recovery_co
         c.execute_batch(block).unwrap();
         let before = dump(&c);
         drop(c);
-        assert!(db::open(&p).is_err(), "step to {step}");
+        let e = db::open(&p).unwrap_err().to_string();
+        assert!(e.ends_with(last), "step to {step}: {e}");
         let c = Connection::open(&p).unwrap();
         assert_eq!(dump(&c), before, "step to {step}");
         let bak = backups(dir.path());
