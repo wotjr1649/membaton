@@ -3030,7 +3030,7 @@ fn a_notice_names_a_resting_backend_as_the_one_that_summaries_wait_for() {
     ));
     work(&lab, "A", w - 6 * MIN);
     let shown = lab.hook(Host::Codex, "session-start", "n", None, w).notice.unwrap();
-    assert_eq!(shown, "MemBaton's summarizer backend claude is stopped: x. Run `membaton summarizer test --backend claude`. Summaries wait for anthropic until 12:10 UTC, after repeated failures. See `membaton summarizer status`.");
+    assert_eq!(shown, "MemBaton's summarizer backend claude is stopped: x. Run `membaton summarizer test --backend claude`. Summaries wait for anthropic until 12:10 UTC. See `membaton summarizer status`.");
     lab.check(w);
     assert_eq!((c.inputs().len(), a.inputs().len()), (0, 0), "the run waits for it too");
     lab.check(until + 1000);
@@ -3060,12 +3060,177 @@ fn the_route_over_every_hold_of_the_first_backend_is_what_a_run_does() {
         }
         let h = holds(&lab.core.conn(), "claude", w).unwrap();
         assert_eq!((h.stop.is_some(), h.limit, h.rest), (stop, (limit == 1).then_some(end(1)), (rest == 1).then_some(end(1))), "case {case}");
-        let want = if stop || limit == 1 { Route::To("anthropic") } else if rest == 1 { Route::Wait("claude", end(1)) } else { Route::To("claude") };
+        let want = if stop || limit == 1 || rest == 1 { Route::To("anthropic") } else { Route::To("claude") };
         assert_eq!(route(&lab.core.conn(), &list, w).unwrap(), want, "case {case}");
         work(&lab, "A", lab.t);
         lab.check(w);
         assert_eq!((c.inputs().len(), a.inputs().len()), (usize::from(want == Route::To("claude")), usize::from(want == Route::To("anthropic"))), "case {case}: {want:?}");
     }
+}
+
+/// 0082 spec 1: the route over every pair of holds of two backends, with the time that a session is given when it waits.
+#[test]
+fn the_route_over_two_held_backends_waits_for_the_one_that_is_due_first() {
+    use summarizer::states::{Route, route};
+    let list = ["claude".to_string(), "anthropic".to_string()];
+    // (stop, limit end, rest end) in minutes, 0: none
+    let kinds = [(false, 0, 0), (true, 0, 0), (false, 20, 0), (false, 0, 30), (false, 40, 30), (true, 0, 10)];
+    for (x, &one) in kinds.iter().enumerate() {
+        for (y, &two) in kinds.iter().enumerate() {
+            let lab = Lab::new(json!({"backends": list}));
+            let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+            let w = lab.t + 6 * MIN;
+            for (b, (stop, limit, rest)) in [("claude", one), ("anthropic", two)] {
+                if stop {
+                    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_{b}', 'x'), ('summary_stop_ms_{b}', '{}')", w + policy::DAY));
+                }
+                if limit > 0 {
+                    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_{b}', '{}')", w + limit * MIN));
+                }
+                if rest > 0 {
+                    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_breaker_{b}', '{}')", json!({"streak": 3, "until": w + rest * MIN, "reason": "transient"})));
+                }
+            }
+            let free = |(stop, limit, rest): (bool, i64, i64)| !stop && limit == 0 && rest == 0;
+            let only_rests = |(stop, limit, rest): (bool, i64, i64)| !stop && limit == 0 && rest > 0;
+            let due = [("claude", one), ("anthropic", two)].into_iter().filter(|(_, h)| !h.0).min_by_key(|(_, h)| h.1.max(h.2));
+            let want = match due {
+                _ if free(one) => Route::To("claude"),
+                _ if free(two) => Route::To("anthropic"),
+                Some((b, h)) if only_rests(one) || only_rests(two) => Route::Wait(b, w + h.1.max(h.2) * MIN),
+                _ => Route::Closed,
+            };
+            assert_eq!(route(&lab.core.conn(), &list, w).unwrap(), want, "{x} {y}");
+            work(&lab, "A", lab.t);
+            lab.check(w);
+            assert_eq!((c.inputs().len(), a.inputs().len()), (usize::from(want == Route::To("claude")), usize::from(want == Route::To("anthropic"))), "{x} {y}: {want:?}");
+            let given: (Option<i64>, Option<String>) = lab.core.conn().query_row("SELECT retry_ms, retry_reason FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let expected = if let Route::Wait(_, until) = want { (Some(until), Some("circuit".to_string())) } else { (None, None) };
+            assert_eq!(given, expected, "{x} {y}: the time a session is given");
+        }
+    }
+}
+
+/// 0082 spec 2: the run whose failure leaves its backend held goes on with the next one, a failed try after the rest does too, and the first
+/// backend takes over again after its rest.
+#[test]
+fn an_outage_moves_on_to_the_next_backend_and_back() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let t = lab.t;
+    lab.sql("INSERT INTO meta(k, v) VALUES ('summary_breaker_claude', '{\"streak\": 1, \"until\": 0, \"reason\": \"\"}')");
+    work(&lab, "A", t);
+    c.push(Step::Other);
+    lab.check(t + 6 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len(), lab.ses(Host::Codex, "A").fails), (1, 0, 1), "the second failure in a row stays with its backend");
+    // the third: the same run, the same input, and the session has nothing left to retry
+    c.push(Step::Other);
+    lab.check(t + 12 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len()), (2, 1));
+    assert_eq!(c.inputs()[1], a.inputs()[0], "the input of the first call");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.pending, s.fails, s.retry), (None, 0, None), "summarized");
+    let ends: Vec<_> = rows(&lab).into_iter().map(|r| (r.0, r.2)).collect();
+    assert_eq!(ends[1..], [("claude".to_string(), "failed".to_string()), ("anthropic".to_string(), "written".to_string())]);
+    // while it rests the next backend is asked at once
+    work(&lab, "B", t + 13 * MIN);
+    lab.check(t + 19 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len()), (2, 2));
+    // the one try after the rest fails: it rests again and the run goes on
+    work(&lab, "C", t + 24 * MIN);
+    c.push(Step::Other);
+    lab.check(t + 30 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len()), (3, 3));
+    // the next try holds: the first backend is back
+    work(&lab, "D", t + 41 * MIN);
+    lab.check(t + 47 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len(), breaker_state(&lab, "claude").is_none()), (4, 3, true));
+}
+
+/// 0082 spec 2.2 and 2.3: the next backend fails too, and there is none to go on to.
+#[test]
+fn an_outage_of_every_backend_counts_each_failed_call_and_waits() {
+    let near = |b: &str| format!("INSERT INTO meta(k, v) VALUES ('summary_breaker_{b}', '{{\"streak\": 2, \"until\": 0, \"reason\": \"\"}}')");
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let w = lab.t + 6 * MIN;
+    lab.sql(&near("claude"));
+    c.push(Step::Other);
+    a.push(Step::Other);
+    work(&lab, "A", lab.t);
+    lab.check(w);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((c.inputs().len(), a.inputs().len(), s.fails, s.retry), (1, 1, 2, Some(w + 15 * MIN)), "two failed calls");
+    // the next backend is held already: nothing more is sent, and the failure alone sets the time
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    lab.sql(&near("claude"));
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_anthropic', '{}')", w + policy::DAY));
+    c.push(Step::Other);
+    work(&lab, "A", lab.t);
+    lab.check(w);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((c.inputs().len(), a.inputs().len(), s.fails, s.retry), (1, 0, 1, Some(w + 5 * MIN)));
+}
+
+/// 0082 spec 2.2: the third tool item in a day stops its backend, and the run goes on like at any other stop.
+#[test]
+fn the_item_that_stops_its_backend_moves_the_summary_on() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_item_fails_claude', '[{}, {}]')", lab.t - 90 * MIN, lab.t - 60 * MIN));
+    c.push(Step::Item(ITEM));
+    work(&lab, "A", lab.t);
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len(), lab.meta("summary_stop_cause_claude").as_deref()), (1, 1, Some(codex::TOOL)));
+    assert_eq!(lab.ses(Host::Codex, "A").pending, None);
+}
+
+/// 0082 spec 2.4 and 2.5: a result that does not hold, a failed correction and a rest that begins right before a call ask no other backend.
+#[test]
+fn a_held_backend_moves_nothing_on_when_the_result_does_not_hold_or_an_answer_stands() {
+    let near = "INSERT INTO meta(k, v) VALUES ('summary_breaker_claude', '{\"streak\": 2, \"until\": 0, \"reason\": \"\"}')";
+    // the turns changed while the failing call was out
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    lab.sql(near);
+    c.push(Step::Other);
+    work(&lab, "A", lab.t);
+    let core = Arc::downgrade(&lab.core);
+    let hook = move || {
+        core.upgrade().unwrap().conn().execute("UPDATE turn SET version=version+1", []).unwrap();
+    };
+    lab.core.summarizer.set_test_backend("claude", Arc::new(Hooked { fake: c.clone(), hook: Mutex::new(Some(Box::new(hook))) }));
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len(), rows(&lab)[0].2.as_str()), (1, 0, "stale"));
+    assert_eq!(breaker_state(&lab, "claude").unwrap()["streak"], 3, "the failure counts all the same");
+    // the correction fails and, after a rest, that holds the backend again: the first answer stands
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_item_fails_claude', '[{}, {}]')", lab.t - 90 * MIN, lab.t - 60 * MIN));
+    c.push(jp_answer());
+    c.push(Step::Item(ITEM));
+    work(&lab, "A", lab.t);
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len(), lab.meta("summary_stop_cause_claude").is_some()), (2, 0, true));
+    assert_eq!(lab.ses(Host::Codex, "A").pending, None, "applied without the correction");
+    // the rest begins between the choice of the backend and its call
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    work(&lab, "A", lab.t);
+    let w = lab.t + 6 * MIN;
+    let core = Arc::downgrade(&lab.core);
+    let open = json!({"streak": 3, "until": w + 15 * MIN, "reason": "transient"}).to_string();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "prepared" {
+            core.upgrade().unwrap().conn().execute("INSERT OR IGNORE INTO meta(k, v) VALUES ('summary_breaker_claude', ?1)", [&open]).unwrap();
+        }
+    }));
+    lab.check(w);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((c.inputs().len(), a.inputs().len(), s.fails, s.retry, rows(&lab).len()), (0, 0, 0, None, 0), "the run ends without a record");
+    lab.check(w + MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len()), (0, 1), "the next look takes the route anew");
 }
 
 // ---- revision 17: unusable answers and usage limits (fake backend) ----
@@ -3599,7 +3764,7 @@ fn stop_limit_and_vendor_notices_and_the_vendor_episode() {
     lab.check(t + 6 * MIN);
     assert_eq!((lab.meta("summary_vendor_since"), lab.meta("summary_vendor_backend").as_deref(), open()), (Some((t + 6 * MIN).to_string()), Some("codex"), true));
     let stop = "MemBaton's summarizer backend claude is stopped: x. Run `membaton summarizer test --backend claude`. Summaries continue with codex (gpt-6-luna, medium). See `membaton summarizer status`.";
-    let vendor = "MemBaton's summarizer sent turn digests to OpenAI through codex, because the Anthropic backends listed before it were stopped or paused.";
+    let vendor = "MemBaton's summarizer sent turn digests to OpenAI through codex, because the Anthropic backends listed before it could not be used.";
     assert_eq!(start(Host::Codex, "a", t + 7 * MIN), Some(format!("{stop} {vendor}")));
     assert_eq!(start(Host::Codex, "b", t + 7 * MIN), None);
     assert_eq!(start(Host::Claude, "c", t + 7 * MIN), Some(format!("{stop} {vendor}")), "per host");
@@ -4535,7 +4700,7 @@ fn a_language_correction_is_guarded_like_any_other_attempt() {
 
 
 #[test]
-fn the_circuit_never_moves_work_to_another_backend_ignores_local_failures_and_a_test_may_bypass_and_close_it() {
+fn the_circuit_moves_work_to_the_next_backend_ignores_local_failures_and_a_test_may_bypass_and_close_it() {
     let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
     let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
     let t = lab.t;
@@ -4553,7 +4718,8 @@ fn the_circuit_never_moves_work_to_another_backend_ignores_local_failures_and_a_
     }
     lab.check(t + 80 * MIN);
     assert_eq!(breaker_state(&lab, "claude").and_then(|s| s["streak"].as_i64()), Some(1));
-    // three in a row open it: the head backend's circuit defers the run, and the second backend is never called
+    assert_eq!(a.inputs().len(), 0, "a single failure stays with its backend");
+    // three in a row open it: the run that did goes on with the second backend, and so does the next one (U350)
     lab.sql("UPDATE session SET retry_ms=NULL, fails=0, pending_ms=0");
     c.push(Step::Other);
     c.push(Step::Other);
@@ -4562,7 +4728,7 @@ fn the_circuit_never_moves_work_to_another_backend_ignores_local_failures_and_a_
     assert_eq!((st["streak"].as_i64(), st["until"].as_i64()), (Some(3), Some(t + 160 * MIN + 15 * MIN)));
     lab.sql("UPDATE session SET retry_ms=NULL, pending_ms=0");
     lab.check(t + 161 * MIN);
-    assert_eq!(a.inputs().len(), 0, "a transient outage never routes work to another vendor");
+    assert!(!a.inputs().is_empty(), "an outage goes to the next backend");
     // an explicit test runs through the open circuit, is no session's call, and a success closes it
     let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
     assert_eq!(v["ok"], json!(true), "{v}");
@@ -10897,6 +11063,19 @@ fn an_unstored_outcome_holds_until_the_later_deadline_that_the_provider_gave() {
         lab.fake.inputs().len()
     };
     assert_eq!([calls(t + 6 * MIN), calls(t + 99 * MIN), calls(t + 101 * MIN)], [1, 1, 2]);
+}
+
+/// 0082 spec 2.4: a failure that would open the circuit but cannot be stored asks no other backend.
+#[test]
+fn an_unstored_failure_does_not_move_on() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    lab.sql("INSERT INTO meta(k, v) VALUES ('summary_breaker_claude', '{\"streak\": 2, \"until\": 0, \"reason\": \"\"}')");
+    pend(&lab, "A", "work", lab.t);
+    lab.sql(NO_LEDGER);
+    c.push(Step::Other);
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len(), breaker_state(&lab, "claude").unwrap()["streak"].as_i64()), (1, 0, Some(2)));
 }
 
 #[test]

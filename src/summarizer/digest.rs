@@ -1630,6 +1630,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             continue;
         }
         let Some(backend) = backend_for(core, s, b) else { continue };
+        core.summarizer.probe("prepared");
         let (mut shown, mut list, mut input) = (first_shown.clone(), others.lines.as_slice(), first_input.clone());
         let (mut head, mut asked) = (doc_text.clone(), first_asked.clone());
         if !matches!(revalidate(&shown, list)?, Rev::Ok) {
@@ -1637,11 +1638,6 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         }
         match recheck(core, s, b, p, now())? {
             Gate::Go => {}
-            Gate::Wait(until, why) => {
-                // the switch of the session's lineage may land between the gate's decision and its record: the record judges it again
-                core.summarizer.probe("defer");
-                return finish(core, s, b, c, Fin { defer: Some((until, why)), ..Fin::new(vec![], Fails::Keep) }, now()).map(|deferred| if deferred { Ran::Held } else { Ran::Changed });
-            }
             Gate::No => {
                 settings_changed(core, s, host);
                 return Ok(Ran::Held);
@@ -1725,10 +1721,6 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
                         Sent::Ended(Ran::Stale)
                     }
                 },
-                Ok(Some(Gate::Wait(until, why))) => {
-                    let deferred = finish(core, s, b, c, Fin { defer: Some((until, why)), ..Fin::new(vec![], Fails::Keep) }, now())?;
-                    Sent::Ended(if deferred { Ran::Held } else { Ran::Stale })
-                }
                 Ok(Some(Gate::No)) => {
                     settings_changed(core, s, host);
                     Sent::Ended(Ran::Held)
@@ -1961,7 +1953,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             Err(Failure::Setup(c)) => Fin::stopped(c, vec![row("setup_error")]),
             Err(Failure::Limit(r)) => Fin::limited((r, false), vec![row("limited")]),
             Err(Failure::Reserve(r)) => Fin::limited((r, true), vec![row("limited")]),
-            // a transient failure stays on this backend (U32) and never counts as malformed
+            // a transient failure is retried on this backend unless it is held by then (U350), and never counts as malformed
             Err(f) => {
                 let (m, hint) = f.transient().unwrap_or_default();
                 failed(m);
@@ -1991,6 +1983,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         }
         let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
         let mut end = Ran::Done;
+        let failed = matches!(fin.fails, Fails::Bump);
         core.summarizer.probe("judged");
         let (rows, seen_all, hint_all, stop, limit) = (fin.rows.clone(), fin.seen.clone(), fin.hint, fin.stop, fin.limit);
         let void = fin.void;
@@ -2025,11 +2018,21 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         if !r? {
             return if called.get() { Ok(Ran::Stale) } else { before_call(core, c) };
         }
+        // a failure that leaves its backend held goes on like a limit, when another one can take it (U350)
+        if failed && !next {
+            let conn = core.conn();
+            next = states::holds(&conn, b, now())?.passed_over() && matches!(states::route(&conn, s.list(), now())?, Route::To(_));
+        }
         if !next {
             return Ok(end);
         }
     }
-    Ok(Ran::Held)
+    let route = states::route(&core.conn(), list, now())?;
+    let Route::Wait(b, until) = route else { return Ok(Ran::Held) };
+    // the switch of the session's lineage may land between the route and its record: the record judges it again
+    core.summarizer.probe("defer");
+    let deferred = finish(core, s, b, c, Fin { defer: Some((until, "circuit")), ..Fin::new(vec![], Fails::Keep) }, now())?;
+    Ok(if deferred { Ran::Held } else if called.get() { Ran::Stale } else { Ran::Changed })
 }
 
 /// Proposed changes, each with its new words, the ledger row of the call that gave them and the text of its transient failure.

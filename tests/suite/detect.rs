@@ -103,8 +103,8 @@ fn detect_reports_without_reading_writing_starting_or_connecting_anything() {
     assert!(!out.contains(&*user_claude.to_string_lossy()) && !out.contains(".credentials.json"), "no user Claude folder: {out}");
     assert!(out.contains(&codex_exe.to_string_lossy().into_owned()) && out.contains(&claude_exe.to_string_lossy().into_owned()), "the settings' paths come first: {out}");
     assert!(out.contains(r#"summarizer.backends: ["claude","anthropic"]"#), "{out}");
-    assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["claude","anthropic"]}"#) && out.contains(r#"Suggested: "summarizer": {"backends": ["codex"]}"#), "{out}");
-    assert!(out.contains("cross_vendor") && out.trim_end().ends_with("then run `membaton summarizer test`."), "{out}");
+    assert!(out.contains("Suggested: \"summarizer\": {\"backends\": [\"claude\",\"codex\"], \"cross_vendor\": true}\n") && out.contains("\"summarizer\": {\"backends\": [\"claude\",\"codex\",\"anthropic\"], \"cross_vendor\": true}\n"), "{out}");
+    assert!( out.trim_end().ends_with("then run `membaton summarizer test`."), "{out}");
     assert!(!out.contains("MARKER"), "no .env value: {out}");
     assert!(!out.to_lowercase().contains("denied") && !out.contains("os error"), "no access error: {out}");
     assert_eq!(snapshot(&[&home, &user_codex, &user_claude]), before, "nothing written, not even a log");
@@ -125,7 +125,7 @@ fn detect_reports_without_reading_writing_starting_or_connecting_anything() {
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(!ready(&out, "claude") && out.contains("run `claude setup-token` and add CLAUDE_CODE_OAUTH_TOKEN to .env"), "{out}");
-    assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["anthropic"]}"#) && !out.contains(&*user_claude.to_string_lossy()), "{out}");
+    assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["codex"]}"#) && !out.contains(&*user_claude.to_string_lossy()), "{out}");
     assert_eq!(snapshot(&[&home, &user_codex, &user_claude]), before);
     assert!(!launched(&[&on_path, &in_settings]));
 }
@@ -178,7 +178,7 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     let l: Vec<&str> = out.lines().collect();
     assert_eq!(l.len(), 6, "{out}");
     let at = membaton::localtime::Zone::detect().at(later);
-    assert_eq!(l[0], format!("The next summary waits for anthropic (claude-haiku-5-5, low) until {at}, after repeated failures."));
+    assert_eq!(l[0], "The next summary goes to openai (gpt-6-luna, low).", "a rest is passed over (U350)");
     assert!(l[1].starts_with(&format!("1. claude (haiku, low): stopped: the token was rejected; also at its usage limit until {at}. Run `membaton summarizer test --backend claude` once it is fixed. Last summary call ")), "{out}");
     assert!(l[1].ends_with(" with sonnet."), "a call that reached nothing is none: {out}");
     assert_eq!(l[2], format!("2. codex (gpt-6-luna, medium): at its usage limit until {at}. No summary call in the last 30 days."), "a circuit whose time has passed is no hold");
@@ -201,10 +201,12 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     sql(&format!("UPDATE meta SET v='{}' WHERE k='summary_stop_ms_claude'; DELETE FROM session;", now - 3_600_000));
     let (_, out) = status(&home);
     assert!(out.contains("1. claude (haiku, low): stopped, tried again at the next look: the token was rejected; also at its usage limit until "), "{out}");
-    assert!(out.starts_with("The next summary waits for anthropic") && out.trim_end().ends_with("\nNo session has work waiting."), "{out}");
+    assert!(out.starts_with("The next summary goes to openai") && out.trim_end().ends_with("\nNo session has work waiting."), "{out}");
     sql("DELETE FROM meta WHERE k='summary_limit_until_claude'");
     assert!(status(&home).1.starts_with("The next summary goes to claude (haiku, low)."), "{}", status(&home).1);
-    // only held ones
+    // only held ones: a rest is waited for, a limit alone is not
+    listed(json!(["anthropic"]));
+    assert!(status(&home).1.starts_with(&format!("The next summary waits for anthropic (claude-haiku-5-5, low) until {at}.\n1. anthropic")), "{}", status(&home).1);
     listed(json!(["codex"]));
     assert!(status(&home).1.starts_with("Summaries wait: no listed backend is available.\n1. codex"), "{}", status(&home).1);
     // a stop for a spend limit says when it is tried again, and once that has passed that the next look does (0079 spec 3)
@@ -250,6 +252,49 @@ fn status_says_who_summarizes_now_why_and_until_when() {
 /// What detect says when it suggests an API backend (0079 spec 4).
 const COSTS: &str = "An API backend costs money for each summary. Set a monthly limit with the vendor first: MemBaton cannot see whether there is one.";
 
+/// 0082 spec 4: one order for what is ready, the plans first and an API last, each as a line to paste that the settings take.
+#[test]
+fn detect_proposes_one_order_the_plans_first_and_an_api_last() {
+    let t = TempDir::new("order");
+    let home = t.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (both, only) = (t.path().join("both"), t.path().join("only"));
+    let (_, claude_exe) = fakes(&both);
+    std::fs::create_dir_all(&only).unwrap();
+    std::fs::copy(&claude_exe, only.join("claude.exe")).unwrap();
+    let (token, a, o) = ("CLAUDE_CODE_OAUTH_TOKEN=t\n", "ANTHROPIC_API_KEY=k\n", "OPENAI_API_KEY=k\n");
+    let two = "Turns can then go to both Anthropic and OpenAI.";
+    let alone = |x: &str, y: &str| format!("{two} For one vendor alone: [\"{x}\"] or [\"{y}\"].");
+    let order = "The first backend of the list that can be used takes a summary. One that is stopped, at its limit or resting after failures is passed over until then.";
+    let set = |list: &str, cross: bool| format!("\"summarizer\": {{\"backends\": {list}{}}}", if cross { ", \"cross_vendor\": true" } else { "" });
+    let first = |list: &str, cross: bool| format!("Suggested: {}", set(list, cross));
+    let last = |list: &str, cross: bool| format!("With an API as the last resort: {}", set(list, cross));
+    let cases: [(&PathBuf, String, Vec<String>); 8] = [
+        (&only, String::new(), vec!["No backend is ready yet.".into()]),
+        (&only, token.into(), vec![first(r#"["claude"]"#, false), order.into()]),
+        (&both, String::new(), vec![first(r#"["codex"]"#, false), order.into()]),
+        (&both, token.into(), vec![first(r#"["claude","codex"]"#, true), alone("claude", "codex"), order.into()]),
+        (&only, format!("{token}{a}"), vec![first(r#"["claude"]"#, false), last(r#"["claude","anthropic"]"#, false), COSTS.into(), order.into()]),
+        (&both, a.into(), vec![first(r#"["codex"]"#, false), last(r#"["codex","anthropic"]"#, true), two.into(), COSTS.into(), order.into()]),
+        (&both, format!("{token}{o}"), vec![first(r#"["claude","codex"]"#, true), alone("claude", "codex"), last(r#"["claude","codex","openai"]"#, true), COSTS.into(), order.into()]),
+        (&only, format!("{a}{o}"), vec![first(r#"["anthropic","openai"]"#, true), alone("anthropic", "openai"), COSTS.into(), order.into()]),
+    ];
+    for (bin, env, want) in cases {
+        std::fs::write(home.join(".env"), &env).unwrap();
+        let out = detect::report(&home, &t.path().join("no-codex"), Some(&std::env::join_paths([bin]).unwrap()), true);
+        let lines: Vec<&str> = out.lines().collect();
+        let from = lines.iter().position(|l| l.starts_with("summarizer.backends")).unwrap() + 1;
+        assert_eq!(lines[from..lines.len() - 1], want, "{env}");
+        // what is to be pasted is a list that the settings take
+        for l in lines.iter().filter_map(|l| l.split_once("\"summarizer\": ").map(|x| x.1)) {
+            std::fs::write(home.join("settings.json"), format!("{{\"summarizer\": {l}}}")).unwrap();
+            let s = membaton::settings::load_from_env(&home).settings.summarizer;
+            assert!(s.backends.as_ref().is_ok_and(|b| !b.is_empty()), "{l}: {:?}", s.backends);
+        }
+        let _ = std::fs::remove_file(home.join("settings.json"));
+    }
+}
+
 #[test]
 fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_codex() {
     let t = TempDir::new("verdict");
@@ -265,7 +310,7 @@ fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_code
     for can in [true, false] {
         let out = report(can);
         assert!(ready(&out, "claude") && ready(&out, "codex") && !ready(&out, "anthropic"), "{out}");
-        assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["claude"]}"#) && out.contains(r#"{"backends": ["codex"]}"#) && !out.contains(COSTS), "{out}");
+        assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["claude","codex"], "cross_vendor": true}"#) && !out.contains(COSTS), "{out}");
     }
     assert!(report(true).contains("can create symbolic links") && report(false).contains("cannot create symbolic links"));
     assert!(report(true).contains("does not exist: the backend would run in"), "no auth.json");
@@ -282,7 +327,7 @@ fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_code
     // an API key: its backend is ready, and the suggestion lists the plan backend first
     std::fs::write(home.join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok\nANTHROPIC_API_KEY=k\n").unwrap();
     let out = report(true);
-    assert!(out.contains(r#"{"backends": ["claude","anthropic"]}"#) && out.contains(COSTS), "{out}");
+    assert!(out.contains(r#"{"backends": ["claude","codex","anthropic"], "cross_vendor": true}"#) && out.contains(COSTS), "{out}");
     // no executable: not ready
     let out = detect::report(&home, &no_codex, None, true);
     assert!(!ready(&out, "claude") && !ready(&out, "codex") && out.contains(r#"{"backends": ["anthropic"]}"#), "{out}");

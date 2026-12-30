@@ -1448,7 +1448,7 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
     let list = s.list();
     let rest = match states::route(&tx, list, w)? {
         Route::To(c) => format!("Summaries continue with {}.", states::named(&s, c)),
-        Route::Wait(c, until) => format!("Summaries wait for {c} until {}, after repeated failures.", clock_or_full(zone, until, w)),
+        Route::Wait(c, until) => format!("Summaries wait for {c} until {}.", clock_or_full(zone, until, w)),
         Route::Closed => "No other backend is available, so summaries wait.".into(),
     } + " See `membaton summarizer status`.";
     // only listed backends: a stop or pause of another one is not shown
@@ -1482,7 +1482,7 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
         && db::meta_get(&tx, &key("vendor"))?.as_deref() != Some(since.as_str())
     {
         let (to, from) = if vendor(&c) == "OpenAI" { ("OpenAI", "Anthropic") } else { ("Anthropic", "OpenAI") };
-        out.push(format!("MemBaton's summarizer sent turn digests to {to} through {c}, because the {from} backends listed before it were stopped or paused."));
+        out.push(format!("MemBaton's summarizer sent turn digests to {to} through {c}, because the {from} backends listed before it could not be used."));
         meta_put(&tx, &key("vendor"), &since)?;
     }
     // once per host after each deletion of a separate Claude login: `clear_claude` clears these marks
@@ -2800,10 +2800,8 @@ fn leave_out(core: &Core, a: &mut Answer, scripts: &[&str]) -> (i64, Vec<Section
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gate {
     Go,
-    /// Not now and nothing to record: the settings changed, the daemon stops or the backend is stopped or paused.
+    /// Not now and nothing to record: the settings changed, the daemon stops or the backend is held.
     No,
-    /// The same input is due at this time: `circuit` (the backend's transient-failure circuit is open).
-    Wait(i64, &'static str),
 }
 
 /// The circuit opens at this many reached transient failures in a row, for this long (0023 section 3).
@@ -2902,8 +2900,7 @@ fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, w: i64) ->
     if exclusion::is_off(&conn, &core.summarizer.home, p.host.as_str(), &p.session_id)? {
         return Ok(Gate::No);
     }
-    let h = states::holds(&conn, b, w)?;
-    Ok(if h.passed_over() { Gate::No } else { h.rest.map_or(Gate::Go, |until| Gate::Wait(until, "circuit")) })
+    Ok(if states::holds(&conn, b, w)?.passed_over() { Gate::No } else { Gate::Go })
 }
 
 /// Delay after the `n`th failure in a row: 5, 15 and 60 minutes, from the eighth `summarizer.stuck_retry_minutes`.

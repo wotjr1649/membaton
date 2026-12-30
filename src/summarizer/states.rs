@@ -25,9 +25,9 @@ pub struct Holds {
 }
 
 impl Holds {
-    /// Stopped or limited: the next summary goes to the next backend.
+    /// The next summary goes to the next backend.
     pub fn passed_over(&self) -> bool {
-        self.stop.is_some() || self.limit.is_some()
+        self.stop.is_some() || self.limit.is_some() || self.rest.is_some()
     }
 }
 
@@ -66,7 +66,7 @@ pub enum Route<'a> {
     To(&'a str),
     /// It waits for this backend until that time.
     Wait(&'a str, i64),
-    /// Every listed backend is stopped or limited.
+    /// Every listed backend is held, and none of them only rests.
     Closed,
 }
 
@@ -84,15 +84,24 @@ pub fn route<'a>(conn: &Connection, list: &'a [String], w: i64) -> rusqlite::Res
     over(list.iter().map(|b| holds(conn, b, w).map(|h| (b.as_str(), h))))
 }
 
-/// The first backend that is neither stopped nor limited.
+/// The first backend without a hold; else, when one of them only rests, the one that is due first of those that are not stopped.
 fn over<'a>(held: impl IntoIterator<Item = rusqlite::Result<(&'a str, Holds)>>) -> rusqlite::Result<Route<'a>> {
+    let (mut due, mut rests) = (None::<(&str, i64)>, false);
     for x in held {
         let (b, h) = x?;
         if !h.passed_over() {
-            return Ok(h.rest.map_or(Route::To(b), |u| Route::Wait(b, u)));
+            return Ok(Route::To(b));
+        }
+        if h.stop.is_none()
+            && let Some(at) = h.limit.max(h.rest)
+        {
+            rests |= h.limit.is_none();
+            if due.is_none_or(|(_, first)| at < first) {
+                due = Some((b, at));
+            }
         }
     }
-    Ok(Route::Closed)
+    Ok(due.filter(|_| rests).map_or(Route::Closed, |(b, at)| Route::Wait(b, at)))
 }
 
 /// A backend with its model and effort, as the user is told them.
@@ -141,7 +150,7 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
         Ok(_) if s.leftover_daily_stop => wait::LEFTOVER_TEXT.to_string(),
         Ok(_) => match over(next).map_err(unread)? {
             Route::To(b) => format!("The next summary goes to {}.", named(&s, b)),
-            Route::Wait(b, u) => format!("The next summary waits for {} until {}, after repeated failures.", named(&s, b), zone.at(u)),
+            Route::Wait(b, u) => format!("The next summary waits for {} until {}.", named(&s, b), zone.at(u)),
             Route::Closed => "Summaries wait: no listed backend is available.".to_string(),
         },
     };

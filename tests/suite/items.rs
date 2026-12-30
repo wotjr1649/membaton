@@ -1257,6 +1257,25 @@ fn a_failed_check_call_changes_nothing_but_its_row() {
     }
 }
 
+/// 0082 spec 2.4: an answer that stands moves nothing on, also when its check call failed and its backend is held by then.
+#[test]
+fn a_failed_check_call_asks_no_other_backend() {
+    let s = S::new();
+    s.given("Shop hours", HOURS);
+    std::fs::write(s.lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic", "claude"]}}).to_string()).unwrap();
+    let other = Fake::new([]);
+    s.lab.core.summarizer.set_test_backend("claude", Arc::new(Doc(other.clone())));
+    let core = Arc::downgrade(&s.lab.core);
+    s.lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "apply" {
+            let core = core.upgrade().unwrap();
+            core.conn().execute("INSERT OR IGNORE INTO meta(k, v) VALUES ('summary_stop_cause_anthropic', 'x')", []).unwrap();
+        }
+    }));
+    s.checked("shop", said("the shop closes at 5"), Step::Other);
+    assert_eq!((s.outcomes(), other.inputs().len()), (vec!["written".to_string(), "items_failed".to_string()], 0));
+}
+
 #[test]
 fn a_check_call_that_ends_in_an_item_that_is_not_allowed_names_its_kind_and_counts_nowhere() {
     let s = S::new();
