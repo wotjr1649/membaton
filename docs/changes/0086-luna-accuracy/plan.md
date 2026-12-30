@@ -16,4 +16,4 @@ Follow [process](../../specs/process.md); branch `0086-luna-accuracy`, evidence 
 | P7 | The proof: 640 runs, two readings, the count | [Spec 5.3](spec.md#5-the-proof) |
 | P8 | The result to the owner; proven contract text into docs/specs; status closed | Final review ACCEPT; push to main |
 
-The first screen ended with no arm (P3); the owner's choice after it is P3b.
+In the first screen (P3) T alone came through and the owner ruled it out; the choice after it is P3b.
