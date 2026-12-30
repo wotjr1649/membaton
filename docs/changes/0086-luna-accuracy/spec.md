@@ -26,7 +26,7 @@ No contract changes before the result of the screen (section 4). Texts, cases, s
    2. An account limit or error, the hold of the plan's quota, another model than the named one, a refused setting, a changed frozen file, three starts in a row without an answer, or the cap stop the run. The owner is told and it goes on only with a new go. A run that a stop ends without an answer counts as not made. The test settings hold at 80 percent of the plan's quota, so that the measurement leaves the rest to the owner's own work.
    3. What stops T alone, its model or setting refused or three of its starts in a row without an answer, ends T and not the screen.
    4. Nobody reads a result before all runs are made and sealed by hash.
-5. **Plans used**: Codex, through the approved test login with hooks off, for the calls and for one of the two readers; Claude for the other reader. Haiku has no arm here and the owner starts nothing. The owner is told with the question that joining two answers, heard of as a candidate before, is not run, why (1.3), and what is counted instead (3.4).
+5. **Plans used**: Codex, through the approved test login with hooks off, for the calls and for one of the two readers, whose starts are counted apart (at most 14, and 14 more if it is replaced); Claude for the other reader. Haiku has no arm here and the owner starts nothing. The owner is told with the question that joining two answers, heard of as a candidate before, is not run, why (1.3), and what is counted instead (3.4).
 
 ## 3. Reading
 
@@ -40,7 +40,7 @@ No contract changes before the result of the screen (section 4). Texts, cases, s
 1. An arm **comes through** when at most 2 of its 36 runs are serious (M: at most 4 of 72), in no case are more than half of its runs serious, and at most 6 runs (M: 12) have light faults alone.
 2. The one that goes on is the arm with the fewest serious runs among those of M, H and E that come through, M counted by half. An arm within one run of the best counts as equal to it, and among equals the first of this order goes on, the least change first: M, H, E.
 3. T goes on only when none of the three comes through and T does, and only after the owner has chosen it for Codex summaries at its price.
-4. **None**: no arm comes through. The owner is told what each arm lost or kept wrongly, and what joining two answers could have given, and decides; nothing else is tried without asking.
+4. **None**: no arm comes through. The owner is told what each arm lost or kept wrongly, and what joining two answers could have given and cost, and decides; nothing else is tried without asking.
 5. By simulation with the correlation of 1.1: an arm with light faults alone in 4 of 100 runs that loses the rule in 5, 10, 20 or 40 of 100 runs of `l1` and `w3` and has 2 of 100 serious elsewhere comes through 85, 70, 41 and 7 times in 100, M 86, 70, 32 and 2 times; an arm that keeps a wrong rule in 20 of 100 elsewhere, 9 times. So the screen sorts out what is clearly bad and proves nothing: the proof does that.
 6. **Then the code.** The spec gets the winner's change of the product and is audited again before any code. Each winner but M changes a decision, which is asked for first: H the default effort ([U298](../../specs/decisions.md#u298)); E the instruction that every backend shares ([U314](../../specs/decisions.md#u314)), so Haiku, the first summarizer of the owner's PC, changes with it.
 
