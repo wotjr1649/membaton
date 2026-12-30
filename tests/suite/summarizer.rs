@@ -3185,6 +3185,66 @@ fn own_fakes<const N: usize>(lab: &Lab, names: [&str; N]) -> [Arc<Fake>; N] {
     })
 }
 
+/// 0079 spec 2: a stop for a credit or spend limit is tried again at the first 00:00 UTC on a 1st or 2nd after it; no other stop is.
+#[test]
+fn a_spend_stop_is_tried_again_when_the_month_turns_and_another_stop_is_not() {
+    use summarizer::{api::Api, codex, states::tried_again};
+    let causes = [Api::Anthropic.spend(), Api::OpenAi.spend(), codex::SPEND];
+    let (jan, day) = (1_767_225_600_000, policy::DAY); // 2026-01-01 00:00 UTC
+    for (since, at) in [
+        (jan + 14 * day + 5 * policy::HOUR, "2026-02-01 00:00"),
+        (jan, "2026-01-02 00:00"),
+        (jan + 15 * policy::HOUR, "2026-01-02 00:00"),
+        (jan - 1, "2026-01-01 00:00"),
+        (jan + day, "2026-02-01 00:00"),
+        (jan + day + 30 * MIN, "2026-02-01 00:00"),
+        (jan + 364 * day + 1, "2027-01-01 00:00"),
+        (jan + 405 * day, "2027-03-01 00:00"),
+        (jan + 770 * day, "2028-03-01 00:00"),
+    ] {
+        for c in causes {
+            assert_eq!(tried_again(c, since, since).map(summarizer::utc).as_deref(), Some(at), "{c} {since}");
+        }
+        assert_eq!(tried_again("the login was rejected", since, since), None);
+    }
+    assert_eq!(tried_again(causes[0], jan + 9 * day, jan + 5 * day), Some(jan + 5 * day), "a record ahead of the clock: at once");
+
+    // each of the three causes, whatever the backend; the stop of another cause stays
+    let lab = Lab::new(json!({"backends": ["claude"]}));
+    let turn = tried_again(causes[0], lab.t, lab.t).unwrap();
+    let stop = |b: &str, cause: &str, w: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_stop_cause_{b}', '{cause}'), ('summary_stop_ms_{b}', '{w}')"));
+    let stopped = || ["anthropic", "openai", "codex", "claude"].into_iter().filter(|b| lab.meta(&format!("summary_stop_cause_{b}")).is_some()).collect::<Vec<_>>();
+    for (b, c) in ["anthropic", "openai", "codex"].into_iter().zip(causes) {
+        stop(b, c, lab.t);
+    }
+    stop("claude", "the login was rejected", lab.t);
+    lab.check(turn - 1);
+    assert_eq!(stopped(), ["anthropic", "openai", "codex", "claude"], "not before its time");
+    lab.check(turn);
+    assert_eq!(stopped(), ["claude"]);
+    stop("openai", causes[1], turn + 9 * day);
+    stop("claude", "the login was rejected", turn + 9 * day);
+    lab.check(turn + MIN);
+    assert_eq!(stopped(), ["claude"], "a record ahead of the clock holds only another stop");
+
+    // through the scheduler: refused, the next backend, tried once when the month turns, refused again with a new time
+    let lab = Lab::new(json!({"backends": ["anthropic", "claude"]}));
+    let [a, c] = own_fakes(&lab, ["anthropic", "claude"]);
+    work(&lab, "A", lab.t);
+    a.push(Step::Setup(causes[0]));
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!(outs(&lab), ["setup_error", "written"]);
+    let turn = tried_again(causes[0], lab.t + 6 * MIN, lab.t + 6 * MIN).unwrap();
+    work(&lab, "B", turn - 20 * MIN);
+    lab.check(turn - MIN);
+    assert_eq!((outs(&lab).len(), a.inputs().len()), (3, 1), "still stopped: only claude is called");
+    work(&lab, "C", turn - 10 * MIN);
+    a.push(Step::Setup(causes[0]));
+    lab.check(turn);
+    assert_eq!((outs(&lab)[3..].to_vec(), a.inputs().len(), c.inputs().len()), (vec!["setup_error".to_string(), "written".to_string()], 2, 3));
+    assert_eq!(lab.meta("summary_stop_ms_anthropic"), Some(turn.to_string()));
+}
+
 /// (backend, model, outcome, reached) of every summary_log row, oldest first.
 fn rows(lab: &Lab) -> Vec<(String, String, String, bool)> {
     let c = lab.core.conn();

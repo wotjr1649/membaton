@@ -201,6 +201,24 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     // only held ones
     listed(json!(["codex"]));
     assert!(status(&home).1.starts_with("Summaries wait: no listed backend is available.\n1. codex"), "{}", status(&home).1);
+    // a stop for a spend limit says when it is tried again, and once that has passed that the next look does (0079 spec 3)
+    listed(json!(["anthropic", "claude"]));
+    let cause = membaton::summarizer::api::Api::Anthropic.spend();
+    let stopped = membaton::policy::wall_ms() + 1;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    sql(&format!("DELETE FROM meta WHERE k LIKE 'summary_%'; INSERT INTO meta(k, v) VALUES ('summary_stop_cause_anthropic', '{cause}'), ('summary_stop_ms_anthropic', '{stopped}')"));
+    let at = membaton::localtime::Zone::detect().at(membaton::summarizer::states::tried_again(cause, stopped, stopped).unwrap());
+    let (_, out) = status(&home);
+    assert!(out.starts_with("The next summary goes to claude (haiku, low).") && out.contains(&format!("low): stopped: {cause}; tried again after {at}. Run `membaton summarizer test --backend anthropic`")), "{out}");
+    let old = SystemTime::now() - std::time::Duration::from_secs(90 * 86_400);
+    for f in ["settings.json", ".env"] {
+        std::fs::File::options().write(true).open(home.join(f)).unwrap().set_modified(old).unwrap();
+    }
+    for since in [stopped - 40 * 86_400_000, stopped + 86_400_000] {
+        sql(&format!("UPDATE meta SET v='{since}' WHERE k='summary_stop_ms_anthropic'"));
+        let (_, out) = status(&home);
+        assert!(out.starts_with("The next summary goes to anthropic (claude-haiku-5-5, low).") && out.contains(&format!("low): stopped, tried again at the next look: {cause}. No summary")), "{since}: {out}");
+    }
     // the lists that call nothing say what the start notice says
     for (sum, text) in [
         (json!({}), membaton::summarizer::NO_BACKEND.to_string()),
@@ -223,6 +241,9 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     assert!(code == Some(1) && out.starts_with("membaton: the database cannot be read: ") && out.trim_end().lines().count() == 1, "{out}");
 }
 
+/// What detect says when it suggests an API backend (0079 spec 4).
+const COSTS: &str = "An API backend costs money for each summary. Set a monthly limit with the vendor first: MemBaton cannot see whether there is one.";
+
 #[test]
 fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_codex() {
     let t = TempDir::new("verdict");
@@ -238,7 +259,7 @@ fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_code
     for can in [true, false] {
         let out = report(can);
         assert!(ready(&out, "claude") && ready(&out, "codex") && !ready(&out, "anthropic"), "{out}");
-        assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["claude"]}"#) && out.contains(r#"{"backends": ["codex"]}"#), "{out}");
+        assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["claude"]}"#) && out.contains(r#"{"backends": ["codex"]}"#) && !out.contains(COSTS), "{out}");
     }
     assert!(report(true).contains("can create symbolic links") && report(false).contains("cannot create symbolic links"));
     assert!(report(true).contains("does not exist: the backend would run in"), "no auth.json");
@@ -254,7 +275,8 @@ fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_code
     assert_eq!(std::fs::read_to_string(&cred).unwrap(), "a login", "detect deletes nothing");
     // an API key: its backend is ready, and the suggestion lists the plan backend first
     std::fs::write(home.join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok\nANTHROPIC_API_KEY=k\n").unwrap();
-    assert!(report(true).contains(r#"{"backends": ["claude","anthropic"]}"#));
+    let out = report(true);
+    assert!(out.contains(r#"{"backends": ["claude","anthropic"]}"#) && out.contains(COSTS), "{out}");
     // no executable: not ready
     let out = detect::report(&home, &no_codex, None, true);
     assert!(!ready(&out, "claude") && !ready(&out, "codex") && out.contains(r#"{"backends": ["anthropic"]}"#), "{out}");

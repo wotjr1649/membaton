@@ -1547,7 +1547,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let s = core.summarizer.settings();
     // the budget of the background judgment of this check, before anything of it runs (the stand-in closes below judge their sources from it too)
     core.summarizer.judge_left.store(JUDGE_BYTES, std::sync::atomic::Ordering::SeqCst);
-    lift_stops(core)?;
+    lift_stops(core, now())?;
     // the hourly limit is gone (0023): a future hourly retry of a session that is not flagged ends at the first look, before the sweep and the selection
     core.conn().execute("UPDATE session SET retry_ms=NULL, retry_reason=NULL WHERE legacy=0 AND retry_reason='hourly' AND retry_ms > ?1", [now()])?;
     // a wait that ended since the last hook ends its episode, so a later one is told anew
@@ -1847,12 +1847,14 @@ fn files_changed(home: &Path, since: i64) -> bool {
     [settings::settings_path(home), home.join(".env")].iter().filter_map(|p| mtime_ms(p)).any(|m| m > since)
 }
 
-/// A backend's stop is lifted when `settings.json` or `.env` was modified after it, whether or not it is listed. A usage-limit
+/// A backend's stop is lifted when `settings.json` or `.env` was modified after it, and one for a spend limit also when the month has turned
+/// (`states::tried_again`), whether or not it is listed. A usage-limit
 /// pause is not: a timestamp change cannot shorten a wait (0018 spec 5); a successful `summarizer test` lifts it.
-fn lift_stops(core: &Core) -> rusqlite::Result<()> {
+fn lift_stops(core: &Core, w: i64) -> rusqlite::Result<()> {
     let conn = core.conn();
     for b in BACKENDS {
-        if meta_i64(&conn, &format!("summary_stop_ms_{b}"))?.is_some_and(|since| files_changed(&core.summarizer.home, since)) {
+        let cause = db::meta_get(&conn, &format!("summary_stop_cause_{b}"))?;
+        if meta_i64(&conn, &format!("summary_stop_ms_{b}"))?.is_some_and(|since| states::lifted(&core.summarizer.home, cause.as_deref(), since, w)) {
             lift_stop(&conn, b)?;
         }
     }

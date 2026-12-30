@@ -4,6 +4,7 @@
 //! without opening it; the user's Claude folder plays no part (U38). From MemBaton's home it reads `settings.json`
 //! and the key names in `.env`.
 
+use super::api::Api;
 use super::{backend, claude, codex};
 use crate::settings;
 use std::ffi::OsStr;
@@ -105,6 +106,9 @@ pub fn report(home: &Path, user_codex_home: &Path, path_var: Option<&OsStr>, can
     }
     for l in &lists {
         out.push(format!("Suggested: \"summarizer\": {{\"backends\": {}}}", serde_json::to_string(l).unwrap_or_default()));
+    }
+    if lists.iter().flatten().any(|b| Api::parse(b).is_some()) {
+        out.push("An API backend costs money for each summary. Set a monthly limit with the vendor first: MemBaton cannot see whether there is one.".into());
     }
     if lists.len() == 2 {
         out.push("A list that combines both vendors also needs \"cross_vendor\": true.".into());

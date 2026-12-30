@@ -1,8 +1,10 @@
 //! What holds a listed backend back and where the next summary goes (docs/specs/summarizer-backends.md, States of a backend): the one reading of the
 //! stop, the usage limit and the circuit in `meta`, the one route over the list, and `membaton summarizer status`, which shows both.
 
-use super::{NO_BACKEND, breaker, files_changed, meta_i64, wait};
+use super::api::Api;
+use super::{NO_BACKEND, breaker, codex, files_changed, meta_i64, wait};
 use crate::db;
+use crate::inject;
 use crate::localtime::Zone;
 use crate::policy::DAY;
 use crate::settings::{self, SummarizerSettings};
@@ -34,6 +36,25 @@ pub fn holds(conn: &Connection, b: &str, w: i64) -> rusqlite::Result<Holds> {
         limit: meta_i64(conn, &format!("summary_limit_until_{b}"))?.filter(|&u| u > w),
         rest: breaker(conn, b)?.map(|c| c.until).filter(|&u| u > w),
     })
+}
+
+/// When a stop for a credit or spend limit, recorded at `since`, is tried again without a changed file or a test; None for any other cause. The
+/// vendors' limits turn with the month: the first 00:00 UTC on a 1st later than the record, or on a 2nd, which gives a refused try of the 1st one
+/// more, since OpenAI does not name the hour. A record ahead of the clock is no reason to wait.
+pub fn tried_again(cause: &str, since: i64, w: i64) -> Option<i64> {
+    if ![Api::Anthropic.spend(), Api::OpenAi.spend(), codex::SPEND].contains(&cause) {
+        return None;
+    }
+    if since > w {
+        return Some(w);
+    }
+    let day = since.div_euclid(DAY);
+    (day + 1..=day + 31).map(|d| d * DAY).find(|&t| matches!(&inject::ymd(t)[8..], "01" | "02"))
+}
+
+/// Whether the daemon's next look lifts this stop: a changed file, or its time has come.
+pub fn lifted(home: &Path, cause: Option<&str>, since: i64, w: i64) -> bool {
+    files_changed(home, since) || cause.and_then(|c| tried_again(c, since, w)).is_some_and(|t| t <= w)
 }
 
 /// Where the next summary goes.
@@ -87,18 +108,20 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
     // the holds as the daemon's next look finds them: a stop that it lifts is gone
     let mut next = Vec::new();
     for (i, b) in s.list().iter().enumerate() {
-        let (h, lifted, last) = match &conn {
-            None => (Holds::default(), false, None),
+        let (h, since, last) = match &conn {
+            None => (Holds::default(), None, None),
             Some(c) => {
                 let since = meta_i64(c, &format!("summary_stop_ms_{b}")).map_err(unread)?;
-                (holds(c, b, now).map_err(unread)?, since.is_some_and(|t| files_changed(home, t)), last_call(c, b, now).map_err(unread)?)
+                (holds(c, b, now).map_err(unread)?, since, last_call(c, b, now).map_err(unread)?)
             }
         };
+        let lifted = since.is_some_and(|t| lifted(home, h.stop.as_deref(), t, now));
+        let again = h.stop.as_deref().zip(since).and_then(|(c, t)| tried_again(c, t, now));
         next.push(Ok((b.as_str(), Holds { stop: h.stop.clone().filter(|_| !lifted), ..h })));
         let mut held = Vec::new();
         match &h.stop {
             Some(cause) if lifted => held.push(format!("stopped, tried again at the next look: {cause}")),
-            Some(cause) => held.push(format!("stopped: {cause}")),
+            Some(cause) => held.push(format!("stopped: {cause}{}", again.map_or_else(String::new, |t| format!("; tried again after {}", zone.at(t))))),
             None => {}
         }
         held.extend(h.limit.map(|u| format!("at its usage limit until {}", zone.at(u))));

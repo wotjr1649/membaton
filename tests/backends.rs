@@ -765,6 +765,21 @@ fn every_status_rule_and_answer_sign_of_both_apis() {
     }
     assert_eq!(c(oa, Some(429), json!({"error": {"type": "insufficient_quota", "code": null}})), Err(Failure::Setup(oa.spend())));
     assert!(an.spend().contains("Anthropic") && oa.spend().contains("OpenAI"));
+    // Anthropic answers 400 for a limit that the user set, told by the start of its message, before the rule on the effort (0079 spec 1)
+    let own = |status, kind: &str, m: &str| c(an, Some(status), json!({"type": "error", "error": {"type": kind, "message": m}}));
+    for m in [
+        "You have reached your specified API usage limits. You will regain access on 2026-09-01 at 00:00 UTC.",
+        "You have reached your specified workspace API usage limits. You will regain access on 2026-09-01 at 00:00 UTC.",
+        "You have reached your specified API usage limits, whatever the effort or max_tokens.",
+    ] {
+        assert_eq!(own(400, "invalid_request_error", m), Err(Failure::Setup(an.spend())), "{m}");
+        assert_eq!(own(400, "another_error", &m.replace("effort or max_tokens", "rest")), Err(Failure::InputFault), "another type: {m}");
+        assert!(matches!(own(500, "invalid_request_error", m), Err(Failure::Transient(_))), "another status: {m}");
+        assert_eq!(c(oa, Some(400), json!({"error": {"type": "invalid_request_error", "message": m}})), Err(Failure::InputFault), "another API: {m}");
+    }
+    for m in ["messages.0: You have reached your specified API usage limits", "You have reached your specified number of blocks", "Your credit balance is too low"] {
+        assert_eq!(own(400, "invalid_request_error", m), Err(Failure::InputFault), "{m}");
+    }
     // the billing codes belong to their own API only
     assert_eq!(c(an, Some(429), json!({"error": {"code": "credit_balance_exhausted"}})), Err(Failure::Limit(None)), "another API's billing code is no spend limit");
     assert!(matches!(c(oa, Some(402), json!({})), Err(Failure::Transient(_))));
@@ -849,6 +864,13 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     assert_eq!((rig.meta("summary_stop_cause_anthropic").as_deref(), rig.ses("C1").0), (Some(Api::Anthropic.refused_limits()), 1));
     assert!(!rig.hook_log().contains("CANARY-91"), "the message is never logged");
     rig.core.conn().execute_batch("DELETE FROM meta WHERE k LIKE 'summary_stop%'; DELETE FROM turn WHERE session_id='C1'; UPDATE session SET pending_ms=NULL WHERE session_id='C1';").unwrap();
+    // Anthropic's limit that the user set stops the backend and costs no turn either (0079 spec 1)
+    stub.reply(400, json!({"type": "error", "error": {"type": "invalid_request_error", "message": "You have reached your specified API usage limits. You will regain access on 2026-09-01 at 00:00 UTC."}}));
+    rig.pending("C2", t + 150 * MIN);
+    rig.check(t + 156 * MIN);
+    assert_eq!((rig.outcomes().last().map(String::as_str), rig.meta("summary_stop_cause_anthropic").as_deref(), rig.ses("C2").0), (Some("setup_error"), Some(Api::Anthropic.spend()), 1));
+    assert!(!rig.hook_log().contains("regain access"), "the message is never logged");
+    rig.core.conn().execute_batch("DELETE FROM meta WHERE k LIKE 'summary_stop%'; DELETE FROM turn WHERE session_id='C2'; UPDATE session SET pending_ms=NULL WHERE session_id='C2';").unwrap();
     // a 500 is retried
     stub.reply(500, json!({}));
     rig.pending("T0", t + 160 * MIN);

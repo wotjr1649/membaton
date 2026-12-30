@@ -423,7 +423,7 @@ pub fn classify_with(api: Api, status: Option<u16>, h: &Headers, now: i64, body:
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let e = &v["error"];
     let spend = match api {
-        Api::Anthropic => status == Some(402) || (status == Some(429) && e["details"]["error_code"] == "enforced_spend_limit_reached"),
+        Api::Anthropic => status == Some(402) || (status == Some(429) && e["details"]["error_code"] == "enforced_spend_limit_reached") || (status == Some(400) && own_limit(e)),
         Api::OpenAi => status == Some(429) && (e["code"].as_str().is_some_and(|c| OPENAI_SPEND_CODES.contains(&c)) || e["type"] == "insufficient_quota"),
     };
     match status {
@@ -440,6 +440,11 @@ pub fn classify_with(api: Api, status: Option<u16>, h: &Headers, now: i64, body:
         Some(s) => Err(Failure::Transient(format!("HTTP {s}"))),
         None => Err(Failure::Transient("no HTTP status".into())),
     }
+}
+
+/// Whether an Anthropic HTTP 400 is the monthly limit that the user set for the organization or the workspace: only its message says so.
+fn own_limit(e: &Value) -> bool {
+    e["type"] == "invalid_request_error" && e["message"].as_str().is_some_and(|m| m.starts_with("You have reached your specified") && m.contains("usage limits"))
 }
 
 /// Whether an HTTP 400 is about the effort or the output limit: OpenAI names the parameter, Anthropic has it in its message.
