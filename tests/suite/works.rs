@@ -1,7 +1,7 @@
 //! 0051 P1: several works in one worktree. Which work a session belongs to, what a start and a prompt show of it, and the tool.
 //! Synthetic hook inputs and the in-process fake backend; a test home per test.
 #![cfg(debug_assertions)]
-use crate::digest::{Lab, first_save_fails, stages};
+use crate::digest::{Lab, Refuses, first_save_fails, stages};
 use crate::common::*;
 use membaton::handoff;
 use membaton::language::Language;
@@ -5544,6 +5544,35 @@ fn a_run_that_called_counts_however_it_ends() {
     assert_eq!((outcomes(&lab), lab.fake.inputs().len()), (vec!["cut".to_string()], 1), "one run in this check");
     lab.check(t + 21 * MIN);
     assert_eq!(lab.fake.inputs().len(), 2, "and one in the next");
+}
+
+/// Spec 2: a group that changed while its backend refused it is read anew, not passed over: it goes before the later one of another session on its work.
+#[test]
+fn a_refusal_before_the_call_whose_turns_changed_is_read_anew() {
+    let (lab, t, a, _) = works_ab_with(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
+    start(&lab, Host::Codex, "C", t + 100);
+    call(&lab, Host::Codex, "C", json!({"work": a, "add": {"next": ["of C"]}})).unwrap();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    turn(&lab, Host::Codex, "C", "c1", t + 5000);
+    lab.core.summarizer.set_test_backend("anthropic", std::sync::Arc::new(Refuses));
+    when(&lab, "replied", 0, |core| {
+        core.conn().execute("UPDATE turn SET version=version+1 WHERE session_id='A'", []).unwrap();
+    });
+    lab.check(t + 20 * MIN);
+    assert_eq!((outcomes(&lab), turns_of(&lab, "A").len(), turns_of(&lab, "C").len()), (vec!["stale".to_string(), "written".into(), "written".into()], 0, 0));
+}
+
+/// Spec 3.1: a refusal before the call that had to be saved again is no run of the check and leaves its turns: the next session has its run.
+#[test]
+fn a_refusal_that_is_saved_again_is_no_run_of_the_check() {
+    let (lab, t, _, _) = works_ab_with(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    turn(&lab, Host::Codex, "B", "p1", t + 2000);
+    lab.core.summarizer.set_test_backend("anthropic", std::sync::Arc::new(Refuses));
+    lab.core.summarizer.set_pass_limit(1);
+    stages(&lab, first_save_fails);
+    lab.check(t + 20 * MIN);
+    assert_eq!((outcomes(&lab), turns_of(&lab, "A").len(), turns_of(&lab, "B").len()), (vec!["setup_error".to_string(), "written".into()], 1, 0));
 }
 
 /// Spec 1.2: a call was made, and the group changed while a later backend was tried and not reached: the work waits for the next check.

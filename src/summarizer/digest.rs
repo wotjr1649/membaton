@@ -1985,6 +1985,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             fin.void = true;
         }
         let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
+        let mut end = Ran::Done;
         core.summarizer.probe("judged");
         let (rows, seen_all, hint_all, stop, limit) = (fin.rows.clone(), fin.seen.clone(), fin.hint, fin.stop, fin.limit);
         let void = fin.void;
@@ -2007,7 +2008,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             // a setup error found before the call: the stop of its backend is not to be lost, and nothing is charged
             Err(e) if stop.is_some() => {
                 log(core, host, &format!("cannot store a setup error (database error: {e}); it is stored once more"));
-                next = false;
+                (next, end) = (false, Ran::Held);
                 finish(core, s, b, c, Fin { stop, void, ..Fin::new(rows, Fails::Keep) }, now())
             }
             r => r,
@@ -2017,10 +2018,10 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         }
         // no other backend is asked at once about a group whose result did not hold
         if !r? {
-            return Ok(if called.get() { Ran::Stale } else { Ran::Held });
+            return if called.get() { Ok(Ran::Stale) } else { before_call(core, c) };
         }
         if !next {
-            return Ok(Ran::Done);
+            return Ok(end);
         }
     }
     Ok(Ran::Held)

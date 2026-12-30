@@ -4526,7 +4526,7 @@ fn held_back(lab: &Lab) -> i64 {
 }
 
 /// A backend without its key: a setup error before the call.
-struct Refuses;
+pub(crate) struct Refuses;
 
 impl Backend for Refuses {
     fn call(&self, _: &Request) -> Reply {
