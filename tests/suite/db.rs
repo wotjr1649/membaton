@@ -3118,6 +3118,7 @@ fn schema_18_migrates_to_19_keeping_every_row_and_making_nothing_up() {
     assert_eq!(kept(&c, &of), before);
     let works = count(&c, "SELECT count(*) FROM handoff");
     assert!(works > 0 && count(&c, "SELECT count(*) FROM handoff WHERE left_ms IS NULL AND opened_ms IS NULL") == works);
+    assert_eq!((count(&c, "SELECT count(*) FROM handoff_rev"), count(&c, "SELECT count(*) FROM handoff_rev WHERE wrote = 1")), (3, 3), "each revision of before counts as one that wrote");
     let bak = backups(dir.path());
     assert!(bak.len() == 1 && bak[0].file_name().unwrap().to_string_lossy().starts_with("m.db.v18-"), "{bak:?}");
     assert_eq!(kept(&Connection::open(&bak[0]).unwrap(), &of), before, "the recovery copy holds what was there");
@@ -3194,5 +3195,80 @@ fn schema_18_stopped_before_any_statement_leaves_the_database_as_it_was() {
         assert!(db::migrate_18(&tx, stop).is_err(), "statement {stop}");
         drop(tx);
         assert_eq!(dump(&c), before, "statement {stop}");
+    }
+}
+
+// ---- 0073: the newest steps in a real open ----
+
+/// The database of schema `n`, from 15 to 19, as the helper of that schema makes it.
+fn store_of(n: u8, p: &std::path::Path) -> Connection {
+    match n {
+        15 => store_15(p),
+        16 => store_16(p),
+        17 => store_17(p),
+        18 => store_18(p),
+        19 => store_19(p),
+        _ => unreachable!("schema {n}"),
+    }
+}
+
+#[test]
+fn a_step_to_schema_18_19_or_20_that_fails_at_open_leaves_16_and_its_recovery_copy() {
+    // what stands in the way of the last object of a step, after a whole step before it has run, and how it goes away
+    for (step, block, undo) in [
+        (18, "CREATE TABLE memory_titles(x)", "DROP TABLE memory_titles"),
+        (19, "CREATE TABLE turn_closed(x)", "DROP TABLE turn_closed"),
+        (20, "ALTER TABLE summary_log ADD COLUMN written_tokens INTEGER", "ALTER TABLE summary_log DROP COLUMN written_tokens"),
+    ] {
+        let dir = TempDir::new("fail-late");
+        let p = dir.path().join("m.db");
+        let c = store_16(&p);
+        c.execute_batch(block).unwrap();
+        let before = dump(&c);
+        drop(c);
+        assert!(db::open(&p).is_err(), "step to {step}");
+        let c = Connection::open(&p).unwrap();
+        assert_eq!(dump(&c), before, "step to {step}");
+        let bak = backups(dir.path());
+        assert!(bak.len() == 1 && bak[0].file_name().unwrap().to_string_lossy().starts_with("m.db.v16-"), "{bak:?}");
+        assert_eq!(dump(&Connection::open(&bak[0]).unwrap()), before, "the recovery copy, step to {step}");
+        c.execute_batch(undo).unwrap();
+        let of = tables_of(&c);
+        let rows = kept(&c, &of);
+        drop(c);
+        let c = db::open(&p).unwrap();
+        assert_eq!((db::meta_get(&c, "schema_version").unwrap().as_deref(), kept(&c, &of)), (Some("20"), rows), "step to {step}");
+    }
+}
+
+#[test]
+fn many_openers_of_a_database_of_schema_15_to_19_migrate_it_once() {
+    for from in 15..=19 {
+        let dir = TempDir::new("race-late");
+        let p = dir.path().join("m.db");
+        let c = store_of(from, &p);
+        let of = tables_of(&c);
+        // schema 16 keys the handoff anew, so from 15 its rows are read through the work
+        let rows = |c: &Connection, migrated: bool| if from == 15 { handoff_rows(c, migrated) } else { kept(c, &of) };
+        let before = rows(&c, false);
+        drop(c);
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        db::open(&p).map(drop)
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap().unwrap();
+            }
+        });
+        let bak = backups(dir.path());
+        assert!(bak.len() == 1 && bak[0].file_name().unwrap().to_string_lossy().starts_with(&format!("m.db.v{from}-")), "one migration, one copy: {bak:?}");
+        let c = db::open(&p).unwrap();
+        assert_eq!((db::meta_get(&c, "schema_version").unwrap().as_deref(), rows(&c, true)), (Some("20"), before), "from {from}");
     }
 }
