@@ -10,4 +10,5 @@
 - The owner approved Luna over the API on 2026-12-31: the 18 cases of the screen, 4 runs each, at most 100 calls, run by the owner. Approved too: the 8 answers that a check finds suspicious are asked for once more, 5 times each, at most 44 Codex starts.
 - Both are done, read by one reader, on the cases that the checks were made from: the checks take the serious runs of M from 8 to 3 of 72, and the second question mends about three of four answers. Over the API Luna has 6 serious runs of 72 and fewer light ones; the fault of ending a goal while naming another task comes there too. The other 80 sealed cases are written and mended.
 - The owner has `medium` and `high` with these checks compared on new cases over the Codex plan, then over the API when it shows no problem ([U362](../../specs/decisions.md#u362)).
-- Next: P3b: the audit of [spec 6](spec.md#6-the-second-screen-luna-whose-answers-are-checked), the forty cases and the review of the script; then the owner is asked for the 160 runs.
+- P3b: [spec 6](spec.md#6-the-second-screen-luna-whose-answers-are-checked) audited: two HOLDs, then **PASS** at 49246ba with two minor clauses added after it. The forty cases are written, solved by strangers and mended.
+- Next: the review of the script; then the owner is asked for the 160 runs and whether the light mark of 6.6 stays (6.9).
