@@ -1,5 +1,9 @@
 # 0085 Release 0.32.0: Status
 
-- State: open since 2026-12-30 on the owner's word ([U356](../../specs/decisions.md#u356)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
-- P0: the spec audit is PASS at `62d8e36` after one HOLD (the notes left out that the scale of Claude's use was not seen, and the script for the PC did not tell the backends apart).
-- P1: commit A and its checks are under way.
+- State: **closed** on 2026-12-30, final review ACCEPT; opened on the same day on the owner's word ([U356](../../specs/decisions.md#u356)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- P0: no dependency and no host had moved, nor right before commit A. The spec audit is PASS at `62d8e36` after one HOLD (the notes left out that the scale of Claude's use was not seen, and the script for the PC did not tell the backends apart).
+- P1: at commit A, `138b29d`, all passed at the first run: Clippy without warnings, the whole `cargo test` with the workflow's toolchain and an English locale (2,425 passed, 0 failed), `release.py --check`, and the update from 0.31.0 with the way back, the new setting and a hold at 95 percent in place. Review ACCEPT.
+- P2: `audit.yml` and the release workflow passed on A at the first try; `release.py` verified the hash, the installer and the build attestation and made commit B `8b8de48`; [v0.32.0](https://github.com/wotjr1649/membaton/releases/tag/v0.32.0) was published on B with its notes, its files checked again after the publication, and both catalogs pin it at B. The review of these results is ACCEPT.
+- P3: `membaton update` updated both plugins and the exe on 2026-12-30. Doctor: 0.32.0, API 3, schema 20, integrity ok, and no error line. No copy was made, and the counts of sessions, turns, items, documents and entries are as before. The first two calls of the new version to Claude, the first of the product in stream mode, succeeded (one `written`, one `items`), and no backend is held or stopped.
+- Not run: the load tests at A, which ran in 0084 on the same sources; the local toolchain and locale, the breakaway tests, c8 and `codex_tools.py` (spec 3). Not seen: a hold of either plan at 95 percent, a five-hour window of Claude and the scale of its use near the end, and a limit or a refused login of Claude in stream mode.
+- Next: the owner restarts Claude Code and runs `membaton summarizer test --backend claude`. Due apart: the count of *after* of [0059 spec](../0059-memory-in-sight/spec.md) 6.2, at the latest on 2027-01-11, which names this update too.
