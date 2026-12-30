@@ -5,4 +5,5 @@
 - P1: done. The cases are written and checked twice by a second reader; the script runs from freeze to count with the fake CLI; review **ACCEPT** (third round, after 2 HOLDs), files fixed by hash.
 - Paid calls: the screen approved by the owner on 2026-12-31 ([U359](../../specs/decisions.md#u359)), at most 240 starts and at most 14 of the Codex reader (14 more when a reader is replaced). The proof is not approved.
 - P5, begun beside P2: 80 of the 160 sealed cases are written by Claude and checked by a second reader; the other 80 are written by `gpt-6.1-terra` at `high` once the screen is read, at most 12 starts of Codex, approved by the owner on 2026-12-31. The orchestrator reads none of them.
-- Next: P2, the runs of the screen, then the two readings and the count; the owner is told the result.
+- P2 and P3: done on 2026-12-31. 180 runs, 211 starts, no stop; both readers found 18 of 18 planted faults and called no right state serious. Serious runs: M 9 of 72, H 3 of 36, E 7 of 36, T 0 of 36; light alone 29, 11, 14 and 4. **None of M, H and E comes through; T does.** It proves nothing yet (spec 4.5).
+- Next: the owner chooses whether T goes to the proof (spec 4.3). T would then be under test, so the other half of the sealed set and the Codex reader need another model of that vendor.
