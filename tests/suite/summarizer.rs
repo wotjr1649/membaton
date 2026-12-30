@@ -9722,14 +9722,14 @@ fn the_third_item_in_a_day_stops_the_backend_whatever_came_between() {
     assert_eq!((breaker_state(&lab, "claude").map(|_| ()), item_fails(&lab, "claude").map(|v| v.len())), (None, Some(2)));
     c.push(Step::Item(ITEM));
     lab.check(t + 28 * MIN);
-    assert_eq!(outs(&lab), ["failed", "failed", "written", "failed"], "the third is failed like the others");
+    assert_eq!(outs(&lab), ["failed", "failed", "written", "failed", "written"], "the third is failed like the others, and the run goes on (U350)");
     assert_eq!((lab.meta("summary_stop_cause_claude").as_deref(), item_fails(&lab, "claude")), (Some(codex::TOOL), None));
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.fails, s.retry, a.inputs().len()), (3, Some(t + 88 * MIN), 0), "it waits, and the next backend is not called in this run");
+    assert_eq!((s.fails, s.retry, a.inputs().len()), (0, None, 1), "summarized by the next backend");
     // from the next run on the next backend of the list
     work(&lab, "C", t + 29 * MIN);
     lab.check(t + 35 * MIN);
-    assert_eq!((outs(&lab)[4..].to_vec(), a.inputs().len()), (vec!["written".to_string()], 1));
+    assert_eq!((outs(&lab)[5..].to_vec(), a.inputs().len()), (vec!["written".to_string()], 2));
     // an edit of the settings lifts the stop, and one more item does not stop it again
     set_mtime(&lab.home().join("settings.json"), t + 36 * MIN);
     work(&lab, "D", t + 37 * MIN);
@@ -11076,6 +11076,21 @@ fn an_unstored_failure_does_not_move_on() {
     c.push(Step::Other);
     lab.check(lab.t + 6 * MIN);
     assert_eq!((c.inputs().len(), a.inputs().len(), breaker_state(&lab, "claude").unwrap()["streak"].as_i64()), (1, 0, Some(2)));
+    // the first try to store it fails and the second one opens the circuit: this run still ends
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    lab.sql("INSERT INTO meta(k, v) VALUES ('summary_breaker_claude', '{\"streak\": 2, \"until\": 0, \"reason\": \"\"}')");
+    pend(&lab, "A", "work", lab.t);
+    lab.sql(NO_LEDGER);
+    let (core, applies) = (Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "apply" && applies.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            core.upgrade().unwrap().conn().execute_batch("DROP TRIGGER no_ledger").unwrap();
+        }
+    }));
+    c.push(Step::Other);
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len(), breaker_state(&lab, "claude").unwrap()["streak"].as_i64()), (1, 0, Some(3)), "stored at the second try");
 }
 
 #[test]

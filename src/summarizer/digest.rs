@@ -1983,7 +1983,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         }
         let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
         let mut end = Ran::Done;
-        let failed = matches!(fin.fails, Fails::Bump);
+        let mut failed = matches!(fin.fails, Fails::Bump);
         core.summarizer.probe("judged");
         let (rows, seen_all, hint_all, stop, limit) = (fin.rows.clone(), fin.seen.clone(), fin.hint, fin.stop, fin.limit);
         let void = fin.void;
@@ -1995,7 +1995,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             // cannot be stored either, the wait is kept in memory. A row of no call is not one more failure
             Err(e) if reached => {
                 log(core, host, &format!("cannot store the run's result (database error: {e}); retried later"));
-                next = false;
+                (next, failed) = (false, false);
                 let rows = rows.into_iter().filter(LogRow::is_call).map(|r| LogRow { outcome: "failed", ..r }).collect();
                 let r = finish(core, s, b, c, Fin { seen: seen_all, hint: hint_all, stop, limit, ..Fin::new(rows, Fails::Bump) }, now());
                 if r.is_err() {
