@@ -103,7 +103,7 @@ fn detect_reports_without_reading_writing_starting_or_connecting_anything() {
     assert!(!out.contains(&*user_claude.to_string_lossy()) && !out.contains(".credentials.json"), "no user Claude folder: {out}");
     assert!(out.contains(&codex_exe.to_string_lossy().into_owned()) && out.contains(&claude_exe.to_string_lossy().into_owned()), "the settings' paths come first: {out}");
     assert!(out.contains(r#"summarizer.backends: ["claude","anthropic"]"#), "{out}");
-    assert!(out.contains("Suggested: \"summarizer\": {\"backends\": [\"claude\",\"codex\"], \"cross_vendor\": true}\n") && out.contains("\"summarizer\": {\"backends\": [\"claude\",\"codex\",\"anthropic\"], \"cross_vendor\": true}\n"), "{out}");
+    assert!(out.contains("Suggested: \"backends\": [\"claude\",\"codex\"], \"cross_vendor\": true\n") && out.contains(": \"backends\": [\"claude\",\"codex\",\"anthropic\"], \"cross_vendor\": true\n"), "{out}");
     assert!( out.trim_end().ends_with("then run `membaton summarizer test`."), "{out}");
     assert!(!out.contains("MARKER"), "no .env value: {out}");
     assert!(!out.to_lowercase().contains("denied") && !out.contains("os error"), "no access error: {out}");
@@ -125,7 +125,7 @@ fn detect_reports_without_reading_writing_starting_or_connecting_anything() {
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(!ready(&out, "claude") && out.contains("run `claude setup-token` and add CLAUDE_CODE_OAUTH_TOKEN to .env"), "{out}");
-    assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["codex"]}"#) && !out.contains(&*user_claude.to_string_lossy()), "{out}");
+    assert!(out.contains("Suggested: \"backends\": [\"codex\"]\n") && !out.contains(&*user_claude.to_string_lossy()), "{out}");
     assert_eq!(snapshot(&[&home, &user_codex, &user_claude]), before);
     assert!(!launched(&[&on_path, &in_settings]));
 }
@@ -266,7 +266,7 @@ fn detect_proposes_one_order_the_plans_first_and_an_api_last() {
     let two = "Turns can then go to both Anthropic and OpenAI.";
     let alone = |x: &str, y: &str| format!("{two} For one vendor alone: [\"{x}\"] or [\"{y}\"].");
     let order = "The first backend of the list that can be used takes a summary. One that is stopped, at its limit or resting after failures is passed over until then.";
-    let set = |list: &str, cross: bool| format!("\"summarizer\": {{\"backends\": {list}{}}}", if cross { ", \"cross_vendor\": true" } else { "" });
+    let set = |list: &str, cross: bool| format!("\"backends\": {list}{}", if cross { ", \"cross_vendor\": true" } else { "" });
     let first = |list: &str, cross: bool| format!("Suggested: {}", set(list, cross));
     let last = |list: &str, cross: bool| format!("With an API as the last resort: {}", set(list, cross));
     let cases: [(&PathBuf, String, Vec<String>); 8] = [
@@ -285,9 +285,10 @@ fn detect_proposes_one_order_the_plans_first_and_an_api_last() {
         let lines: Vec<&str> = out.lines().collect();
         let from = lines.iter().position(|l| l.starts_with("summarizer.backends")).unwrap() + 1;
         assert_eq!(lines[from..lines.len() - 1], want, "{env}");
+        assert_eq!(*lines.last().unwrap(), "Put the keys into `summarizer` in ~/.membaton/settings.json, in place of those of the same name, then run `membaton summarizer test`.");
         // what is to be pasted is a list that the settings take
-        for l in lines.iter().filter_map(|l| l.split_once("\"summarizer\": ").map(|x| x.1)) {
-            std::fs::write(home.join("settings.json"), format!("{{\"summarizer\": {l}}}")).unwrap();
+        for l in lines.iter().filter_map(|l| l.find("\"backends\"").filter(|_| !l.starts_with("summarizer")).map(|at| &l[at..])) {
+            std::fs::write(home.join("settings.json"), format!("{{\"summarizer\": {{{l}}}}}")).unwrap();
             let s = membaton::settings::load_from_env(&home).settings.summarizer;
             assert!(s.backends.as_ref().is_ok_and(|b| !b.is_empty()), "{l}: {:?}", s.backends);
         }
@@ -310,7 +311,7 @@ fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_code
     for can in [true, false] {
         let out = report(can);
         assert!(ready(&out, "claude") && ready(&out, "codex") && !ready(&out, "anthropic"), "{out}");
-        assert!(out.contains(r#"Suggested: "summarizer": {"backends": ["claude","codex"], "cross_vendor": true}"#) && !out.contains(COSTS), "{out}");
+        assert!(out.contains(r#"Suggested: "backends": ["claude","codex"], "cross_vendor": true"#) && !out.contains(COSTS), "{out}");
     }
     assert!(report(true).contains("can create symbolic links") && report(false).contains("cannot create symbolic links"));
     assert!(report(true).contains("does not exist: the backend would run in"), "no auth.json");
@@ -327,10 +328,10 @@ fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_code
     // an API key: its backend is ready, and the suggestion lists the plan backend first
     std::fs::write(home.join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok\nANTHROPIC_API_KEY=k\n").unwrap();
     let out = report(true);
-    assert!(out.contains(r#"{"backends": ["claude","codex","anthropic"], "cross_vendor": true}"#) && out.contains(COSTS), "{out}");
+    assert!(out.contains(r#": "backends": ["claude","codex","anthropic"], "cross_vendor": true"#) && out.contains(COSTS), "{out}");
     // no executable: not ready
     let out = detect::report(&home, &no_codex, None, true);
-    assert!(!ready(&out, "claude") && !ready(&out, "codex") && out.contains(r#"{"backends": ["anthropic"]}"#), "{out}");
+    assert!(!ready(&out, "claude") && !ready(&out, "codex") && out.contains("Suggested: \"backends\": [\"anthropic\"]\n"), "{out}");
     std::fs::remove_file(home.join(".env")).unwrap();
     assert!(detect::report(&home, &no_codex, None, true).contains("No backend is ready yet."));
     // empty or blank values are not set (0014 spec 9)

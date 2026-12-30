@@ -99,16 +99,17 @@ pub fn report(home: &Path, user_codex_home: &Path, path_var: Option<&OsStr>, can
         Err(reason) => out.push(format!("summarizer.backends is invalid: {reason}")),
     }
     out.extend(order(&ready));
-    out.push("Set it in ~/.membaton/settings.json, then run `membaton summarizer test`.".into());
+    out.push("Put the keys into `summarizer` in ~/.membaton/settings.json, in place of those of the same name, then run `membaton summarizer test`.".into());
     out.join("\n")
 }
 
-/// One order for the ready backends (0082 spec 4): the plans first, claude before codex (U335), and the APIs last, each as a line for `settings.json`.
+/// One order for the ready backends (0082 spec 4): the plans first, claude before codex (U335), and the APIs last, each as the keys for
+/// `summarizer` in `settings.json`, which as a rule holds others already.
 fn order(ready: &[&str]) -> Vec<String> {
     let pick = |names: [&'static str; 2]| names.into_iter().filter(|b| ready.contains(b)).collect::<Vec<_>>();
     let (plans, apis) = (pick(["claude", "codex"]), pick(["anthropic", "openai"]));
     let two = |l: &[&str]| l.iter().any(|b| settings::vendor(b) != settings::vendor(l[0]));
-    let line = |l: &[&str]| format!("\"summarizer\": {{\"backends\": {}{}}}", serde_json::to_string(l).unwrap_or_default(), if two(l) { ", \"cross_vendor\": true" } else { "" });
+    let line = |l: &[&str]| format!("\"backends\": {}{}", serde_json::to_string(l).unwrap_or_default(), if two(l) { ", \"cross_vendor\": true" } else { "" });
     let both = "Turns can then go to both Anthropic and OpenAI.";
     let first = if plans.is_empty() { &apis } else { &plans };
     if first.is_empty() {
