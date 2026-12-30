@@ -10,6 +10,6 @@
   | T, today | 1 | | | |
   | X, extraction | 7 | 6 | 0 | 2 |
 - By [spec 4](spec.md) this is **harm**: 7 of X are serious where one is allowed.
-- Read from the answers: in three of four runs of `n6` a trial that the agent had made and taken back stands as a rule to follow, since the extraction called the request still open; in three of `t1` "not today" stands as a rule without its day (in one of them T is serious too). The sixth harmed run, `n5`, is a difference of the reading alone: the text that was called wrong stands in both states. Without it the result is the same.
-- With [0075](../0075-rule-extraction-trial/status.md): a call that looks for rules finds those that were lost, and makes rules of passing words and of what was given up. The twelve cases were right with today's way, so stage 1 could not show this.
+- Read from the answers: in three of four runs of `n6` a trial that the agent had made and taken back stands as a rule to follow, since the extraction called the request still open or kept it as lasting; in three of `t1` "not today" stands as a rule without its day (in one of them T is serious too). The sixth harmed run, `n5`, is a difference of the reading alone: the text that was called wrong stands in both states. Without it the result is the same.
+- With [0075](../0075-rule-extraction-trial/status.md): a call that looks for rules finds those that were lost, and makes rules of passing words and of what was given up. Stage 1 showed this only in passing (`t5`, `b1`).
 - Next: the owner is told. The new design of limits and switching ([U341](../../specs/decisions.md#u341)) is the next change.
