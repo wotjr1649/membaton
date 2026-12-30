@@ -38,6 +38,8 @@ pub struct Request<'a> {
     /// `summarizer.timeout_seconds`: at the limit the child is killed and the call fails.
     pub timeout: Duration,
     pub keys: &'a Keys,
+    /// codex: ask what of the quota is used and hold at the share (0080). An explicit test does not.
+    pub reserve: bool,
 }
 
 /// The tokens of one call as the backend reports them; None: it does not say.
@@ -93,6 +95,9 @@ pub enum Failure {
     Setup(&'static str),
     /// A plan backend's usage limit: this backend pauses until the reset time (ms) it gave, if any.
     Limit(Option<i64>),
+    /// The codex backend's quota is used up to the share that is left to the user's own work (0080): nothing was sent, and it holds until this time (ms),
+    /// if the windows name one.
+    Reserve(Option<i64>),
     /// Time limit, process exit, an HTTP status that is neither of the above. The text is for the log and
     /// holds no key value.
     Transient(String),
@@ -133,7 +138,7 @@ pub fn deadline_at_secs(secs: i64) -> Option<i64> {
 pub struct Reply {
     pub result: Result<Answer, Failure>,
     /// A process was started or a request sent: the call is a reached one and its
-    /// `summary_log` row has a latency.
+    /// `summary_log` row has a latency. A hold of codex at the share of its quota is none.
     pub reached: bool,
 }
 
@@ -294,6 +299,8 @@ pub mod fake {
         CutUncounted,
         /// A usage limit with this reset time (ms).
         Limit(Option<i64>),
+        /// A hold of codex at the share of its quota: nothing is sent, `latency_ms` NULL.
+        Reserve(Option<i64>),
         /// A failure before the backend is reached (no process, no request): `latency_ms` NULL.
         Unreached,
         TimeLimit,
@@ -358,7 +365,7 @@ pub mod fake {
             } else {
                 self.script.lock().unwrap().pop_front().unwrap_or_else(|| checkpoint("fake"))
             };
-            if !matches!(step, Step::Unreached) {
+            if !matches!(step, Step::Unreached | Step::Reserve(_)) {
                 if check {
                     self.check_inputs.lock().unwrap().push(req.input.to_string());
                 } else {
@@ -379,6 +386,7 @@ pub mod fake {
                 Step::Cut => fail(Failure::Cut(usage), true),
                 Step::CutUncounted => fail(Failure::Cut(Usage::default()), true),
                 Step::Limit(r) => fail(Failure::Limit(r), true),
+                Step::Reserve(r) => fail(Failure::Reserve(r), false),
                 Step::Unreached => fail(Failure::Transient("not reached".into()), false),
                 Step::TimeLimit => fail(Failure::Transient(TIME_LIMIT.into()), true),
                 Step::Other => fail(Failure::Transient("HTTP 500".into()), true),

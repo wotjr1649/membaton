@@ -152,7 +152,7 @@ impl Rig {
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = backend::read_env(&self.home);
-        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), max_output: 8000, timeout, keys: &keys };
+        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), max_output: 8000, timeout, keys: &keys, reserve: false };
         claude::prepare(&self.core, &s).call(&req)
     }
 
@@ -603,7 +603,7 @@ fn call_api(api: Api, base: &str, input: &str, effort: &str) -> Reply {
     let keys = backend::parse_env("ANTHROPIC_API_KEY=sk-ant-k1\nOPENAI_API_KEY=sk-oa-k2\n");
     let schema = summarizer::schema();
     let model = if api == Api::Anthropic { "claude-haiku-5-5" } else { "gpt-6-luna" };
-    let req = Request { instructions: &instr(), input, schema: &schema, model, effort, max_output: 8000, timeout: Duration::from_secs(30), keys: &keys };
+    let req = Request { instructions: &instr(), input, schema: &schema, model, effort, max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, reserve: false };
     api::with_base(api, base).call(&req)
 }
 
@@ -664,7 +664,7 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
 fn the_effort_the_limit_and_the_cache_mark_of_a_request() {
     let schema = json!({"type": "object"});
     let keys = backend::parse_env("");
-    let body = |api, model: &str, effort: &str, max_output| api::body(api, &Request { instructions: "I", input: "X", schema: &schema, model, effort, max_output, timeout: Duration::from_secs(30), keys: &keys });
+    let body = |api, model: &str, effort: &str, max_output| api::body(api, &Request { instructions: "I", input: "X", schema: &schema, model, effort, max_output, timeout: Duration::from_secs(30), keys: &keys, reserve: false });
     let a = body(Api::Anthropic, "m", "xhigh", 16_000);
     assert_eq!((&a["output_config"]["effort"], &a["max_tokens"], a.get("thinking")), (&json!("xhigh"), &json!(16_000), None));
     let a = body(Api::Anthropic, "m", "none", 500);
@@ -748,7 +748,7 @@ fn the_status_comes_from_the_write_out_line_and_the_rules_apply_in_order() {
     let schema = summarizer::schema();
     for (api, text) in [(oa, ""), (an, "ANTHROPIC_API_KEY=\" \"\n"), (oa, "OPENAI_API_KEY=''\n"), (an, "ANTHROPIC_API_KEY=\n")] {
         let keys = backend::parse_env(text);
-        let req = Request { instructions: "i", input: "x", schema: &schema, model: "m", effort: "low", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys };
+        let req = Request { instructions: "i", input: "x", schema: &schema, model: "m", effort: "low", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, reserve: false };
         assert_eq!(api::with_base(api, &stub.url).call(&req), Reply { result: Err(Failure::Setup(api.no_key())), reached: false });
     }
 }
@@ -1039,7 +1039,7 @@ fn fake_curl(dir: &Path, more: Value) -> PathBuf {
 fn curl_call(curl: &Path, timeout: Duration) -> Reply {
     let keys = backend::parse_env("ANTHROPIC_API_KEY=sk-ant-k1\n");
     let schema = summarizer::schema();
-    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "claude-haiku-5-5", effort: "low", max_output: 8000, timeout, keys: &keys };
+    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "claude-haiku-5-5", effort: "low", max_output: 8000, timeout, keys: &keys, reserve: false };
     api::with_curl(Api::Anthropic, "http://127.0.0.1:9", curl).call(&req)
 }
 

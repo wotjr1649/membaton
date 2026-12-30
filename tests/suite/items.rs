@@ -1230,6 +1230,7 @@ fn a_failed_check_call_changes_nothing_but_its_row() {
         Step::TimeLimit,
         Step::Setup("test setup"),
         Step::Limit(None),
+        Step::Reserve(None),
         Step::Other,
         Step::Unusable,
         Step::InputFault,

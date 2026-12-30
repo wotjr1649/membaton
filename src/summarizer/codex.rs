@@ -361,7 +361,9 @@ impl Backend for Codex {
         let mut s = Session { sp, exited: None, stdin: Some(to_child), rx, until, id: 0, answer: None, usage: None, turn: None, legacy: [None, None], legacy_ids: Vec::new(), by_id: Default::default() };
         let result = s.run(req, self);
         s.end();
-        Reply { result, reached: true }
+        // a hold sent nothing of the input: the one call that reached nothing though its process started
+        let reached = !matches!(result, Err(Failure::Reserve(_)));
+        Reply { result, reached }
     }
 }
 
@@ -501,7 +503,7 @@ struct Session {
     by_id: std::collections::HashMap<String, [Option<Value>; 2]>,
 }
 
-/// The optional `account/rateLimits/read` after a usage limit without a usable reset waits at most this long.
+/// An `account/rateLimits/read`, before the input or after a usage limit without a usable reset, waits at most this long.
 const READ_WAIT: Duration = Duration::from_secs(10);
 /// Buckets and legacy identities kept per call.
 const BUCKETS_MAX: usize = 64;
@@ -641,6 +643,11 @@ impl Session {
         }
         let mut servers: Vec<String> = cfg["config"]["mcp_servers"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
         servers.sort();
+        if req.reserve
+            && let Some(until) = self.held()
+        {
+            return Err(Failure::Reserve(until));
+        }
         // step 3
         let mut params = thread_params(req, &work, &servers);
         let mut started = self.ask("thread/start", params.clone())?;
@@ -781,6 +788,16 @@ impl Session {
         best_reset(w.into_iter())
     }
 
+    /// The hold at the share of the quota, read before anything of the input is sent. A reading that fails or does not come within the short wait is
+    /// no hold, and the call keeps the rest of its time.
+    fn held(&mut self) -> Option<Option<i64>> {
+        let whole = self.until;
+        self.until = whole.min(Instant::now() + READ_WAIT);
+        let r = self.request("account/rateLimits/read", json!({"excludeResetCreditDetails": true}), REFUSED);
+        self.until = whole;
+        reserve(&r.ok()?, crate::policy::wall_ms())
+    }
+
     /// One optional `account/rateLimits/read` on this connection, within the call's deadline and a short wait. An error, an
     /// unsupported method, a malformed or late answer leaves the usage-limit outcome as it was.
     fn read_limits(&mut self, want: Option<&str>) -> Option<i64> {
@@ -789,6 +806,24 @@ impl Session {
         self.absorb(&r);
         self.reset(want)
     }
+}
+
+/// Summaries hold when this percentage of the plan's quota is used, so that the rest is left to the user's own work (U344).
+const SHARE: f64 = 85.0;
+
+/// The hold that an `account/rateLimits/read` result asks for, with its end (ms) when a window names one: the windows of the plan's own quota
+/// (`rateLimits`, each from the entry of its id when that has it) that are used up to `SHARE` and have not turned. Other entries are quotas of
+/// their own.
+pub fn reserve(r: &Value, now: i64) -> Option<Option<i64>> {
+    let view = &r["rateLimits"];
+    let entry = view["limitId"].as_str().and_then(|id| r["rateLimitsByLimitId"].get(id).filter(|e| e["limitId"].as_str().is_none_or(|x| x == id)));
+    ["primary", "secondary"]
+        .iter()
+        .map(|k| entry.map(|e| &e[k]).filter(|w| w.is_object()).unwrap_or(&view[k]))
+        .filter(|w| w["usedPercent"].as_f64().is_some_and(|u| u >= SHARE))
+        .map(|w| w["resetsAt"].as_i64().and_then(backend::deadline_at_secs))
+        .filter(|at| at.is_none_or(|t| t > now))
+        .max()
 }
 
 fn best_reset<'a>(w: impl Iterator<Item = &'a Value>) -> Option<i64> {

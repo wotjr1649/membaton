@@ -119,7 +119,8 @@ impl Machine {
                     causes.push(format!("{b}+stop"));
                 }
                 if let Some(until) = h.limit {
-                    parts.push(format!("{b} reached its usage limit and is used again after {}", zone.at(until)));
+                    let why = if h.reserve { "holds at 85 percent of its quota" } else { "reached its usage limit" };
+                    parts.push(format!("{b} {why} and is used again after {}", zone.at(until)));
                     causes.push(format!("{b}+limit"));
                 }
             }

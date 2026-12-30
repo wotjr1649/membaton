@@ -18,6 +18,8 @@ pub struct Holds {
     pub stop: Option<String>,
     /// The end of a usage limit.
     pub limit: Option<i64>,
+    /// The limit is the hold at the share of codex's quota that is left to the user's own work, not one that was reached.
+    pub reserve: bool,
     /// The end of an open circuit.
     pub rest: Option<i64>,
 }
@@ -34,6 +36,7 @@ pub fn holds(conn: &Connection, b: &str, w: i64) -> rusqlite::Result<Holds> {
     Ok(Holds {
         stop: db::meta_get(conn, &format!("summary_stop_cause_{b}"))?,
         limit: meta_i64(conn, &format!("summary_limit_until_{b}"))?.filter(|&u| u > w),
+        reserve: db::meta_get(conn, &format!("summary_limit_reserve_{b}"))?.is_some(),
         rest: breaker(conn, b)?.map(|c| c.until).filter(|&u| u > w),
     })
 }
@@ -124,7 +127,8 @@ pub fn report(home: &Path, zone: &Zone, now: i64) -> Result<String, String> {
             Some(cause) => held.push(format!("stopped: {cause}{}", again.map_or_else(String::new, |t| format!("; tried again after {}", zone.at(t))))),
             None => {}
         }
-        held.extend(h.limit.map(|u| format!("at its usage limit until {}", zone.at(u))));
+        let at = if h.reserve { "holding at 85 percent of its quota" } else { "at its usage limit" };
+        held.extend(h.limit.map(|u| format!("{at} until {}", zone.at(u))));
         held.extend(h.rest.map(|u| format!("resting until {}, after repeated failures", zone.at(u))));
         let state = if held.is_empty() { "ready".to_string() } else { held.join("; also ") };
         let test = if h.stop.is_some() && !lifted { format!(" Run `membaton summarizer test --backend {b}` once it is fixed.") } else { String::new() };
@@ -165,6 +169,10 @@ fn waiting(conn: &Connection, zone: &Zone, now: i64) -> rusqlite::Result<String>
         (0, _) | (_, None) => "No session has work waiting".to_string(),
         (n, Some(t)) => format!("Waiting: {n} session{}, the oldest for {} min", if n == 1 { "" } else { "s" }, (now - t).max(0) / 60_000),
     };
+    let open: i64 = conn.query_row("SELECT count(*) FROM session WHERE pending_ms IS NOT NULL AND turn_open=1", [], |r| r.get(0))?;
+    if open > 0 {
+        out += &format!("; {open} of them with an open turn");
+    }
     if let Some(t) = next {
         out += &format!("; {delayed} delayed, the next retry at {}", zone.at(t));
     }

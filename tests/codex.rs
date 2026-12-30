@@ -185,11 +185,16 @@ impl Rig {
     }
 
     fn call_input(&self, input: &str, timeout: Duration) -> Reply {
+        self.call_as(input, timeout, false)
+    }
+
+    /// `reserve`: with the reading of the quota, as every call of a run has it.
+    fn call_as(&self, input: &str, timeout: Duration, reserve: bool) -> Reply {
         self.core.summarizer.reload();
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = Keys::default();
-        let req = Request { instructions: &instr(), input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), max_output: 8000, timeout, keys: &keys };
+        let req = Request { instructions: &instr(), input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), max_output: 8000, timeout, keys: &keys, reserve };
         codex::prepare(&self.core, &s).call(&req)
     }
 
@@ -965,7 +970,7 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
     rig.core.summarizer.reload();
     let s = rig.core.summarizer.settings();
     let (schema, keys) = (summarizer::schema(), Keys::default());
-    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "other-model", effort: "none", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys };
+    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "other-model", effort: "none", max_output: 8000, timeout: Duration::from_secs(30), keys: &keys, reserve: false };
     assert_eq!(codex::prepare(&rig.core, &s).call(&req), Reply { result: Err(Failure::Setup(codex::PAIR)), reached: false });
     assert_eq!(rig.starts().len(), started + 3);
 }
@@ -1516,4 +1521,98 @@ fn p6r_the_admin_endpoint_and_the_cli_never_return_or_print_a_rejected_sample_an
     assert!(out.contains("answer: ") && !out.contains(M), "{out}");
     let all = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
     assert!(!all.contains(M), "no marker in the log");
+}
+
+// ---- 0080: summaries hold at 85 percent of the quota ----
+
+#[test]
+fn the_windows_of_the_plans_own_quota_hold_from_85_percent_until_the_latest_reset() {
+    let now = 1_900_000_000_000;
+    let (some, both) = (|t: i64| Some(Some(t * 1000)), |p: i64, s: i64| json!({"rateLimits": bucket(Some("codex"), &[("primary", json!(p), json!(A)), ("secondary", json!(s), json!(B))])}));
+    for (p, s, want) in [(84, 84, None), (85, 84, some(A)), (84, 85, some(B)), (85, 100, some(B)), (100, 0, some(A))] {
+        assert_eq!(codex::reserve(&both(p, s), now), want, "{p} {s}");
+    }
+    let one = |used: Value, at: Value| codex::reserve(&json!({"rateLimits": bucket(None, &[("primary", used, at)])}), now);
+    assert_eq!(one(json!(90), json!(A)), some(A), "a view without an id");
+    assert_eq!(one(json!(90), json!(now / 1000)), None, "it has turned");
+    for at in [json!(null), json!("2000000000"), json!(0), json!(-5), json!(i64::MAX)] {
+        assert_eq!(one(json!(90), at.clone()), Some(None), "no valid time: {at}");
+    }
+    for used in [json!(null), json!("90"), json!([90])] {
+        assert_eq!(one(used.clone(), json!(A)), None, "no number: {used}");
+    }
+    // the entry of the view's id comes first, window by window; every other entry is a quota of its own
+    let with = |entry: Value, key: &str| {
+        let mut v = both(90, 90);
+        v["rateLimitsByLimitId"] = json!({key: entry});
+        codex::reserve(&v, now)
+    };
+    assert_eq!(with(bucket(Some("codex"), &[("primary", json!(10), json!(A)), ("secondary", json!(10), json!(B))]), "codex"), None);
+    assert_eq!(with(bucket(Some("codex"), &[("secondary", json!(10), json!(B))]), "codex"), some(A), "the view fills the missing window");
+    assert_eq!(with(bucket(Some("other"), &[("primary", json!(10), json!(A)), ("secondary", json!(10), json!(B))]), "codex"), some(B), "a conflicting identity is ignored");
+    let mut other = both(10, 10);
+    other["rateLimitsByLimitId"] = json!({"other": bucket(Some("other"), &[("primary", json!(100), json!(A))])});
+    assert_eq!(codex::reserve(&other, now), None, "another quota");
+    for bad in [json!(null), json!("x"), json!({}), json!({"rateLimits": null, "rateLimitsByLimitId": null}), json!({"rateLimits": {"primary": null, "secondary": null}})] {
+        assert_eq!(codex::reserve(&bad, now), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_run_call_reads_the_quota_before_its_input_and_a_failed_reading_holds_nothing() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let used = |p: i64| json!({"rateLimits": bucket(Some("codex"), &[("primary", json!(p), json!(A))])});
+    let go = |script: Value, reserve: bool| {
+        let _ = std::fs::remove_file(rig.bin.join("fake_codex.log"));
+        rig.script(script);
+        let t = Instant::now();
+        (rig.call_as("INPUT", Duration::from_secs(30), reserve), t.elapsed())
+    };
+    let methods = || rig.received().iter().filter_map(|m| m["method"].as_str().map(String::from)).collect::<Vec<_>>();
+    // held: nothing after the reading, and nothing was reached
+    assert_eq!(go(json!({"rate_limits_read": used(85)}), true).0, Reply { result: Err(Failure::Reserve(Some(A * 1000))), reached: false });
+    assert_eq!(methods(), ["initialize", "initialized", "config/read", "account/rateLimits/read"]);
+    assert_eq!(rig.sent("account/rateLimits/read")["params"], json!({"excludeResetCreditDetails": true}));
+    // below the share the call goes on; a call that does not ask (the explicit test) sends whatever is used
+    assert!(go(json!({"rate_limits_read": used(84)}), true).0.result.is_ok());
+    assert_eq!(rig.all_sent("account/rateLimits/read").len(), 1);
+    assert!(go(json!({"rate_limits_read": used(100)}), false).0.result.is_ok());
+    assert_eq!(rig.all_sent("account/rateLimits/read").len(), 0);
+    // unsupported, an error, malformed: the call goes on
+    for script in [json!({}), json!({"rate_limits_read": {}, "error": {"method": "account/rateLimits/read"}}), json!({"rate_limits_read": "x"}), json!({"rate_limits_read": null})] {
+        assert!(go(script.clone(), true).0.result.is_ok(), "{script}");
+    }
+    // a late answer: the call goes on after the short wait, with the rest of its own time
+    let (r, took) = go(json!({"rate_limits_read": used(100), "rate_limits_read_delay_ms": 12_000}), true);
+    assert!(r.result.is_ok() && took >= Duration::from_secs(10), "{r:?} {took:?}");
+}
+
+#[test]
+fn a_held_run_keeps_its_input_until_the_time_and_a_test_or_a_real_limit_ends_the_hold() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let t = rig.t;
+    let end = t / 1000 + 7200;
+    let marks = || (rig.meta("summary_limit_until_codex").and_then(|v| v.parse::<i64>().ok()), rig.meta("summary_limit_reserve_codex").is_some());
+    let full = json!({"rate_limits_read": {"rateLimits": bucket(Some("codex"), &[("primary", json!(85), json!(end))])}});
+    rig.pending("A", t);
+    rig.script(full.clone());
+    summarizer::check(&rig.core, &|| t + 6 * MIN);
+    assert_eq!((rig.outcomes(), rig.turns(), marks()), (vec!["limited".to_string()], 0, (Some(end * 1000), true)));
+    let row: (Option<i64>, Option<i64>) = rig.core.conn().query_row("SELECT latency_ms, in_tokens FROM summary_log", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(row, (None, None), "nothing was reached");
+    // the explicit test sends its sample at the full quota and lifts the hold; the next run reads again
+    assert_eq!(setup::admin_test(&rig.core, br#"{"backend": "codex", "wait_ms": 1830000}"#).unwrap()["ok"], json!(true));
+    assert_eq!(marks(), (None, false));
+    summarizer::check(&rig.core, &|| t + 8 * MIN);
+    assert_eq!((rig.outcomes().last().map(String::as_str), marks()), (Some("limited"), (Some(end * 1000), true)));
+    // a real limit takes the hold's place
+    rig.script(failed_turn(json!("usageLimitExceeded"), &[json!({"primary": window(100.0, end + 3600)})]));
+    summarizer::check(&rig.core, &|| end * 1000 + MIN);
+    assert_eq!(marks(), (Some((end + 3600) * 1000), false));
+    // after it the same input is summarized, and nothing is left of the pause
+    rig.script(json!({"rate_limits_read": {"rateLimits": bucket(Some("codex"), &[("primary", json!(3), json!(end + 9000))])}}));
+    summarizer::check(&rig.core, &|| (end + 3600) * 1000 + MIN);
+    assert_eq!((rig.outcomes().last().map(String::as_str), marks()), (Some("written"), (None, false)));
 }

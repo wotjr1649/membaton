@@ -2118,3 +2118,24 @@ fn a_refusal_line_with_an_impossible_timestamp_is_skipped_and_a_valid_one_shows_
     let r = lab.run();
     assert!(refused(&r) && r.text().contains(&format!("asked for MCP 2025-11-25 on {}", zone.date(at))), "{}", r.text());
 }
+
+/// 0080 spec 3, 4: a hold at the share of the quota has a line of its own and is no failure; a real limit is one.
+#[test]
+fn a_hold_at_the_share_of_the_quota_is_told_apart_and_is_no_last_failure() {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"backends": ["codex"]}}).to_string()).unwrap();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    conn.execute_batch(&format!(
+        "INSERT INTO meta(k, v) VALUES ('summary_limit_until_codex', '{}'), ('summary_limit_reserve_codex', '1');
+         INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome) VALUES ({now}, 'codex', 's', 'codex', 'm', 'limited');",
+        now + 3_600_000
+    ))
+    .unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] summarizer:", "codex holds at 85 percent of its quota until "), "{}", r.text());
+    assert!(!r.text().contains("last failure") && !r.text().contains("reached its usage limit"), "{}", r.text());
+    conn.execute_batch("UPDATE summary_log SET latency_ms=5; DELETE FROM meta WHERE k='summary_limit_reserve_codex'").unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] summarizer:", "last failure: limited from codex") && has(&r, "[warn] summarizer:", "codex reached its usage limit"), "{}", r.text());
+}

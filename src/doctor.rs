@@ -525,7 +525,8 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
             r.error("summarizer", format!("{b} is stopped: {cause}; fix it, then run `membaton summarizer test --backend {b}`"));
         }
         if let Some(until) = h.limit {
-            r.warn("summarizer", format!("{b} reached its usage limit and is paused until {}", zone.at(until)));
+            let at = zone.at(until);
+            r.warn("summarizer", if h.reserve { format!("{b} holds at 85 percent of its quota until {at}, so that the rest is left to your own work") } else { format!("{b} reached its usage limit and is paused until {at}") });
         }
     }
     // U139: the seven calendar dates ending today in the current zone (UTC while it cannot be read), read-only, counting the raw UTC timestamps in half-open ranges
@@ -537,7 +538,7 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     items(&conn, now, r);
     let week = now - 7 * 86_400_000;
     let last: Option<(i64, String, String)> = conn
-        .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome IN ('failed','setup_error','limited') ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome IN ('failed','setup_error','limited') AND NOT (outcome='limited' AND latency_ms IS NULL) ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .ok();
     if let Some((at, b, o)) = last {
         r.warn("summarizer", format!("last failure: {o} from {b} at {}", zone.at(at)));

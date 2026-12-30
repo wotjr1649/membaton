@@ -728,8 +728,10 @@ fn lift_stop(conn: &Connection, b: &str) -> rusqlite::Result<()> {
 
 /// A usage limit pauses one backend until the reset time it gave (any representable future time), or `limit_retry_minutes`
 /// after the call when it gave none, one not after the call or an invalid one. A recorded pause of that backend continues, and so
-/// does its notice. Returns the end.
-fn set_pause(core: &Core, conn: &Connection, host: &str, b: &str, reset: Option<i64>, s: &SummarizerSettings, w: i64) -> rusqlite::Result<i64> {
+/// does its notice. `reserve`: it is the hold at the share of the quota (0080), marked for the words of the notices until a real limit or the end of
+/// the pause. Returns the end.
+#[allow(clippy::too_many_arguments)]
+fn set_pause(core: &Core, conn: &Connection, host: &str, b: &str, reset: Option<i64>, reserve: bool, s: &SummarizerSettings, w: i64) -> rusqlite::Result<i64> {
     let until = reset.filter(|&r| r > w && r <= backend::MAX_DEADLINE_MS).unwrap_or(w + i64::from(s.limit_retry_minutes) * MINUTE);
     let k = format!("summary_limit_until_{b}");
     // a new limit can extend a wait; nothing shortens one
@@ -738,12 +740,19 @@ fn set_pause(core: &Core, conn: &Connection, host: &str, b: &str, reset: Option<
         conn.execute("DELETE FROM meta WHERE k LIKE ?1", [format!("summary_notice_limit_{b}_%")])?;
     }
     meta_put(conn, &k, &until.to_string())?;
-    log(core, host, &format!("usage limit, backend {b} paused until {} UTC", utc(until)));
+    let mark = format!("summary_limit_reserve_{b}");
+    if reserve {
+        meta_put(conn, &mark, "1")?;
+    } else {
+        conn.execute("DELETE FROM meta WHERE k=?1", [mark])?;
+    }
+    let why = if reserve { "85 percent of the quota is used" } else { "usage limit" };
+    log(core, host, &format!("{why}, backend {b} paused until {} UTC", utc(until)));
     Ok(until)
 }
 
 fn end_pause(conn: &Connection, b: &str) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM meta WHERE k=?1", [format!("summary_limit_until_{b}")])?;
+    conn.execute("DELETE FROM meta WHERE k IN (?1, ?2)", [format!("summary_limit_until_{b}"), format!("summary_limit_reserve_{b}")])?;
     Ok(())
 }
 
@@ -1457,12 +1466,14 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
     // once per host for each pause: `set_pause` clears these marks when a new pause starts
     for b in list {
         let k = key(&format!("limit_{b}"));
-        if let Some(until) = states::holds(&tx, b, w)?.limit
+        let h = states::holds(&tx, b, w)?;
+        if let Some(until) = h.limit
             && !covers.backends
             && db::meta_get(&tx, &k)?.is_none()
         {
             let at = clock_or_full(zone, until, w);
-            out.push(format!("MemBaton's summarizer reached the {b} usage limit; {b} is used again after {at}. {rest}"));
+            let why = if h.reserve { format!("leaves the rest of the {b} quota to your own work, since 85 percent or more is used") } else { format!("reached the {b} usage limit") };
+            out.push(format!("MemBaton's summarizer {why}; {b} is used again after {at}. {rest}"));
             meta_put(&tx, &k, &w.to_string())?;
         }
     }
@@ -2938,6 +2949,7 @@ fn attempt(core: &Core, s: &SummarizerSettings, b: &str, backend: &dyn Backend, 
         max_output,
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)),
         keys,
+        reserve: true,
     };
     let t = Instant::now();
     let r = backend.call(&req);

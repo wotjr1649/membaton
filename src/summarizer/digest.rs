@@ -1876,7 +1876,11 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
                             }
                             Err(Failure::Limit(r)) => {
                                 rows.push(row2("limited"));
-                                limit = Some(r);
+                                limit = Some((r, false));
+                            }
+                            Err(Failure::Reserve(r)) => {
+                                rows.push(row2("limited"));
+                                limit = Some((r, true));
                             }
                             Err(f) => {
                                 failed(f.transient().map_or("", |t| t.0));
@@ -1955,7 +1959,8 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
                 }
             }
             Err(Failure::Setup(c)) => Fin::stopped(c, vec![row("setup_error")]),
-            Err(Failure::Limit(r)) => Fin::limited(r, vec![row("limited")]),
+            Err(Failure::Limit(r)) => Fin::limited((r, false), vec![row("limited")]),
+            Err(Failure::Reserve(r)) => Fin::limited((r, true), vec![row("limited")]),
             // a transient failure stays on this backend (U32) and never counts as malformed
             Err(f) => {
                 let (m, hint) = f.transient().unwrap_or_default();
@@ -1990,7 +1995,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         let (rows, seen_all, hint_all, stop, limit) = (fin.rows.clone(), fin.seen.clone(), fin.hint, fin.stop, fin.limit);
         let void = fin.void;
         // the provider's deadline, which an unstored wait or pause would lose
-        let given = hint_all.max(fin.limit.flatten());
+        let given = hint_all.max(fin.limit.and_then(|l| l.0));
         let reached = rows.iter().any(|r| r.latency_ms.is_some());
         let r = match finish(core, s, b, c, fin, now()) {
             // a call that reached the backend still backs off, so a repeating database error cannot resend paid calls; when that record
@@ -2069,7 +2074,8 @@ pub(super) struct Fin {
     pub(super) write: Option<Write>,
     pub(super) metrics: Vec<MetricRow>,
     pub(super) stop: Option<&'static str>,
-    pub(super) limit: Option<Option<i64>>,
+    /// The end that a usage limit, or the hold at the share of codex's quota (true), named.
+    pub(super) limit: Option<(Option<i64>, bool)>,
     pub(super) fin_row: usize,
     pub(super) seen: Vec<Seen>,
     pub(super) hint: Option<i64>,
@@ -2093,8 +2099,8 @@ impl Fin {
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
         Fin { stop: Some(cause), ..Fin::new(rows, Fails::Keep) }
     }
-    fn limited(reset: Option<i64>, rows: Vec<LogRow>) -> Fin {
-        Fin { limit: Some(reset), ..Fin::new(rows, Fails::Keep) }
+    fn limited(limit: (Option<i64>, bool), rows: Vec<LogRow>) -> Fin {
+        Fin { limit: Some(limit), ..Fin::new(rows, Fails::Keep) }
     }
 }
 
@@ -2261,8 +2267,8 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         set_stop(core, &tx, h, b, cause, w)?;
     }
     match f.limit {
-        Some(reset) => {
-            set_pause(core, &tx, h, b, reset, s, w)?;
+        Some((reset, reserve)) => {
+            set_pause(core, &tx, h, b, reset, reserve, s, w)?;
         }
         None if rows.iter().any(|r| r.latency_ms.is_some()) => end_pause(&tx, b)?,
         None => {}

@@ -262,6 +262,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         max_output: s.max_output_tokens,
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)).min(left),
         keys: &keys,
+        reserve: false,
     };
     // the row carries the attempt's own start time: the daily count belongs to the window the call was sent in
     let (at, t) = (policy::wall_ms(), Instant::now());
@@ -303,7 +304,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
                 items_reset(&tx, b).map_err(db)?;
             }
             (None, Err(Failure::Limit(reset))) => {
-                let until = set_pause(core, &tx, "-", b, *reset, &s, w).map_err(db)?;
+                let until = set_pause(core, &tx, "-", b, *reset, false, &s, w).map_err(db)?;
                 error = Some(format!("the {b} usage limit was reached; {b} is used again after {}", zone.at(until)));
             }
             _ => {}

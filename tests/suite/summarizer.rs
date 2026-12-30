@@ -3245,6 +3245,55 @@ fn a_spend_stop_is_tried_again_when_the_month_turns_and_another_stop_is_not() {
     assert_eq!(lab.meta("summary_stop_ms_anthropic"), Some(turn.to_string()));
 }
 
+/// 0080 spec 3, 4: a hold of codex passes the input on, reaches nothing, and is told in words of its own, once for each pause.
+#[test]
+fn a_hold_of_codex_passes_the_input_on_and_is_told_apart_from_the_limit() {
+    let _zone = common::utc_labels();
+    let lab = Lab::new(json!({"backends": ["codex", "claude"], "cross_vendor": true}));
+    let [x, c] = own_fakes(&lab, ["codex", "claude"]);
+    let (t, until) = (lab.t, lab.t + 120 * MIN);
+    let streak = json!({"streak": 2, "until": 0, "reason": "transient"}).to_string();
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_breaker_codex', '{streak}')"));
+    let mark = || (lab.meta("summary_limit_until_codex"), lab.meta("summary_limit_reserve_codex").is_some());
+    let start = |sid: &str, w: i64| lab.hook(Host::Claude, "session-start", sid, None, w).notice.unwrap_or_default();
+    x.push(Step::Reserve(Some(until)));
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(rows(&lab), [row("codex", "gpt-6-luna", "limited", false), row("claude", "haiku", "written", true)]);
+    assert_eq!((x.inputs().len(), c.inputs().len(), mark()), (0, 1, (Some(until.to_string()), true)));
+    assert_eq!(lab.meta("summary_breaker_codex"), Some(streak), "the circuit is as it was");
+    let n = start("n1", t + 7 * MIN);
+    assert!(n.contains("MemBaton's summarizer leaves the rest of the codex quota to your own work, since 85 percent or more is used; codex is used again after ") && n.contains(" UTC. Summaries continue with claude (haiku, low). See "), "{n}");
+    assert!(!n.contains("usage limit"), "{n}");
+    assert!(!start("n2", t + 8 * MIN).contains("codex quota"), "once");
+    // still at the share when the time has come: the same pause, without another notice
+    x.push(Step::Reserve(Some(until + 60 * MIN)));
+    work(&lab, "B", until);
+    lab.check(until + 6 * MIN);
+    assert_eq!((mark(), start("n3", until + 7 * MIN).contains("codex quota")), ((Some((until + 60 * MIN).to_string()), true), false));
+    // below it again: used, and nothing is left of the pause
+    work(&lab, "C", until + 61 * MIN);
+    lab.check(until + 67 * MIN);
+    assert_eq!((x.inputs().len(), mark()), (1, (None, false)));
+
+    // the last backend holds too: the work waits and is told so, and no digest went to another vendor
+    let lab = Lab::new(json!({"backends": ["claude", "codex"], "cross_vendor": true}));
+    let [_, x] = own_fakes(&lab, ["claude", "codex"]);
+    let t = lab.t;
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_claude', '{}')", t + 300 * MIN));
+    x.push(Step::Reserve(Some(t + 120 * MIN)));
+    let tp = work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!((outs(&lab), lab.meta("summary_vendor_since"), lab.ses(Host::Codex, "A").pending.is_some()), (vec!["limited".to_string()], None, true));
+    let p = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 7 * MIN);
+    let m = system_message(&p).expect("a wait notice");
+    assert!(m.contains(&format!("claude reached its usage limit and is used again after {} UTC; codex holds at 85 percent of its quota and is used again after {} UTC", summarizer::utc(t + 300 * MIN), summarizer::utc(t + 120 * MIN))), "{m}");
+    // the prompt opened a turn, which ends before the hold does
+    lab.stop(Host::Codex, "A", &tp, t + 8 * MIN);
+    lab.check(t + 121 * MIN);
+    assert_eq!(outs(&lab), ["limited", "written"], "nothing was lost");
+}
+
 /// (backend, model, outcome, reached) of every summary_log row, oldest first.
 fn rows(lab: &Lab) -> Vec<(String, String, String, bool)> {
     let c = lab.core.conn();
@@ -4000,7 +4049,9 @@ fn a_failed_corrective_call_keeps_the_first_answer_and_only_its_own_backend_effe
         assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None), "as the final outcome");
     }
     // a limit or a setup error: that backend pauses or stops; the next listed one gets no call in this run
-    for (step, outcome) in [(Step::Limit(None), "limited"), (Step::Setup("x"), "setup_error")] {
+    for (step, outcome) in [(Step::Limit(None), "limited"), (Step::Reserve(None), "limited"), (Step::Setup("x"), "setup_error")] {
+        // a hold sends nothing
+        let sent = 2 - usize::from(matches!(step, Step::Reserve(_)));
         let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
         let [a, o] = own_fakes(&lab, ["claude", "anthropic"]);
         let t = lab.t;
@@ -4010,7 +4061,7 @@ fn a_failed_corrective_call_keeps_the_first_answer_and_only_its_own_backend_effe
         // a handoff mark is cleared by the run, since its first answer stands
         lab.sql("UPDATE session SET handoff=1");
         lab.check(t + 6 * MIN);
-        assert_eq!((a.inputs().len(), o.inputs().len()), (2, 0), "{outcome}: no fallback in this run");
+        assert_eq!((a.inputs().len(), o.inputs().len()), (sent, 0), "{outcome}: no fallback in this run");
         assert_eq!(outs(&lab), ["written", outcome]);
         assert_eq!((lab.meta("summary_limit_until_claude").is_some(), lab.meta("summary_stop_cause_claude").as_deref()), (outcome == "limited", (outcome == "setup_error").then_some("x")));
         assert_left_out(&lab, outcome);
@@ -4019,7 +4070,7 @@ fn a_failed_corrective_call_keeps_the_first_answer_and_only_its_own_backend_effe
         // later runs choose as usual: the paused or stopped backend is passed over
         work(&lab, "B", t + 7 * MIN);
         lab.check(t + 13 * MIN);
-        assert_eq!((a.inputs().len(), o.inputs().len()), (2, 1), "{outcome}");
+        assert_eq!((a.inputs().len(), o.inputs().len()), (sent, 1), "{outcome}");
     }
 }
 
