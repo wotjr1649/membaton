@@ -6,7 +6,7 @@ use crate::daemon::{self, LockState};
 use crate::localtime::Zone;
 use crate::release::{self, Release, Version};
 use crate::setup::{self, Ctx};
-use crate::summarizer::{backend, codex, detect};
+use crate::summarizer::{backend, codex, detect, states};
 use crate::{auth, port, settings, upgrade};
 use rusqlite::OpenFlags;
 use std::path::{Path, PathBuf};
@@ -520,10 +520,11 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     }
     let list = s.summarizer.backends.clone().unwrap_or_default();
     for b in &list {
-        if let Some(cause) = meta(&conn, &format!("summary_stop_cause_{b}")) {
+        let h = states::holds(&conn, b, now).unwrap_or_default();
+        if let Some(cause) = h.stop {
             r.error("summarizer", format!("{b} is stopped: {cause}; fix it, then run `membaton summarizer test --backend {b}`"));
         }
-        if let Some(until) = num(&format!("summary_limit_until_{b}")).filter(|&u| u > now) {
+        if let Some(until) = h.limit {
             r.warn("summarizer", format!("{b} reached its usage limit and is paused until {}", zone.at(until)));
         }
     }
@@ -598,18 +599,24 @@ fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, limit: u
     r.ok("summarizer usage", format!("today: {}. Last 7 calendar dates ({basis}): {}", by_backend(from, to), by_backend(week, to)));
 }
 
-/// Pending and delayed work, the oldest wait, the next retry, policy holds, retries that wait on a removed checkpoint, open circuits and usage
-/// pauses (0018 spec 7, as 0022 amends it): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
-/// times only, no transcript text, provider output or credential.
-pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) {
-    type Counts = (i64, Option<i64>, i64, Option<i64>, i64, i64);
-    let counts: rusqlite::Result<Counts> = conn.query_row(
+/// The sessions with pending work and since when the oldest waits, the delayed ones and their next retry, policy holds and retries that wait on a
+/// removed checkpoint: one aggregate over the sessions.
+pub(crate) type WaitCounts = (i64, Option<i64>, i64, Option<i64>, i64, i64);
+pub(crate) fn wait_counts(conn: &rusqlite::Connection, now: i64) -> rusqlite::Result<WaitCounts> {
+    conn.query_row(
         "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1), 0), min(CASE WHEN retry_ms > ?1 THEN retry_ms END),
                 coalesce(sum(hold_reason = 'policy'), 0), coalesce(sum(retry_reason = 'source_gone'), 0)
          FROM session WHERE pending_ms IS NOT NULL OR retry_ms IS NOT NULL OR hold_reason IS NOT NULL",
         [now],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-    );
+    )
+}
+
+/// Pending and delayed work, the oldest wait, the next retry, policy holds, retries that wait on a removed checkpoint, open circuits and usage
+/// pauses (0018 spec 7, as 0022 amends it): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
+/// times only, no transcript text, provider output or credential.
+pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) {
+    let counts = wait_counts(conn, now);
     let mut keys: Vec<(String, i64)> = Vec::new();
     let found: rusqlite::Result<()> = conn
         .prepare("SELECT k, v FROM meta WHERE k LIKE 'summary\\_breaker\\_%' ESCAPE '\\' OR k LIKE 'summary\\_limit\\_until\\_%' ESCAPE '\\'")

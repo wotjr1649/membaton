@@ -13,6 +13,7 @@ pub mod input;
 pub(crate) use digest::forget_labels;
 mod items;
 pub mod setup;
+pub mod states;
 pub mod transcript;
 pub mod turn;
 pub mod wait;
@@ -32,6 +33,7 @@ use crate::{db, hooklog, inject, proc, sanitize};
 use backend::{Backend, Failure, Reply, Request};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
+use states::Route;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -745,21 +747,6 @@ fn end_pause(conn: &Connection, b: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The backend has no stop and no pause whose time is still ahead.
-fn available(conn: &Connection, b: &str, w: i64) -> rusqlite::Result<bool> {
-    Ok(db::meta_get(conn, &format!("summary_stop_cause_{b}"))?.is_none() && !meta_i64(conn, &format!("summary_limit_until_{b}"))?.is_some_and(|u| u > w))
-}
-
-/// The first available backend of the list, in list order.
-fn first_available<'a>(conn: &Connection, list: &'a [String], w: i64) -> rusqlite::Result<Option<&'a str>> {
-    for b in list {
-        if available(conn, b, w)? {
-            return Ok(Some(b));
-        }
-    }
-    Ok(None)
-}
-
 /// A reply with the schema check applied: an answer that does not fit the schema is unusable.
 fn judge(r: &Reply) -> Result<Answer, Failure> {
     match &r.result {
@@ -1450,10 +1437,11 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
         _ => {}
     }
     let list = s.list();
-    let rest = match first_available(&tx, list, w)? {
-        Some(c) => format!("Summaries continue with {c}."),
-        None => "No other backend is available, so summaries wait.".into(),
-    };
+    let rest = match states::route(&tx, list, w)? {
+        Route::To(c) => format!("Summaries continue with {}.", states::named(&s, c)),
+        Route::Wait(c, until) => format!("Summaries wait for {c} until {}, after repeated failures.", clock_or_full(zone, until, w)),
+        Route::Closed => "No other backend is available, so summaries wait.".into(),
+    } + " See `membaton summarizer status`.";
     // only listed backends: a stop or pause of another one is not shown
     for b in list {
         if let (Some(cause), Some(stop)) = (db::meta_get(&tx, &format!("summary_stop_cause_{b}"))?, meta_i64(&tx, &format!("summary_stop_ms_{b}"))?) {
@@ -1469,9 +1457,8 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
     // once per host for each pause: `set_pause` clears these marks when a new pause starts
     for b in list {
         let k = key(&format!("limit_{b}"));
-        if let Some(until) = meta_i64(&tx, &format!("summary_limit_until_{b}"))?
+        if let Some(until) = states::holds(&tx, b, w)?.limit
             && !covers.backends
-            && until > w
             && db::meta_get(&tx, &k)?.is_none()
         {
             let at = clock_or_full(zone, until, w);
@@ -1852,17 +1839,20 @@ fn calls_open(core: &Core, list: &[String], w: i64) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     let conn = core.conn();
-    Ok(first_available(&conn, list, w)?.is_some())
+    Ok(states::route(&conn, list, w)?.backend().is_some())
+}
+
+/// `settings.json` or `.env` was modified after `since`.
+fn files_changed(home: &Path, since: i64) -> bool {
+    [settings::settings_path(home), home.join(".env")].iter().filter_map(|p| mtime_ms(p)).any(|m| m > since)
 }
 
 /// A backend's stop is lifted when `settings.json` or `.env` was modified after it, whether or not it is listed. A usage-limit
 /// pause is not: a timestamp change cannot shorten a wait (0018 spec 5); a successful `summarizer test` lifts it.
 fn lift_stops(core: &Core) -> rusqlite::Result<()> {
     let conn = core.conn();
-    let home = &core.summarizer.home;
-    let changed = |since: i64| [settings::settings_path(home), home.join(".env")].iter().filter_map(|p| mtime_ms(p)).any(|m| m > since);
     for b in BACKENDS {
-        if meta_i64(&conn, &format!("summary_stop_ms_{b}"))?.is_some_and(changed) {
+        if meta_i64(&conn, &format!("summary_stop_ms_{b}"))?.is_some_and(|since| files_changed(&core.summarizer.home, since)) {
             lift_stop(&conn, b)?;
         }
     }
@@ -2803,14 +2793,6 @@ enum Gate {
     Wait(i64, &'static str),
 }
 
-/// The guard before one automatic attempt at backend `b`: its circuit.
-fn gate(conn: &Connection, b: &str, w: i64) -> rusqlite::Result<Gate> {
-    match breaker(conn, b)? {
-        Some(c) if c.until > w => Ok(Gate::Wait(c.until, "circuit")),
-        _ => Ok(Gate::Go),
-    }
-}
-
 /// The circuit opens at this many reached transient failures in a row, for this long (0023 section 3).
 const BREAKER_FAILURES: i64 = 3;
 const BREAKER_COOLDOWN: i64 = 15 * MINUTE;
@@ -2904,10 +2886,11 @@ fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, w: i64) ->
     }
     let conn = core.conn();
     // U120: every attempt (the first call, a fallback, a correction) is judged again under the connection
-    if exclusion::is_off(&conn, &core.summarizer.home, p.host.as_str(), &p.session_id)? || !available(&conn, b, w)? {
+    if exclusion::is_off(&conn, &core.summarizer.home, p.host.as_str(), &p.session_id)? {
         return Ok(Gate::No);
     }
-    gate(&conn, b, w)
+    let h = states::holds(&conn, b, w)?;
+    Ok(if h.passed_over() { Gate::No } else { h.rest.map_or(Gate::Go, |until| Gate::Wait(until, "circuit")) })
 }
 
 /// Delay after the `n`th failure in a row: 5, 15 and 60 minutes, from the eighth `summarizer.stuck_retry_minutes`.

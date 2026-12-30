@@ -55,6 +55,21 @@ Each call runs on the runner of [daemon.md](daemon.md) (Child processes) in a ki
 - Debug builds only: `MEMBATON_TEST_SUMMARIZER_URL` replaces the API base URL, for tests against a local server.
 
 
+## States of a backend
+
+What holds a listed backend back, and what the next summary does then ([U344](decisions.md#u344)). When a hold is recorded, extended and lifted is in [Limits](summarizer-runs.md#limits-setup-errors-and-notices).
+
+| State | Cause | The next summary | Ends |
+| --- | --- | --- | --- |
+| ready | no hold | goes to it | |
+| stopped | a setup error | goes to the next backend | a changed `settings.json` or `.env`, or a successful test |
+| limited until a time | a usage limit | goes to the next backend | at that time, or by a successful test |
+| resting until a time | an open circuit after repeated transient failures | waits for it | at that time with one try, or by a successful test |
+
+- A limit or a circuit whose time is not ahead is no hold and is not shown, nor is a streak of failures without a time ahead. A backend whose circuit time has passed is ready, and its next reached transient failure rests it again at once. When more than one hold stands, the first in the order stopped, limited, resting is the state, and the others are shown beside it.
+- The *route* is the first backend of the list that is neither stopped nor limited: the next summary goes to it when it is ready and waits for it when it is resting ([U32](decisions.md#u32)). Without one, summaries wait until a hold ends. A summary can also wait for reasons of its session, which are no matter of the route.
+- One function reads the holds and one gives the route; the choice of a backend, the check before each call, the start and wait notices, [doctor](distribution.md#doctor) and `summarizer status` use them.
+
 ## `membaton summarizer test`
 
 - Run from the user's terminal (elevated or not, after the account check of [distribution.md](distribution.md), Setup), it tests each listed backend in list order, or with `--backend <b>` only `<b>`, listed or not, so a backend can be tried before it is listed. With no list (`[]` or the list error) and no `--backend`, it prints the problem and exits 1 without contacting the daemon.
@@ -70,6 +85,15 @@ Each call runs on the runner of [daemon.md](daemon.md) (Child processes) in a ki
   - `anthropic`, `openai`: whether `.env` names its key.
 - It also prints whether this terminal can create symbolic links (elevated, or Developer Mode on: the registry value `AllowDevelopmentWithoutDevLicense` under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`, read only) and the current `summarizer.backends`, or the list-error reason.
 - A backend is ready when `codex` has an executable, `claude` has an executable and a token, and an API backend has its key. Detect cannot see a Codex login held outside `auth.json`, so it says that the test confirms it. It then suggests, for each vendor with a ready backend, a list of its ready backends with the plan backend first (`["claude", "anthropic"]`, `["codex", "openai"]`, cut to the ready ones), or says that no backend is ready; when both vendors have one, it notes that a combined list also needs `summarizer.cross_vendor`; it ends with "then run `membaton summarizer test`". Exit code 0.
+
+## `membaton summarizer status`
+
+- It says who summarizes now, why and until when. It reads `settings.json`, the modification time of `.env` and the database, read-only (SQLite makes its two side files beside it, as for doctor), and writes nothing, starts no process, makes no connection and needs no daemon. Times are [local](cli.md#local-time).
+- The first line is the [route](#states-of-a-backend): "The next summary goes to <b> (<model>, <effort>).", "The next summary waits for <b> (<model>, <effort>) until <time>, after repeated failures." or "Summaries wait: no listed backend is available." For an empty list, a list error or a leftover `summarizer.daily_calls` it is the text of the [start notice](summarizer-runs.md#limits-setup-errors-and-notices) for that.
+- Then one line for each listed backend, in order: its model and effort, its state with the other holds, for a stop its cause and the command that tests it, and the time and model of its last reached summary call in the ledger, or that there is none in 30 days. A stop from before a change of `settings.json` or `.env`, which the daemon lifts at its next look, is shown as "stopped, tried again at the next look", and the route takes it as lifted.
+- The last line counts the sessions that wait, with the age of the oldest, and the delayed ones, with the next retry, as [doctor](distribution.md#doctor) counts them.
+- It prints no key, path, session id or text of a session. Exit code 0; 1 with the cause when an existing database cannot be read. Without a database every listed backend is ready and nothing waits.
+- Known limit: after the daemon could not store the outcome of a call, it makes no call for up to an hour or until a later deadline of the provider ([What a run changes](summarizer-runs.md#what-a-run-changes)). It keeps that in memory, so the command cannot see it.
 
 ## Keys (`~/.membaton/.env`)
 

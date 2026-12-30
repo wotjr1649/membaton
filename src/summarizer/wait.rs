@@ -5,9 +5,8 @@
 //! `lost`/`shown` path, receipts `wait1:<id>`) stops the resending; a wait is not repeated on a later day (0023 section 4). Nothing here reads or prints transcript text, provider output or a credential.
 //! An episode ends when its wait does: at the next hook, at the scheduler's sweep and when a run moves the position.
 
-use super::{first_available, meta_i64};
+use super::states::{Route, holds, route};
 use crate::core::Core;
-use crate::db;
 use crate::localtime::Zone;
 use crate::policy;
 use crate::scope::{Host, Session};
@@ -108,17 +107,18 @@ impl Machine {
             m.settings = Some(global("setting", Covers { list: true, ..Covers::default() }, LEFTOVER_TEXT.into()));
             return Ok(m);
         }
-        if first_available(conn, list, w)?.is_none() {
+        if route(conn, list, w)? == Route::Closed {
             // a stop and a usage pause are independent states of one backend (a failed explicit test stores a stop and leaves the
             // pause), so each is named; the set of causes is the reason, so a new cause is a new episode
             let (mut parts, mut causes, mut stopped) = (Vec::new(), Vec::new(), false);
             for b in list {
-                if let Some(cause) = db::meta_get(conn, &format!("summary_stop_cause_{b}"))? {
+                let h = holds(conn, b, w)?;
+                if let Some(cause) = h.stop {
                     stopped = true;
                     parts.push(format!("{b} is stopped: {cause}"));
                     causes.push(format!("{b}+stop"));
                 }
-                if let Some(until) = meta_i64(conn, &format!("summary_limit_until_{b}"))?.filter(|&u| u > w) {
+                if let Some(until) = h.limit {
                     parts.push(format!("{b} reached its usage limit and is used again after {}", zone.at(until)));
                     causes.push(format!("{b}+limit"));
                 }

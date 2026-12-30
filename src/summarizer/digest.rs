@@ -1510,7 +1510,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
     if exclusion::gate(core, p.host, &p.session_id)? {
         return Ok(Ran::Held);
     }
-    let first = first_available(&core.conn(), list, w)?.unwrap_or(&list[0]).to_string();
+    let first = states::route(&core.conn(), list, w)?.backend().unwrap_or(&list[0]).to_string();
     core.summarizer.probe("snapshot");
     // before dispatch every row must exist with the version it had, and no forget or purge may have run in the project (its text is not sent to
     // a model): otherwise this is no call and nothing is written
@@ -1626,7 +1626,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         Ok(Rev::Ok)
     };
     for b in list {
-        if !available(&core.conn(), b, now())? {
+        if states::holds(&core.conn(), b, now())?.passed_over() {
             continue;
         }
         let Some(backend) = backend_for(core, s, b) else { continue };

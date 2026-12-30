@@ -2998,7 +2998,7 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     lab.core.summarizer.reload();
     let stop = |w: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_stop_cause_anthropic', 'backend not built'), ('summary_stop_ms_anthropic', '{w}')"));
     stop(t + 3000);
-    let setup = "MemBaton's summarizer backend anthropic is stopped: backend not built. Run `membaton summarizer test --backend anthropic`. No other backend is available, so summaries wait.";
+    let setup = "MemBaton's summarizer backend anthropic is stopped: backend not built. Run `membaton summarizer test --backend anthropic`. No other backend is available, so summaries wait. See `membaton summarizer status`.";
     assert_eq!(start(Host::Codex, "d", t + 4000).as_deref(), Some(setup));
     assert_eq!(start(Host::Codex, "e", t + 5000), None);
     assert_eq!(start(Host::Claude, "f", t + 5000).as_deref(), Some(setup), "per host");
@@ -3013,6 +3013,59 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     stop(tomorrow + 3000);
     assert_eq!(start(Host::Codex, "k", tomorrow + 4000).as_deref(), Some(setup), "a new stop");
     assert_eq!(start(Host::Claude, "l", tomorrow + 5000).as_deref(), Some(setup), "on the other host too");
+}
+
+/// 0077 spec 5 and 2: a backend whose circuit is open is not one that summaries continue with, and the run does what the notice says.
+#[test]
+fn a_notice_names_a_resting_backend_as_the_one_that_summaries_wait_for() {
+    let _zone = common::utc_labels();
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let w = (lab.t / policy::DAY + 1) * policy::DAY + 12 * policy::HOUR;
+    let until = w + 10 * MIN;
+    lab.sql(&format!(
+        "INSERT INTO meta(k, v) VALUES ('summary_stop_cause_claude', 'x'), ('summary_stop_ms_claude', '{}'), ('summary_breaker_anthropic', '{}')",
+        w + policy::DAY,
+        json!({"streak": 3, "until": until, "reason": "transient"})
+    ));
+    work(&lab, "A", w - 6 * MIN);
+    let shown = lab.hook(Host::Codex, "session-start", "n", None, w).notice.unwrap();
+    assert_eq!(shown, "MemBaton's summarizer backend claude is stopped: x. Run `membaton summarizer test --backend claude`. Summaries wait for anthropic until 12:10 UTC, after repeated failures. See `membaton summarizer status`.");
+    lab.check(w);
+    assert_eq!((c.inputs().len(), a.inputs().len()), (0, 0), "the run waits for it too");
+    lab.check(until + 1000);
+    assert_eq!((c.inputs().len(), a.inputs().len()), (0, 1), "and goes to it when its time has passed");
+}
+
+/// 0077 spec 1 and 2: the holds and the route for a stop (there or not) and a limit and a circuit (ahead, passed or none), and the run does what the route says.
+#[test]
+fn the_route_over_every_hold_of_the_first_backend_is_what_a_run_does() {
+    use summarizer::states::{Route, holds, route};
+    let list = ["claude".to_string(), "anthropic".to_string()];
+    for case in 0..18 {
+        let (stop, limit, rest) = (case % 2 == 1, case / 2 % 3, case / 6);
+        let lab = Lab::new(json!({"backends": list}));
+        let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+        let w = lab.t + 6 * MIN;
+        // 1: ahead, 2: passed at this very moment
+        let end = |k: i64| if k == 1 { w + 20 * MIN } else { w };
+        if stop {
+            lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_claude', 'x'), ('summary_stop_ms_claude', '{}')", w + policy::DAY));
+        }
+        if limit > 0 {
+            lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_claude', '{}')", end(limit)));
+        }
+        if rest > 0 {
+            lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_breaker_claude', '{}')", json!({"streak": 3, "until": end(rest), "reason": "transient"})));
+        }
+        let h = holds(&lab.core.conn(), "claude", w).unwrap();
+        assert_eq!((h.stop.is_some(), h.limit, h.rest), (stop, (limit == 1).then_some(end(1)), (rest == 1).then_some(end(1))), "case {case}");
+        let want = if stop || limit == 1 { Route::To("anthropic") } else if rest == 1 { Route::Wait("claude", end(1)) } else { Route::To("claude") };
+        assert_eq!(route(&lab.core.conn(), &list, w).unwrap(), want, "case {case}");
+        work(&lab, "A", lab.t);
+        lab.check(w);
+        assert_eq!((c.inputs().len(), a.inputs().len()), (usize::from(want == Route::To("claude")), usize::from(want == Route::To("anthropic"))), "case {case}: {want:?}");
+    }
 }
 
 // ---- revision 17: unusable answers and usage limits (fake backend) ----
@@ -3100,7 +3153,7 @@ fn the_usage_limit_notice_shows_once_per_pause_with_a_date_when_it_ends_on_a_lat
     let w = (t / policy::DAY + 1) * policy::DAY + 21 * policy::HOUR;
     let day_end = (w / policy::DAY + 1) * policy::DAY;
     pause(w + policy::HOUR);
-    let text = |until: i64, w: i64| format!("MemBaton's summarizer reached the codex usage limit; codex is used again after {} UTC. No other backend is available, so summaries wait.", when(until, w));
+    let text = |until: i64, w: i64| format!("MemBaton's summarizer reached the codex usage limit; codex is used again after {} UTC. No other backend is available, so summaries wait. See `membaton summarizer status`.", when(until, w));
     assert_eq!(start(Host::Codex, "a", w), Some(text(w + policy::HOUR, w)));
     assert!(!when(w + policy::HOUR, w).contains('-'));
     assert_eq!(start(Host::Codex, "b", w + 1000), None, "once per host");
@@ -3436,7 +3489,7 @@ fn stop_limit_and_vendor_notices_and_the_vendor_episode() {
     work(&lab, "A", t);
     lab.check(t + 6 * MIN);
     assert_eq!((lab.meta("summary_vendor_since"), lab.meta("summary_vendor_backend").as_deref(), open()), (Some((t + 6 * MIN).to_string()), Some("codex"), true));
-    let stop = "MemBaton's summarizer backend claude is stopped: x. Run `membaton summarizer test --backend claude`. Summaries continue with codex.";
+    let stop = "MemBaton's summarizer backend claude is stopped: x. Run `membaton summarizer test --backend claude`. Summaries continue with codex (gpt-6-luna, medium). See `membaton summarizer status`.";
     let vendor = "MemBaton's summarizer sent turn digests to OpenAI through codex, because the Anthropic backends listed before it were stopped or paused.";
     assert_eq!(start(Host::Codex, "a", t + 7 * MIN), Some(format!("{stop} {vendor}")));
     assert_eq!(start(Host::Codex, "b", t + 7 * MIN), None);
@@ -3467,7 +3520,7 @@ fn stop_limit_and_vendor_notices_and_the_vendor_episode() {
     let until = t + 96 * MIN;
     let m = until.rem_euclid(policy::DAY) / MIN;
     let at = if until / policy::DAY == (t + 37 * MIN) / policy::DAY { format!("{:02}:{:02}", m / 60, m % 60) } else { format!("{} {:02}:{:02}", membaton::inject::ymd(until), m / 60, m % 60) };
-    let limit = format!("MemBaton's summarizer reached the claude usage limit; claude is used again after {at} UTC. Summaries continue with codex.");
+    let limit = format!("MemBaton's summarizer reached the claude usage limit; claude is used again after {at} UTC. Summaries continue with codex (gpt-6-luna, medium). See `membaton summarizer status`.");
     assert_eq!(start(Host::Claude, "e", t + 37 * MIN), Some(format!("{limit} {vendor}")));
     assert!(lab.meta("summary_notice_limit_claude_claude").is_some());
     work(&lab, "F", t + 97 * MIN);

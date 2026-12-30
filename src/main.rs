@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use membaton::daemon::{self, LockState};
 use membaton::scope::Host;
-use membaton::summarizer::{codex, detect, setup as sumsetup};
+use membaton::summarizer::{codex, detect, setup as sumsetup, states};
 use membaton::setup;
 use membaton::{auth, client, ensure, hookcli, memcli, relay, upgrade};
 use std::path::PathBuf;
@@ -245,6 +245,8 @@ enum SummarizerCmd {
     },
     /// Report what each backend needs and suggest a `summarizer.backends`; changes nothing
     Detect,
+    /// Show which backend takes the next summary, what holds the others back and until when, and what waits; changes nothing
+    Status,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -365,6 +367,7 @@ fn main() -> ExitCode {
         }
         Cmd::Summarizer { action: SummarizerCmd::Test { backend } } => return summarizer_test(backend.as_deref()),
         Cmd::Summarizer { action: SummarizerCmd::Detect } => return summarizer_detect(),
+        Cmd::Summarizer { action: SummarizerCmd::Status } => return summarizer_status(),
         Cmd::Decision { action: DecisionCmd::Add { topic, title, body } } => {
             return memory(|call, ui, cwd, _| memcli::decision_add(call, ui, cwd, &topic, &title, &stdin_or(body)?));
         }
@@ -484,6 +487,20 @@ fn summarizer_test(backend: Option<&str>) -> ExitCode {
         sumsetup::cli_test(&home, &exe, backend, &user_codex_home()?, std::env::var_os("PATH").as_deref())
     });
     match result {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("membaton: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `summarizer status`: reads only; exit 1 when the database cannot be read.
+fn summarizer_status() -> ExitCode {
+    match daemon::resolve_home(None).and_then(|home| states::report(&home.dir, &membaton::localtime::Zone::detect(), membaton::policy::wall_ms())) {
         Ok(text) => {
             println!("{text}");
             ExitCode::SUCCESS

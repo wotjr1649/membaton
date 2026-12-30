@@ -136,6 +136,93 @@ fn ready(out: &str, b: &str) -> bool {
     section.lines().find(|l| l.trim_start().starts_with("ready:")).unwrap().contains("ready: yes")
 }
 
+/// `membaton summarizer status` in `home`: exit code and output.
+fn status(home: &Path) -> (Option<i32>, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_membaton")).args(["summarizer", "status"]).env("MEMBATON_TEST_HOME", home).output().unwrap();
+    (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+}
+
+/// 0077 spec 4: the route, each state, an overlap, a lifted stop, the counts, each kind of list, no database and an unreadable one; nothing is
+/// written, started or connected to, and no key, path or session id is shown.
+#[test]
+fn status_says_who_summarizes_now_why_and_until_when() {
+    let t = TempDir::new("status");
+    let home = t.path().join("home");
+    let bin = t.path().join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    let (codex_exe, claude_exe) = fakes(&bin);
+    let set = |sum: serde_json::Value| std::fs::write(home.join("settings.json"), json!({"daemon": {"port": 1}, "summarizer": sum}).to_string()).unwrap();
+    let listed = |list: serde_json::Value| set(json!({"backends": list, "cross_vendor": true, "codex_path": codex_exe.to_string_lossy(), "claude_path": claude_exe.to_string_lossy()}));
+    std::fs::write(home.join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=MARKER-token-4711\n").unwrap();
+    listed(json!(["claude", "codex", "anthropic", "openai"]));
+    let now = membaton::policy::wall_ms();
+    let (min, later) = (60_000, now + 3_600_000);
+    // opened and closed for each write, so the files are as an ended daemon leaves them
+    let sql = |q: &str| membaton::db::open(&home.join("membaton.db")).unwrap().execute_batch(q).unwrap();
+    // claude stopped after the files' last change and limited too, codex limited, anthropic resting, openai ready
+    sql(&format!(
+        "INSERT INTO meta(k, v) VALUES ('summary_stop_cause_claude', 'the token was rejected'), ('summary_stop_ms_claude', '{later}'), ('summary_limit_until_claude', '{later}'),
+           ('summary_limit_until_codex', '{later}'), ('summary_breaker_codex', '{{\"streak\": 3, \"until\": {}, \"reason\": \"transient\"}}'),
+           ('summary_breaker_anthropic', '{{\"streak\": 3, \"until\": {later}, \"reason\": \"transient\"}}'), ('summary_limit_until_openai', '{}');
+         INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES ({}, 'codex', 'MARKER-s1', 'claude', 'sonnet', 'written', 5), ({now}, 'codex', 'MARKER-s1', 'claude', 'haiku', 'failed', NULL);
+         INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, retry_ms, retry_reason)
+           VALUES ('codex', 'MARKER-s1', 'w', 'p', 'MARKER-cwd', 1, 1, 0, 0, {}, NULL, NULL), ('codex', 'MARKER-s2', 'w', 'p', 'MARKER-cwd', 1, 1, 0, 0, {now}, {later}, 'transient');",
+        now - min,
+        now - min,
+        now - min,
+        now - 12 * min - 1000,
+    ));
+    let before = snapshot(&[&home]);
+    let (code, out) = status(&home);
+    assert_eq!(code, Some(0), "{out}");
+    let l: Vec<&str> = out.lines().collect();
+    assert_eq!(l.len(), 6, "{out}");
+    let at = membaton::localtime::Zone::detect().at(later);
+    assert_eq!(l[0], format!("The next summary waits for anthropic (claude-haiku-5-5, low) until {at}, after repeated failures."));
+    assert!(l[1].starts_with(&format!("1. claude (haiku, low): stopped: the token was rejected; also at its usage limit until {at}. Run `membaton summarizer test --backend claude` once it is fixed. Last summary call ")), "{out}");
+    assert!(l[1].ends_with(" with sonnet."), "a call that reached nothing is none: {out}");
+    assert_eq!(l[2], format!("2. codex (gpt-6-luna, medium): at its usage limit until {at}. No summary call in the last 30 days."), "a circuit whose time has passed is no hold");
+    assert_eq!(l[3], format!("3. anthropic (claude-haiku-5-5, low): resting until {at}, after repeated failures. No summary call in the last 30 days."));
+    assert_eq!(l[4], "4. openai (gpt-6-luna, low): ready. No summary call in the last 30 days.");
+    assert_eq!(l[5], format!("Waiting: 2 sessions, the oldest for 12 min; 1 delayed, the next retry at {at}."));
+    assert!(!out.contains("MARKER") && !out.contains(&*home.to_string_lossy()), "{out}");
+    // a read-only open of a WAL database makes SQLite's two side files, empty of any change
+    let after: BTreeMap<_, _> = snapshot(&[&home]).into_iter().filter(|(p, _)| !p.to_string_lossy().ends_with("-shm") && !p.to_string_lossy().ends_with("-wal")).collect();
+    assert_eq!(after, before, "nothing written");
+    assert!(std::fs::metadata(home.join("membaton.db-wal")).is_ok_and(|m| m.len() == 0), "no change in the log either");
+    assert!(!launched(&[&bin]), "nothing started");
+    // a stop from before the last change of the files: the next look lifts it, so the route takes it; the limit beside it still holds
+    sql(&format!("UPDATE meta SET v='{}' WHERE k='summary_stop_ms_claude'; DELETE FROM session;", now - 3_600_000));
+    let (_, out) = status(&home);
+    assert!(out.contains("1. claude (haiku, low): stopped, tried again at the next look: the token was rejected; also at its usage limit until "), "{out}");
+    assert!(out.starts_with("The next summary waits for anthropic") && out.trim_end().ends_with("\nNo session waits."), "{out}");
+    sql("DELETE FROM meta WHERE k='summary_limit_until_claude'");
+    assert!(status(&home).1.starts_with("The next summary goes to claude (haiku, low)."), "{}", status(&home).1);
+    // only held ones
+    listed(json!(["codex"]));
+    assert!(status(&home).1.starts_with("Summaries wait: no listed backend is available.\n1. codex"), "{}", status(&home).1);
+    // the lists that call nothing say what the start notice says
+    for (sum, text) in [
+        (json!({}), membaton::summarizer::NO_BACKEND.to_string()),
+        (json!({"backends": ["claude", "codex"]}), "MemBaton's summarizer is stopped: `summarizer.backends` names backends of both vendors; set `summarizer.cross_vendor` to true to allow that.".into()),
+        (json!({"backends": ["claude"], "daily_calls": 0}), membaton::summarizer::wait::LEFTOVER_TEXT.into()),
+    ] {
+        set(sum);
+        let (code, out) = status(&home);
+        assert_eq!((code, out.lines().next()), (Some(0), Some(text.as_str())), "{out}");
+    }
+    // no database: nothing is recorded, and none is made
+    let bare = TempDir::new("status-bare");
+    std::fs::write(bare.path().join("settings.json"), json!({"summarizer": {"backends": ["claude"]}}).to_string()).unwrap();
+    let (code, out) = status(bare.path());
+    assert_eq!((code, out.trim_end()), (Some(0), "The next summary goes to claude (haiku, low).\n1. claude (haiku, low): ready. No summary call in the last 30 days.\nNo session waits."));
+    assert!(!bare.path().join("membaton.db").exists());
+    // a file that is no database
+    std::fs::write(bare.path().join("membaton.db"), "no database at all, but long enough to be looked at as one".repeat(40)).unwrap();
+    let (code, out) = status(bare.path());
+    assert!(code == Some(1) && out.starts_with("membaton: the database cannot be read: ") && out.trim_end().lines().count() == 1, "{out}");
+}
+
 #[test]
 fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_codex() {
     let t = TempDir::new("verdict");
