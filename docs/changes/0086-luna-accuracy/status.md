@@ -7,4 +7,5 @@
 - P5, begun beside P2: 80 of the 160 sealed cases are written by Claude and checked by a second reader; the other 80 are written by `gpt-6.1-terra` at `high` once the screen is read, at most 12 starts of Codex, approved by the owner on 2026-12-31. The orchestrator reads none of them.
 - P2 and P3: done on 2026-12-31. 180 runs, 211 starts, no stop; both readers found 18 of 18 planted faults and called no right state serious. Serious runs: M 9 of 72, H 3 of 36, E 7 of 36, T 0 of 36; light alone 29, 11, 14 and 4. **None of M, H and E comes through; T does.** It proves nothing yet (spec 4.5).
 - The owner rules T out for its price and has Luna's answers checked by the program, with one more call only where a check fails ([U361](../../specs/decisions.md#u361)). Of the 19 serious runs of M, H and E, 10 hold a contradiction that the program can see, 4 have an empty list of rules, 2 lost a condition of the user's words, 3 are of other kinds.
-- Next: the checks tried on the kept answers (free), Luna over the API (paid, asked for apart), then the spec of the new candidate and its audit.
+- The owner approved Luna over the API on 2026-12-31: the 18 cases of the screen, 4 runs each, at most 100 calls, run by the owner.
+- Next: the checks tried on the kept answers (free) and that API run, then the spec of the new candidate and its audit.
