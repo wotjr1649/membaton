@@ -1301,6 +1301,9 @@ fn apply(conn: &Connection, (project, worktree, work): (&str, &str, Option<&Work
         conn.execute(LIVE_AGAIN, [id])?;
     }
     hold(conn, id, retention_ms)?;
+    if let Some(w) = work.filter(|_| !f.wrote) {
+        keep_time(conn, id, w.expires_ms)?;
+    }
     record(conn, id, who, rev, &f, now)?;
     if let Some((key, sha)) = event {
         conn.execute("INSERT INTO handoff_event(worktree_id, key, payload_sha, revision, at_ms, work_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![worktree, key, sha, rev, now, id])?;
@@ -1318,6 +1321,7 @@ pub(crate) fn move_items(conn: &Connection, ids: &[i64], (from, to): (i64, i64),
     if ids.is_empty() {
         return Ok(());
     }
+    let expires = conn.query_row("SELECT expires_ms FROM handoff WHERE id=?1", [from], |r| r.get(0))?;
     for id in ids {
         conn.execute("UPDATE handoff_item SET work_id=?2 WHERE id=?1 AND work_id=?3", params![id, to, from])?;
     }
@@ -1325,6 +1329,9 @@ pub(crate) fn move_items(conn: &Connection, ids: &[i64], (from, to): (i64, i64),
         let rev = policy::next_seq(conn)?;
         conn.execute("UPDATE handoff SET revision=?2, updated_ms=?3, host=?4 WHERE id=?1", params![work, rev, now, who.host])?;
         hold(conn, work, retention_ms)?;
+        if removed {
+            keep_time(conn, work, expires)?;
+        }
         record(conn, work, who, rev, &Flags { removed, ..Default::default() }, now)?;
     }
     Ok(())
@@ -1419,6 +1426,12 @@ fn hold(conn: &Connection, work: i64, retention_ms: i64) -> rusqlite::Result<()>
         params![work, retention_ms],
     )?;
     unbranch(conn, Some(work))
+}
+
+/// No deletion of text lengthens an ended work's time (0051 spec 9.1): after [`hold`], of a change that put nothing in, with the expiry of before.
+fn keep_time(conn: &Connection, work: i64, expires: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE handoff SET expires_ms = min(expires_ms, ?2) WHERE id=?1 AND ended_ms IS NOT NULL", [work, expires])?;
+    Ok(())
 }
 
 /// A work that is emptied loses its branch (0051 spec 9.2): one work, or every one (`None`, after a prune).
@@ -2085,8 +2098,7 @@ pub fn cut(conn: &Connection, within: &Within, what: &Cut, who: &Who, retention_
             params![work, rev, now, who.host, all || restart],
         )?;
         hold(conn, work, retention_ms)?;
-        // no deletion of text lengthens an ended work's time (0051 spec 9.1)
-        conn.execute("UPDATE handoff SET expires_ms = min(expires_ms, ?2) WHERE id=?1 AND ended_ms IS NOT NULL", [work, expires])?;
+        keep_time(conn, work, expires)?;
         record(conn, work, who, rev, &Flags { removed: items > 0, goal_changed: goal_gone, cleared: all || (restart && (items > 0 || goal_gone)), wrote: false }, now)?;
         changed.push(worktree);
     }

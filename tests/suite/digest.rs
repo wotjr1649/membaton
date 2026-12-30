@@ -10,7 +10,7 @@ use membaton::hook::{HookRequest, HookResponse};
 use membaton::language::Language;
 use membaton::scope::{Git, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
-use membaton::summarizer::backend::{Backend, Reply, Request};
+use membaton::summarizer::backend::{Backend, Failure, Reply, Request};
 use membaton::summarizer::{self, input};
 use membaton::{exclusion, git as mgit, hookcli, policy, settings};
 use serde_json::{Value, json};
@@ -4489,4 +4489,151 @@ fn the_input_ends_with_the_users_language_when_the_user_wrote_in_it() {
             None => assert!(!input.contains("Language of the user"), "{prompt}: {input}"),
         }
     }
+}
+
+// ---- 0074: runs that end early, and what they leave of the backend ----
+
+/// Runs `f` at every stage of the daemon's runs, with how often that stage came before.
+pub(crate) fn stages(lab: &Lab, f: impl Fn(&Core, &str, usize) + Send + Sync + 'static) {
+    let (core, seen) = (Arc::downgrade(&lab.core), Mutex::new(std::collections::HashMap::<String, usize>::new()));
+    lab.core.summarizer.set_test_probe(Arc::new(move |at: &str| {
+        let n = {
+            let mut seen = seen.lock().unwrap();
+            let n = seen.entry(at.into()).or_default();
+            *n += 1;
+            *n - 1
+        };
+        f(&core.upgrade().unwrap(), at, n);
+    }));
+}
+
+/// The first save of an outcome fails, and the second goes through.
+pub(crate) fn first_save_fails(core: &Core, at: &str, n: usize) {
+    match (at, n) {
+        ("judged", 0) => core.conn().execute_batch("CREATE TEMP TRIGGER no_ledger BEFORE INSERT ON summary_log BEGIN SELECT RAISE(ABORT, 'disk trouble'); END").unwrap(),
+        ("apply", 1) => core.conn().execute_batch("DROP TRIGGER no_ledger").unwrap(),
+        _ => {}
+    }
+}
+
+fn stops(lab: &Lab) -> i64 {
+    lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary\\_stop\\_cause\\_%' ESCAPE '\\'")
+}
+
+/// The stops and the pauses on record.
+fn held_back(lab: &Lab) -> i64 {
+    stops(lab) + lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary\\_limit\\_until\\_%' ESCAPE '\\'")
+}
+
+/// A backend without its key: a setup error before the call.
+struct Refuses;
+
+impl Backend for Refuses {
+    fn call(&self, _: &Request) -> Reply {
+        Reply { result: Err(Failure::Setup("no key")), reached: false }
+    }
+}
+
+/// One closed turn and two backends; the first is refused before its call when `refused`.
+fn two_backends(refused: bool) -> (Lab, PathBuf, i64) {
+    let (lab, tp, t) = p2f2_bound(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
+    if refused {
+        lab.core.summarizer.set_test_backend("anthropic", Arc::new(Refuses));
+    }
+    (lab, tp, t)
+}
+
+/// Spec 2: an outcome that does not hold ends the run, also when nothing was sent.
+#[test]
+fn a_refusal_before_the_call_whose_source_cannot_be_judged_ends_the_run() {
+    let (lab, tp, t) = two_backends(true);
+    append(&tp, &[cu("SYNTHETIC-OLD")]);
+    stages(&lab, move |core, at, n| match (at, n) {
+        ("replied", 0) => {
+            append(&tp, &[cu("SYNTHETIC-APPEND")]);
+            core.conn().execute_batch("CREATE TEMP TRIGGER no_scan BEFORE UPDATE OF summary_offset ON session BEGIN SELECT RAISE(ABORT, 'disk trouble'); END").unwrap();
+        }
+        ("judged", 0) => core.conn().execute_batch("DROP TRIGGER no_scan").unwrap(),
+        _ => {}
+    });
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.outcomes(), lab.fake.inputs().len(), stops(&lab), lab.rows("A")), (vec!["stale".to_string()], 0, 1, 1));
+    lab.check(t + 21 * MIN);
+    assert_eq!((lab.outcomes(), lab.fake.inputs().len(), lab.rows("A")), (vec!["stale".to_string(), "written".into()], 1, 0), "the next look goes to the next backend");
+}
+
+/// Spec 3: a setup error stops its backend, and a limit pauses it, also when the first save fails.
+#[test]
+fn a_setup_error_or_a_limit_whose_first_save_fails_still_holds_its_backend_back() {
+    for (first, row, fails, sent) in [(None, "setup_error", "0", 0), (Some(Step::Setup("no key")), "failed", "1", 1), (Some(Step::Limit(None)), "failed", "1", 1)] {
+        let how = format!("{first:?}");
+        let (lab, _tp, t) = two_backends(first.is_none());
+        first.into_iter().for_each(|s| lab.fake.push(s));
+        stages(&lab, first_save_fails);
+        lab.check(t + 20 * MIN);
+        assert_eq!((lab.outcomes(), held_back(&lab), lab.col("A", "fails").as_deref(), lab.fake.inputs().len()), (vec![row.to_string()], 1, Some(fails), sent), "{how}");
+        lab.check(t + 40 * MIN);
+        assert_eq!((lab.outcomes().last().map(String::as_str), lab.fake.inputs().len(), lab.rows("A")), (Some("written"), sent + 1, 0), "{how}: by the other backend");
+    }
+}
+
+/// The fake as Claude, which leaves in MemBaton's folder a login that cannot be deleted: a folder of its name.
+struct LeavesLogin(Arc<Fake>, PathBuf);
+
+impl Backend for LeavesLogin {
+    fn call(&self, req: &Request) -> Reply {
+        std::fs::create_dir_all(&self.1).unwrap();
+        Doc(self.0.clone()).call(req)
+    }
+}
+
+/// Spec 4: the stop for a login that cannot be deleted after a call is there before anything else of the run is sent, however the run ends.
+#[test]
+fn a_login_left_by_a_call_stops_the_backend_before_the_next_call_of_the_run() {
+    let japanese = || fake::checkpoint("\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}");
+    for (how, answer, rows, left) in [("cut", Step::Cut, "cut", 1), ("changed", Step::Cut, "cut", 1), ("language", japanese(), "written", 0)] {
+        let (lab, _tp, t) = p2f2_bound(json!({"backends": ["claude"]}));
+        let login = membaton::summarizer::claude::claude_home(&lab.home()).join(".credentials.json");
+        lab.core.summarizer.set_test_backend("claude", Arc::new(LeavesLogin(lab.fake.clone(), login.clone())));
+        stages(&lab, move |core, at, n| match (at, n) {
+            // gone again before the next call: only the stop on record holds that one back
+            ("attempt", 1) => std::fs::remove_dir(&login).unwrap(),
+            ("cut", 0) if how == "changed" => {
+                core.conn().execute("UPDATE turn SET version=version+1", []).unwrap();
+            }
+            _ => {}
+        });
+        lab.fake.push(answer);
+        lab.check(t + 20 * MIN);
+        assert_eq!((lab.fake.inputs().len(), lab.outcomes(), stops(&lab), lab.rows("A")), (1, vec![rows.to_string()], 1, left), "{how}");
+    }
+}
+
+/// Spec 4: a call that the shutdown ends has no effect on the backend.
+#[test]
+fn a_login_left_by_a_call_that_the_shutdown_ends_sets_no_stop() {
+    let (lab, _tp, t) = p2f2_bound(json!({"backends": ["claude"]}));
+    let login = membaton::summarizer::claude::claude_home(&lab.home()).join(".credentials.json");
+    lab.core.summarizer.set_test_backend("claude", Arc::new(LeavesLogin(lab.fake.clone(), login)));
+    stages(&lab, |core, at, _| {
+        if at == "replied" {
+            core.summarizer.stop();
+        }
+    });
+    lab.fake.push(Step::TimeLimit);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes().len(), stops(&lab), lab.rows("A")), (1, 0, 0, 1));
+}
+
+/// Spec 5: a cut answer is a reply of the provider, also when the run ends right after it.
+#[test]
+fn a_cut_answer_ends_the_count_of_failures_when_the_daemon_stops_after_it() {
+    let (lab, _tp, t) = malformed_lab();
+    lab.sql("INSERT INTO meta(k, v) VALUES ('summary_breaker_anthropic', '{\"streak\": 2, \"until\": 0, \"reason\": \"\"}')");
+    let core = Arc::downgrade(&lab.core);
+    p2f2_at(&lab, "cut", move || core.upgrade().unwrap().summarizer.stop());
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.outcomes(), lab.fake.inputs().len()), (vec!["cut".to_string()], 1));
+    assert!(p2f2_breaker(&lab).is_none(), "{:?}", p2f2_breaker(&lab));
 }

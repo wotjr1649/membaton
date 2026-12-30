@@ -2696,6 +2696,9 @@ impl LogRow {
     fn at(self, at: i64) -> LogRow {
         LogRow { at_ms: Some(at), ..self }
     }
+    fn is_call(&self) -> bool {
+        self.prompt_sha.is_some()
+    }
 }
 
 /// What a reached call told about its provider, for the transient-failure circuit.

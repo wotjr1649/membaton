@@ -73,20 +73,26 @@ impl Check {
         self.got_on = true;
     }
 
-    /// Takes in how a run ended. True when it counts as one: a call was made or a group consumed.
-    pub(super) fn ran(&mut self, c: &Call, ran: Ran) -> bool {
+    /// Takes in how a run ended, and whether a call of it reached a backend. True when it counts as one: such a call was made or a group consumed.
+    pub(super) fn ran(&mut self, c: &Call, (ran, called): (Ran, bool)) -> bool {
         let key: Key = (c.p.host.as_str(), c.p.session_id.clone());
-        match ran {
+        let counts = match ran {
             Ran::Held => {
                 self.passed.insert(key);
-                return false;
+                called
             }
             Ran::Changed => {
                 self.known.retain(|k, _| k.1 != key);
-                return false;
+                called
             }
-            Ran::Stale => self.stale.extend(c.p.stop_work),
-            Ran::Done => {}
+            Ran::Stale => {
+                self.stale.extend(c.p.stop_work);
+                true
+            }
+            Ran::Done => true,
+        };
+        if !counts {
+            return false;
         }
         self.got_on = true;
         self.known.clear();
@@ -98,9 +104,9 @@ impl Check {
 pub(super) enum Ran {
     /// The outcome of a call was applied, or the group was consumed without one.
     Done,
-    /// The group was held back before its call: nothing of it was sent or consumed.
+    /// The group was held back, before its call or before the next one: nothing of it was consumed.
     Held,
-    /// The group is no longer as the look read it: no call, and the next look reads it anew.
+    /// The group is no longer as the look read it: no call, or none more, and the next look reads it anew.
     Changed,
     /// A call was made and its result did not hold.
     Stale,
@@ -1492,7 +1498,13 @@ fn before_call(core: &Core, c: &Call) -> rusqlite::Result<Ran> {
     Ok(if same { Ran::Held } else { Ran::Changed })
 }
 
-pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now: &dyn Fn() -> i64) -> rusqlite::Result<Ran> {
+/// Runs the group of `c`. Beside how it ended: whether a call reached a backend, so that the run counts however it ended (0074 spec 1).
+pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now: &dyn Fn() -> i64) -> rusqlite::Result<(Ran, bool)> {
+    let called = std::cell::Cell::new(false);
+    run_group(core, s, list, c, now, &called).map(|ran| (ran, called.get()))
+}
+
+fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now: &dyn Fn() -> i64, called: &std::cell::Cell<bool>) -> rusqlite::Result<Ran> {
     let (w, p) = (now(), &c.p);
     let host = p.host.as_str();
     if exclusion::gate(core, p.host, &p.session_id)? {
@@ -1635,7 +1647,6 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 return Ok(Ran::Held);
             }
         }
-        let after = std::cell::Cell::new(None);
         // the daemon stopped and this call did not come to a reply of its own: a killed one returns at the time limit
         let ended = |r: &Reply| core.summarizer.stopping() && (!r.reached || matches!(&r.result, Err(Failure::Transient(m)) if m == backend::TIME_LIMIT));
         let seen = std::cell::RefCell::new(Vec::<Seen>::new());
@@ -1651,6 +1662,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
             let limit = if again { s.max_output_tokens.saturating_mul(2).min(crate::settings::MAX_OUTPUT_TOKENS) } else { s.max_output_tokens };
             let (mut r, latency, a) = attempt(core, s, b, &*backend, host, (&instructions, &schema), input, limit, &keys);
+            called.set(called.get() || r.reached);
             core.summarizer.probe("replied");
             if ended(&r) {
                 if r.reached {
@@ -1661,8 +1673,11 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 }
                 return Ok(None);
             }
-            if a.is_some() {
-                after.set(a);
+            // a login that could not be deleted after the call stops the backend before anything else of the run is sent
+            if let Some(cause) = a
+                && let Err(e) = stop_now(core, host, b, cause, now())
+            {
+                log(core, host, &format!("cannot store the stop of {b} (database error: {e}); its folder is looked at again before the next call"));
             }
             // the answer is too long for the time limit too, or the model does not take the twofold limit: the input has no usable answer, and that is
             // neither a failure of the provider nor a wrong setting, with which the first send went through. `Cut` is only an answer that came
@@ -1970,40 +1985,42 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             fin.void = true;
         }
         let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
-        let after = after.get().filter(|_| fin.stop.is_none());
         core.summarizer.probe("judged");
-        let (rows, seen_all, hint_all) = (fin.rows.clone(), fin.seen.clone(), fin.hint);
+        let (rows, seen_all, hint_all, stop, limit) = (fin.rows.clone(), fin.seen.clone(), fin.hint, fin.stop, fin.limit);
+        let void = fin.void;
         // the provider's deadline, which an unstored wait or pause would lose
         let given = hint_all.max(fin.limit.flatten());
         let reached = rows.iter().any(|r| r.latency_ms.is_some());
         let r = match finish(core, s, b, c, fin, now()) {
             // a call that reached the backend still backs off, so a repeating database error cannot resend paid calls; when that record
-            // cannot be stored either, the wait is kept in memory
+            // cannot be stored either, the wait is kept in memory. A row of no call is not one more failure
             Err(e) if reached => {
                 log(core, host, &format!("cannot store the run's result (database error: {e}); retried later"));
                 next = false;
-                let rows = rows.into_iter().map(|r| LogRow { outcome: "failed", ..r }).collect();
-                let r = finish(core, s, b, c, Fin { seen: seen_all, hint: hint_all, ..Fin::new(rows, Fails::Bump) }, now());
+                let rows = rows.into_iter().filter(LogRow::is_call).map(|r| LogRow { outcome: "failed", ..r }).collect();
+                let r = finish(core, s, b, c, Fin { seen: seen_all, hint: hint_all, stop, limit, ..Fin::new(rows, Fails::Bump) }, now());
                 if r.is_err() {
                     core.summarizer.note_unstored(now(), given);
                 }
                 r
+            }
+            // a setup error found before the call: the stop of its backend is not to be lost, and nothing is charged
+            Err(e) if stop.is_some() => {
+                log(core, host, &format!("cannot store a setup error (database error: {e}); it is stored once more"));
+                next = false;
+                finish(core, s, b, c, Fin { stop, void, ..Fin::new(rows, Fails::Keep) }, now())
             }
             r => r,
         };
         if reached && r.is_ok() {
             core.summarizer.note_stored();
         }
-        if let Some(c) = after {
-            set_stop(core, &core.conn(), host, b, c, now())?;
-        }
-        let applied = r?;
         // no other backend is asked at once about a group whose result did not hold
-        if reached && !applied {
-            return Ok(Ran::Stale);
+        if !r? {
+            return Ok(if called.get() { Ran::Stale } else { Ran::Held });
         }
         if !next {
-            return Ok(if applied { Ran::Done } else { Ran::Held });
+            return Ok(Ran::Done);
         }
     }
     Ok(Ran::Held)
@@ -2155,7 +2172,9 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
     if cur.is_none() {
         // not applied: the call still counts (its latency and tokens stay), but no row claims an effect it did not have. Every attempt that
         // reached a backend is one `stale` row, a failure or a stop included
-        for r in rows.iter_mut().filter(|r| r.prompt_sha.is_some()) {
+        // A row of no call tells of an outcome that did not come
+        rows.retain(LogRow::is_call);
+        for r in &mut rows {
             r.outcome = "stale";
         }
     }
@@ -2294,7 +2313,17 @@ fn store_paid(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, rows: &[Lo
     if rows.iter().any(|r| r.latency_ms.is_some()) {
         vendor_reached(&tx, s, b, "cut", w)?;
     }
+    // a cut answer is a reply: it ends the backend's failures in a row, also when the run ends here
+    breaker_reset(&tx, b)?;
     ledger(&tx, s, b, c, rows, w)?;
+    tx.commit()
+}
+
+/// The stop of backend `b` in a transaction of its own.
+fn stop_now(core: &Core, host: &str, b: &str, cause: &str, w: i64) -> rusqlite::Result<()> {
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_stop(core, &tx, host, b, cause, w)?;
     tx.commit()
 }
 

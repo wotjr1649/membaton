@@ -1,7 +1,7 @@
 //! 0051 P1: several works in one worktree. Which work a session belongs to, what a start and a prompt show of it, and the tool.
 //! Synthetic hook inputs and the in-process fake backend; a test home per test.
 #![cfg(debug_assertions)]
-use crate::digest::Lab;
+use crate::digest::{Lab, first_save_fails, stages};
 use crate::common::*;
 use membaton::handoff;
 use membaton::language::Language;
@@ -5495,7 +5495,7 @@ fn a_stop_before_or_during_the_second_call_records_the_first_and_applies_nothing
 /// Spec 3: the text went to another vendor with every call that reached it, whatever the row of the outcome is.
 #[test]
 fn every_reached_call_of_another_vendor_starts_its_episode() {
-    for (how, rows) in [("withheld", vec!["setup_error", "stale", "failed"]), ("unreached", vec!["setup_error", "other_work", "failed"]), ("stopped", vec!["setup_error"])] {
+    for (how, rows) in [("withheld", vec!["setup_error", "stale"]), ("unreached", vec!["setup_error", "other_work", "failed"]), ("stopped", vec!["setup_error"])] {
         let (lab, t, _, b) = works_ab_with(json!({"backends": ["claude", "openai"], "cross_vendor": true}));
         turn(&lab, Host::Claude, "A", "p1", t + 1000);
         lab.fake.push(Step::Setup("x"));
@@ -5524,4 +5524,94 @@ fn every_reached_call_of_another_vendor_starts_its_episode() {
         assert_eq!(lab.n("SELECT count(*) FROM meta WHERE k='summary_vendor_backend' AND v='openai'"), 1, "{how}");
         assert_eq!(turns_of(&lab, "A").len(), 1, "{how}");
     }
+}
+
+// ---- 0074: runs that count, rows of no call, and the time of an ended work ----
+
+/// Spec 1.1: the limit of a check counts every run that called, also one whose group stays.
+#[test]
+fn a_run_that_called_counts_however_it_ends() {
+    let (lab, t, _, _) = works_ab_with(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    turn(&lab, Host::Codex, "B", "p1", t + 2000);
+    lab.core.summarizer.set_pass_limit(1);
+    // its backend is stopped before the cut answer is asked for again; the other one is left for the next run
+    when(&lab, "cut", 0, |core| {
+        core.conn().execute("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_anthropic', 'x')", []).unwrap();
+    });
+    lab.fake.push(Step::Cut);
+    lab.check(t + 20 * MIN);
+    assert_eq!((outcomes(&lab), lab.fake.inputs().len()), (vec!["cut".to_string()], 1), "one run in this check");
+    lab.check(t + 21 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2, "and one in the next");
+}
+
+/// Spec 1.2: a call was made, and the group changed while a later backend was tried and not reached: the work waits for the next check.
+#[test]
+fn a_run_that_called_and_lost_its_group_holds_the_work_for_the_check() {
+    let (lab, t, a, _) = works_ab_with(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
+    start(&lab, Host::Codex, "C", t + 100);
+    call(&lab, Host::Codex, "C", json!({"work": a, "add": {"next": ["of C"]}})).unwrap();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    turn(&lab, Host::Codex, "C", "c1", t + 5000);
+    when(&lab, "replied", 1, |core| {
+        core.conn().execute("UPDATE turn SET version=version+1 WHERE session_id='A'", []).unwrap();
+    });
+    lab.fake.push(Step::Limit(None));
+    lab.fake.push(Step::Unreached);
+    lab.check(t + 20 * MIN);
+    assert_eq!((outcomes(&lab), turns_of(&lab, "C").len()), (vec!["limited".to_string(), "stale".into()], 1));
+    lab.check(t + 21 * MIN);
+    assert_eq!((turns_of(&lab, "A").len(), turns_of(&lab, "C").len()), (0, 0), "{:?}", outcomes(&lab));
+}
+
+/// Spec 6.1: one call whose outcome could not be saved at first is one failure, not two.
+#[test]
+fn a_withheld_document_whose_first_save_fails_is_one_failure() {
+    let (lab, t, _, b) = works_ab();
+    start(&lab, Host::Codex, "S3", t + 100);
+    call(&lab, Host::Codex, "S3", json!({"work": b, "add": {"next": ["of S3"]}})).unwrap();
+    turn(&lab, Host::Claude, "A", "p1", t + 1000);
+    lab.fake.push(reply(json!({"work": b})));
+    let marker = exclusion::marker_path(&lab.home(), Host::Codex, "S3");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    lab.tap(move || std::fs::write(&marker, b"x").unwrap());
+    stages(&lab, first_save_fails);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.fake.inputs().len(), outcomes(&lab)), (1, vec!["failed".to_string()]));
+    assert_eq!(lab.n("SELECT fails FROM session WHERE session_id='A' AND retry_ms IS NOT NULL"), 1);
+}
+
+/// Spec 7: what a summary takes out of an ended work, or moves to another one, does not lengthen its time, and what it puts in does.
+#[test]
+fn an_ended_work_that_a_summary_empties_keeps_its_time() {
+    let mut bad = Vec::new();
+    for way in ["removed", "removed by one that goes elsewhere", "moved", "removed beside a goal that has expired", "added"] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        start(&lab, Host::Claude, "A", t);
+        let a = call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"tried": ["proved wrong"]}})).unwrap()["work"].as_i64().unwrap();
+        let wrong = entry(&lab, "proved wrong");
+        prompt(&lab, Host::Claude, "A", "p1", t + 1000);
+        if way == "moved" {
+            call(&lab, Host::Claude, "A", json!({"add": {"next": ["for tomorrow"]}, "remove": [wrong]})).unwrap();
+        }
+        stop(&lab, Host::Claude, "A", "p1", t + 2000);
+        end_by_summary(&lab, a, t + 3000);
+        let goal = if way.contains("expired") { "goal_expires_ms=1" } else { "goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_expires_ms=NULL" };
+        lab.sql(&format!("UPDATE handoff SET {goal}, expires_ms={0} WHERE id={a}; UPDATE handoff_item SET expires_ms={0} WHERE work_id={a}", t + DAY));
+        lab.fake.push(reply(match way {
+            "removed" | "removed beside a goal that has expired" => json!({"remove": [wrong]}),
+            "added" => json!({"add": {"tried": ["said late"]}}),
+            "moved" => json!({"work": 0, "goal": "goal N"}),
+            _ => json!({"work": 0, "goal": "goal N", "remove": [wrong]}),
+        }));
+        lab.check(t + 20 * MIN);
+        let (left, until) = (texts(&lab, a).len(), lab.n(&format!("SELECT expires_ms FROM handoff WHERE id={a}")) - t);
+        let good = if way == "added" { left == 2 && until > DAY } else { left == 0 && until <= DAY };
+        if !good || state_of(&lab, a).0.as_deref() != Some("summarizer") {
+            bad.push(format!("{way}: {left} left, {until} ms, {:?}, {:?}", state_of(&lab, a), outcomes(&lab)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
