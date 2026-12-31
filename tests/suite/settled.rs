@@ -6,8 +6,9 @@ use crate::digest::{Lab, MIN};
 use crate::works::{call, entry, outcomes, reply, ses, state_of, texts, turn, when, work_of, works_ab};
 use membaton::exclusion;
 use membaton::mcp::handoff_edit_call;
+use membaton::policy;
 use membaton::scope::Host;
-use membaton::summarizer::backend::fake::Step;
+use membaton::summarizer::{self, backend::fake::Step};
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -58,10 +59,9 @@ fn an_answer_that_lists_no_rule_is_asked_about_once_and_the_second_takes_its_pla
     assert_eq!((outcomes(&lab), inputs.len(), entries(&lab, a)), (rows(&["asked_again", "written"]), 2, vec!["of the second".to_string()]));
     assert_eq!((part(&inputs[0], "correction"), part(&inputs[1], "correction")), ("", NO_RULES));
     assert_eq!(checked_lines(&lab), ["answer checked: 0 mended, asked again for no rules listed: taken"]);
-    // the event is that of the input without the note: the one of a run that asks nothing
-    let (plain, ..) = run([ruled("of the second")]);
-    let key = |lab: &Lab| -> String { lab.core.conn().query_row("SELECT key FROM handoff_event", [], |r| r.get(0)).unwrap() };
-    assert_eq!(key(&lab), key(&plain));
+    // the event is that of the input without the note
+    let key: String = lab.core.conn().query_row("SELECT key FROM handoff_event", [], |r| r.get(0)).unwrap();
+    assert_eq!(key, policy::event_key(&summarizer::event_id(Host::Claude, "A", &inputs[0])));
 }
 
 #[test]
