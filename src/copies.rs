@@ -67,12 +67,21 @@ fn entries(conn: &Connection, project: &str, chains: &[Option<i64>], now: i64) -
     .collect()
 }
 
-/// The live items of the project but for those of `chain` and the rows `gone` (0088 spec 1.5.4).
-fn others(conn: &Connection, project: &str, chain: Option<i64>, gone: &[i64], now: i64) -> rusqlite::Result<Vec<Text>> {
-    let mut st = conn.prepare_cached("SELECT id, thread, title, body FROM memory WHERE project_id = ?1 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?2")?;
-    let rows = st.query_map(params![project, now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
-    let left = |id: i64, thread: Option<i64>| !gone.contains(&id) && (chain.is_none() || thread != chain);
-    rows.filter_map(|r| r.map(|(id, thread, title, body)| left(id, thread).then(|| Text::new(&title, &body))).transpose()).collect()
+/// Those live items of the project that may say an entry of `found`, but for those of `chain` and the rows `gone` (0088 spec 1.5.4).
+fn others(conn: &Connection, project: &str, chain: Option<i64>, gone: &[i64], found: &[&Entry], now: i64) -> rusqlite::Result<Vec<Text>> {
+    let long: Vec<Vec<&String>> = found.iter().map(|e| e.words.iter().filter(|w| !short(w)).collect()).collect();
+    // a word of an item stands in its `norm_text` as it is, so what lacks too many there need not be cut into words
+    let may = |norm: &str| long.iter().any(|l| l.iter().filter(|w| norm.contains(w.as_str())).count() * 100 >= l.len() * LONG_SHARE);
+    let mut st = conn.prepare_cached("SELECT id, thread, title, body, norm_text FROM memory WHERE project_id = ?1 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?2")?;
+    let mut rows = st.query(params![project, now])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let thread: Option<i64> = r.get(1)?;
+        if !gone.contains(&r.get(0)?) && (chain.is_none() || thread != chain) && may(r.get_ref(4)?.as_str()?) {
+            out.push(Text::new(r.get_ref(2)?.as_str()?, r.get_ref(3)?.as_str()?));
+        }
+    }
+    Ok(out)
 }
 
 /// The ids of `found` that no other live item says too.
@@ -80,7 +89,7 @@ fn alone(conn: &Connection, project: &str, chain: Option<i64>, gone: &[i64], fou
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let others = others(conn, project, chain, gone, now)?;
+    let others = others(conn, project, chain, gone, &found, now)?;
     Ok(found.into_iter().filter(|e| !others.iter().any(|o| o.said_by(e))).map(|e| e.id).collect())
 }
 

@@ -6,4 +6,5 @@
 - The numbers of 1.3 are three, 75 and 60, set on the cases to build with before any sealed case was run. There the rule finds 41 of 74 copies in the real wording of summaries, 20 of 23 in the plan owner's cases and 11 of 96 in free wording; of the entries that must stay it takes 0 of 59, 0 of 56 and 1 of 146. From 76 on it finds less than half of the real ones.
 - Verdicts of T2 by script, all pass: E4 `eval::e4_…`, `summarizer::e4_…`, `works::a_correction_a_forget_and_an_expiry_reach_an_ended_work` and `copies::`; E5 `eval::e5_…` and `items::a_forgotten_item_does_not_return_…`; E7 `items::items_a_session_was_given_come_back_as_nothing_new`; E13 `eval::e13_…` and `items::an_older_source_…`; E12's fixed cost `fixed_cost::`. E4's paid parts are not judged on the current instruction. E1 waits for its run.
 - Step review: REJECT at 7526a51, since what the correcting summary itself says of the old value went too; mended with its five minor findings, spec 1.5.5, 1.6 and 4 made exact.
-- Next: its second round, then the sealed run.
+- Its second round is ACCEPT at b8090ca with three minor points, taken before the sealed run: one side of a conflict, its test, and the cost among 10,000 items.
+- Next: the look at those, then the sealed run.

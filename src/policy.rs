@@ -2237,13 +2237,14 @@ pub fn retire_decision(conn: &mut Connection, project: &str, target: Target, g: 
         }
         // the handoff entries that record a retired row go with it, and those that say it in other words
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let all = t.active.iter().chain(&t.beside).filter(|h| h.expires_ms > n.now).count() == rows.len();
         let said: Vec<i64> = match t.thread {
-            // those of its earlier rows too; a side of a conflict that stays live is no row of it
-            Some(thread) => tx
+            // those of its earlier rows too, unless a side of a conflict stays live: then only one value was withdrawn
+            Some(thread) if all => tx
                 .prepare_cached("SELECT id FROM memory INDEXED BY chain_history WHERE thread = ?1 AND state = 'superseded' AND kind <> 'checkpoint'")?
                 .query_map([thread], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?,
-            None => ids.clone(),
+            _ => ids.clone(),
         };
         let copies = crate::copies::withdrawn(&tx, project, &said, true, n.now)?;
         let who = crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: g.host, session: g.session };

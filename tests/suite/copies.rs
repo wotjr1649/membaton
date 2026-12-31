@@ -132,8 +132,8 @@ fn the_sealed_cases_meet_the_marks() {
     let real = judge(&dir.join("real.jsonl"));
     let (wrong, (gone, all)) = told_by("real", &real);
     let stay: usize = real.iter().filter(|(k, _)| !["copy", "beside"].contains(&k.as_str()) && !k.starts_with("recorded")).map(|(_, v)| v.0.len() + v.1.len()).sum();
-    assert!(all >= 80 && stay >= 60, "too few cases to judge by: {all} must go, {stay} stay");
     let (wrong_free, _) = told_by("free", &judge(&dir.join("free.jsonl")));
+    assert!(all >= 80 && stay >= 60, "too few cases to judge by: {all} must go, {stay} stay");
     assert!(wrong.len() <= 1 && wrong_free.len() <= 1, "went: {wrong:?}, {wrong_free:?}");
     assert!(gone * 2 >= all, "{gone} of {all} copies went");
 }
@@ -246,6 +246,38 @@ fn a_rule_of_the_user_goes_only_with_the_users_correction_or_forget() {
     assert!(there(&d.conn, entry));
     retire(&mut d.conn, new, 2, T0 + 3000);
     assert!(!there(&d.conn, entry), "a copy of an earlier row");
+}
+
+#[test]
+fn one_side_of_a_conflict_takes_only_what_it_alone_says() {
+    let s = Settings::default();
+    let git = GitState::unknown();
+    let write = |c: &mut Connection, session: &str, body: &str, at: i64| {
+        let i = ItemInput { kind: Some("decision"), topic_key: Some("follow-up"), title: "Follow-up", body, ..ItemInput::default() };
+        written(policy::write_item(c, &origin(Trust::Agent, session, &git), &i, &Intent::default(), &s, at).unwrap()).0
+    };
+    let mut d = db();
+    let c = &mut d.conn;
+    // the first row with a copy that also holds a rule which the second row dropped: it stays then
+    let first = write(c, "S1", "Overdue invoices are followed up after 14 days by email, never by phone.", T0);
+    let dropped = note(c, "w1", Section::Agreed, "Overdue invoices followed up after 14 days by email, never by phone");
+    let second = write(c, "S1", "Overdue invoices are followed up after 7 days by email.", T0 + 1000);
+    assert!(there(c, dropped));
+    // another session, which began before and has not seen it, says something else
+    c.execute(
+        "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, transcript_path) VALUES ('codex', 'S2', 'w', 'p', 'x', 0, 0, 0, 0, 'T2')",
+        [],
+    )
+    .unwrap();
+    let aside = write(c, "S2", "Overdue invoices are followed up after 10 days by email or letter.", T0 + 2000);
+    c.execute("UPDATE memory SET by_summary = 1", []).unwrap();
+    let own = note_by(c, &Who { session: Some("S2"), ..SUM }, "w2", Section::Agreed, "Overdue invoices: follow up by email or letter after 10 days", T0 + 2000);
+    let shared = note_by(c, &Who { session: Some("S2"), ..SUM }, "w3", Section::Agreed, "Overdue invoices are followed up by email", T0 + 2000);
+    let states: Vec<(i64, bool)> =
+        c.prepare("SELECT id, aside FROM memory WHERE state = 'active' ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(states, [(second, false), (aside, true)], "two sides, after {first}");
+    retire(c, aside, 3, T0 + 3000);
+    assert_eq!([dropped, own, shared].map(|i| there(c, i)), [true, false, true]);
 }
 
 #[test]
