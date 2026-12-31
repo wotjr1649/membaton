@@ -717,14 +717,15 @@ fn the_migration_and_the_tick_refresh_the_planner_statistics() {
         to_schema_6(&c);
     }
     let stats = |c: &Connection| c.query_row::<i64, _, _>("SELECT count(*) FROM sqlite_stat1 WHERE idx LIKE 'memory_ckpt_%'", [], |r| r.get(0)).unwrap_or(0);
-    let c = membaton::db::open(&path).unwrap();
+    let c = membaton::db::open_at_20(&path, None).unwrap();
     assert_eq!(stats(&c), 1, "the migration that creates the indexes analyzes them");
     drop(c);
     let home = TempDir::new("statshome");
     let core = Core::open(home.path(), TOKEN.into(), Settings::default(), loaded_git("git"), home.path().join("user")).unwrap();
     for i in 0..50 {
-        put_cp(&core.conn(), "p", "w", "s", Some("main"), &format!("g{i}"), FAR);
+        put_dec(&core.conn(), &format!("g{i}"), "agent", T0, FAR);
     }
+    let stats = |c: &Connection| c.query_row::<i64, _, _>("SELECT count(*) FROM sqlite_stat1 WHERE idx = 'memory_dec_trust'", [], |r| r.get(0)).unwrap_or(0);
     assert_eq!(stats(&core.conn()), 0);
     core.tick(&membaton::daemon::Home { dir: home.path().to_path_buf(), test: true }, policy::wall_ms());
     assert_eq!(stats(&core.conn()), 1, "the tick refreshes them, outside any hook request");
@@ -742,7 +743,6 @@ fn with_statistics_each_bounded_read_takes_its_ordered_partial_index_and_sorts_n
     let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
     let cases = [
         ("memory_dec_trust", "(m.kind = 'decision' AND m.trust = ?3) ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 5", vec![&"agent" as &dyn rusqlite::ToSql]),
-        ("memory_ckpt_session", "(m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5) ORDER BY m.seq DESC LIMIT 1", vec![&"w", &"codex", &"old"]),
     ];
     for (index, tail, extra) in cases {
         let mut args: Vec<&dyn rusqlite::ToSql> = vec![&T0, &"p"];
@@ -760,7 +760,7 @@ fn with_statistics_each_bounded_read_takes_its_ordered_partial_index_and_sorts_n
     assert!(count.contains("COVERING INDEX memory_delta") && !count.contains("SCAN m"), "{count}");
 }
 
-// ---- review R2: the source reach and the titles of a source ----
+// ---- review R2: the source reach of the schema 9 step ----
 
 fn link(c: &Connection, memory: i64, source: i64, title: &str) {
     c.execute("INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, NULL, ?3)", params![memory, source, title]).unwrap();
@@ -770,6 +770,8 @@ fn link(c: &Connection, memory: i64, source: i64, title: &str) {
 fn an_eligible_source_is_decided_by_an_existence_query_over_its_whole_reach() {
     let d = db();
     let c = &d.conn;
+    // the check is the schema 9 step's alone now, on the source rows that schema 21 drops
+    to_schema_20(c);
     // a chain of 60 checkpoints, each with a 200 KB title, so reading the ancestors as rows would be seen
     let chain: Vec<i64> = (0..60).map(|i| put_cp(c, "p", "w", "s", Some("main"), &format!("{i} {}", "x".repeat(100_000)), FAR)).collect();
     for w in chain.windows(2) {
@@ -797,24 +799,6 @@ fn an_eligible_source_is_decided_by_an_existence_query_over_its_whole_reach() {
     // a cycle in the copied links ends too
     link(c, chain[0], chain[3], "loop");
     assert!(policy::eligible_source(c, "p", chain[2]).unwrap().is_some());
-}
-
-#[test]
-fn the_source_titles_are_the_newest_ten_distinct_and_the_rest_is_a_count() {
-    let d = db();
-    let c = &d.conn;
-    let cp = put_cp(c, "p", "w", "s", Some("main"), "target", FAR);
-    for i in 0..40 {
-        let src = put_cp(c, "p", "w", "s", Some("main"), &format!("source {i}"), FAR);
-        link(c, cp, src, &format!("title {}", i % 31)); // 31 distinct, the first nine titles seen twice
-    }
-    let (_, s) = policy::show(c, "p", cp).unwrap().unwrap();
-    // the newest sources carry titles 8..0 (i = 39..31) and then 30: the ten newest, oldest first
-    let want: Vec<String> = std::iter::once(30).chain(0..9).map(|k| format!("title {k}")).collect();
-    assert_eq!(s.titles, want);
-    assert_eq!(s.more, 21);
-    let bare = put_cp(c, "p", "w", "s", Some("main"), "none", FAR);
-    assert_eq!(policy::show(c, "p", bare).unwrap().unwrap().1, policy::Sources::default());
 }
 
 // ---- review R4: retention counts and the doctor list without reading the rows ----
@@ -942,24 +926,17 @@ fn a_range_that_no_longer_fits_stops_rendering_is_not_sent_in_part_and_goes_out_
 // ---- review R9: forget, purge and restore read a chain or cascade without its bodies ----
 
 #[test]
-fn forget_purge_and_restore_of_a_large_cascade_take_no_bodies_and_keep_their_plan_token_and_effect() {
+fn forget_purge_and_restore_of_a_long_chain_take_no_bodies_and_keep_their_token_and_effect() {
     let mut d = db();
     let c = &mut d.conn;
     let big = "b".repeat(150_000);
-    let old = insert_decision(c, "p", policy::next_seq(c).unwrap(), "auth", "old", "line", FAR);
-    c.execute("UPDATE memory SET state='superseded' WHERE id=?1", [old]).unwrap();
-    let cur = insert_decision(c, "p", policy::next_seq(c).unwrap(), "auth", "current", "line", FAR);
-    let first: Vec<i64> = (0..60).map(|i| put_cp(c, "p", "w", "s", Some("main"), &format!("first {i}"), FAR)).collect();
-    first.iter().for_each(|&i| link(c, i, cur, "current"));
-    let second: Vec<i64> = (0..20).map(|i| put_cp(c, "p", "w", "s", Some("main"), &format!("second {i}"), FAR)).collect();
-    second.iter().enumerate().for_each(|(k, &i)| link(c, i, first[k], "first"));
-    let outside = put_cp(c, "p", "w", "s", Some("main"), "outside", FAR);
-    let deps: Vec<i64> = first.iter().chain(&second).copied().collect();
-    for &i in deps.iter().chain(&[outside]) {
-        c.execute("UPDATE memory SET body=?2 WHERE id=?1", params![i, big]).unwrap();
-    }
-    c.execute("UPDATE memory SET state='superseded' WHERE id IN (?1, ?2, ?3, ?4, ?5)", params![first[1], first[2], first[3], second[4], second[5]]).unwrap();
-    c.execute("UPDATE memory SET state='forgotten', forgotten_from='active' WHERE id IN (?1, ?2, ?3)", params![first[10], first[11], second[12]]).unwrap();
+    let chain: Vec<i64> = (0..60).map(|i| {
+        c.execute("UPDATE memory SET state='superseded' WHERE topic_key='auth'", []).unwrap();
+        insert_decision(c, "p", policy::next_seq(c).unwrap(), "auth", &format!("rule {i}"), "line", FAR)
+    }).collect();
+    let outside = insert_decision(c, "p", policy::next_seq(c).unwrap(), "other", "outside", "line", FAR);
+    c.execute("UPDATE memory SET body=?1", params![big]).unwrap();
+    c.execute("UPDATE memory SET state='forgotten', forgotten_from='superseded' WHERE id IN (?1, ?2, ?3)", params![chain[10], chain[11], chain[12]]).unwrap();
     let state = |c: &Connection, id: i64| c.query_row("SELECT state FROM memory WHERE id=?1", [id], |r| r.get::<_, String>(0)).unwrap();
     let bytes = |c: &Connection| c.query_row("SELECT sum(length(body)) FROM memory", [], |r| r.get::<_, i64>(0)).unwrap();
     let snapshot = |c: &Connection| -> Vec<(i64, String)> {
@@ -968,43 +945,36 @@ fn forget_purge_and_restore_of_a_large_cascade_take_no_bodies_and_keep_their_pla
     let before_bytes = bytes(c);
     let s = Settings::default();
 
-    // the plan: the ids not forgotten, the token a reference computes from the table, nothing changed by a plan
-    let affected: Vec<(i64, String)> = [old, cur].iter().chain(&deps).map(|&i| (i, state(c, i))).filter(|x| x.1 != "forgotten").collect();
-    let mut sorted = affected.clone();
-    sorted.sort();
-    let token = membaton::scope::sha256_hex(format!("forget|p|topic:auth|{}", sorted.iter().map(|(i, s)| format!("{i}:{s}")).collect::<Vec<_>>().join(",")).as_bytes())[..16].to_string();
-    let others: Vec<i64> = deps.iter().copied().filter(|&i| state(c, i) != "forgotten").collect();
+    // a token that does not fit answers with the one a reference computes from the table, and changes nothing
+    let affected: Vec<(i64, String)> = chain.iter().map(|&i| (i, state(c, i))).filter(|x| x.1 != "forgotten").collect();
+    let token = membaton::scope::sha256_hex(format!("forget|p|topic:auth|{}", affected.iter().map(|(i, s)| format!("{i}:{s}")).collect::<Vec<_>>().join(",")).as_bytes())[..16].to_string();
     let snap = snapshot(c);
-    let built = policy::rows_built();
-    let plan = policy::forget(c, "p", policy::Target::Topic("auth"), Trust::User, None, &s, T0).unwrap();
-    if cfg!(debug_assertions) {
-        assert_eq!(policy::rows_built() - built, (2 + deps.len()) as u64, "the chain and the cascade, one row each");
-    }
-    assert_eq!(plan, policy::ForgetOutcome::Plan { others: others.clone(), token: token.clone(), changed: false });
-    let shown = policy::plan_fields(&others, &token, false);
-    assert_eq!((shown["would_hide"].as_u64(), shown["ids"].as_array().map(Vec::len), shown["more"].as_u64()), (Some(77), Some(20), Some(57)));
-    assert_eq!(snapshot(c), snap, "a plan changes nothing");
     let wrong = policy::forget(c, "p", policy::Target::Topic("auth"), Trust::User, Some("0000000000000000"), &s, T0).unwrap();
-    assert_eq!(wrong, policy::ForgetOutcome::Plan { others: others.clone(), token: token.clone(), changed: true });
+    assert_eq!(wrong, policy::ForgetOutcome::Plan { others: vec![], token: token.clone(), changed: true });
     assert_eq!(snapshot(c), snap, "a rejected token changes nothing");
 
     // the purge plan lists the same rows without any body
+    let built = policy::rows_built();
     let p = policy::purge_plan(c, "p", policy::Target::Topic("auth"), &s, T0).unwrap().unwrap();
-    let mut want: Vec<i64> = [old, cur].iter().chain(&deps).copied().collect();
+    if cfg!(debug_assertions) {
+        assert_eq!(policy::rows_built() - built, chain.len() as u64, "the chain, one row each");
+    }
+    let mut want = chain.clone();
     want.sort_unstable();
-    assert_eq!(p.rows.iter().map(|r| r.id).collect::<Vec<_>>(), want);
+    let mut listed: Vec<i64> = p.rows.iter().map(|r| r.id).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, want);
     assert!(p.rows.iter().all(|r| r.body.is_empty()), "no body was read");
     assert!(p.rows.iter().all(|r| r.state == state(c, r.id)));
 
-    // the confirmed forget marks exactly the affected rows; the restore returns them and every body is intact
-    let policy::ForgetOutcome::Done { root_id, forgotten, cascade, superseded } = policy::forget(c, "p", policy::Target::Topic("auth"), Trust::User, Some(&token), &s, T0).unwrap() else { panic!() };
-    assert_eq!((forgotten.len(), cascade.len() + superseded.len()), (2, 77));
-    assert_eq!(superseded.len(), 5);
+    // the forget marks exactly the affected rows; the restore returns them and every body is intact
+    let policy::ForgetOutcome::Done { root_id, forgotten, .. } = policy::forget(c, "p", policy::Target::Topic("auth"), Trust::User, Some(&token), &s, T0).unwrap() else { panic!() };
+    assert_eq!(forgotten.len(), 57);
     assert!(affected.iter().all(|(i, _)| state(c, *i) == "forgotten") && state(c, outside) == "active");
     assert_eq!(bytes(c), before_bytes);
     let policy::RestoreOutcome::Restored(back) = policy::restore(c, "p", root_id, &s, T0).unwrap() else { panic!() };
-    assert_eq!(back.len(), 2 + 77);
-    assert_eq!(snapshot(c).into_iter().map(|x| x.1).collect::<Vec<_>>(), snap.into_iter().map(|x| x.1).collect::<Vec<_>>(), "every state is as before");
+    assert_eq!(back.len(), 57);
+    assert_eq!(snapshot(c), snap, "every state is as before");
     assert_eq!(bytes(c), before_bytes);
 
     // the purge deletes what its plan listed, and leaves the row outside
@@ -1013,7 +983,7 @@ fn forget_purge_and_restore_of_a_large_cascade_take_no_bodies_and_keep_their_pla
     let mut gone = done.deleted.clone();
     gone.sort_unstable();
     assert_eq!(gone, want);
-    assert_eq!(c.query_row("SELECT count(*) FROM memory", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "only the row outside the cascade remains");
+    assert_eq!(c.query_row("SELECT count(*) FROM memory", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "only the row outside the chain remains");
 }
 
 // ---- 0017 P4: a decision topic's history, read by its own index ----
@@ -1144,13 +1114,8 @@ fn a_prune_makes_one_selection_of_its_due_rows_so_the_work_on_rows_that_stay_is_
         let args = vec!["[1]"; st.parameter_count()];
         st.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" | ")
     };
-    for (sql, index) in [
-        ("DELETE FROM memory WHERE id IN (SELECT value FROM json_each(?1))", "INTEGER PRIMARY KEY"),
-        ("SELECT DISTINCT memory_id FROM memory_source WHERE source_id IN (SELECT value FROM json_each(?1))", "memory_source_by_source"),
-    ] {
-        let p = plan(sql);
-        assert!(p.contains(index) && !p.contains("SCAN memory") && !p.contains("SCAN memory_source"), "{sql}: {p}");
-    }
+    let p = plan("DELETE FROM memory WHERE id IN (SELECT value FROM json_each(?1))");
+    assert!(p.contains("INTEGER PRIMARY KEY") && !p.contains("SCAN memory"), "{p}");
     let p = plan("SELECT m.id FROM memory m INDEXED BY memory_live WHERE m.expires_ms + 1 <= 2 ORDER BY m.seq");
     assert!(p.contains("memory_live"), "{p}");
 }

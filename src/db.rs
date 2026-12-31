@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "20";
+pub const SCHEMA_VERSION: &str = "21";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -512,6 +512,48 @@ pub fn migrate_20(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Schema 20 to 21 (0089, spec 1): every checkpoint goes, in any state, and `memory_source`, which only checkpoints had, with its indexes. Foreign keys
+/// are off in a migration, so the rows of the other tables that name one are deleted here. A goal or entry that recorded one keeps its text. The
+/// CHECK of `memory.kind` still allows the word: taking it out would copy the whole table.
+#[doc(hidden)]
+pub const MIGRATE_21: [&str; 12] = [
+    "DELETE FROM item_shown WHERE memory_id IN (SELECT id FROM memory WHERE kind='checkpoint')",
+    "DELETE FROM item_anchor WHERE memory_id IN (SELECT id FROM memory WHERE kind='checkpoint')",
+    "DELETE FROM decision_attest WHERE memory_id IN (SELECT id FROM memory WHERE kind='checkpoint')",
+    "DELETE FROM decision_flag WHERE memory_id IN (SELECT id FROM memory WHERE kind='checkpoint')",
+    "UPDATE handoff_item SET source_memory_id = NULL WHERE source_memory_id IN (SELECT id FROM memory WHERE kind='checkpoint')",
+    "UPDATE handoff SET goal_source = NULL WHERE goal_source IN (SELECT id FROM memory WHERE kind='checkpoint')",
+    "DROP TABLE memory_source",
+    "DELETE FROM memory WHERE kind='checkpoint'",
+    "DROP INDEX IF EXISTS memory_ckpt_worktree",
+    "DROP INDEX IF EXISTS memory_ckpt_branch",
+    "DROP INDEX IF EXISTS memory_ckpt_session",
+    "UPDATE meta SET v='21' WHERE k='schema_version'",
+];
+
+/// Schema 20 to 21 inside the caller's transaction, which runs with foreign keys off: an item, entry or work lost, or a key left dangling, is an
+/// error, which rolls it back; `stop` as for [`migrate_16`].
+#[doc(hidden)]
+pub fn migrate_21(tx: &Connection, stop: usize) -> rusqlite::Result<()> {
+    let refused = |m: &str| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(m.into()));
+    let rows = || {
+        tx.query_row("SELECT json_array((SELECT count(*) FROM memory WHERE kind<>'checkpoint'), (SELECT count(*) FROM handoff_item), (SELECT count(*) FROM handoff))", [], |r| r.get::<_, String>(0))
+    };
+    let before = rows()?;
+    for (i, sql) in MIGRATE_21.iter().enumerate() {
+        if i == stop {
+            return Err(refused("schema 21 stopped"));
+        }
+        tx.execute_batch(sql)?;
+    }
+    let dangling: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    let after = rows()?;
+    if after != before || dangling != 0 {
+        return Err(refused(&format!("schema 21 would lose or orphan rows: {before} became {after}, {dangling} dangling keys")));
+    }
+    Ok(())
+}
+
 /// The expiries of a migrated document (0034 spec 1; `?1` `retention.checkpoint`, `?2` `:now + retention.grace`): a goal or entry keeps its own
 /// last edit plus the retention, at least the grace, never past its document; the document then holds the latest of them, or, holding nothing,
 /// its last edit plus the retention.
@@ -816,7 +858,7 @@ ALTER TABLE delivery_6 RENAME TO delivery;
 UPDATE meta SET v='6' WHERE k='schema_version';
 ";
 
-/// Schema 4 to 5 (0012), first phase: the reverse lookups of `DESCENDANTS` and the topic reach.
+/// Schema 4 to 5 (0012), first phase: the reverse lookups of what descends from a row and the topic reach.
 const MIGRATE_5_INDEXES: &str = "
 CREATE INDEX memory_source_by_source ON memory_source(source_id);
 CREATE INDEX memory_source_by_topic ON memory_source(source_topic) WHERE source_topic IS NOT NULL;
@@ -834,12 +876,6 @@ UPDATE meta SET v='5' WHERE k='schema_version';
 /// The ancestors of row `:id` (0012 spec 3), as a CTE `up(id)`: a missing id ends its path.
 pub const ANCESTORS: &str = "WITH RECURSIVE up(id) AS (SELECT source_id FROM memory_source WHERE memory_id = :id
   UNION SELECT s.source_id FROM memory_source s JOIN up ON s.memory_id = up.id)";
-
-/// The descendants of the rows `:ids` (a JSON array) and, unless `:topic` is NULL, of that topic (0012 spec 3),
-/// as a CTE `down(id)`; callers limit it to the project's checkpoints.
-pub const DESCENDANTS: &str = "WITH RECURSIVE down(id) AS (SELECT memory_id FROM memory_source
-  WHERE source_id IN (SELECT value FROM json_each(:ids)) OR (:topic IS NOT NULL AND source_topic = :topic)
-  UNION SELECT s.memory_id FROM memory_source s JOIN down ON s.source_id = down.id)";
 
 /// Schema 3 to 4 (0011): the id of the checkpoint a served block carried whole; NULL for every row before and for any block that did not.
 /// A fresh database runs it right after `DELIVERY`, so the column sits last in both.
@@ -886,14 +922,27 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 /// create a fresh database, scrub `event_id` values (`token`: the daemon token, which the check looks for), finish the
 /// scrub's file cleanup while `meta.scrub_cleanup` is set, then migrate, so the migration backup holds no scrubbed value.
 pub fn open_with(path: &Path, token: Option<&str>) -> rusqlite::Result<Connection> {
-    let mut conn = open_until_scrub(path, token)?;
+    open_to(path, token, SCHEMA_VERSION)
+}
+
+/// `open_with` as it was before schema 21 (tests): a database is created at schema 20 or migrated to it, so the tests of the older steps still
+/// see what step 21 deletes (0089, spec 1.3).
+#[doc(hidden)]
+pub fn open_at_20(path: &Path, token: Option<&str>) -> rusqlite::Result<Connection> {
+    open_to(path, token, "20")
+}
+
+/// `to` is the schema to end at: the current one, or 20 for [`open_at_20`].
+fn open_to(path: &Path, token: Option<&str>, to: &str) -> rusqlite::Result<Connection> {
+    let mut conn = until_scrub(path, token, to)?;
     if meta_get(&conn, "scrub_cleanup")?.is_some() {
         // incomplete: the key stays and the next open or `membaton prune` retries; the file cleanup is not run for a version this build refuses
         version_of(&conn)?;
         crate::policy::finish_delete(&conn)?;
     }
-    if version_of(&conn)? != SCHEMA_VERSION {
-        migrate(&mut conn, path)?;
+    let at = version_of(&conn)?;
+    if at != to && at != SCHEMA_VERSION {
+        migrate(&mut conn, path, to)?;
     }
     Ok(conn)
 }
@@ -902,6 +951,10 @@ pub fn open_with(path: &Path, token: Option<&str>) -> rusqlite::Result<Connectio
 /// alone for a process that ends right after the scrub's commit.
 #[doc(hidden)]
 pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Connection> {
+    until_scrub(path, token, SCHEMA_VERSION)
+}
+
+fn until_scrub(path: &Path, token: Option<&str>, to: &str) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     if has_meta(&conn)? {
@@ -919,13 +972,13 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    without_foreign_keys(&mut conn, create)?;
+    without_foreign_keys(&mut conn, |conn| create(conn, to))?;
     scrub(&mut conn, token)?;
     Ok(conn)
 }
 
 /// Creates a fresh database; an existing one is only checked for a version this build knows.
-fn create(conn: &mut Connection) -> rusqlite::Result<()> {
+fn create(conn: &mut Connection, to: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !has_meta(&tx)? {
         steps_to_15(&tx)?;
@@ -934,8 +987,11 @@ fn create(conn: &mut Connection) -> rusqlite::Result<()> {
         migrate_18(&tx, usize::MAX)?;
         migrate_19(&tx, usize::MAX)?;
         migrate_20(&tx, usize::MAX)?;
+        if to == SCHEMA_VERSION {
+            migrate_21(&tx, usize::MAX)?;
+        }
         for (k, v) in [
-            ("schema_version", SCHEMA_VERSION),
+            ("schema_version", to),
             ("tokenizer_version", TOKENIZER_VERSION),
             ("next_seq", "1"),
         ] {
@@ -974,7 +1030,7 @@ pub fn steps_to_15(tx: &Connection) -> rusqlite::Result<()> {
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19" | "20" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -1018,12 +1074,12 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 19, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to `to`, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
-fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
+fn migrate(conn: &mut Connection, path: &Path, to: &str) -> rusqlite::Result<()> {
     let backup = make_backup(conn, path)?;
-    if write_migration(conn, &backup)? {
+    if write_migration(conn, &backup, to)? {
         // the new indexes have no statistics yet; the planner's choice does not wait for the tick. A failure here is not the
         // migration's: the data is migrated, and the tick refreshes again.
         let _ = refresh_stats(conn);
@@ -1064,18 +1120,18 @@ fn reserve(stem: &str) -> std::io::Result<String> {
 }
 
 /// The migration steps in one immediate transaction; true when it added indexes. `backup` is this attempt's own file.
-fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool> {
-    without_foreign_keys(conn, |conn| migration_steps(conn, backup))
+fn write_migration(conn: &mut Connection, backup: &str, to: &str) -> rusqlite::Result<bool> {
+    without_foreign_keys(conn, |conn| migration_steps(conn, backup, to))
 }
 
-fn migration_steps(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool> {
+fn migration_steps(conn: &mut Connection, backup: &str, to: &str) -> rusqlite::Result<bool> {
     // the settings file beside the database (the default when it cannot be read)
     let settings = || Path::new(backup).parent().map(|home| crate::settings::load_from_env(home).settings).unwrap_or_default();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // under the write lock, before any step: another opener may have migrated (the backup this attempt made is not needed) or an
     // unsupported version may have been written (refused; the backup is this attempt's own, and the transaction rolls back)
     match version_of(&tx) {
-        Ok(v) if v == SCHEMA_VERSION => {
+        Ok(v) if v == to || v == SCHEMA_VERSION => {
             let _ = std::fs::remove_file(backup);
         }
         Ok(_) => {}
@@ -1169,6 +1225,10 @@ fn migration_steps(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("19") {
         migrate_20(&tx, usize::MAX)?;
+        indexed = true;
+    }
+    if to == SCHEMA_VERSION && meta_get(&tx, "schema_version")?.as_deref() == Some("20") {
+        migrate_21(&tx, usize::MAX)?;
         indexed = true;
     }
     tx.commit()?;
@@ -1338,11 +1398,11 @@ mod guard_tests {
     fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
         let d = Dir::new();
         let c = open(&d.db()).unwrap();
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20"] {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
-        for v in BAD.into_iter().chain([Some("0"), Some("21")]) {
+        for v in BAD.into_iter().chain([Some("0"), Some("22")]) {
             set_version(&d.db(), v);
             assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
         }
@@ -1365,7 +1425,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);
@@ -1386,7 +1446,7 @@ mod guard_tests {
             std::fs::write(&old, b"an earlier backup").unwrap();
             assert_eq!(d.others(), ["m.db.v6-1.bak"], "{v:?}: the listing sees a backup-named file");
             set_version(&d.db(), v);
-            let e = migrate(&mut c, &d.db()).expect_err(&format!("{v:?}: the migration must refuse"));
+            let e = migrate(&mut c, &d.db(), SCHEMA_VERSION).expect_err(&format!("{v:?}: the migration must refuse"));
             assert!(unsupported(&e), "{v:?}: {e}");
             assert_eq!(d.others(), ["m.db.v6-1.bak"], "{v:?}: no backup was named or made");
             assert_eq!(std::fs::read(&old).unwrap(), b"an earlier backup", "{v:?}: the earlier backup is as it was");
@@ -1408,7 +1468,7 @@ mod guard_tests {
             both.sort();
             assert_eq!(d.others(), both, "{v:?}: the listing sees both backups");
             set_version(&d.db(), v);
-            let e = write_migration(&mut c, &mine).expect_err(&format!("{v:?}: the writer must refuse"));
+            let e = write_migration(&mut c, &mine, SCHEMA_VERSION).expect_err(&format!("{v:?}: the writer must refuse"));
             assert!(unsupported(&e), "{v:?}: {e}");
             assert_eq!(d.others(), ["m.db.v6-1.bak"], "{v:?}: the backup of this attempt is gone, the earlier one is not");
             assert_eq!(std::fs::read(&old).unwrap(), b"an earlier backup");
@@ -1443,7 +1503,7 @@ mod guard_tests {
         let mine = make_backup(&c, &d.db()).unwrap();
         assert_eq!(d.others().len(), 1, "the backup is visible");
         set_version(&d.db(), Some(SCHEMA_VERSION));
-        assert!(!write_migration(&mut c, &mine).unwrap(), "nothing to migrate");
+        assert!(!write_migration(&mut c, &mine, SCHEMA_VERSION).unwrap(), "nothing to migrate");
         assert_eq!(d.others(), Vec::<String>::new(), "the winner's version is current: this attempt's backup is removed");
         assert_eq!(meta_get(&c, "schema_version").unwrap().as_deref(), Some(SCHEMA_VERSION));
     }

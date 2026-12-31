@@ -209,14 +209,14 @@ fn schema_2_migrates_to_3_after_one_backup_and_existing_sessions_count_as_starte
     let dir = TempDir::new("dlv");
     let p = dir.path().join("m.db");
     {
-        let c = db::open(&p).unwrap();
+        let c = db::open_at_20(&p, None).unwrap();
         // the task objects schema 13 dropped come back first: the older fixtures below drop them again as schema 8 and 9 had them
         add_task_objects(&c);
         to_schema_4(&c);
         c.execute_batch("ALTER TABLE session DROP COLUMN start_served; DROP TABLE delivery; UPDATE meta SET v='2' WHERE k='schema_version';").unwrap();
         c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','old','w','p','x',0,0,0,0)", []).unwrap();
     }
-    let c = db::open(&p).unwrap();
+    let c = db::open_at_20(&p, None).unwrap();
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     let served = |sid: &str| -> i64 { c.query_row("SELECT start_served FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap() };
     assert_eq!(served("old"), 1, "an existing session gets no second start injection");
@@ -231,7 +231,7 @@ fn schema_2_migrates_to_3_after_one_backup_and_existing_sessions_count_as_starte
     let old = Connection::open(dir.path().join(&backups[0])).unwrap();
     assert_eq!(db::meta_get(&old, "schema_version").unwrap().as_deref(), Some("2"));
     drop(old);
-    drop(db::open(&p).unwrap());
+    drop(db::open_at_20(&p, None).unwrap());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak")).count(), 1, "no second backup");
 }
 

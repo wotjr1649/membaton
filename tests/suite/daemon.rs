@@ -559,19 +559,18 @@ fn a_daemon_test_home_gives_git_the_loaded_machine_limit() {
     assert_eq!(std::fs::read_to_string(home(true).dir.path().join("test-git-timeout-ms")).unwrap(), "20000");
 }
 
-/// An old checkpoint row (the retired writer's; nothing writes one any more) is still shown whole, with its evidence and its sources.
+/// An old checkpoint row (the retired writer's; nothing writes one any more) is still shown whole, with its evidence.
 #[test]
-fn show_prints_an_old_checkpoint_whole_with_evidence_and_sources() {
+fn show_prints_an_old_checkpoint_whole_with_evidence() {
     let h = home(false);
     let core = core_in(&h);
     let p = project();
     let cwd = p.path().to_string_lossy().to_string();
     let sc = core.scoper.identify(&cwd).unwrap();
-    let dec = core.admin_memory("decision-add", &json!({"cwd": cwd, "topic": "t", "title": "source decision", "body": "b"}), policy::wall_ms()).unwrap()["id"].as_i64().unwrap();
     let long = "x".repeat(250);
     let id = common::Legacy {
         changed: &[&long], why: "because", open: &["running"], next: &["do this"], worktree: &sc.worktree_id, project: &sc.project_id,
-        ..common::Legacy::new("s1", "the goal", &[dec])
+        ..common::Legacy::new("s1", "the goal", &[])
     }
     .seed(&core.conn(), policy::wall_ms());
     core.conn().execute("UPDATE memory SET evidence='{\"k\": 1}' WHERE id=?1", [id]).unwrap();
@@ -579,7 +578,7 @@ fn show_prints_an_old_checkpoint_whole_with_evidence_and_sources() {
     let text = v["text"].as_str().unwrap();
     assert!(text.starts_with("[codex · ") && text.contains(&format!("Goal: the goal\nChanged:\n- {long}\nWhy: because")), "{text}");
     assert!(text.contains("Open:\n- running\nNext:\n- do this"), "{text}");
-    assert_eq!((v["evidence"].as_str(), v["sources"].clone()), (Some("{\"k\":1}"), json!(["source decision"])));
+    assert_eq!((v["evidence"].as_str(), v["sources"].clone()), (Some("{\"k\":1}"), json!([])));
 }
 
 #[test]
@@ -957,11 +956,10 @@ fn memory_commands_outputs_and_exit_codes() {
     assert!(code == Some(1) && err.contains(mcore::NO_PROJECT), "{err}");
 }
 
-/// 0012 spec 4 and 5 through the admin routes: `list --all`, `restore <id>`, the forget plan over old checkpoint rows (0028 P2: the retire route is gone,
+/// 0012 spec 4 and 5 through the admin routes: `list --all`, `forget`, `restore <id>` (0028 P2: the retire route is gone,
 /// and a forget says whether a document may hold a copy of what it forgot).
 #[test]
-fn admin_list_restore_and_forget_plan_routes_and_no_retire_route() {
-    use common::Legacy;
+fn admin_list_restore_and_forget_routes_and_no_retire_route() {
     let h = home(false);
     let core = core_in(&h);
     let p = project();
@@ -970,26 +968,20 @@ fn admin_list_restore_and_forget_plan_routes_and_no_retire_route() {
     let am = |op: &str, body: Value| core.admin_memory(op, &body, policy::wall_ms());
     let dec = am("decision-add", json!({"cwd": cwd, "topic": "t", "title": "source decision", "body": "b"})).unwrap()["id"].as_i64().unwrap();
     let (project_id, worktree_id) = (sc.project_id.as_str(), sc.worktree_id.as_str());
-    let mk = |goal: &str, src: &[i64]| Legacy { worktree: worktree_id, project: project_id, ..Legacy::new("s1", goal, src) }.seed(&core.conn(), policy::wall_ms());
-    let a = mk("a", &[dec]);
-    let b = mk("b", &[a]);
-    assert_eq!(am("retire", json!({"cwd": cwd, "id": a})), Err("unknown memory operation retire".to_string()), "retiring a checkpoint is retired");
-    let plan = am("forget", json!({"cwd": cwd, "id": dec})).unwrap();
-    assert_eq!((plan["would_hide"].clone(), plan["ids"].clone(), plan["changed"].clone()), (json!(2), json!([a, b]), json!(false)), "{plan}");
-    let done = am("forget", json!({"cwd": cwd, "id": dec, "confirm": plan["confirm"]})).unwrap();
-    assert!(done["root_id"] == dec && done["cascade"].as_array().unwrap().len() == 2, "{done}");
+    assert_eq!(am("retire", json!({"cwd": cwd, "id": dec})), Err("unknown memory operation retire".to_string()), "the retire route is gone");
+    let done = am("forget", json!({"cwd": cwd, "id": dec})).unwrap();
+    assert_eq!(done["root_id"], dec, "{done}");
     assert_eq!(done["documents_may_hold_copies"], json!(false), "no project document, nothing to warn about: {done}");
     let all = am("list", json!({"cwd": cwd, "all": true})).unwrap();
-    let ra = all["rows"].as_array().unwrap().iter().find(|r| r["id"] == a).unwrap().clone();
-    assert_eq!((ra["state"].as_str(), ra["forget_root_id"].clone(), ra["restorable_until"].is_i64(), ra["retired"].clone()), (Some("forgotten"), json!(dec), true, json!(null)));
+    let row = all["rows"].as_array().unwrap().iter().find(|r| r["id"] == dec).unwrap().clone();
+    assert_eq!((row["state"].as_str(), row["forget_root_id"].clone(), row["restorable_until"].is_i64(), row["retired"].clone()), (Some("forgotten"), json!(dec), true, json!(null)));
     let back = am("restore", json!({"cwd": cwd, "root_id": dec})).unwrap();
-    assert_eq!(back["restored"].as_array().unwrap().len(), 3, "the root and both checkpoints that named it: {back}");
+    assert_eq!(back["restored"].as_array().unwrap().len(), 1, "{back}");
     // once a project holds a document the answer says so
     let who = membaton::handoff::Who { actor: membaton::handoff::Actor::Agent, host: "codex", session: Some("s1") };
     let ctx = membaton::handoff::Ctx { token: None, language: None, retention_ms: 30 * common::D };
     membaton::handoff::edit(&mut core.conn(), project_id, worktree_id, &who, &membaton::handoff::Edit { goal: Some("a goal"), add: vec![], remove: vec![], event_id: None }, &ctx, policy::wall_ms()).unwrap();
-    let plan = am("forget", json!({"cwd": cwd, "id": dec})).unwrap();
-    let done = am("forget", json!({"cwd": cwd, "id": dec, "confirm": plan["confirm"]})).unwrap();
+    let done = am("forget", json!({"cwd": cwd, "id": dec})).unwrap();
     assert_eq!(done["documents_may_hold_copies"], json!(true), "{done}");
 }
 

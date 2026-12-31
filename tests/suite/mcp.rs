@@ -233,15 +233,9 @@ fn writes_are_agent_trust_with_branch_and_head_and_the_daemon_token_is_redacted(
     // an agent cannot take over a CLI decision, and memory_get shows sources and evidence
     let g = env.call_ok(Era::Init, "memory_get", json!({"id": d2["id"]}), None, Some("w"));
     assert_eq!((g["title"].as_str(), g["body"].as_str(), g["revision"].as_i64()), (Some("second"), Some("b"), Some(2)));
-    // forget: a plan first (0012 spec 5), then the confirmed call with the cascade list of an old checkpoint that still names it
-    let c2 = legacy_cp(&env, "w", "built on it", &[], &[d2["id"].as_i64().unwrap()], membaton::auth::now_ms());
-    let g = env.call_ok(Era::Init, "memory_get", json!({"id": c2}), None, Some("w"));
-    assert_eq!(g["sources"], json!(["second"]));
-    assert_eq!(g["body"]["goal"], "built on it");
-    let p = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow"}), None, Some("w"));
-    assert_eq!((p["would_hide"].clone(), p["ids"].clone()), (json!(1), json!([c2])), "{p}");
-    let f = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow", "confirm": p["confirm"]}), None, Some("w"));
-    assert_eq!(f["cascade"], json!([{"id": c2, "title": "built on it"}]), "{f}");
+    // forget by topic, in one call
+    let f = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow"}), None, Some("w"));
+    assert_eq!(f["cascade"], json!([]), "{f}");
     let (err, _) = env.call(Era::Init, "memory_get", json!({"id": d2["id"]}), None, Some("w"));
     assert!(err);
     let (err, _) = env.call(Era::Init, "memory_forget", json!({}), None, Some("w"));
@@ -281,26 +275,6 @@ fn another_projects_ids_behave_as_not_found_and_its_document_is_never_seen() {
     // nothing of project one changed
     assert_eq!(env.call_ok(Era::Init, "memory_recall", json!({"query": "needle"}), None, Some("one")).as_array().unwrap().len(), 1);
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2, "the decision and the old checkpoint");
-}
-
-#[test]
-fn memory_get_of_an_old_checkpoint_lists_ten_source_titles_and_the_count_of_the_rest_only_when_above_zero() {
-    let env = Env::start();
-    let (_t, r) = repo("m12");
-    codex(&env, "gs", &r);
-    let ids: Vec<Value> = (1..=12)
-        .map(|i| env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": format!("t{i}"), "title": format!("title {i}"), "body": "b"}), None, Some("gs"))["id"].clone())
-        .collect();
-    let get = |ids: &[Value]| {
-        let c = legacy_cp(&env, "gs", "built", &[], &ids.iter().map(|v| v.as_i64().unwrap()).collect::<Vec<_>>(), membaton::auth::now_ms());
-        env.call_ok(Era::Init, "memory_get", json!({"id": c}), None, Some("gs"))
-    };
-    let few = get(&ids[..10]);
-    assert_eq!(few["sources"].as_array().unwrap().len(), 10);
-    assert!(few.get("sources_more").is_none(), "{few}");
-    let many = get(&ids);
-    let expect: Vec<String> = (3..=12).map(|i| format!("title {i}")).collect();
-    assert_eq!((many["sources"].clone(), many["sources_more"].clone()), (json!(expect), json!(2)));
 }
 
 /// 0055 spec 7: a session gave the number of a work from its list to `memory_get`; the refusal says what the number is, only for a work
@@ -723,27 +697,14 @@ fn the_decision_upsert_description_names_the_criterion() {
     assert!(!text.contains("Pass expected_revision"));
 }
 
-/// 0012 spec 4 and 5: the plan result, a stale token, the confirmed call; and retire, which no longer takes a checkpoint (0028 P2).
 #[test]
-fn memory_forget_plans_confirms_and_no_longer_retires_a_checkpoint() {
+fn memory_forget_no_longer_retires_a_checkpoint() {
     let env = Env::start();
     let (_t, r) = repo("m13");
     codex(&env, "f", &r);
     let call = |args: Value| env.call(Era::Init, "memory_forget", args, None, Some("f"));
-    let ok = |args: Value| env.call_ok(Era::Init, "memory_forget", args, None, Some("f"));
-    let now = membaton::auth::now_ms();
-    let a = legacy_cp(&env, "f", "a", &[], &[], now);
-    let b = legacy_cp(&env, "f", "b", &[], &[a], now);
-    let p = ok(json!({"id": a}));
-    let token = p["confirm"].as_str().unwrap().to_string();
-    assert_eq!(token.len(), 16);
-    assert_eq!(p, json!({"forgotten": [], "would_hide": 1, "ids": [b], "more": 0, "confirm": token, "changed": false, "next": "Call again with confirm to forget."}));
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2, "a plan changes nothing");
-    let s = ok(json!({"id": a, "confirm": "0000000000000000"}));
-    assert_eq!((s["changed"].clone(), s["would_hide"].clone(), s["confirm"].clone()), (json!(true), json!(1), json!(token)), "{s}");
-    assert_eq!(ok(json!({"id": a, "confirm": token})), json!({"forgotten": [a], "cascade": [{"id": b, "title": "b"}], "entries_removed": 0, "turns_consumed": 0}));
     // retire names exactly one of id and topic_key; a topic nothing has is just not found (0017 spec 6)
-    let c = legacy_cp(&env, "f", "c", &[], &[], now);
+    let c = legacy_cp(&env, "f", "c", &[], &[], membaton::auth::now_ms());
     for args in [json!({"id": c, "topic_key": "x", "retire": true}), json!({"retire": true})] {
         let (err, text) = call(args);
         assert!(err && text == "give exactly one of id or topic_key", "{text}");
@@ -902,25 +863,6 @@ fn a_forget_over_mcp_has_no_document_sentence_for_a_project_without_a_document_o
     let b = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "two", "title": "second rule", "body": "b"}), None, Some("f"));
     let f = env.call_ok(Era::Init, "memory_forget", json!({"id": b["id"]}), None, Some("f"));
     assert_eq!(f, json!({"forgotten": [b["id"]], "cascade": [], "entries_removed": 0, "turns_consumed": 0}), "an empty document: {f}");
-}
-
-#[test]
-fn the_confirmation_plan_of_a_forget_has_no_document_sentence_and_the_confirmed_answer_has_it() {
-    let env = Env::start();
-    let (_t, r) = repo("fgd4");
-    codex(&env, "f", &r);
-    let now = membaton::auth::now_ms();
-    let a = legacy_cp(&env, "f", "a", &[], &[], now);
-    let b = legacy_cp(&env, "f", "b", &[], &[a], now);
-    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "document goal"}), None, Some("f"));
-    let p = env.call_ok(Era::Init, "memory_forget", json!({"id": a}), None, Some("f"));
-    assert_eq!((p["would_hide"].clone(), p["ids"].clone()), (json!(1), json!([b])), "{p}");
-    for field in DOC_FIELDS {
-        assert!(p.get(field).is_none(), "a plan changes nothing and says nothing of documents: {p}");
-    }
-    let done = env.call_ok(Era::Init, "memory_forget", json!({"id": a, "confirm": p["confirm"]}), None, Some("f"));
-    assert_eq!(done["cascade"], json!([{"id": b, "title": "b"}]), "{done}");
-    note_of(&done);
 }
 
 // ---- 0046 spec 5: a decomposed path ----

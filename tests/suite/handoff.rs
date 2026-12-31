@@ -986,7 +986,7 @@ fn migrate_with(build: impl FnOnce(&mut Connection, i64), tweak: impl FnOnce(&Co
     let path = home.join("membaton.db");
     let at = policy::wall_ms();
     {
-        let mut c = db::open(&path).unwrap();
+        let mut c = db::open_at_20(&path, None).unwrap();
         policy::clock(&c, at).unwrap();
         build(&mut c, at);
         add_task_objects(&c);
@@ -994,7 +994,7 @@ fn migrate_with(build: impl FnOnce(&mut Connection, i64), tweak: impl FnOnce(&Co
         tweak(&c, at);
         to_schema_12(&c);
     }
-    let c = db::open(&path).unwrap();
+    let c = db::open_at_20(&path, None).unwrap();
     (dir, home, c, at)
 }
 
@@ -1045,7 +1045,7 @@ fn a_migration_creates_no_document_whatever_the_checkpoints_and_task_heads_and_r
     assert!(released.iter().all(|e| *e >= at_ms + MONTH), "each held head is released to max(its deadline, now + retention): {released:?}");
     assert_eq!(n(&c, "SELECT expires_ms FROM memory WHERE title = 'Finished'"), at_ms + 3000 + MONTH, "a finished checkpoint keeps its own expiry");
     drop(c);
-    let c = db::open(&home.join("membaton.db")).unwrap();
+    let c = db::open_at_20(&home.join("membaton.db"), None).unwrap();
     assert_eq!((held(&c), rows(&c)), (released, 0), "a reopen releases nothing again and makes no document");
 }
 
@@ -1089,7 +1089,7 @@ fn the_migration_takes_one_backup_releases_held_heads_changes_no_other_checkpoin
     drop(old);
     let revs = n(&c, "SELECT count(*) FROM handoff_rev");
     drop(c);
-    let c = db::open(&home.join("membaton.db")).unwrap();
+    let c = db::open_at_20(&home.join("membaton.db"), None).unwrap();
     assert_eq!((list(&home).len(), n(&c, "SELECT count(*) FROM handoff_rev"), n(&c, "SELECT count(*) FROM handoff")), (1, revs, 0), "a reopen backs up nothing again and no document exists");
     // the old checkpoint reads still answer as before
     assert!(policy::get(&c, "p", 1, policy::wall_ms()).unwrap().is_some());
@@ -1120,7 +1120,7 @@ fn an_item_a_pre_0029_migration_made_of_a_session_excluded_afterwards_is_deleted
 #[test]
 fn the_schema_13_objects_are_the_same_on_a_fresh_and_a_migrated_database() {
     let dir = TempDir::new("hshape");
-    let fresh = db::open(&dir.path().join("fresh.db")).unwrap();
+    let fresh = db::open_at_20(&dir.path().join("fresh.db"), None).unwrap();
     let (_d, _h, migrated, _) = migrate(|_, _| {});
     let cols = |c: &Connection, t: &str| -> Vec<(String, String, i64, Option<String>)> {
         c.prepare(&format!("PRAGMA table_info({t})")).unwrap().query_map([], |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(Result::unwrap).collect()

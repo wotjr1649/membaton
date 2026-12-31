@@ -653,22 +653,17 @@ fn deadlines_prune_and_retention_treat_standing_rows_apart() {
 }
 
 #[test]
-fn forgetting_a_standing_chain_with_dependents_is_a_true_two_step() {
+fn forgetting_a_standing_chain_needs_the_words_and_the_current_pair() {
     let mut d = db();
     sessions(&d.conn);
     let s = Settings::default();
-    let id = stand(&mut d, "rule", &s);
+    stand(&mut d, "rule", &s);
     let p = strong("s1");
-    let cpid = seed_cp(&d.conn, "s1", "depends on the rule", &[id], T0 + 2);
-    let ask = |d: &mut Db, g: &Guard, confirm: Option<&str>, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, confirm, g, &s, at).unwrap();
-    assert!(matches!(ask(&mut d, &Guard::default(), None, T0 + 2), ForgetOutcome::NotAllowed(_)), "no plan without the words");
-    assert_eq!(ask(&mut d, &guard(&p, 4, "active"), None, T0 + 2), ForgetOutcome::Stale { current_revision: 1, current_state: "active" });
-    let ForgetOutcome::Plan { token, others, .. } = ask(&mut d, &guard(&p, 1, "active"), None, T0 + 2) else { panic!("a plan") };
-    assert_eq!(others, vec![cpid]);
-    assert_eq!(n(&d.conn, "SELECT count(*) FROM memory WHERE state='active'"), 2, "a plan changes nothing");
-    assert!(matches!(ask(&mut d, &Guard::default(), Some(&token), T0 + 3), ForgetOutcome::NotAllowed(_)), "the confirmation needs the words again");
-    let ForgetOutcome::Done { cascade, .. } = ask(&mut d, &guard(&p, 1, "active"), Some(&token), T0 + 3) else { panic!("done") };
-    assert_eq!(cascade.iter().map(|c| c.0).collect::<Vec<_>>(), vec![cpid]);
+    let ask = |d: &mut Db, g: &Guard, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, None, g, &s, at).unwrap();
+    assert!(matches!(ask(&mut d, &Guard::default(), T0 + 2), ForgetOutcome::NotAllowed(_)), "nothing without the words");
+    assert_eq!(ask(&mut d, &guard(&p, 4, "active"), T0 + 2), ForgetOutcome::Stale { current_revision: 1, current_state: "active" });
+    assert_eq!(n(&d.conn, "SELECT count(*) FROM memory WHERE state='active'"), 1, "a refusal changes nothing");
+    assert!(matches!(ask(&mut d, &guard(&p, 1, "active"), T0 + 3), ForgetOutcome::Done { .. }));
     assert_eq!(n(&d.conn, "SELECT count(*) FROM memory WHERE state='active'"), 0);
 }
 
@@ -1137,12 +1132,9 @@ fn a_forgotten_retirement_is_no_agent_target_again_by_id_or_topic_and_renews_not
     let mut d = db();
     sessions(&d.conn);
     let forget = |c: &mut Connection, target: Target, confirm: Option<&str>, guard: &Guard, at: i64| policy::forget_as(c, "p", target, Trust::Agent, confirm, guard, &s, at).unwrap();
-    // an ordinary decision with an event id, a dependent checkpoint written while it was live, and the retirement with the user's words
+    // an ordinary decision with an event id and the retirement with the user's words
     let (id, _) = written(put(&mut d.conn, "s1", &W { event: Some("ev-d"), ..w("rule") }, t, &s));
-    let c_id = seed_cp(&d.conn, "s1", "depends on the rule", &[id], t + 1);
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(id), &guard(&p, 1, "active"), &s, t + 2).unwrap(), DecisionRetire::Retired { restore_until, .. } if restore_until == t + 2 + hour));
-    // the dependent is forgotten on its own first, so the decision's forget has nothing outside its chain and needs no plan
-    let ForgetOutcome::Done { root_id: c_root, .. } = forget(&mut d.conn, Target::Id(c_id), None, &Guard::default(), t + 3) else { panic!("the dependent is forgotten") };
     // the first forget of a retired decision inside its grace is a success, by the topic
     walk(&d.conn, t + hour / 6);
     let forgot_at = t + hour / 6;
@@ -1174,18 +1166,8 @@ fn a_forgotten_retirement_is_no_agent_target_again_by_id_or_topic_and_renews_not
     drop(d.conn);
     d.conn = membaton::db::open(&path).unwrap();
     repeat(&mut d, t + hour - 1, &after_first);
-    // the dependent returns by its own root while the decision stays forgotten and the original retirement is still within its grace:
-    // the topic is still no target, no plan, nothing hidden again
-    assert!(matches!(policy::restore(&mut d.conn, "p", c_root, &s, t + hour - 1).unwrap(), RestoreOutcome::Restored(ids) if ids == vec![c_id]));
-    let with_dependent = lifecycle(&d.conn);
-    for confirm in [None, Some("0000000000000000")] {
-        assert_eq!(forget(&mut d.conn, Target::Topic("rule"), confirm, &Guard::default(), t + hour - 1), ForgetOutcome::NotFound, "no plan for a forgotten chain");
-    }
-    assert_eq!(row(&d.conn, c_id).state, "active", "the dependent is not forgotten again");
-    assert_eq!(lifecycle(&d.conn), with_dependent);
-    assert_eq!(tomb(&d.conn), first_tombs, "no tombstone was extended");
     // after the original retirement deadline (t + 2 + 1 h) the forget grace still governs, and the answer is the same
-    repeat(&mut d, t + 2 + hour + 1, &with_dependent);
+    repeat(&mut d, t + 2 + hour + 1, &after_first);
     assert_eq!(tomb(&d.conn), first_tombs);
     // the forget grace governs the row: gone at its end, not before and not later
     walk(&d.conn, forgot_at + hour - 1);
@@ -1194,7 +1176,6 @@ fn a_forgotten_retirement_is_no_agent_target_again_by_id_or_topic_and_renews_not
     walk(&d.conn, forgot_at + hour);
     policy::prune(&mut d.conn, &loaded, forgot_at + hour, false).unwrap();
     assert!(!exists(&d.conn, id), "deleted when the forget grace ends");
-    assert!(exists(&d.conn, c_id), "the restored dependent stays");
     // controls: a verified retired head that was never forgotten is still forgotten by an agent through its topic, once
     let mut e = db();
     sessions(&e.conn);
@@ -1450,7 +1431,7 @@ fn a_replay_with_an_omitted_intent_matches_the_baseline_payload_hash() {
     }
 }
 
-/// 0017 P5 display: the list and its restore flag for a genuinely demoted, then forgotten, chain with a cascaded checkpoint. The older standing
+/// 0017 P5 display: the list and its restore flag for a genuinely demoted, then forgotten, chain. The older standing
 /// revision stays under the same forget root as the ordinary head, so \`restore\` refuses the whole root (any standing row under it); the flag
 /// must follow the rows under the root, never the root's own row (which may be gone).
 #[test]
@@ -1463,25 +1444,20 @@ fn the_list_flags_every_row_of_a_forget_root_that_holds_a_standing_row_even_afte
     // a genuine demotion with the verified quote and the pair: the standing revision departs, an ordinary head follows
     let (head, _) = written(put(&mut d.conn, "s1", &W { rev: Some(1), state: Some("active"), standing: Some(false), proof: Some(&p), body: "ordinary now", ..w("rule") }, T0 + 2, &s));
     assert!(!row(&d.conn, head).standing && row(&d.conn, id).standing, "setup: an ordinary head over an older standing revision");
-    let child = seed_cp(&d.conn, "s1", "depends on the rule", &[head], T0 + 3);
     let other = written(put(&mut d.conn, "s1", &W { body: "x", ..w("plain") }, T0 + 3, &s)).0;
-    // the topic has a standing past, so the CLI refuses it and an agent forgets it with the quote and the pair: the plan step, then the confirmation
+    // the topic has a standing past, so the CLI refuses it and an agent forgets it with the quote and the pair: at once
     assert!(matches!(common::forget_confirmed(&mut d.conn, "p", Target::Topic("rule"), Trust::User, &s, T0 + 3), Ok(ForgetOutcome::NotAllowed(_))));
     let rev = row(&d.conn, head).revision;
-    let ask = |d: &mut Db, confirm: Option<&str>, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, confirm, &guard(&p, rev, "active"), &s, at).unwrap();
-    let ForgetOutcome::Plan { token, others, .. } = ask(&mut d, None, T0 + 4) else { panic!("a plan") };
-    assert_eq!(others, vec![child]);
-    let out = ask(&mut d, Some(&token), T0 + 4);
-    let ForgetOutcome::Done { root_id, forgotten, cascade, .. } = out else { panic!("{out:?}") };
+    let out = policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, None, &guard(&p, rev, "active"), &s, T0 + 4).unwrap();
+    let ForgetOutcome::Done { root_id, forgotten, .. } = out else { panic!("{out:?}") };
     assert!(forgotten.contains(&head) && forgotten.contains(&id), "{forgotten:?}");
-    assert_eq!(cascade.iter().map(|c| c.0).collect::<Vec<_>>(), vec![child]);
     let rows = |d: &Db, at: i64| policy::list_page(&d.conn, "p", true, at, None, 50, &s).unwrap().1;
     let by = |rs: &[policy::ListRow], i: i64| rs.iter().find(|r| r.id == i).map(|r| (r.state.clone(), r.root_standing));
     let before = rows(&d, T0 + 5);
     let under: i64 = d.conn.query_row("SELECT count(*) FROM memory WHERE forget_root_id = ?1 AND standing = 1", [root_id], |r| r.get(0)).unwrap();
     assert!(under >= 1, "an older standing revision is under the same root");
     assert_eq!(policy::restore(&mut d.conn, "p", root_id, &s, T0 + 5).unwrap(), RestoreOutcome::Standing, "the policy refuses the whole root");
-    for i in [head, child, id] {
+    for i in [head, id] {
         assert_eq!(by(&before, i), Some(("forgotten".to_string(), true)), "row {i}");
     }
     assert_eq!(by(&before, other), Some(("active".to_string(), false)));
@@ -1509,7 +1485,6 @@ fn p6_a_decision_only_referenced_by_a_checkpoint_is_forgotten_by_an_agent_withou
     let id = stand(&mut d, "rule", &s);
     let cp_id = Legacy { why: "the original why of this work", ..Legacy::new("s1", "a goal", &[]) }.seed(&d.conn, T0 + 2);
     d.conn.execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![cp_id, format!("[{id}]")]).unwrap();
-    assert_eq!(n(&d.conn, &format!("SELECT count(*) FROM memory_source WHERE memory_id = {cp_id}")), 0, "a reference is no source link");
     let relies = |d: &Db, at: i64| policy::get_view(&d.conn, "p", cp_id, at, &s).unwrap().unwrap().1.relies;
     assert_eq!(relies(&d, T0 + 3), vec![format!("#{id} Rule rule")], "live while the decision is");
     // the CLI never forgets a standing chain

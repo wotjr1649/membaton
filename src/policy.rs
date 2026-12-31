@@ -485,12 +485,11 @@ fn restore_deadline(l: &Left, root: Option<i64>, changed: Option<i64>, created: 
     (root.is_some() || l.retired()).then(|| changed.unwrap_or(created).min(expires) + ms(s.retention_grace))
 }
 
-/// `memory_get`: a live row of the bound project and its copied source titles.
+/// `memory_get`: a live row of the bound project.
 pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Result<Option<(Row, Sources)>> {
     let now = clock(conn, w)?.now;
     let Some(r) = live(conn, project, now, "m.id = ?3", &[&id])?.pop() else { return Ok(None) };
-    let titles = source_titles(conn, id)?;
-    Ok(Some((r, titles)))
+    Ok(Some((r, Sources::default())))
 }
 
 /// The visibility selections of 0017 spec 4 as narrow relations of (id, project_id, worktree_id, expires_ms), so doctor and the
@@ -569,7 +568,7 @@ pub fn get_view(conn: &Connection, project: &str, id: i64, w: i64, s: &Settings)
     } else {
         return Ok(None);
     };
-    let mut titles = source_titles(&tx, id)?;
+    let mut titles = Sources::default();
     // resolved in this snapshot with the same `now`, so the read advances the clock once
     (titles.relies_ids, titles.relies) = crate::inject::relies_items(&tx, &r, now)?.into_iter().unzip();
     Ok(Some((r, titles, view)))
@@ -741,11 +740,10 @@ pub fn standing_ids(conn: &Connection, project: &str, now: i64) -> rusqlite::Res
     conn.prepare_cached(STANDING_IDS_SQL)?.query_map(params![project, now], |r| r.get(0))?.collect()
 }
 
-/// `membaton show` (0009 spec section 8): any row of the project still in the database, in any state, and its source titles.
+/// `membaton show` (0009 spec section 8): any row of the project still in the database, in any state.
 pub fn show(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<(Row, Sources)>> {
     let Some(r) = row_any(conn, project, id)? else { return Ok(None) };
-    let titles = source_titles(conn, id)?;
-    Ok(Some((r, titles)))
+    Ok(Some((r, Sources::default())))
 }
 
 /// The source titles shown for a checkpoint (0011 spec 3).
@@ -760,18 +758,6 @@ pub struct Sources {
     pub titles: Vec<String>,
     /// Distinct titles beyond those.
     pub more: usize,
-}
-
-const SOURCE_TITLES: usize = 10;
-
-/// The one helper behind `memory_get` and `membaton show`; a title is the copy in `memory_source`, so a pruned source still shows.
-fn source_titles(conn: &Connection, id: i64) -> rusqlite::Result<Sources> {
-    // the newest 10 distinct titles and a separate count of all of them, never the whole list
-    let mut st = conn.prepare_cached("SELECT source_title FROM memory_source WHERE memory_id=?1 GROUP BY source_title ORDER BY max(source_id) DESC LIMIT ?2")?;
-    let mut titles: Vec<String> = st.query_map(params![id, SOURCE_TITLES as i64], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    let all: i64 = conn.query_row("SELECT count(DISTINCT source_title) FROM memory_source WHERE memory_id=?1", [id], |r| r.get(0))?;
-    titles.reverse();
-    Ok(Sources { relies: Vec::new(), relies_ids: Vec::new(), titles, more: (all as usize).saturating_sub(SOURCE_TITLES) })
 }
 
 /// Whether a row `:id` has a forgotten ancestor with a root: the very text of the source check, so a test reads its plan. CROSS JOIN fixes
@@ -791,12 +777,6 @@ pub fn eligible_source(conn: &Connection, project: &str, id: i64) -> rusqlite::R
     // an existence query over the recursive reach: no ancestor is read as a row, and a missing one ends its path
     let blocked: bool = conn.prepare_cached(&forgotten_ancestor_sql())?.query_row(named_params! {":id": id}, |r| r.get(0))?;
     Ok((!blocked).then_some(r))
-}
-
-/// The ids of the rows descending from the rows `ids` and, unless None, from topic `topic` (0012 spec 3), in any state.
-fn descendants(conn: &Connection, ids: &[i64], topic: Option<&str>) -> rusqlite::Result<Vec<i64>> {
-    let mut st = conn.prepare_cached(&format!("{} SELECT id FROM down", db::DESCENDANTS))?;
-    st.query_map(named_params! {":ids": format!("[{}]", id_list(ids)), ":topic": topic}, |r| r.get(0))?.collect()
 }
 
 // ---- keys ----
@@ -2083,7 +2063,6 @@ pub(crate) fn leave_summaries(conn: &Connection, host: &str, session: &str, w: i
     let list = id_list(&ids);
     conn.execute(&format!("UPDATE handoff_item SET source_memory_id = NULL WHERE source_memory_id IN ({list})"), [])?;
     conn.execute(&format!("UPDATE handoff SET goal_source = NULL WHERE goal_source IN ({list})"), [])?;
-    conn.execute(&format!("DELETE FROM memory_source WHERE source_id IN ({list})"), [])?;
     conn.execute(&format!("UPDATE memory SET conflict_id = NULL WHERE aside = 0 AND conflict_id IN ({list})"), [])?;
     conn.execute(&format!("DELETE FROM memory WHERE id IN ({list})"), [])?;
     for thread in gone.iter().filter_map(|g| g.2).collect::<std::collections::BTreeSet<_>>() {
@@ -2331,13 +2310,6 @@ pub(crate) fn id_list(ids: &[i64]) -> String {
     ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// The project's checkpoints descending from the chain (by id) or its topic, in any state.
-fn dependents(tx: &Transaction, project: &str, f: &Found) -> rusqlite::Result<Vec<Row>> {
-    let ids: Vec<i64> = f.chain.iter().map(|r| r.id).collect();
-    let down = descendants(tx, &ids, f.topic.as_deref())?;
-    meta_rows(tx, &format!("m.project_id = ?1 AND m.kind = 'checkpoint' AND m.id IN ({})", id_list(&down)), &[&project])
-}
-
 /// The `text` tombstone keys of the items without a topic among `ids`, one row's text at a time.
 fn text_keys(tx: &Connection, ids: &[i64]) -> rusqlite::Result<std::collections::BTreeSet<String>> {
     tx.prepare(&format!("SELECT title, body FROM memory WHERE id IN ({}) AND topic_key IS NULL AND kind <> 'checkpoint'", id_list(ids)))?
@@ -2345,7 +2317,7 @@ fn text_keys(tx: &Connection, ids: &[i64]) -> rusqlite::Result<std::collections:
         .collect()
 }
 
-fn tombstones(tx: &Transaction, project: &str, f: &Found, deps: &[Row], now: i64, until: i64) -> rusqlite::Result<()> {
+fn tombstones(tx: &Transaction, project: &str, f: &Found, now: i64, until: i64) -> rusqlite::Result<()> {
     let put = |kind: &str, key: &str| {
         tx.execute(
             "INSERT INTO tombstone(project_id, key_type, key, at_ms, until_ms) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -2360,7 +2332,7 @@ fn tombstones(tx: &Transaction, project: &str, f: &Found, deps: &[Row], now: i64
     for key in text_keys(tx, &f.chain.iter().map(|r| r.id).collect::<Vec<_>>())? {
         put("text", &key)?;
     }
-    for e in f.chain.iter().chain(deps).filter_map(|r| r.event_id.as_deref()) {
+    for e in f.chain.iter().filter_map(|r| r.event_id.as_deref()) {
         put("event", &event_key(e))?;
     }
     Ok(())
@@ -2464,8 +2436,7 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
                 }
             }
         }
-        let deps = dependents(&tx, project, &f)?;
-        let mut affected: Vec<&Row> = f.chain.iter().chain(&deps).filter(|r| r.state != "forgotten").collect();
+        let mut affected: Vec<&Row> = f.chain.iter().filter(|r| r.state != "forgotten").collect();
         affected.sort_by_key(|r| r.id);
         let target_text = match target {
             Target::Id(id) => format!("id:{id}"),
@@ -2473,12 +2444,9 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
         };
         let list: Vec<String> = affected.iter().map(|r| format!("{}:{}", r.id, r.state)).collect();
         let token = sha256_hex(format!("forget|{project}|{target_text}|{}", list.join(",")).as_bytes())[..16].to_string();
-        let mut others: Vec<i64> = deps.iter().filter(|r| r.state != "forgotten").map(|r| r.id).collect();
-        others.sort_unstable();
-        match confirm {
-            Some(t) if t != token => return Ok(ForgetOutcome::Plan { others, token, changed: true }),
-            None if !others.is_empty() => return Ok(ForgetOutcome::Plan { others, token, changed: false }),
-            _ => {}
+        // nothing outside the chain can be affected, so only a token that no longer fits gets a plan
+        if confirm.is_some_and(|t| t != token) {
+            return Ok(ForgetOutcome::Plan { others: Vec::new(), token, changed: true });
         }
         let mark = |r: &Row| {
             tx.execute(
@@ -2491,16 +2459,7 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
             mark(r)?;
             forgotten.push(r.id);
         }
-        let (mut cascade, mut superseded) = (Vec::new(), Vec::new());
-        for r in deps.iter().filter(|r| r.state != "forgotten") {
-            mark(r)?;
-            if r.state == "active" {
-                cascade.push((r.id, r.title.clone()));
-            } else {
-                superseded.push(r.id);
-            }
-        }
-        tombstones(&tx, project, &f, &deps, now, now + ms(s.retention_grace))?;
+        tombstones(&tx, project, &f, now, now + ms(s.retention_grace))?;
         // the evidence of a forgotten row never comes back with a restore
         tx.execute(&format!("DELETE FROM decision_attest WHERE memory_id IN ({})", id_list(&f.chain.iter().map(|r| r.id).collect::<Vec<_>>())), [])?;
         for r in f.chain.iter().filter(|r| r.standing && r.state == "active") {
@@ -2525,7 +2484,7 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
             forgotten_now(&tx, project)?;
             reach.turns_consumed = crate::summarizer::turn::consume_reached(&tx, &set, ms(s.retention_checkpoint))?;
         }
-        Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade, superseded })
+        Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade: Vec::new(), superseded: Vec::new() })
     })()?;
     tx.commit()?;
     Ok((out, reach))
@@ -2619,8 +2578,7 @@ pub struct Purged {
 
 pub const PURGE_INCOMPLETE: &str = "Data may remain in the DB files (.db, -wal). Close other programs that have the DB open and run `membaton prune`.";
 
-/// What `forget --purge` would delete (0005 spec section 2), deleting nothing: the chain and every dependent
-/// checkpoint in any state; `tombstone_until` when the target leaves a topic or event tombstone.
+/// What `forget --purge` would delete (0005 spec section 2), deleting nothing: the chain in any state; `tombstone_until` when the target leaves a topic or event tombstone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgePlan {
     pub rows: Vec<Row>,
@@ -2635,11 +2593,8 @@ pub fn purge_plan(conn: &mut Connection, project: &str, target: Target, s: &Sett
     let plan = match resolve(&tx, project, &target, Trust::User, now, s)? {
         None => None,
         Some(f) => {
-            let deps = dependents(&tx, project, &f)?;
-            let keys = f.chain.iter().any(|r| r.kind != "checkpoint") || f.chain.iter().chain(&deps).any(|r| r.event_id.is_some());
-            let mut rows = f.chain;
-            rows.extend(deps);
-            Some(PurgePlan { rows, tombstone_until: keys.then(|| now + ms(s.retention_grace)), documents: crate::handoff::documents(&tx, project)? })
+            let keys = f.chain.iter().any(|r| r.kind != "checkpoint" || r.event_id.is_some());
+            Some(PurgePlan { rows: f.chain, tombstone_until: keys.then(|| now + ms(s.retention_grace)), documents: crate::handoff::documents(&tx, project)? })
         }
     };
     tx.commit()?;
@@ -2654,8 +2609,7 @@ pub enum PurgeOutcome {
     Done(Purged),
 }
 
-/// Section 6 item 6, `forget --purge` (CLI only): physically deletes the chain and every dependent
-/// checkpoint regardless of state, and the `memory_source` rows pointing at them; leaves tombstones.
+/// Section 6 item 6, `forget --purge` (CLI only): physically deletes the chain regardless of state; leaves tombstones.
 pub fn purge(conn: &mut Connection, project: &str, target: Target, s: &Settings, w: i64) -> rusqlite::Result<Option<Purged>> {
     Ok(match purge_inner(conn, project, target, None, s, w)? {
         PurgeOutcome::Done(p) => Some(p),
@@ -2678,8 +2632,7 @@ fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Op
         tx.commit()?;
         return Ok(PurgeOutcome::NotFound);
     };
-    let deps = dependents(&tx, project, &f)?;
-    let ids: Vec<i64> = f.chain.iter().chain(&deps).map(|r| r.id).collect();
+    let ids: Vec<i64> = f.chain.iter().map(|r| r.id).collect();
     let sorted = |v: &[i64]| {
         let mut v = v.to_vec();
         v.sort_unstable();
@@ -2692,15 +2645,7 @@ fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Op
         tx.commit()?; // keeps the clock state
         return Ok(PurgeOutcome::Changed);
     }
-    tombstones(&tx, project, &f, &deps, now, now + ms(s.retention_grace))?;
-    tx.execute(
-        &format!(
-            "DELETE FROM memory_source WHERE memory_id IN (SELECT id FROM memory WHERE project_id = ?1)
-               AND (source_id IN ({0}) OR (?2 IS NOT NULL AND source_topic = ?2))",
-            id_list(&ids)
-        ),
-        params![project, f.topic],
-    )?;
+    tombstones(&tx, project, &f, now, now + ms(s.retention_grace))?;
     tx.execute(&format!("DELETE FROM memory WHERE id IN ({})", id_list(&ids)), [])?;
     // a document may hold a copy of the purged text: every document of the project is cleared, and the closed turns that could write
     // it back are consumed without a summary, in this transaction (0028 spec 8)
@@ -2823,7 +2768,6 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
         .collect::<Result<_, _>>()?;
     // one bound list for every step (never a growing statement)
     let list = serde_json::to_string(&ids).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-    let children = relink(&tx, &gone, &ids, &list, grace, standing_grace, n.now)?;
     let threads: Vec<i64> = tx
         .prepare("SELECT DISTINCT thread FROM memory WHERE id IN (SELECT value FROM json_each(?1)) AND thread IS NOT NULL")?
         .query_map([&list], |r| r.get(0))?
@@ -2833,7 +2777,6 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
         settle(&tx, thread, n.now)?;
     }
     let documents = crate::handoff::prune(&tx, n.now, grace, ms(loaded.settings.retention_checkpoint))?;
-    db::trim_missing_sources(&tx, Some(&children))?;
     tx.execute("DELETE FROM metrics WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     let old = n.now - AUX_RETENTION;
@@ -2884,27 +2827,6 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
     meta_put(&tx, "last_prune_ms", Some(n.now))?;
     tx.commit()?;
     Ok(PruneOutcome::Done { deleted, complete: cleanup(conn, deleted + tombs + documents > 0)? })
-}
-
-/// Prune relink (0012 spec 3): each row the prune deletes, in ascending `seq`, gives each child (a row naming it) every
-/// parent of its own that exists and survives this prune, and every parent row with a topic (an anchor). A parent this
-/// prune deletes is older, so its own parents already reached the row. The child keeps its row naming the deleted one.
-/// `ids` are the due rows (ascending `seq`) and `list` the same ids as one JSON array for the bound steps. Returns the children: the checkpoints the missing-source cleanup then trims.
-fn relink(tx: &Transaction, gone: &dyn Fn(&str) -> String, ids: &[i64], list: &str, grace: i64, standing_grace: i64, now: i64) -> rusqlite::Result<Vec<i64>> {
-    let mut link = tx.prepare(&format!(
-        "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
-         SELECT c.memory_id, p.source_id, p.source_topic, p.source_title
-         FROM memory_source c JOIN memory_source p ON p.memory_id = c.source_id
-         WHERE c.source_id = ?3 AND (p.source_topic IS NOT NULL OR EXISTS(SELECT 1 FROM memory e WHERE e.id = p.source_id AND NOT {}))
-         ON CONFLICT(memory_id, source_id) DO NOTHING",
-        gone("e")
-    ))?;
-    for m in ids {
-        link.execute(params![grace, now, m, standing_grace])?;
-    }
-    tx.prepare("SELECT DISTINCT memory_id FROM memory_source WHERE source_id IN (SELECT value FROM json_each(?1))")?
-        .query_map([list], |r| r.get(0))?
-        .collect()
 }
 
 // ---- retention apply ----

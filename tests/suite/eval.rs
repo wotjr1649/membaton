@@ -81,28 +81,21 @@ fn rand_from(set: &[u8], n: usize) -> String {
 // ---- 1. Lifetime ----
 
 #[test]
-fn lifetime_add_forget_cascade_list_restore_and_agent_rejected() {
+fn lifetime_add_forget_list_restore_and_agent_rejected() {
     let env = Env::start();
     let p = project();
     session(&env, &p, "s1");
     let d = ok(&env, "decision-add", json!({"cwd": cwd(&p), "topic": "auth", "title": "use tokens", "body": "rule"}))["id"].as_i64().unwrap();
-    let c = legacy_checkpoint(&env, "s1", "built on the rule", &[d]);
-    // 0012 spec 5: a plan naming the checkpoint it would also hide, then the forget confirmed with its token
-    let plan = ok(&env, "forget", json!({"cwd": cwd(&p), "id": d}));
-    assert_eq!((plan["would_hide"].clone(), plan["ids"].clone()), (json!(1), json!([c])), "{plan}");
-    let f = ok(&env, "forget", json!({"cwd": cwd(&p), "id": d, "confirm": plan["confirm"]}));
+    let f = ok(&env, "forget", json!({"cwd": cwd(&p), "id": d}));
     assert_eq!((f["root_id"].as_i64(), f["forgotten"].clone()), (Some(d), json!([d])));
-    assert_eq!(f["cascade"], json!([{"id": c, "title": "built on the rule"}]), "storage.md 5: the cascade");
     let all = ok(&env, "list", json!({"cwd": cwd(&p), "all": true}))["rows"].clone();
-    for id in [d, c] {
-        let r = all.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
-        assert!(r["state"] == "forgotten" && r["forget_root_id"] == d && r["restorable_until"].is_i64(), "{r}");
-    }
+    let r = all.as_array().unwrap().iter().find(|r| r["id"] == d).unwrap();
+    assert!(r["state"] == "forgotten" && r["forget_root_id"] == d && r["restorable_until"].is_i64(), "{r}");
     assert_eq!(ok(&env, "list", json!({"cwd": cwd(&p)}))["rows"], json!([]), "forgotten rows leave recall");
     let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": "auth", "title": "agent rewrite", "body": "x"}), None, Some("s1"));
     assert!(err && text.contains(policy::FORGOTTEN_TOPIC), "storage.md 3.3: {text}");
-    assert_eq!(ok(&env, "restore", json!({"cwd": cwd(&p), "root_id": d}))["restored"], json!([d, c]));
-    assert_eq!(q(&env, &format!("SELECT count(*) FROM memory WHERE id IN ({d},{c}) AND state='active'")), 2);
+    assert_eq!(ok(&env, "restore", json!({"cwd": cwd(&p), "root_id": d}))["restored"], json!([d]));
+    assert_eq!(q(&env, &format!("SELECT count(*) FROM memory WHERE id={d} AND state='active'")), 1);
     assert_eq!(q(&env, "SELECT count(*) FROM tombstone"), 0, "restore removes the tombstone");
     let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": "auth", "title": "agent rewrite", "body": "x"}), None, Some("s1"));
     assert!(err && text.contains(policy::USER_DECISION), "a restored CLI decision still refuses agents: {text}");
@@ -215,7 +208,6 @@ fn purge_with_redaction_off_leaves_no_fragment() {
     let mut ids = Vec::new();
     for (i, s) in secrets.iter().enumerate() {
         let d = ok(&env, "decision-add", json!({"cwd": cwd(&p), "topic": format!("purge-{i}"), "title": format!("title {s}"), "body": format!("body {s} end")}))["id"].as_i64().unwrap();
-        legacy_checkpoint(&env, "s1", &format!("cites {i}"), &[d]);
         ids.push(d);
     }
     let topic = rand_letters(8);
@@ -226,14 +218,13 @@ fn purge_with_redaction_off_leaves_no_fragment() {
     }
     for id in ids.iter().chain([&t]) {
         let v = purge_by_plan(&env, &p, *id);
-        assert!(v["complete"] == true && v["deleted"].as_array().unwrap().len() == if *id == t { 1 } else { 2 }, "{v}");
+        assert!(v["complete"] == true && v["deleted"].as_array().unwrap().len() == 1, "{v}");
     }
     for s in &secrets {
         assert!(!in_files(&env, s), "after its purge: {s}");
     }
     assert_eq!(q(&env, &format!("SELECT count(*) FROM tombstone WHERE key_type='topic' AND key='{key}'")), 1);
     assert_eq!(q(&env, &format!("SELECT count(*) FROM memory WHERE instr(coalesce(topic_key,'') || norm_text, '{topic}') > 0")), 0);
-    assert_eq!(q(&env, &format!("SELECT count(*) FROM memory_source WHERE instr(coalesce(source_topic,'') || source_title, '{topic}') > 0")), 0);
     assert!(in_files(&env, &topic), "the tombstone holds the topic key until its until_ms");
     // reading: retention.grace is 1h in this test, so the tombstone's until_ms passes inside the 1-day normal clock band
     env.set_vars(&[("MEMBATON_TEST_NO_REDACT", "1"), ("MEMBATON_TEST_CLOCK_OFFSET_MS", &(2 * H).to_string())]);

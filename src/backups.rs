@@ -468,7 +468,7 @@ mod tests {
             format!("{DB}.v7--{OLD}.bak"),
             format!("{DB}.v07-{OLD}.bak"),
             format!("{DB}.v0-{OLD}.bak"),
-            format!("{DB}.v20-{OLD}.bak"),
+            format!("{DB}.v22-{OLD}.bak"),
             format!("{DB}.v21-{OLD}.bak"),
             format!("{DB}.v4294967296-{OLD}.bak"),
             format!("{DB}.v-{OLD}.bak"),

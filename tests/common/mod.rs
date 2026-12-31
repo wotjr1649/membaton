@@ -301,8 +301,25 @@ pub const DROPPED_12: [(&str, &str); 13] = [
     ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
 ];
 
+/// Gives a schema 21 database back what step 21 dropped (0089), empty, for migration fixtures on a database that the product itself created.
+pub fn to_schema_20(conn: &Connection) {
+    if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("21") {
+        return;
+    }
+    conn.execute_batch(
+        "CREATE TABLE memory_source(memory_id INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE, source_id INTEGER NOT NULL, source_topic TEXT,
+           source_title TEXT NOT NULL, PRIMARY KEY(memory_id, source_id));
+         CREATE INDEX memory_source_by_source ON memory_source(source_id);
+         CREATE INDEX memory_source_by_topic ON memory_source(source_topic) WHERE source_topic IS NOT NULL;
+         CREATE INDEX memory_ckpt_session ON memory(project_id, worktree_id, host, session_id, seq) WHERE kind='checkpoint' AND state='active';
+         UPDATE meta SET v='20' WHERE k='schema_version';",
+    )
+    .unwrap();
+}
+
 /// Takes back what schema 20 added (0065 P2), for migration fixtures.
 pub fn to_schema_19(conn: &Connection) {
+    to_schema_20(conn);
     if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() != Some("20") {
         return;
     }
@@ -592,6 +609,12 @@ pub fn to_schema_4(conn: &Connection) {
     )
     .unwrap();
 }
+
+/// The descendants of the rows `:ids` (a JSON array) and, unless `:topic` is NULL, of that topic (0012 spec 3), as a CTE `down(id)`: the
+/// product's query until 0089, for the tests of the schema steps that made its index.
+pub const DESCENDANTS: &str = "WITH RECURSIVE down(id) AS (SELECT memory_id FROM memory_source
+  WHERE source_id IN (SELECT value FROM json_each(:ids)) OR (:topic IS NOT NULL AND source_topic = :topic)
+  UNION SELECT s.memory_id FROM memory_source s JOIN down ON s.source_id = down.id)";
 
 pub mod harness;
 pub mod ident;

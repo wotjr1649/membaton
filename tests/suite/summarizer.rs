@@ -6811,8 +6811,6 @@ fn p6_a_conflict_quote_verified_in_a_sent_typed_span_flags_the_listed_decision_a
     assert_eq!(standing_events(&lab), [(id, "flagged".to_string())]);
     // (the answer has no decisions list any more: the edit holds no reference at all; compile-only change of part 1, see the report)
     assert_eq!(lab.edits(), 1);
-    let sources: i64 = lab.core.conn().query_row("SELECT count(*) FROM memory_source", [], |r| r.get(0)).unwrap();
-    assert_eq!(sources, 0, "a reference is no source and no cascade link");
 }
 
 #[test]
