@@ -7,4 +7,5 @@
 - P1 (schema 21, the load tests' speed): step review **ACCEPT** at 86d4533 with five minor points and a nit, all on tests; they are taken in P2.
 - P2 (tools, command line, the code that goes) is built. The tools' catalog falls from 1,335 to 1,268 estimated tokens. Two tests of the summarizer's input fail on the first day of each month, on any code: they gave a session the start `@1`, which git reads as that day; the tests are mended.
 - P2: step review **ACCEPT** at 3b327f0 with one minor point and six nits, taken in P3 but for the list's cost of a kind that is gone, which is that of any kind without rows.
-- Next: P3.
+- P3: the contracts and the README are at schema 21, the points of P2's review taken.
+- Next: the final review, the whole `cargo test`, the load tests, then the push. P4 (the harness of E11 on today's build) is being prepared with a stand-in.
