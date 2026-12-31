@@ -1076,8 +1076,8 @@ def selfcheck(check, tmp):
     check("part: a killed run whose test home is gone: no count once a prompt was sent, none spent before", (first_try, no_home(), gone_home()), ("its test home is gone", [(f"{o[1]} 1", 0)], 0))
     E["Rep"].count_records(early := types.SimpleNamespace(mbhome=root / "nowhere", out={}))
     check("a run that ended before its daemon started has made no call", (early.out["provider_calls"], early.out["cut"]), (0, False))
-    check("part: E11's caps, 48 runs and 150 calls for the two runs of 0089", (M["CAPS"]["e11"], part("p5b", {f"{p} {i}": [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for p in ("claude-codex", "codex-claude") for i in range(1, 9)}, "e11", spent=[lost_one] * 24)[:2], part("p6b", {f"claude-codex {i}": [{"provider_calls": 19}] for i in range(1, 9)}, "e11")[:2]),
-          ({"change": "0089", "runs": 48, "calls": 150}, (13, "setup: the cap of the part: 37 runs, 74 calls"), (7, "setup: the cap of the part: 7 runs, 133 calls")))
+    check("part: E11's caps, 48 runs and 200 calls for the two runs of 0089", (M["CAPS"]["e11"], part("p5b", {f"{p} {i}": [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for p in ("claude-codex", "codex-claude") for i in range(1, 9)}, "e11", spent=[lost_one] * 24)[:2], part("p6b", {f"claude-codex {i}": [{"provider_calls": 27}] for i in range(1, 9)}, "e11")[:2]),
+          ({"change": "0089", "runs": 48, "calls": 200}, (13, "setup: the cap of the part: 37 runs, 74 calls"), (7, "setup: the cap of the part: 7 runs, 189 calls")))
 
     def capped(room, faults=()):
         """The stop inside a run: one call in the log, "room" calls left."""

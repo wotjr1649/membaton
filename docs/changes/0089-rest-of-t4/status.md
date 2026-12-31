@@ -8,4 +8,6 @@
 - P2 (tools, command line, the code that goes) is built. The tools' catalog falls from 1,335 to 1,268 estimated tokens. Two tests of the summarizer's input fail on the first day of each month, on any code: they gave a session the start `@1`, which git reads as that day; the tests are mended.
 - P2: step review **ACCEPT** at 3b327f0 with one minor point and six nits, taken in P3 but for the list's cost of a kind that is gone, which is that of any kind without rows.
 - P3: the contracts and the README are at schema 21, the points of P2's review taken.
-- Next: the final review, the whole `cargo test`, the load tests, then the push. P4 (the harness of E11 on today's build) is being prepared with a stand-in.
+- Checks: final review **ACCEPT** at 61d36f8, its six points taken after it. The whole `cargo test` passed. Load tests: 16 of 17 passed; memory off of 1,000 items was over its bound of 1 s once. It was not run again to pass (spec 6), and the owner is told the time. Measured apart in 48 runs it was always inside the bound, no slower than the code before 0088, also beside a busy processor: it is not this change, and the cause of the one slow run is not found.
+- P4: the harness of E11 is brought up to today's build, review **ACCEPT** at c4a08ba; its two minor points are taken (the cap is 200 calls for both runs, so that a missed state can be repeated; the start scripts want a clean tree). Its self-checks pass, and both summarizers ran through with a stand-in.
+- Next: the owner's approval of the two paid runs of E11, then their verdict. Nothing is released.

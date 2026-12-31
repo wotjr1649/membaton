@@ -111,7 +111,7 @@ PARTS = {"cases": CASES, "steps": STEPS, "e10": E10, "e11": E11}
 READ = ("cases", "steps")  # judged by patterns and two readers; the others by records
 ONE_SUMMARY = 5  # the most calls of one summary that no log shows (first, other work, the question about an answer, language, check): logged together at its end, and never when it is stopped; an answer cut at the output limit is logged before it is asked for again
 STOP_AT = 12  # calls left at which a run is stopped: five that a summary may have made unlogged, seven for what begins before the next look (two of the five asked for again)
-CAPS = {"e10": {"change": "0062", "runs": 16, "calls": 100}, "e11": {"change": "0089", "runs": 48, "calls": 150}}  # e11 of 0089: both of its runs, one per summarizer, count here  # change: only what runs under a declaration of the same one spends counts
+CAPS = {"e10": {"change": "0062", "runs": 16, "calls": 100}, "e11": {"change": "0089", "runs": 48, "calls": 200}}  # e11 of 0089: both of its runs, one per summarizer, count here  # change: only what runs under a declaration of the same one spends counts
 MEASURED = {"result": Fraction(1, 16), "no_next": Fraction(8, 31)}  # what 0045 showed, for E10
 
 
