@@ -469,6 +469,27 @@ fn a_new_value_replaces_the_old_one_in_every_place_a_session_reads() {
     }
 }
 
+/// 0088 spec 1.2 and 1.5.5 on real runs: the entry that one summary wrote with the item goes with the next summary's correction, in one
+/// transaction with what that one adds: its own words about the old value stay.
+#[test]
+fn a_correction_takes_the_earlier_summarys_copy_and_leaves_what_the_same_answer_says() {
+    let s = S::new();
+    let copy = "Overdue invoices: follow up by email after 14 days";
+    s.run("chase overdue invoices after 14 days", answer_with(&[copy], &[item("decision", "Follow-up", "Overdue invoices are followed up after 14 days by email.")]));
+    let entries = |s: &S| -> Vec<String> {
+        let c = s.lab.core.conn();
+        let mut st = c.prepare("SELECT text FROM handoff_item ORDER BY id").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(entries(&s), [copy]);
+    let id = s.lab.n("SELECT id FROM memory WHERE state='active' AND kind='decision'");
+    let failed = "Overdue invoices followed up after 14 days by email: too late";
+    let mut a: Value = serde_json::from_str(&answer(&[correct(id, "Follow-up", "Overdue invoices are followed up after 7 days by email.")])).unwrap();
+    a["add"]["tried"] = json!([failed]);
+    s.run("14 days was too late, make it 7 days", a.to_string());
+    assert_eq!((s.live(), entries(&s)), (vec!["Overdue invoices are followed up after 7 days by email.".to_string()], vec![failed.to_string()]));
+}
+
 /// 0088 spec 1.5: an entry of another work of the project, by its basis and its position (in minutes after the lab's start), as the summary that
 /// wrote `item` added it.
 fn elsewhere(s: &S, item: i64, text: &str, basis: &str, at: i64) -> i64 {

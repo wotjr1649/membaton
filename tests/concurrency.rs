@@ -620,6 +620,31 @@ fn ten_thousand_items_answer_four_wordings_and_record_handoff_entries_beside_wri
                 let recorded: Option<i64> = db.query_row("SELECT source_memory_id FROM handoff_item WHERE work_id=(SELECT id FROM handoff WHERE worktree_id=?1) AND id=?2", params![wt, entry], |r| r.get(0)).unwrap();
                 assert_eq!(recorded, Some(item), "round {k}: entry {entry}");
             }
+            // 0088: an entry that a summary wrote with an item goes with its correction, for which every live item is compared with it
+            let copied = id_of(3000 + k);
+            let body = |day: &str| format!("overdue parcels are fetched by the courier on {day}, round {k}");
+            let said = format!("the courier fetches overdue parcels on monday, round {k}: parcels overdue are fetched");
+            {
+                let mut db = env.db();
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+                let n: i64 = tx.query_row("SELECT CAST(v AS INTEGER) FROM meta WHERE k='next_seq'", [], |r| r.get(0)).unwrap();
+                tx.execute("UPDATE meta SET v=?1 WHERE k='next_seq'", [n + 2]).unwrap();
+                tx.execute("UPDATE memory SET by_summary=1, session_id='sum', body=?2 WHERE id=?1", params![copied, body("monday")]).unwrap();
+                tx.execute("INSERT INTO handoff_rev(work_id, revision, actor, host, session_id, at_ms) SELECT id, ?2, 'summarizer', 'codex', 'sum', ?3 FROM handoff WHERE worktree_id=?1", params![wt, n, now]).unwrap();
+                tx.execute(
+                    "INSERT INTO handoff_item(id, work_id, section, text, host, session_id, written_ms, basis) SELECT ?2, id, 'agreed', ?3, 'codex', 'sum', ?4, 'agent' FROM handoff WHERE worktree_id=?1",
+                    params![wt, n + 1, said, now],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            let count = || -> i64 { env.db().query_row("SELECT count(*) FROM handoff_item WHERE text=?1", [&said], |r| r.get(0)).unwrap() };
+            assert_eq!(count(), 1);
+            let t = Instant::now();
+            call_ok(&env, Era::Init, "decision_upsert", json!({"id": copied, "title": title(3000 + k), "body": body("tuesday"), "words": ""}), "reader");
+            let correction = t.elapsed();
+            assert_eq!(count(), 0, "round {k}: the copy stayed");
+            eprintln!("0088 load, round {k}: a correction with a copy among {ITEMS} items {correction:?}");
             eprintln!("0034 load, round {k}: recall of four wordings {recall:?}, handoff_edit {edit:?}, {} writes meanwhile", written.load(Ordering::SeqCst) - before);
         }
     });

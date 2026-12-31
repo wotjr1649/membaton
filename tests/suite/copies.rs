@@ -12,7 +12,7 @@ use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// For each kind of entry the ids (case/number) of those that went and of those that stayed.
+/// For each kind of entry the ids (case/number, with a k for Korean) of those that went and of those that stayed.
 type Judged = BTreeMap<String, (Vec<String>, Vec<String>)>;
 
 const AGENT: Who<'static> = Who { actor: Actor::Agent, host: "codex", session: Some("S1") };
@@ -47,7 +47,7 @@ fn told(c: &mut Connection, text: (&str, &str)) -> i64 {
 }
 
 /// Retires an item on words of the user, as `memory_forget` with a quote does.
-fn retire(c: &mut Connection, id: i64, at: i64) {
+fn retire(c: &mut Connection, id: i64, revision: i64, at: i64) {
     c.execute(
         "INSERT OR IGNORE INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, transcript_path)
          VALUES ('codex', 'S1', 'w', 'p', 'x', 0, 0, 0, 0, 'T')",
@@ -56,7 +56,7 @@ fn retire(c: &mut Connection, id: i64, at: i64) {
     .unwrap();
     let bound = Bound { host: Host::Codex, session: "S1".into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: "T".into(), cand: None };
     let proof = Proof::Verified(Verified { chosen: false, strong: true, attest: "a".repeat(64), bound });
-    let g = Guard { host: "codex", session: Some("S1"), revision: Some(1), state: Some("active"), proof: Some(&proof) };
+    let g = Guard { host: "codex", session: Some("S1"), revision: Some(revision), state: Some("active"), proof: Some(&proof) };
     assert!(matches!(policy::retire_decision(c, "p", Target::Id(id), &g, &Settings::default(), at).unwrap(), DecisionRetire::Retired { .. }));
 }
 
@@ -86,14 +86,15 @@ fn judge(path: &std::path::Path) -> Judged {
                 let new = (text(&case["new"], "title"), text(&case["new"], "body"));
                 item(&mut d.conn, Trust::Agent, Some(id), (&new.0, &new.1), T0 + 2000);
             }
-            "retire" => retire(&mut d.conn, id, T0 + 2000),
+            "retire" => retire(&mut d.conn, id, 1, T0 + 2000),
             _ => {
                 forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &Settings::default(), T0 + 2000).unwrap();
             }
         }
         for (n, (id, e)) in entries.iter().enumerate() {
-            let kind = out.entry(if recorded.contains(id) { "recorded" } else { e["kind"].as_str().unwrap() }.into()).or_default();
-            let place = format!("{}/{}", case["id"].as_str().unwrap(), n + 1);
+            let kind = e["kind"].as_str().unwrap();
+            let kind = out.entry(if recorded.contains(id) { format!("recorded {kind}") } else { kind.into() }).or_default();
+            let place = format!("{}/{}{}", case["id"].as_str().unwrap(), n + 1, if case["lang"] == "ko" { "k" } else { "" });
             if there(&d.conn, *id) { kind.1.push(place) } else { kind.0.push(place) }
         }
     }
@@ -103,9 +104,10 @@ fn judge(path: &std::path::Path) -> Judged {
 /// The entries that had to stay and went, and (gone, all) of the copies.
 fn told_by(name: &str, judged: &Judged) -> (Vec<String>, (usize, usize)) {
     for (kind, (gone, left)) in judged {
-        println!("{name}: {kind}: went {} of {} {gone:?}", gone.len(), gone.len() + left.len());
+        let korean = |v: &[String]| v.iter().filter(|p| p.ends_with('k')).count();
+        println!("{name}: {kind}: went {} of {}, of them in Korean {} of {} {gone:?}", gone.len(), gone.len() + left.len(), korean(gone), korean(gone) + korean(left));
     }
-    let wrong = judged.iter().filter(|(k, _)| !["copy", "beside", "recorded"].contains(&k.as_str())).flat_map(|(_, v)| v.0.clone()).collect();
+    let wrong = judged.iter().filter(|(k, _)| !["copy", "beside"].contains(&k.as_str()) && !k.starts_with("recorded")).flat_map(|(_, v)| v.0.clone()).collect();
     let (gone, left) = &judged["copy"];
     (wrong, (gone.len(), gone.len() + left.len()))
 }
@@ -127,7 +129,10 @@ fn copies_go_and_what_still_holds_stays() {
 #[ignore = "judges the sealed cases, once"]
 fn the_sealed_cases_meet_the_marks() {
     let dir = std::path::PathBuf::from(std::env::var_os("MEMBATON_COPIES").expect("MEMBATON_COPIES names the folder"));
-    let (wrong, (gone, all)) = told_by("real", &judge(&dir.join("real.jsonl")));
+    let real = judge(&dir.join("real.jsonl"));
+    let (wrong, (gone, all)) = told_by("real", &real);
+    let stay: usize = real.iter().filter(|(k, _)| !["copy", "beside"].contains(&k.as_str()) && !k.starts_with("recorded")).map(|(_, v)| v.0.len() + v.1.len()).sum();
+    assert!(all >= 80 && stay >= 60, "too few cases to judge by: {all} must go, {stay} stay");
     let (wrong_free, _) = told_by("free", &judge(&dir.join("free.jsonl")));
     assert!(wrong.len() <= 1 && wrong_free.len() <= 1, "went: {wrong:?}, {wrong_free:?}");
     assert!(gone * 2 >= all, "{gone} of {all} copies went");
@@ -150,11 +155,14 @@ fn copies_are_looked_for_in_agreed_and_tried_of_every_live_document_and_cost_one
     c.execute("UPDATE handoff SET ended_ms = ?1, ended_by = 'user' WHERE worktree_id = 'w2'", [T0 + 1500]).unwrap();
     let expired = note(c, "w3", Section::Agreed, COPY);
     c.execute("UPDATE handoff SET expires_ms = ?1 WHERE worktree_id = 'w3'", [T0 + 1500]).unwrap();
+    let of_itself = note(c, "w4", Section::Agreed, COPY);
+    note(c, "w4", Section::Next, "write the invoice text");
+    c.execute("UPDATE handoff_item SET expires_ms = ?1 WHERE id = ?2", [T0 + 1500, of_itself]).unwrap();
     let revisions = |c: &Connection| c.query_row("SELECT count(*) FROM handoff_rev r JOIN handoff h ON h.id = r.work_id WHERE h.worktree_id = 'w1'", [], |r| r.get::<_, i64>(0)).unwrap();
     let before = revisions(c);
     item(c, Trust::Agent, Some(id), NEW, T0 + 2000);
     assert_eq!([agreed, tried, recorded, ended].map(|i| there(c, i)), [false; 4]);
-    assert!(kept.iter().chain([&expired]).all(|i| there(c, *i)), "tasks, and a document that has expired, are left alone");
+    assert!(kept.iter().chain([&expired, &of_itself]).all(|i| there(c, *i)), "tasks, and what has expired, are left alone");
     assert_eq!(revisions(c), before + 1);
 }
 
@@ -230,8 +238,14 @@ fn a_rule_of_the_user_goes_only_with_the_users_correction_or_forget() {
         assert_eq!((there(&d.conn, entry), reach.entries_removed), (stays, usize::from(!stays)), "forgotten: {basis} {trust:?}");
     }
     let (mut d, id, entry) = set("user");
-    retire(&mut d.conn, id, T0 + 2000);
+    retire(&mut d.conn, id, 1, T0 + 2000);
     assert!(!there(&d.conn, entry), "a retirement has the user's words");
+    // also when it says an earlier row, which an agent's correction left in the document
+    let (mut d, id, entry) = set("user");
+    let new = item(&mut d.conn, Trust::Agent, Some(id), NEW, T0 + 2000);
+    assert!(there(&d.conn, entry));
+    retire(&mut d.conn, new, 2, T0 + 3000);
+    assert!(!there(&d.conn, entry), "a copy of an earlier row");
 }
 
 #[test]
@@ -252,7 +266,7 @@ fn an_item_held_until_the_write_that_replaced_it() {
     assert_eq!(policy::replaced_by(c, a).unwrap(), None);
     // retired
     let r = item(c, Trust::Agent, None, ("Paper", "The printer takes A4 paper."), T0 + 9500);
-    retire(c, r, T0 + 9600);
+    retire(c, r, 1, T0 + 9600);
     assert_eq!(policy::replaced_by(c, r).unwrap(), None);
     // expired, settled by the write that starts the chain again
     let git = GitState::unknown();

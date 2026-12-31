@@ -67,19 +67,20 @@ fn entries(conn: &Connection, project: &str, chains: &[Option<i64>], now: i64) -
     .collect()
 }
 
-/// The live items of the project that are in none of `chains` (0088 spec 1.5.4).
-fn others(conn: &Connection, project: &str, chains: &[Option<i64>], now: i64) -> rusqlite::Result<Vec<Text>> {
-    let mut st = conn.prepare_cached("SELECT thread, title, body FROM memory WHERE project_id = ?1 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?2")?;
-    let rows = st.query_map(params![project, now], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
-    rows.filter_map(|r| r.map(|(thread, title, body)| (!chains.contains(&thread)).then(|| Text::new(&title, &body))).transpose()).collect()
+/// The live items of the project but for those of `chain` and the rows `gone` (0088 spec 1.5.4).
+fn others(conn: &Connection, project: &str, chain: Option<i64>, gone: &[i64], now: i64) -> rusqlite::Result<Vec<Text>> {
+    let mut st = conn.prepare_cached("SELECT id, thread, title, body FROM memory WHERE project_id = ?1 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?2")?;
+    let rows = st.query_map(params![project, now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+    let left = |id: i64, thread: Option<i64>| !gone.contains(&id) && (chain.is_none() || thread != chain);
+    rows.filter_map(|r| r.map(|(id, thread, title, body)| left(id, thread).then(|| Text::new(&title, &body))).transpose()).collect()
 }
 
-/// The ids of `found` that no live item of another chain says too.
-fn alone(conn: &Connection, project: &str, chains: &[Option<i64>], found: Vec<&Entry>, now: i64) -> rusqlite::Result<Vec<i64>> {
+/// The ids of `found` that no other live item says too.
+fn alone(conn: &Connection, project: &str, chain: Option<i64>, gone: &[i64], found: Vec<&Entry>, now: i64) -> rusqlite::Result<Vec<i64>> {
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let others = others(conn, project, chains, now)?;
+    let others = others(conn, project, chain, gone, now)?;
     Ok(found.into_iter().filter(|e| !others.iter().any(|o| o.said_by(e))).map(|e| e.id).collect())
 }
 
@@ -156,7 +157,8 @@ pub(crate) struct Correction<'a> {
     pub user: bool,
     /// The typed spans of the prompts a summary was sent: a new value that one of them holds is the user's too.
     pub typed: &'a [String],
-    /// The source of a summary's write, the close of its group's last turn with its number: an entry of a later position stays.
+    /// The source of a summary's write, the close of its group's last turn with its number: an entry that this summary said or said again, and one
+    /// of a later position, stays.
     pub until: Option<(i64, i64)>,
 }
 
@@ -183,7 +185,7 @@ pub(crate) fn corrected(conn: &Connection, project: &str, thread: i64, old: &[&R
         let goes = |e: &&Entry| {
             let has: Vec<&String> = e.words.iter().collect();
             was.said_by(e)
-                && by.until.is_none_or(|at| e.at <= at)
+                && by.until.is_none_or(|at| e.at < at)
                 && places.iter().any(|(gone, came, p)| {
                     let kept = |w: &&&String| !short(w) && !is_in(w, gone) && !gone.iter().any(|g| is_in(g, &[w])) && is_in(w, &before);
                     // the user's own word for the value, and one of the item's words beside it
@@ -196,7 +198,7 @@ pub(crate) fn corrected(conn: &Connection, project: &str, thread: i64, old: &[&R
         };
         found.extend(entries.iter().filter(goes));
     }
-    let mut ids = alone(conn, project, &[Some(thread)], found, now)?;
+    let mut ids = alone(conn, project, Some(thread), &[], found, now)?;
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
@@ -220,7 +222,7 @@ pub(crate) fn withdrawn(conn: &Connection, project: &str, gone: &[i64], user: bo
     }
     let entries = entries(conn, project, &chains, now)?;
     let found = entries.iter().filter(|e| (user || !e.user) && texts.iter().any(|t| t.said_by(e))).collect();
-    alone(conn, project, &chains, found, now)
+    alone(conn, project, None, gone, found, now)
 }
 
 #[cfg(test)]

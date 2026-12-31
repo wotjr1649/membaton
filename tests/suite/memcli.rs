@@ -122,6 +122,14 @@ fn show_prints_since_when_an_items_claim_holds() {
     let mut ui = Script::default();
     assert!(memcli::show(&mut call, &mut ui, "D:/p", 7).unwrap());
     assert_eq!(&ui.lines[2..], ["Verification: unverified; recorded by codex session s at 1970-01-01 00:01 UTC", "since 1970-01-01 00:00 UTC"]);
+    // 0088 spec 3: a superseded one also says until when, and what took its place
+    let mut call = |_: &str, _: Value| {
+        Ok(json!({"id": 7, "kind": "fact", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 0, "topic": null, "text": "t", "verification": "unverified",
+            "origin": {"host": "codex", "session": "s", "recorded_ms": 60_000}, "since_ms": 0, "until_ms": 120_000, "replaced_by": 9}))
+    };
+    let mut ui = Script::default();
+    assert!(memcli::show(&mut call, &mut ui, "D:/p", 7).unwrap());
+    assert_eq!(ui.lines[3], "since 1970-01-01 00:00 UTC until 1970-01-01 00:02 UTC, replaced by 9");
 }
 
 #[test]
