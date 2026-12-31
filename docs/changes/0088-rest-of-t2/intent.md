@@ -1,6 +1,6 @@
 # 0088 The rest of T2: Intent
 
-T2 of the [knowledge core](../0032-general-memory/plan.md#stages-after-this-change) has been open since [U251](../../specs/decisions.md#u251). The summarizer writes and corrects items; what is left is small, and this change ends it.
+T2 of the [knowledge core](../0032-general-memory/plan.md#stages-after-this-change) has been open since [U251](../../specs/decisions.md#u251). The summarizer writes and corrects items; what is left is small, and this change does all of it but the report on cost.
 
 Three things a user can meet today:
 
@@ -10,6 +10,6 @@ Three things a user can meet today:
 
 And one thing is not known: whether search finds enough with the search words that the product itself writes, asked by questions that another vendor's model wrote. All questions and words so far come from one vendor.
 
-The result: stale copies in other words go with their item, agents are asked for search words, `show` says until when an item held, E1 is judged again, and every T2 scenario has its verdict. The instruction of the summarizer does not change, so what [0086](../0086-luna-accuracy/status.md) proved stays proved.
+The result: stale copies in other words go with their item where nothing that still holds is lost, agents are asked for search words, `show` says until when an item held, E1 is judged again, and every T2 scenario has its verdict. The instruction of the summarizer does not change, so what [0086](../0086-luna-accuracy/status.md) proved stays proved.
 
 Not in this change: a relation from item to item and times that the talk states ([U360](../../specs/decisions.md#u360)), search words written for old items ([U368](../../specs/decisions.md#u368)), the cap on cost, which needs 14 days of use ([U243](../../specs/decisions.md#u243)), T4, a release, and the update of the owner's PC.
