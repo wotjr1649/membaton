@@ -25,7 +25,7 @@ A *checkpoint* is a row of `memory` with the kind `checkpoint`. An *item* is eve
 
 ## 3. Command line
 
-- `forget`: no plan and no `--confirm` for a forget; giving `--confirm` without `--purge` is a usage error that says so. The purge keeps its plan and its token, which now cover the chain alone.
+- `forget`: no plan and no `--confirm` for a forget; giving `--confirm` without `--purge` is a usage error that says so. The purge keeps its plan, its question and the check that the planned rows are still the same, which now cover the chain alone. A daemon from before the update can still answer a forget with a plan: the command then says that nothing was forgotten and that the daemon is to be stopped, and ends with exit code 1.
 - `show` and `list` lose what they print for checkpoints; `Sources:` goes. The waits line of doctor loses the retries after a removed checkpoint, whose reason nothing writes any more.
 - The admin routes answer in the same way; the forget's answer also loses `cascade` and `superseded`. The API level stays 3, so a command line of another version still talks to the daemon ([daemon](../../specs/daemon.md)): the admin forget takes `confirm` and ignores it, as `memory_forget` does.
 

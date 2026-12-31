@@ -5,4 +5,5 @@
 - Spec audit: HOLD at 3852776 with one major finding (the tests of the older schema steps would have lost their assertions) and eleven minor; all taken.
 - The spec audit is **PASS** at f13bd35 in its second round; its two minor findings were taken after it.
 - P1 (schema 21, the load tests' speed): step review **ACCEPT** at 86d4533 with five minor points and a nit, all on tests; they are taken in P2.
-- Next: P2.
+- P2 (tools, command line, the code that goes) is built. The tools' catalog falls from 1,335 to 1,268 estimated tokens. Two tests of the summarizer's input fail on the first day of each month, on any code: they gave a session the start `@1`, which git reads as that day; the tests are mended.
+- Next: the step review of P2.

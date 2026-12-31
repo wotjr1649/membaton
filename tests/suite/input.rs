@@ -71,7 +71,8 @@ impl Rig {
         let before = self.lab.fake.inputs().len();
         answers.into_iter().for_each(|a| self.lab.fake.push(Step::Answer(a)));
         // the window of the commits holds the repository's first one whatever second the test began in
-        self.lab.sql("UPDATE session SET handoff=1, started_ms=1000");
+        // before every commit of the test; a smaller one would be no time to git, which reads `@1` as the first day of this month
+        self.lab.sql("UPDATE session SET handoff=1, started_ms=100000000000");
         self.lab.check(self.lab.t + minute * MIN);
         self.lab.fake.inputs().split_off(before)
     }
