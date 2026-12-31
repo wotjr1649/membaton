@@ -29,7 +29,7 @@ A word *is in* a text when a word there is equal or [alike](../../specs/summariz
 3. Every other word that it shares with the old title and body, short ones aside, is in the new title or body too. So an entry that also holds a rule which the new item dropped stays.
 4. No live item of another chain says it by 1.3.
 5. Its [position](../../specs/summarizer-runs.md#fresh-entries) is not later than the source of the write: for a summary the close of its group's last turn. What was said after the correction is not undone by it, however late the summary runs.
-6. Where its basis is `user`, the correction is the user's too: a CLI write, a `confirmed` new row, or a summary in whose group one typed span of one `User:` entry that was sent holds the new side of that place. What an agent found out, or a model made of it, removes no rule of the user. This follows the rule for items, that an unverified write does not replace the user's words.
+6. Where its basis is `user`, the correction is the user's too: a CLI write, a `confirmed` new row, or a summary in whose group one typed span of one `User:` entry that was sent holds the new side of that place and one of the two aligned words around it in the new body, short ones aside: `chase them after 7 days` for `after 14 days` that became `after 7 days`, not `fix the 7 failing tests`. What an agent found out, or a model made of it, removes no rule of the user. This follows the rule for items, that an unverified write does not replace the user's words.
 
 **1.6 After a retirement or a forget** an entry goes when it says one of the item rows that are retired or forgotten, superseded ones of the chain included, and 1.5.4 holds. An entry whose basis is `user` goes on a retirement, which needs the user's words, and on a forget by the CLI, not on a forget by an agent, which needs none.
 
@@ -37,8 +37,9 @@ A word *is in* a text when a word there is equal or [alike](../../specs/summariz
 
 **1.8 Known limits.**
 
-- Copies that stay: one in another language; one that shares fewer words or has under three; an old value of one short word (`two`); a number followed by another character (`14-day` for `14 days`), while `3시` counts as in `3시간`; a value of more than six words, or an item reworded as a whole; a new body so short that every old word is found again in it (`after 7 days instead of 14 days`); a correction of the title alone; an entry of the user after a correction that the user did not say, and after an agent's forget; one that a second item with the old value still says.
+- Copies that stay: one in another language; one that shares fewer words or has under three; an old value of one short word (`two`); a number followed by another character (`14-day` for `14 days`); a value of more than six words, or an item reworded as a whole; a new body so short that every old word is found again in it (`after 7 days instead of 14 days`); a correction of the title alone; an entry of the user after a correction that the user did not say, or said without a word beside the value (`make it 2`), and after an agent's forget; one that a second item with the old value still says.
 - An entry that goes takes with it what it said beside the item, at most four words of ten. On the real wording of 4 none of the four entries that hold a rule beside the copy came near the 60.
+- An entry with the same number and another unit (`3시간` for `3시`, `5도` for `5만`) can count as holding the value.
 - A summary that misreads a value which the user did type removes the user's entry too, as [U257](../../specs/decisions.md#u257) accepts for the item.
 - A rule of the user that was meant for one work alone goes when the user gives another value for the same words in another work, as the item itself is then corrected for the whole project.
 
