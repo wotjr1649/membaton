@@ -1975,7 +1975,7 @@ pub enum Within<'a> {
     Everywhere,
 }
 
-/// What a deletion removes: what one session wrote, what records the first ids (of items or checkpoints) with the entries of the second, or
+/// What a deletion removes: what one session wrote, what records the first ids (of items) with the entries of the second, or
 /// the whole goal and every item.
 #[derive(Debug, Clone, Copy)]
 pub enum Cut<'a> {

@@ -69,7 +69,7 @@ If several other open projects with memory have that folder name, the agent is t
 
 ### Updating stored memories
 
-Schema 21 deletes the checkpoints that were stored before the handoff document existed. The automatic backup made before the update keeps them for `retention.backup` (7 days by default). An older executable cannot open it.
+Schema 21 deletes the checkpoints that were stored before the handoff document existed. The automatic backup made before the update keeps them for `retention.backup` (7 days by default). An older executable cannot open schema 21.
 
 Schema 20 adds room for the parts of the tokens of a summary call: reasoning, read from a cache and written to one. No text is added and no stored row changes. An older executable cannot open it.
 
