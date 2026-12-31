@@ -1,22 +1,22 @@
 # 0088 The rest of T2: Spec
 
-Contracts: [knowledge](../../specs/knowledge.md), [storage](../../specs/storage.md#handoff-documents) (Copies), [items](../../specs/summarizer-runs.md#items), [MCP tools](../../specs/mcp-tools.md), [CLI](../../specs/cli.md#memory-commands), [evaluation](../../specs/evaluation.md). The owner's rulings: [U360](../../specs/decisions.md#u360), [U368](../../specs/decisions.md#u368). No database schema, API level, setting or instruction changes.
+Contracts: [knowledge](../../specs/knowledge.md), [storage](../../specs/storage.md#handoff-documents) (Copies), [items](../../specs/summarizer-runs.md#items), [MCP tools](../../specs/mcp-tools.md), [CLI](../../specs/cli.md#memory-commands), [evaluation](../../specs/evaluation.md). The owner's rulings: [U360](../../specs/decisions.md#u360), [U368](../../specs/decisions.md#u368), [U369](../../specs/decisions.md#u369). No database schema, API level, setting or instruction changes.
 
 ## 1. Copies in other words
 
-A guess removes no entry with a rule that the old item held and the new one lacks. What an entry says beside the item may go with it, at most four words of ten (1.8). What the rule cannot tell stays, as today.
+A summary often says the same twice: as an item and as an entry of the handoff, in much the same words. When the item changes, the entry goes with it. An entry of any other origin is not looked at: its wording is too free for a comparison of words, as the first cases to build with showed. A guess removes no entry with a rule that the old item held and the new one lacks. What an entry says beside the item may go with it, at most one long word of four (1.8). What the rule cannot tell stays, as today.
 
 **1.1 When.** In the transaction, and right after the entries that record a row have followed it or gone ([storage](../../specs/storage.md#handoff-documents), Copies): when a write supersedes a live item with another body, when an item is retired, and when one is forgotten. A confirmed write that ends a conflict supersedes two rows; each is compared with the new one. A write stored aside, one that stores nothing, a refused one, an expiry, a settling, a restore and memory off look for no copy, and a purge leaves no document.
 
-**1.2 Where.** The unexpired entries of `agreed` and `tried` that record no item, in every unexpired document of the project, those of ended works included. The goal, `changed`, `open` and `next` hold tasks and are left alone. No likeness is stored, and what is injected does not depend on one.
+**1.2 Where.** The unexpired entries of `agreed` and `tried` that record no item and that a summary wrote together with a row of the item's chain, in every unexpired document of the project, those of ended works included. *Together* is: the row is a summary's, and host, session and time of writing are the same, since a summary writes both in one transaction at one time. The words of an entry that are said again raise its position and not this time, and a move to another work keeps it. A row of the chain that is no longer stored ties nothing. The goal, `changed`, `open` and `next` hold tasks and are left alone. No likeness is stored, and what is injected does not depend on one.
 
 **1.3 An entry says an item** when, with words and numbers as [Items](../../specs/summarizer-runs.md#items) rules 2 and 5 define them:
 
-- it has at least three different words;
-- at least 60 of 100 of its different words are words of the item's title or body;
+- it has at least three different *long* words: all but those of at most three bytes that hold no digit;
+- at least 75 of 100 of these are words of the item's title or body;
 - each number in it stands whole in the title or body.
 
-The two numbers, three and 60, are set on the cases to build with (4) and written into status before the sealed cases are run; whoever sets them has not seen those. They may only rise.
+The two numbers, three and 75, are set on the cases to build with (4) and written into status before the sealed cases are run; whoever sets them has not seen those. They may only rise.
 
 **1.4 The places of a correction.** The words of the old body and those of the new one are aligned by a longest common subsequence; where two are equally long, the one that drops the old word first. A *place* is a run of old words between two aligned ones (or an end) with the new words that stand between the same two. A side's *own* words are its different words that the other side lacks; the old side's leave out those of at most three bytes that hold no digit. A place counts when it has one to six old words, an own word among them, and at least one new word: a longer run is a rewording, one without new words a loss, and a short old word (`and`, one syllable) says no value.
 
@@ -31,14 +31,14 @@ A word *is in* a text when a word there is equal or [alike](../../specs/summariz
 5. Its [position](../../specs/summarizer-runs.md#fresh-entries) is not later than the source of the write: for a summary the close of its group's last turn. What was said after the correction is not undone by it, however late the summary runs.
 6. Where its basis is `user`, the correction is the user's too: a CLI write, a `confirmed` new row, or a summary in whose group one typed span of one `User:` entry that was sent holds the new side of that place and one of the two aligned words around it in the new body, short ones aside: `chase them after 7 days` for `after 14 days` that became `after 7 days`, not `fix the 7 failing tests`. What an agent found out, or a model made of it, removes no rule of the user. This follows the rule for items, that an unverified write does not replace the user's words.
 
-**1.6 After a retirement or a forget** an entry goes when it says one of the item rows that are retired or forgotten, superseded ones of the chain included, and 1.5.4 holds. An entry whose basis is `user` goes on a retirement, which needs the user's words, and on a forget by the CLI, not on a forget by an agent, which needs none.
+**1.6 After a retirement or a forget** an entry goes when it says one of the item rows that are retired or forgotten, superseded ones of the chain included, 1.2 ties it to a row of that chain, and 1.5.4 holds. An entry whose basis is `user` goes on a retirement, which needs the user's words, and on a forget by the CLI, not on a forget by an agent, which needs none.
 
 **1.7 How.** As the entries that record the row: one revision to a document, by the writer of the change, no restore. `entries_removed` of a forget counts them; the note on documents that may hold copies stays, since a copy can be missed. The plan of a forget does not count them, as it does not count the others. The cost: a session at work on such a document gets it whole at its next prompt, as after every edit by another, and keeps the old one in its context.
 
 **1.8 Known limits.**
 
-- Copies that stay: one in another language; one that shares fewer words or has under three; an old value of one short word (`two`); a number followed by another character (`14-day` for `14 days`); one that holds two corrected values; a value of more than six words, or an item reworded as a whole; a new body so short that every old word is found again in it (`after 7 days instead of 14 days`); a correction of the title alone; an entry of the user after a correction that the user did not say, or said without the item's own word next to the value (`make it 2`, or that word with another ending), and after an agent's forget; one that a second item with the old value still says.
-- An entry that goes takes with it what it said beside the item, at most four words of ten. On the real wording of 4 none of the four entries that hold a rule beside the copy came near the 60.
+- Copies that stay: every one that was not written by the summary that wrote a row of the item, so one that an agent noted, one that a later summary wrote while the item was already known, and one whose row is pruned by then; one in another language; one that shares fewer words or has under three; an old value of one short word (`two`); a number followed by another character (`14-day` for `14 days`); one that holds two corrected values; a value of more than six words, or an item reworded as a whole; a new body so short that every old word is found again in it (`after 7 days instead of 14 days`); a correction of the title alone; an entry of the user after a correction that the user did not say, or said without the item's own word next to the value (`make it 2`, or that word with another ending), and after an agent's forget; one that a second item with the old value still says.
+- An entry that goes takes with it what it said beside the item, at most one long word of four.
 - An entry with the same number and another unit (`3시간` for `3시`, `5도` for `5만`) can count as holding the value.
 - A summary that misreads a value which the user did type removes the user's entry too, as [U257](../../specs/decisions.md#u257) accepts for the item. So does a typed span that holds the value and the word beside it in another sense (`after the 7 tests pass`), which is rare.
 - A rule of the user that was meant for one work alone goes when the user gives another value for the same words in another work, as the item itself is then corrected for the whole project.
@@ -53,17 +53,21 @@ A word *is in* a text when a word there is equal or [alike](../../specs/summariz
 
 ## 4. What shows that 1 works
 
-Free of paid runs, judged by script. A *case* is an item, what happens to it (a correction with the new text, a retirement or a forget) and entries of other works. An entry must **go** when what it says is the old value, alone or with what the corrected item still says, or, after a retirement or a forget, what the item said. It must **stay** when it does not say the old value, or says it together with a rule that the old item held and the new one lacks.
+Free of paid runs, judged by script. A *case* is an item, what happens to it (a correction with the new text, a retirement or a forget) and entries. An entry must **go** when what it says is the old value, alone or with what the corrected item still says, or, after a retirement or a forget, what the item said. It must **stay** when it does not say the old value, or says it together with a rule that the old item held and the new one lacks. One that says the old value together with a rule which the old item never held is a group of its own, reported without a mark.
 
-- **Cases to build with:** at least 20, by one author, with every shape that the audit of this spec found.
-- **Sealed cases:** at least 60 entries that must go and 90 that must stay, about half in Korean, in cases of which at least three of four are corrections. Of those that must stay at least 12 each are: an unchanged part of the corrected item; the new value already there; another rule on the same subject with the same value; the old value together with a rule that the old item held and the new item lacks. Entries that hold the old value and a rule which no item held are a group of their own, at least 10, reported without a mark.
-- **Who.** Agents of the working session write and check them, on the owner's plan, with no call to Codex or an API. The author's brief gives what a case is, the two definitions above, the kinds and their numbers, and that entries are worded as a colleague would note them, not as the item is. The author and the second reader work without this section, section 1, the code and the build cases. The reader checks each mark against the definitions; one in doubt is dropped, but none for being mixed.
-- **The run** holds fixed what a case does not say: every entry has the basis `agent` and an earlier position, the correction is an agent's, the documents are live and the project has no other item.
-- **Once.** They are fixed by hash and run on the finished code after its review. A change of the code of 1 after that needs new sealed cases.
-- **Marks:** at most 1 of the entries that must stay goes, and at least half of those that must go do. When a mark is missed the rule does not ship and the owner is asked.
-- **On real wording:** one reader has named, for 200 `agreed` entries drawn by a seed from the answers of 0086's proof, the item of the same answer that says the same, if any, and whether the entry holds a rule that this item lacks. The share of copies that the product's 1.3 finds, and of other pairs that it takes for copies, is told to the owner without a mark.
+**Real cases.** The items and entries are those of single answers which the product's instruction got from the two summary models in [0086](../0086-luna-accuracy/spec.md), on invented conversations; one item of an answer is drawn by a seed, and all its `agreed` and `tried` entries with it. What happens is drawn too: four of five are corrections, some with a reason or the old value in the new text, some that lose another rule, some reworded.
 
-The cases stay in the repository as a test. What only the code's surroundings decide (1.5.4 to 1.5.6, ended works, expiry, the order in the outcome) has tests of its own.
+- **To build with:** one case from each of 90 conversations of 0086's proof, and two sets of invented cases: one by the owner of the plan, with every shape that the audit of this spec found, and one by an author who did not know the rule.
+- **Sealed:** up to three cases from each of the 54 conversations of 0086's screens whose answers hold both; none is in the proof. At least 80 entries must go and 60 stay.
+- **Who.** Agents of the working session write the corrections and mark the entries, with no call to Codex or an API and without this section, section 1 and the code. For the sealed cases a second reader marks the entries again without seeing the first marks; an entry on which the two differ, or that one calls doubtful, is dropped and counted.
+- **The run** goes through the write path. The answer's items and entries are stored as one summary's, all other items of the answer stay live, every entry has the basis `agent`, and the correction is an agent's.
+- **Marks:** at most 1 of the sealed entries that must stay goes, and at least half of those that must go do.
+
+**Invented cases in free wording.** 48 sealed ones, written and checked before this section took its present form, on the rule that looked at every entry: each entry is worded as a colleague would note it from memory. They are run as if one summary had written item and entries. Mark: at most 1 of those that must stay goes. The share of copies found is reported without a mark; it is expected to be low, which is why 1.2 leaves entries of another origin alone.
+
+**Once.** Both sealed sets are fixed by hash and run on the finished code after its review. A change of the code of 1 after that needs new sealed cases. When a mark is missed the rule does not ship and the owner is asked.
+
+The invented cases to build with stay in the repository as a test. What only the code's surroundings decide (1.2, 1.5.4 to 1.5.6, ended works, expiry, the order in the outcome) has tests of its own.
 
 ## 5. E1 at T2
 
