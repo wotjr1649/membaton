@@ -4,4 +4,5 @@
 - P0: the owner chose that the checkpoints are deleted at the update ([U371](../../specs/decisions.md#u371)), and that 0088 is released together with this change.
 - Spec audit: HOLD at 3852776 with one major finding (the tests of the older schema steps would have lost their assertions) and eleven minor; all taken.
 - The spec audit is **PASS** at f13bd35 in its second round; its two minor findings were taken after it.
-- Next: P1.
+- P1 (schema 21, the load tests' speed): step review **ACCEPT** at 86d4533 with five minor points and a nit, all on tests; they are taken in P2.
+- Next: P2.
