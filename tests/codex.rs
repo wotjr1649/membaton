@@ -34,7 +34,7 @@ const MIN: i64 = 60_000;
 const MANAGED_HOOKS: &str = "error creating thread: Fatal error: explicit isolation cannot disable managed hooks";
 const OTHER_CATALOG: &str = r"C:\admin\models.json";
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
-const ANSWER: &str = r#"{"work":-1,"_rules":[],"skip":false,"goal":"fake goal","goal_done":false,"add":{"changed":["c"],"agreed":[{"quote":"","step":"","text":"w"}],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"items":[],"conflicts":[]}"#;
+const ANSWER: &str = r#"{"work":-1,"_rules":[{"quote":"","state":"turn"}],"skip":false,"goal":"fake goal","goal_done":false,"add":{"changed":["c"],"agreed":[{"quote":"","step":"","text":"w"}],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"items":[],"conflicts":[]}"#;
 
 /// `target/debug/examples/fake_codex.exe`, next to the `membaton` executable cargo built for the tests.
 fn fake_exe() -> PathBuf {
@@ -71,7 +71,7 @@ fn user_home(dir: &Path) -> PathBuf {
     deny_read(&dir.join("auth.json"));
     let cache = json!({"etag": "e", "models": [
         {"slug": "other-model", "apply_patch_tool_type": "freeform"},
-        {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]},
+        {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}]},
     ]});
     std::fs::write(dir.join("models_cache.json"), cache.to_string()).unwrap();
     dir.to_path_buf()
@@ -408,7 +408,7 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
     assert_eq!((&cfg["project_doc_max_bytes"], &cfg["web_search"], &cfg["notify"]), (&json!(0), &json!("disabled"), &json!([])));
     assert_eq!(rig.sent("mcpServerStatus/list")["params"]["threadId"], json!("thread-1"));
     let turn = &rig.sent("turn/start")["params"];
-    assert_eq!((&turn["model"], &turn["effort"], &turn["outputSchema"]), (&json!("gpt-6-luna"), &json!("medium"), &summarizer::schema()));
+    assert_eq!((&turn["model"], &turn["effort"], &turn["outputSchema"]), (&json!("gpt-6-luna"), &json!("high"), &summarizer::schema()));
     assert_eq!(turn["input"], json!([{"type": "text", "text": "INPUT"}]));
     let reply = |id: i64| got.iter().find(|m| m["id"] == id && m.get("method").is_none()).cloned().unwrap();
     assert_eq!(reply(900)["result"], json!({"decision": "decline"}));
@@ -851,7 +851,7 @@ fn models_json_is_written_from_the_cache_and_rewritten_when_cache_model_or_execu
     rig.record(&Login::Fallback(rig.user.clone()));
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
     let cat: Value = serde_json::from_slice(&std::fs::read(rig.catalog()).unwrap()).unwrap();
-    let entry = json!({"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": null, "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}],
+    let entry = json!({"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": null, "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}],
         "tool_mode": "direct", "experimental_supported_tools": []});
     assert_eq!(cat, json!({"models": [entry]}));
     let mark = || std::fs::write(rig.catalog(), "{}").unwrap();
@@ -1486,13 +1486,13 @@ fn p6r_the_admin_endpoint_and_the_cli_never_return_or_print_a_rejected_sample_an
     let post = |b: &str| env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], b.as_bytes());
     // an answer in the shape of the document edit (0028): the removal ids are integers by the schema check itself
     let answer = |conflicts: &str, extra: &str, remove: &str| {
-        format!(r#"{{"work":-1,"_rules":[],"skip":false,"goal":"g","goal_done":false,"add":{{"changed":["c"],"agreed":[{{"quote":"","step":"","text":"w"}}],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"items":[],"conflicts":{conflicts}{extra}}}"#)
+        format!(r#"{{"work":-1,"_rules":[{{"quote":"","state":"turn"}}],"skip":false,"goal":"g","goal_done":false,"add":{{"changed":["c"],"agreed":[{{"quote":"","step":"","text":"w"}}],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"items":[],"conflicts":{conflicts}{extra}}}"#)
     };
     let script = |text: &str| std::fs::write(exe.with_file_name("fake_codex.json"), json!({"answer": text}).to_string()).unwrap();
     let rejected = [
         answer(&format!(r#"{{"id":1,"quote":"{M}"}}"#), "", "[]"),
         answer("[]", &format!(r#","extra":"{M}""#), "[]"),
-        format!(r#"{{"work":-1,"_rules":[],"skip":false,"goal":"g","goal_done":false,"items":[],"conflicts":[{{"id":1,"quote":"{M} and the rest is cl"#),
+        format!(r#"{{"work":-1,"_rules":[{{"quote":"","state":"turn"}}],"skip":false,"goal":"g","goal_done":false,"items":[],"conflicts":[{{"id":1,"quote":"{M} and the rest is cl"#),
         format!(r#"{},"conflicts":[]}}"#, answer(&format!(r#"[{{"id":1,"quote":"{M}"}}]"#), "", "[]").trim_end_matches('}')),
         format!("the user wrote {M} here"),
         format!(r#"[false,"g",{{"changed":["c"],"agreed":[],"tried":[],"open":[],"next":[]}},[1],[{{"id":1,"quote":"{M}"}}]]"#),

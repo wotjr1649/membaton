@@ -61,10 +61,10 @@ pub fn example() -> serde_json::Value {
         "summarizer": {
             "backends": [],
             "cross_vendor": false,
-            "codex": {"model": "gpt-6-luna", "effort": "medium"},
+            "codex": {"model": "gpt-6-luna", "effort": "high"},
             "claude": {"model": "haiku", "effort": "low"},
             "anthropic": {"model": "claude-haiku-5-5", "effort": "low"},
-            "openai": {"model": "gpt-6-luna", "effort": "low"},
+            "openai": {"model": "gpt-6-luna", "effort": "medium"},
             "idle_minutes": 5,
             "timeout_seconds": 120,
             "max_output_tokens": 8000,

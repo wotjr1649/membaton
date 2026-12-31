@@ -55,7 +55,7 @@ fn main() {
     if script["write_cred"] == true {
         std::fs::write(&cred, "a separate login").unwrap();
     }
-    let answer = json!({"work": -1, "_rules": [], "skip": false, "goal": "fake goal", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []});
+    let answer = json!({"work": -1, "_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": "fake goal", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []});
     // the check call asks for `changes` by its schema
     let check = std::env::args().skip_while(|a| a != "--json-schema").nth(1).is_some_and(|s| serde_json::from_str::<Value>(&s).is_ok_and(|s| s["properties"].get("changes").is_some()));
     let answer = if check { json!({"changes": []}) } else { answer };

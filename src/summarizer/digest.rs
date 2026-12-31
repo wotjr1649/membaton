@@ -1482,6 +1482,31 @@ enum Sent {
     Ended(Ran),
 }
 
+/// The rows of a run's calls and what a call beside the answer to apply left behind.
+struct More {
+    rows: Vec<LogRow>,
+    /// The row of the answer to apply.
+    fin_row: usize,
+    stop: Option<&'static str>,
+    limit: Option<(Option<i64>, bool)>,
+    hint: Option<i64>,
+    void: bool,
+}
+
+impl More {
+    /// The answer of `row`'s call is applied in the place of the one before, whose row keeps `outcome`.
+    fn take(&mut self, row: LogRow, outcome: &'static str) {
+        self.rows[self.fin_row].outcome = outcome;
+        self.rows.push(row);
+        self.fin_row = self.rows.len() - 1;
+    }
+
+    /// The result still stands and the backend may be called again.
+    fn goes_on(&self) -> bool {
+        !self.void && self.stop.is_none() && self.limit.is_none()
+    }
+}
+
 /// What is logged when the source could not be judged again after a call was made (a fixed text: no data).
 const RECHECK_FAILED: &str = "the source could not be judged again after the call; its result is not applied";
 
@@ -1580,6 +1605,15 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
     if foreign(turns.words) {
         language.clear();
     }
+    // the checks of an answer (0086 spec 8) read beside the answer what its call showed
+    let (files, dirty) = facts.uncommitted.as_ref().map_or((None, false), |(u, whole)| ((*whole && k.uncommitted == u.len() && facts.beyond.0 == 0).then_some(u.as_slice()), k.uncommitted.min(u.len()) > 0));
+    let users: Vec<String> = turns.users.iter().filter_map(|u| u.strip_prefix("User:")).map(evidence::normalize).collect();
+    let korean = language.ends_with(": Korean");
+    let settled = |shown: &Shown, list: &[Other], corrected: bool, before: Option<&Answer>, a: &Answer| {
+        let listed: Vec<i64> = list.iter().map(|o| o.id).collect();
+        let chars = |t: &str| handoff::stored(t, Some(&core.token)).chars().count();
+        settle::settle(&settle::Seen { doc: shown.doc.as_ref(), listed: &listed, users: &users, uncommitted: files, dirty, korean, corrected, chars: &chars }, before, a)
+    };
     let compose = |head: &str, asked: &str, note: &str| {
         input::whole(&[
             ("document", head),
@@ -1783,7 +1817,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             if let Some(ran) = gone {
                 return Ok(ran);
             }
-            first = Some(a);
+            first = Some(settled(&first_shown, &others.lines, false, None, &a).answer);
         }
         let named = first.as_ref().map(|a| a.work);
         let eid = event_id(p.host, &p.session_id, &input);
@@ -1810,11 +1844,90 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             }
             Ok(x) => {
                 let checked = |x: Answer| paths.as_ref().map_or(x.clone(), |c| c.check(x));
-                // the language rule (0014 spec 7): one corrective call when the existing before-call checks allow it; it is no malformed answer
-                let (mut rows, mut fin_row, mut stop, mut limit, mut corr_hint) = (vec![row("written")], 0, None, None, None::<i64>);
-                let mut applied = x;
                 // a goal without a letter or a digit, such as two quotation marks, names no work: as the model wrote it, it is blank (0044 spec 11)
                 let wordless = |g: &str| !g.chars().any(char::is_alphanumeric);
+                let mut m = More { rows: vec![row("written")], fin_row: 0, stop: None, limit: None, hint: None, void: false };
+                // the checks before one more call. A source that is no longer as judged ends the call here: the reached reply is no result, one stale
+                // row. One that fails after the provider was reached is no early exit either: the reply is a stale row and nothing more. A valid
+                // refusal of the gate (Gate::No) stays what it was: no call
+                let may_ask = |m: &mut More| {
+                    let rev = revalidate(&shown, list).unwrap_or_else(|_| {
+                        log(core, host, RECHECK_FAILED);
+                        Rev::Source
+                    });
+                    m.void = matches!(rev, Rev::Source);
+                    matches!(rev, Rev::Ok)
+                        && match gate_now() {
+                            Ok(g) => g == Gate::Go,
+                            Err(_) => {
+                                log(core, host, RECHECK_FAILED);
+                                m.void = true;
+                                false
+                            }
+                        }
+                };
+                // that call: its answer when it is usable and does not skip, with its row; else its row stands beside the one of the answer to apply
+                let once_more = |m: &mut More, input: &str, beside: &'static str| -> Option<(Answer, LogRow)> {
+                    // one for a group that expired meanwhile, or whose last gate could not be read, is not made: the reached first reply is recorded once
+                    // and nothing of it is applied
+                    let second = call(input, false);
+                    if second.is_err() {
+                        log(core, host, RECHECK_FAILED);
+                    }
+                    // one that the stop of the daemon prevented or ended is no more than a call that was not made
+                    m.void |= !matches!(second, Ok(Some(_))) && !core.summarizer.stopping();
+                    let Ok(Some((r2, l2, at2))) = second else { return None };
+                    let row2 = |outcome| LogRow::of(core, outcome, Some(input), &r2, l2).at(at2);
+                    match judge(&r2) {
+                        Ok(a2) if !a2.skip => return Some((a2, row2("written"))),
+                        Ok(_) | Err(Failure::Unusable(_) | Failure::InputFault | Failure::Cut(_)) => m.rows.push(row2(beside)),
+                        Err(Failure::Setup(c)) => {
+                            m.rows.push(row2("setup_error"));
+                            m.stop = Some(c);
+                        }
+                        Err(Failure::Limit(r)) => {
+                            m.rows.push(row2("limited"));
+                            m.limit = Some((r, false));
+                        }
+                        Err(Failure::Reserve(r)) => {
+                            m.rows.push(row2("limited"));
+                            m.limit = Some((r, true));
+                        }
+                        Err(f) => {
+                            failed(f.transient().map_or("", |t| t.0));
+                            m.hint = m.hint.max(f.transient().and_then(|t| t.1));
+                            m.rows.push(row2("failed"));
+                        }
+                    }
+                    None
+                };
+                // after a second call every number but 0 means the document it showed (5.2)
+                let of_shown = |a: Answer| Answer { work: named.filter(|_| a.work != 0).unwrap_or(a.work), ..a };
+                // the checks of the answer, and one question more where only the model can say what it meant (0086 spec 8)
+                let x = of_shown(x);
+                let judged = settled(&shown, list, false, first.as_ref(), &x);
+                let (mut applied, mut mended, mut said) = (judged.answer, judged.mended, "not made");
+                if !judged.ask.is_empty() && may_ask(&mut m) {
+                    let again = compose(&head, &asked, &settle::note(&judged.ask));
+                    let had = m.rows.len();
+                    if let Some((a2, row2)) = once_more(&mut m, &again, "asked_again") {
+                        let a2 = of_shown(a2);
+                        let next = settled(&shown, list, false, Some(&x), &a2);
+                        if next.ask.is_empty() && !list.iter().any(|o| o.id == a2.work) {
+                            m.take(row2, "asked_again");
+                            (applied, mended, said) = (next.answer, next.mended, "taken");
+                            // items are the project's, whatever the work was
+                            if applied.items.is_empty() {
+                                applied.items = x.items.clone();
+                            }
+                        } else {
+                            m.rows.push(LogRow { outcome: "asked_again", ..row2 });
+                        }
+                    }
+                    if m.rows.len() > had && said != "taken" {
+                        said = "kept the first";
+                    }
+                }
                 if wordless(&applied.goal) {
                     applied.goal.clear();
                 }
@@ -1825,66 +1938,26 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
                 }
                 // whether a work begins, and what goes along, is read from the answer before a correction of its words (5.2, 5.4)
                 let uncorrected = applied.clone();
-                let mut void = false;
-                if let Some(&script) = violating(core, &fit(&checked(applied.clone())).0).first()
-                    && {
-                        // a source that is no longer as judged ends the call here: the reached reply is no result, one stale row
-                        // a recheck that fails after the provider was reached is no early exit: the reply is a stale row and nothing more
-                        let rev = revalidate(&shown, list).unwrap_or_else(|_| {
-                            log(core, host, RECHECK_FAILED);
-                            Rev::Source
-                        });
-                        void = matches!(rev, Rev::Source);
-                        matches!(rev, Rev::Ok)
-                    }
-                    // a failing gate is no early exit either; a valid refusal (Gate::No) stays what it was: no correction
-                    && match gate_now() {
-                        Ok(g) => g == Gate::Go,
-                        Err(_) => {
-                            log(core, host, RECHECK_FAILED);
-                            void = true;
-                            false
-                        }
-                    }
+                // the language rule (0014 spec 7): one corrective call when the existing before-call checks allow it; it is no malformed answer
+                if m.goes_on()
+                    && let Some(&script) = violating(core, &fit(&checked(applied.clone())).0).first()
+                    && may_ask(&mut m)
                 {
                     let again = compose(&head, &asked, &core.language.note(script));
-                    // a correction for a group that expired meanwhile, or whose last gate could not be read, is not made: the reached first reply is
-                    // recorded once and nothing of it is applied
-                    let second = call(&again, false);
-                    if second.is_err() {
-                        log(core, host, RECHECK_FAILED);
-                    }
-                    // one that the stop of the daemon prevented or ended is no more than a correction that was not made
-                    void |= !matches!(second, Ok(Some(_))) && !core.summarizer.stopping();
-                    if let Ok(Some((r2, l2, at2))) = second {
-                        let row2 = |outcome| LogRow::of(core, outcome, Some(&again), &r2, l2).at(at2);
-                        match judge(&r2) {
-                            Ok(a2) if !a2.skip => {
-                                // the correction is of the words: it names no other work than the answer it corrects, and gives no goal to one without
-                                let goal = if applied.goal.is_empty() { String::new() } else { a2.goal.clone() };
-                                (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, Answer { work: applied.work, goal, ..a2 });
-                            }
-                            Ok(_) | Err(Failure::Unusable(_) | Failure::InputFault | Failure::Cut(_)) => rows.push(row2("language")),
-                            Err(Failure::Setup(c)) => {
-                                rows.push(row2("setup_error"));
-                                stop = Some(c);
-                            }
-                            Err(Failure::Limit(r)) => {
-                                rows.push(row2("limited"));
-                                limit = Some((r, false));
-                            }
-                            Err(Failure::Reserve(r)) => {
-                                rows.push(row2("limited"));
-                                limit = Some((r, true));
-                            }
-                            Err(f) => {
-                                failed(f.transient().map_or("", |t| t.0));
-                                corr_hint = f.transient().and_then(|t| t.1);
-                                rows.push(row2("failed"));
-                            }
-                        }
+                    if let Some((a2, row2)) = once_more(&mut m, &again, "language") {
+                        // the correction is of the words: it names no other work than the answer it corrects, and gives no goal to one without
+                        let goal = if applied.goal.is_empty() { String::new() } else { a2.goal.clone() };
+                        m.take(row2, "language");
+                        let next = settled(&shown, list, true, Some(&applied), &Answer { work: applied.work, goal, ..a2 });
+                        (applied, mended) = (next.answer, next.mended);
                     }
                 }
+                if !(mended.is_empty() && judged.ask.is_empty()) {
+                    let names = if mended.is_empty() { String::new() } else { format!(" ({})", mended.join(", ")) };
+                    let asked = if judged.ask.is_empty() { String::new() } else { format!(", asked again for {}: {said}", judged.ask.iter().map(|r| r.name()).collect::<Vec<_>>().join(", ")) };
+                    log(core, host, &format!("answer checked: {} mended{names}{asked}", mended.len()));
+                }
+                let More { mut rows, fin_row, stop, limit, hint: corr_hint, void } = m;
                 if wordless(&applied.goal) {
                     applied.goal.clear();
                 }
@@ -2439,10 +2512,10 @@ fn document_input(core: &Core, p: &Pending, work: Option<i64>, w: i64) -> rusqli
     let now = policy::clock(&conn, w)?.now;
     let state = head_of(&conn, p, work)?.map(|h| (h.base_rev, h.revision, h.expires_ms <= now));
     let mut out = vec![format!("Handoff document of work {work}:")];
-    let shown = |goal, ids, line| Shown { work: Some(work), state, goal, ids, line };
+    let shown = |goal, ids, line, doc| Shown { work: Some(work), state, goal, ids, line, doc };
     let Some(doc) = doc.filter(|d| !d.is_empty()) else {
         out.push("(empty)".into());
-        return Ok(Some((out.join("\n"), shown(String::new(), vec![], "(empty)".into()))));
+        return Ok(Some((out.join("\n"), shown(String::new(), vec![], "(empty)".into(), None))));
     };
     out.push(format!("Goal: {}", if doc.goal.is_empty() { "(none)".into() } else { clean(core, &doc.goal) }));
     for s in Section::ALL {
@@ -2454,7 +2527,8 @@ fn document_input(core: &Core, p: &Pending, work: Option<i64>, w: i64) -> rusqli
     }
     let ids = doc.items.iter().map(|i| i.id).collect();
     let line = doc.line().map(|(text, _)| text).unwrap_or_default();
-    Ok(Some((out.join("\n"), shown(doc.goal, ids, line))))
+    let seen = settle::Doc { work, goal: doc.goal.clone(), entries: doc.items.iter().map(|i| (i.id, i.section, i.text.clone())).collect() };
+    Ok(Some((out.join("\n"), shown(doc.goal, ids, line, Some(seen)))))
 }
 
 /// The head of a work of the session's project, expired or not.
@@ -2738,11 +2812,17 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn:
     // "done" beside an added step contradicts itself: it ends nothing. A last uncommitted change beside it does not
     let says_done = a.goal_done && [Section::Open, Section::Next].iter().all(|s| a.add.of(*s).is_empty() && !wr.lost.contains(s));
     let done = says_done && there.goal;
-    // the rules the program adds (U285): none beside an end, and none into another work than the turns were on
-    let rules_go = !done && had.is_none_or(|had| into == Target::Work(had));
+    // the rules the program adds (U285): none beside an end, and none into another work than the turns were on, but into one that this answer begins
+    // (0086 spec 8.3.2)
+    let begun = wr.begins && into == Target::New;
+    let rules_go = !done && (begun || had.is_none_or(|had| into == Target::Work(had)));
     // what left `agreed`: what the answer does take out, and what left the work since the group's first turn
     let mut left_agreed: Vec<String> = doc.iter().flat_map(|d| d.section(Section::Agreed)).filter(|i| remove.contains(&i.id)).map(|i| i.text.clone()).collect();
     if let Target::Work(id) = into {
+        left_agreed.extend(handoff::removed_agreed(tx, id, c.rows.iter().map(|r| r.turn).min().unwrap_or(0))?);
+    } else if let Some(id) = wr.shown.work.filter(|_| begun) {
+        // what the answer takes out of the shown work, though it stays there, and what left it since
+        left_agreed.extend(other.iter().flat_map(|d| d.section(Section::Agreed)).filter(|i| a.remove.contains(&i.id)).map(|i| i.text.clone()));
         left_agreed.extend(handoff::removed_agreed(tx, id, c.rows.iter().map(|r| r.turn).min().unwrap_or(0))?);
     }
     let (mut ruled, mut unruled) = (Vec::<String>::new(), 0usize);

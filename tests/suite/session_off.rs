@@ -703,7 +703,7 @@ impl Backend for Gate {
 }
 
 fn answered() -> Reply {
-    let text = json!({"work": -1, "_rules": [], "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
+    let text = json!({"work": -1, "_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": [{"quote": "", "step": "", "text": "w"}], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "items": [], "conflicts": []}).to_string();
     Reply { result: Ok(backend::Answer { text, usage: backend::Usage::default() }), reached: true, quota: None }
 }
 
@@ -746,8 +746,8 @@ fn a_summary_committed_before_the_switch_leaves_the_document_with_the_switch_and
     let lab = Lab::new();
     let (t, a, b) = (lab.t, lab.tp("a"), lab.tp("b"));
     // one scripted answer per session, in the new schema: A sets the goal and adds two items, B only adds one
-    lab.fake.push(Step::Answer(json!({"_rules": [], "skip": false, "goal": "goal of A", "goal_done": false, "add": {"changed": ["changed by A"], "agreed": [], "tried": [], "open": ["open by A"], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string()));
-    lab.fake.push(Step::Answer(json!({"_rules": [], "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": ["next by B"]}, "remove": [], "items": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": "goal of A", "goal_done": false, "add": {"changed": ["changed by A"], "agreed": [], "tried": [], "open": ["open by A"], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": ["next by B"]}, "remove": [], "items": [], "conflicts": []}).to_string()));
     append(&a, &[xu("WORKA early")]);
     append(&b, &[xu("WORKB early")]);
     lab.pending(Host::Codex, "A", &a, t);

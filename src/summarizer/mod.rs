@@ -12,6 +12,7 @@ mod digest;
 pub mod input;
 pub(crate) use digest::forget_labels;
 mod items;
+mod settle;
 pub mod setup;
 pub mod states;
 pub mod transcript;
@@ -2745,6 +2746,8 @@ pub(super) struct Shown {
     pub(super) ids: Vec<i64>,
     /// What stands for the work in the choice at the input's end.
     pub(super) line: String,
+    /// The document as the checks of an answer read it (0086 spec 8.2); None: none, or an empty one.
+    doc: Option<settle::Doc>,
 }
 
 /// An edit to apply to the document and its event id, with the document state its input showed.

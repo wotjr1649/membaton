@@ -94,7 +94,7 @@ pub const LIST_TWICE: &str = "`summarizer.backends` names a backend twice";
 pub const LIST_VENDORS: &str = "`summarizer.backends` names backends of both vendors; set `summarizer.cross_vendor` to true to allow that";
 
 /// The default effort of each backend, in `BACKENDS` order.
-const DEFAULT_EFFORTS: [&str; 4] = ["medium", "low", "low", "low"];
+const DEFAULT_EFFORTS: [&str; 4] = ["high", "low", "low", "medium"];
 /// The largest `summarizer.max_output_tokens`, and the most that the second send of a cut answer asks for.
 pub const MAX_OUTPUT_TOKENS: u32 = 64_000;
 

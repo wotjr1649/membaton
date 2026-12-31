@@ -19,7 +19,7 @@ struct Rig {
 
 fn answer(work: i64, goal: &str, agreed: &[&str], more: Value) -> String {
     let agreed: Vec<Value> = agreed.iter().map(|t| json!({"quote": "", "step": "", "text": t})).collect();
-    let mut o = json!({"_rules": [], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": [], "conflicts": [], "items": [], "work": work});
+    let mut o = json!({"_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": [], "conflicts": [], "items": [], "work": work});
     for (k, v) in more.as_object().unwrap() {
         o[k] = v.clone();
     }

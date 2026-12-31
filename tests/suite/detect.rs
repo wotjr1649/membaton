@@ -178,12 +178,12 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     let l: Vec<&str> = out.lines().collect();
     assert_eq!(l.len(), 6, "{out}");
     let at = membaton::localtime::Zone::detect().at(later);
-    assert_eq!(l[0], "The next summary goes to openai (gpt-6-luna, low).", "a rest is passed over (U350)");
+    assert_eq!(l[0], "The next summary goes to openai (gpt-6-luna, medium).", "a rest is passed over (U350)");
     assert!(l[1].starts_with(&format!("1. claude (haiku, low): stopped: the token was rejected; also at its usage limit until {at}. Run `membaton summarizer test --backend claude` once it is fixed. Last summary call ")), "{out}");
     assert!(l[1].ends_with(" with sonnet."), "a call that reached nothing is none: {out}");
-    assert_eq!(l[2], format!("2. codex (gpt-6-luna, medium): at its usage limit until {at}. No summary call in the last 30 days."), "a circuit whose time has passed is no hold");
+    assert_eq!(l[2], format!("2. codex (gpt-6-luna, high): at its usage limit until {at}. No summary call in the last 30 days."), "a circuit whose time has passed is no hold");
     assert_eq!(l[3], format!("3. anthropic (claude-haiku-5-5, low): resting until {at}, after repeated failures. No summary call in the last 30 days."));
-    assert_eq!(l[4], "4. openai (gpt-6-luna, low): ready. No summary call in the last 30 days.");
+    assert_eq!(l[4], "4. openai (gpt-6-luna, medium): ready. No summary call in the last 30 days.");
     assert_eq!(l[5], format!("Waiting: 2 sessions, the oldest for 12 min; 1 delayed, the next retry at {at}."));
     assert!(!out.contains("MARKER") && !out.contains(&*home.to_string_lossy()), "{out}");
     // a read-only open of a WAL database makes SQLite's two side files, empty of any change
@@ -195,12 +195,12 @@ fn status_says_who_summarizes_now_why_and_until_when() {
     sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_reserve_codex', '95'); UPDATE session SET turn_open=1 WHERE session_id='MARKER-s1';
          INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome) VALUES ({now}, 'codex', 'MARKER-s1', 'codex', 'm', 'limited')"));
     let (_, out) = status(&home);
-    assert!(out.contains(&format!("2. codex (gpt-6-luna, medium): holding at 95 percent of its quota until {at}. No summary call in the last 30 days.")), "a hold is no call: {out}");
+    assert!(out.contains(&format!("2. codex (gpt-6-luna, high): holding at 95 percent of its quota until {at}. No summary call in the last 30 days.")), "a hold is no call: {out}");
     // 0084: a hold made at another share is none, also before the daemon's next look; `1` is the mark of the fixed 85 percent
     for (mark, held) in [("80", false), ("1", false), ("95", true)] {
         sql(&format!("UPDATE meta SET v='{mark}' WHERE k='summary_limit_reserve_codex'"));
         let (_, out) = status(&home);
-        assert_eq!((out.contains("percent of its quota"), out.contains("2. codex (gpt-6-luna, medium): ready.")), (held, !held), "{mark}: {out}");
+        assert_eq!((out.contains("percent of its quota"), out.contains("2. codex (gpt-6-luna, high): ready.")), (held, !held), "{mark}: {out}");
     }
     assert!(out.trim_end().ends_with(&format!("\nWaiting: 2 sessions, the oldest for 12 min; 1 of them with an open turn; 1 delayed, the next retry at {at}.")), "{out}");
     // a stop from before the last change of the files: the next look lifts it, so the route takes it; the limit beside it still holds
@@ -373,7 +373,7 @@ fn summarizer_test_over_the_list_makes_the_codex_link_calls_the_daemon_and_exits
     let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
     let user_codex = t.path().join("user-codex");
     unreadable(&user_codex.join("auth.json"));
-    let cache = json!({"etag": "e", "models": [{"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]}]});
+    let cache = json!({"etag": "e", "models": [{"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}]}]});
     std::fs::write(user_codex.join("models_cache.json"), cache.to_string()).unwrap();
     let env = Env::start_env(json!({"summarizer": {"backends": ["codex", "openai"]}}), &[("PATH", path.as_os_str())]);
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };

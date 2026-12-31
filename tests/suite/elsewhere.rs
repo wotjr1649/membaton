@@ -477,7 +477,7 @@ impl summarizer::backend::Backend for Echo {
     fn call(&self, req: &summarizer::backend::Request) -> summarizer::backend::Reply {
         let lines: Vec<String> = req.input.lines().map(|l| l.chars().take(200).collect::<String>()).filter(|l| l.contains("SAID") || l.contains(MARK) || l.contains("PASTE")).collect();
         let items: Vec<Value> = lines.iter().map(|l| json!({"kind": "fact", "title": l.chars().take(70).collect::<String>(), "body": l, "words": "", "replaces": 0, "quote": ""})).collect();
-        let edit = json!({"work": -1, "_rules": [], "skip": false, "goal": "g", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": lines, "next": []}, "remove": [], "conflicts": [], "items": items});
+        let edit = json!({"work": -1, "_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": "g", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": lines, "next": []}, "remove": [], "conflicts": [], "items": items});
         self.0.push(Step::Answer(edit.to_string()));
         crate::digest::Doc(self.0.clone()).call(req)
     }

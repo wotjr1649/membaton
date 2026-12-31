@@ -38,7 +38,7 @@ pub(crate) fn call(lab: &Lab, host: Host, sid: &str, args: Value) -> Result<Valu
 
 fn answer(goal: &str, agreed: &[&str], open: &[&str]) -> Step {
     Step::Answer(
-        json!({"_rules": [], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": [], "open": open, "next": []}, "remove": [], "items": [], "conflicts": []})
+        json!({"_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": [], "agreed": agreed, "tried": [], "open": open, "next": []}, "remove": [], "items": [], "conflicts": []})
             .to_string(),
     )
 }
@@ -1046,7 +1046,7 @@ const DAY: i64 = membaton::policy::DAY;
 
 /// A run's answer that says the work is done, adding `changed`.
 fn finished(changed: &[&str]) -> Step {
-    Step::Answer(json!({"_rules": [], "skip": false, "goal": "", "goal_done": true, "add": {"changed": changed, "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
+    Step::Answer(json!({"_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": "", "goal_done": true, "add": {"changed": changed, "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []}).to_string())
 }
 
 /// (who ended it, its goal) of a work.
@@ -1357,7 +1357,7 @@ fn a_summary_ends_a_finished_work_without_a_goal_and_no_emptied_one() {
         let item = lab.n("SELECT max(id) FROM handoff_item");
         turn(&lab, Host::Claude, "A", "p1", t + 1000);
         lab.fake.push(Step::Answer(
-            json!({"_rules": [], "skip": false, "goal": "", "goal_done": true, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": if emptied { vec![item] } else { vec![] }, "items": [], "conflicts": []}).to_string(),
+            json!({"_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": "", "goal_done": true, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": if emptied { vec![item] } else { vec![] }, "items": [], "conflicts": []}).to_string(),
         ));
         lab.check(t + 20 * MIN);
         assert_eq!(state_of(&lab, a).0.as_deref(), (!emptied).then_some("summarizer"), "emptied: {emptied}");
@@ -1387,7 +1387,7 @@ fn a_correction_a_forget_and_an_expiry_reach_an_ended_work() {
 
 /// A summary's answer; the fields not given are those of an answer that says nothing.
 pub(crate) fn reply(fields: Value) -> Step {
-    let mut a = json!({"work": -1, "_rules": [], "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []});
+    let mut a = json!({"work": -1, "_rules": [{"quote":"","state":"turn"}], "skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "items": [], "conflicts": []});
     for (k, v) in fields.as_object().unwrap() {
         match k.as_str() {
             "add" => v.as_object().unwrap().iter().for_each(|(s, e)| a["add"][s] = e.clone()),
@@ -1861,9 +1861,9 @@ fn what_moves_costs_the_named_work_none_of_its_entries() {
     assert_eq!((texts(&lab, b), work_holding(&lab, noted)), (want, a));
 }
 
-/// A rule that the program adds goes only into the work of the turns, and none beside a skip or an end.
+/// A rule that the program adds goes only into the work of the turns or into one that the answer begins, and none beside a skip or an end.
 #[test]
-fn a_rule_is_added_only_to_the_work_of_the_turns_that_goes_on() {
+fn a_rule_is_added_to_the_work_of_the_turns_or_a_new_one_only() {
     const RULE: &str = "Name each log after its host";
     let mut got = Vec::new();
     for case in ["goes on", "skip", "goal done", "a new work", "a listed work"] {
@@ -1885,7 +1885,7 @@ fn a_rule_is_added_only_to_the_work_of_the_turns_that_goes_on() {
         got.push((case, lab.n(&format!("SELECT count(*) FROM handoff_item WHERE text='{RULE}'")), outcomes(&lab).pop()));
     }
     let written = |case, n| (case, n, Some("written".to_string()));
-    assert_eq!(got, [written("goes on", 1), ("skip", 0, Some("skip".to_string())), written("goal done", 0), written("a new work", 0), written("a listed work", 0)]);
+    assert_eq!(got, [written("goes on", 1), ("skip", 0, Some("skip".to_string())), written("goal done", 0), written("a new work", 1), written("a listed work", 0)]);
 }
 
 /// Turns without a work that go to a listed one: with more than one turn the program cannot tell which work a rule's turn was on.
@@ -2245,8 +2245,8 @@ fn a_step_makes_the_words_of_a_shown_entry_another_text() {
     }
 }
 
-/// An entry of the turns that the first answer rewrites goes along as it is when the final one stores nothing for it, or lost a text of
-/// its section to the language check.
+/// An entry of the turns that the first answer rewrites goes along as it is when the final one lost a text of its section to the language
+/// check. Where the final one says nothing in the section, the first one's text comes back (0086 spec 8.3) and takes its place.
 #[test]
 fn an_entry_is_not_taken_out_for_a_text_that_is_not_stored() {
     let bad = "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}";
@@ -2262,6 +2262,10 @@ fn an_entry_is_not_taken_out_for_a_text_that_is_not_stored() {
         lab.fake.push(reply(json!({"work": b, "add": {"agreed": said(last)}})));
         lab.fake.push(Step::Answer("no answer".into()));
         lab.check(t + 20 * MIN);
+        if last.is_empty() {
+            assert_eq!((texts(&lab, b), lab.n(&format!("SELECT count(*) FROM handoff_item WHERE id={noted}"))), (vec!["open of goal B".to_string(), "in other words".into()], 0));
+            continue;
+        }
         let want: Vec<&str> = ["open of goal B", "noted this turn"].into_iter().chain(last.iter().copied().filter(|x| *x != bad)).collect();
         assert_eq!(texts(&lab, b), want, "{first:?} {last:?}");
         assert_eq!(work_holding(&lab, noted), b);
@@ -2306,10 +2310,14 @@ fn a_removal_beside_a_text_that_the_language_check_drops_is_not_applied() {
             "left" => {
                 remove.push(entry(&lab, "open of goal A"));
                 (answer["work"], answer["goal"], answer["goal_done"]) = (json!(0), json!("goal N"), json!(true));
+                // it ends the goal and names another: asked about first, and answered the same
             }
             _ => {}
         }
         answer["remove"] = json!(remove);
+        if way == "left" {
+            lab.fake.push(reply(answer.clone()));
+        }
         lab.fake.push(reply(answer));
         lab.fake.push(Step::Answer("no answer".into()));
         lab.check(t + 20 * MIN);
@@ -2723,7 +2731,7 @@ fn an_edit_that_begins_the_first_work_takes_the_sessions_waiting_turns() {
     start(&lab, Host::Claude, "S", t);
     turn(&lab, Host::Claude, "S", "p1", t + 1000);
     prompt(&lab, Host::Claude, "S", "p2", t + 2000);
-    let w = begin(&lab, Host::Claude, "S", "goal W");
+    let w = begin(&lab, Host::Claude, "S", "fake W");
     stop(&lab, Host::Claude, "S", "p2", t + 3000);
     assert_eq!(turns_of(&lab, "S"), [Some(w), Some(w)]);
     lab.check(t + 20 * MIN);
@@ -2764,7 +2772,7 @@ fn a_work_the_session_begins_during_a_run_that_showed_none_is_not_left() {
 fn a_skip_about_a_listed_work_is_not_asked_again() {
     let (lab, t, _, b) = works_ab();
     turn(&lab, Host::Claude, "A", "p1", t + 1000);
-    lab.fake.push(reply(json!({"work": b, "_rules": [], "skip": true})));
+    lab.fake.push(reply(json!({"work": b, "_rules": [{"quote":"","state":"turn"}], "skip": true})));
     lab.check(t + 20 * MIN);
     assert_eq!((lab.fake.inputs().len(), outcomes(&lab), turns_of(&lab, "A").len()), (1, vec!["skip".to_string()], 0));
 }
@@ -3291,7 +3299,7 @@ fn a_late_stop_after_clear_sets_the_answer_of_the_closed_turn() {
     let lab = Lab::new(json!({}));
     let t = lab.t;
     of_process(&lab, "session-start", "A1", 100, Some("startup"), t, |_| {});
-    begin(&lab, Host::Claude, "A1", "goal A");
+    begin(&lab, Host::Claude, "A1", "fake goal");
     prompt(&lab, Host::Claude, "A1", "a1", t + 1000);
     of_process(&lab, "session-start", "A2", 100, Some("clear"), t + 5000, |_| {});
     lab.stop(Host::Claude, "A1", &lab.transcript("A1"), "a1", Some("LATE-ANSWER"), t + 5500);
@@ -3622,8 +3630,11 @@ fn what_changed_between_two_checks_counts_in_the_order() {
         if case != "a backoff ended" {
             prompt(&lab, Host::Codex, "C", "c2", t + 20 * MIN);
         }
-        for n in 1..=4 {
+        // a check can make more than one of the four runs
+        for _ in 0..4 {
             lab.fake.push(reply(json!({"skip": true})));
+        }
+        for n in 1..=4 {
             lab.check(t + 20 * MIN + n);
         }
         assert_eq!(sent(&lab, &["a1", "b1", "c1", "d1"]), want.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>(), "{case}");
@@ -5542,6 +5553,7 @@ fn a_run_that_called_counts_however_it_ends() {
     lab.fake.push(Step::Cut);
     lab.check(t + 20 * MIN);
     assert_eq!((outcomes(&lab), lab.fake.inputs().len()), (vec!["cut".to_string()], 1), "one run in this check");
+    lab.fake.push(reply(json!({})));
     lab.check(t + 21 * MIN);
     assert_eq!(lab.fake.inputs().len(), 2, "and one in the next");
 }
@@ -5558,6 +5570,8 @@ fn a_refusal_before_the_call_whose_turns_changed_is_read_anew() {
     when(&lab, "replied", 0, |core| {
         core.conn().execute("UPDATE turn SET version=version+1 WHERE session_id='A'", []).unwrap();
     });
+    lab.fake.push(reply(json!({})));
+    lab.fake.push(reply(json!({})));
     lab.check(t + 20 * MIN);
     assert_eq!((outcomes(&lab), turns_of(&lab, "A").len(), turns_of(&lab, "C").len()), (vec!["stale".to_string(), "written".into(), "written".into()], 0, 0));
 }
@@ -5571,6 +5585,7 @@ fn a_refusal_that_is_saved_again_is_no_run_of_the_check() {
     lab.core.summarizer.set_test_backend("anthropic", std::sync::Arc::new(Refuses));
     lab.core.summarizer.set_pass_limit(1);
     stages(&lab, first_save_fails);
+    lab.fake.push(reply(json!({})));
     lab.check(t + 20 * MIN);
     assert_eq!((outcomes(&lab), turns_of(&lab, "A").len(), turns_of(&lab, "B").len()), (vec!["setup_error".to_string(), "written".into()], 1, 0));
 }
