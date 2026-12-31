@@ -2,7 +2,7 @@
 
 The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U246](decisions.md#u246).
 
-**Status: T1 and T3 are built, and of T2 the [summarizer's items](summarizer-runs.md#items); the rest of T2, T4 and T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
+**Status: T1, T2 and T3 are built; what T2 still has to show stands in the [status of 0088](../changes/0088-rest-of-t2/status.md). Of T4 the works are built, the rest of it and T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1 and T2. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
 
 ## Units
 
@@ -91,11 +91,11 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 ## Forgetting
 
 - Who may forget, and how a forget is restored, stay as the forget rules of [storage](storage.md#lifetime-rules) say: an agent forgets only what agents wrote, and a forget can be restored within grace. A restore brings back neither removed handoff entries nor consumed excerpts.
-- One transaction hides the item, its chain, every item derived from it, and their search words and index rows, with today's plan and confirmation when others are affected. These keep the item from being written back:
+- One transaction hides the item, its chain, the legacy checkpoints that rely on it, and their search words and index rows, with today's plan and confirmation when others are affected. These keep the item from being written back:
   - Today's topic and event tombstones stay, and the summarizer's writes respect them as an agent's do. Forgetting an item without a topic leaves one on the digest of the normalized title and body of each row of its chain, which every write checks in the same way.
   - A generation number is raised, so a summary already running is refused, and so are the items of a later summary that holds a turn from before it ([items](summarizer-runs.md#items)).
   - Waiting excerpts of every session that wrote the item or was shown it are consumed without a summary, as a clear does today, and the answer says how many. Other sessions' excerpts go on.
-- Handoff entries that record the item go in the same transaction (next section).
+- Handoff entries that record the item, and those that its summary wrote with it in other words, go in the same transaction (next section).
 - Purge deletes the same set at once. The answer names what can remain: host transcripts, and backups until their own expiry.
 
 ## The handoff
