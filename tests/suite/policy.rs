@@ -254,6 +254,9 @@ fn restore_follows_forgotten_from_and_refuses_over_a_new_active() {
     let g = gs("main", Some('a'));
     let (v1, _) = written(agent_dec(&mut d.conn, "auth", "v1", &g, T0));
     let (v2, _) = written(agent_dec(&mut d.conn, "auth", "v2", &g, T0));
+    // an agent's forget by id misses an ordinary superseded item
+    assert_eq!(forget(&mut d.conn, Target::Id(v1), Trust::Agent, T0), ForgetOutcome::NotFound);
+    assert_eq!(state(&d.conn, v1), "superseded");
     let ForgetOutcome::Done { root_id, .. } = forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0) else { panic!() };
     assert_eq!(root_id, v2);
     assert_eq!(row(&d.conn, v1).forgotten_from.as_deref(), Some("superseded"));
@@ -624,6 +627,7 @@ fn event_tombstones_hold_digests_for_forget_replay_and_restore() {
     // the item with no topic also leaves the digest of its text
     let found: Vec<(String, String)> = keys(&d.conn).into_iter().filter(|k| k.0 != "text").collect();
     assert!(found == want, "digests for both kinds; the topic tombstone unchanged");
+    assert_eq!(keys(&d.conn).iter().filter(|k| k.0 == "text").count(), 1);
     assert!(keys(&d.conn).iter().filter(|k| k.0 == "event").all(|k| policy::is_event_key(&k.1)));
     // the same ids replay forgotten
     let t = T0 + 2 * H;
@@ -677,11 +681,11 @@ struct Raw {
 
 const CREATED_AT: i64 = 0;
 
-/// Inserts one checkpoint row with exactly these lifecycle fields (the product writes them in many ways; the rule reads only these).
+/// Inserts one row with exactly these lifecycle fields (the product writes them in many ways; the rule reads only these).
 fn raw_row(c: &Connection, now: i64, g: i64, r: &Raw) -> i64 {
     let seq = policy::next_seq(c).unwrap();
     // only an item with a topic can be standing
-    let (kind, worktree, topic) = if r.standing == 1 { ("decision", None, Some(format!("raw-{seq}"))) } else { ("checkpoint", Some("w"), None) };
+    let (kind, worktree, topic) = if r.standing == 1 { ("decision", None, Some(format!("raw-{seq}"))) } else { ("fact", None::<&str>, None) };
     c.execute(
         "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, state, revision, chain_created_ms, host, session_id,
            occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, standing, decision_retired, retired_ms, topic_key)

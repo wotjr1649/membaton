@@ -2,7 +2,7 @@
 
 The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U246](decisions.md#u246).
 
-**Status: T1, T2 and T3 are built; what T2 still has to show stands in the [status of 0088](../changes/0088-rest-of-t2/status.md). Of T4 the works are built, the rest of it and T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1 and T2. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
+**Status: T1, T2 and T3 are built; what T2 still has to show stands in the [status of 0088](../changes/0088-rest-of-t2/status.md). T4 is built but for the verdict of E11, whose place is the [status of 0089](../changes/0089-rest-of-t4/status.md); T5 is not ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)).** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1 and T2. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
 
 ## Units
 
@@ -36,7 +36,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 | `drifted` | A cited run of lines is gone or changed | with its label | no; its title may stand in the [list at a first start](injection.md#titles-at-the-first-start) |
 | `conflicted` | Another item says otherwise and neither replaces the other ([below](#writing-and-correcting)) | with its label and the other id | no |
 
-- Until T4 a session start and the prompt delta carry `decision` items as they carry decisions today, and `preference` items with the standing decisions. The first start of a session lists the titles of the newest `fact` and `lesson` items ([injection](injection.md#titles-at-the-first-start)); a `conflicted` one is passed, and a `drifted` one may stand there, since its label comes when it is opened. That list has no body and no `reference` item, and only counts what it leaves out; besides it these kinds are found by search, also after T4, and an id from either opens the item.
+- A session start and the prompt delta carry `decision` items, and `preference` items with the standing decisions. The first start of a session lists the titles of the newest `fact` and `lesson` items ([injection](injection.md#titles-at-the-first-start)); a `conflicted` one is passed, and a `drifted` one may stand there, since its label comes when it is opened. That list has no body and no `reference` item, and only counts what it leaves out; besides it these kinds are found by search, and an id from either opens the item.
 - Only two things verify: the user's words, as [typed user text](transcript.md#typed-user-text) or a chosen answer, or a CLI command; and a record written again whose anchors the daemon finds in place at that moment. A chosen option verifies and renews and never makes or restores a standing item ([U247](decisions.md#u247), [storage](storage.md#standing-decisions)).
 - Reading, injection, an agent's assurance, an edit of another item and a new commit alone never verify.
 - A read may find an `anchored` item `drifted`. That is judged for the worktree that reads, since another branch can still hold the lines, and the label goes when the lines are back there. The check is bounded, and an item not checked in time is shown as `anchored`. Nothing a read does extends an item.
@@ -82,7 +82,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 - <a id="another-project"></a>**Another project, on request** ([U239](decisions.md#u239), [U311](decisions.md#u311), [U312](decisions.md#u312)). `memory_recall` may name one other project when the user typed that project's name in the current session ([the calls](mcp-tools.md#another-project)). The answer carries the project's name and each entry's date. It is read-only: nothing is copied, renewed or changed there. A session with memory off has none.
   - A project's name is read from the path of its `scope` row: of one that ends in `/.git` or `/.membaton` the folder before that, so a linked worktree has the name of its main one; of any other (a bare repository, a submodule, a separate git folder) the last part without a trailing `.git`. A project at the root of a drive has no name. Names are compared as quotes are: sanitized, NFC, without case, white space as one space. One of one character never matches.
   - The user must have typed it, as [transcript](transcript.md#typed-project-name) says. The character before it and the one after it must not be a letter, a digit, `_` or `-`, except that Hangul may directly follow a name that does not itself end in Hangul, as a particle does. A name inside a typed path thus counts.
-  - A name **names** a project when it is not the name of the session's own project and exactly one *open* project of that name holds a live item; one that holds none, a legacy checkpoint aside, is not counted. A name that fits several is asked back to the user, and nothing is said about a project before its name is found typed.
+  - A name **names** a project when it is not the name of the session's own project and exactly one *open* project of that name holds a live item; one that holds none is not counted. A name that fits several is asked back to the user, and nothing is said about a project before its name is found typed.
   - Closing: `membaton project close` ([CLI](cli.md#memory-commands)) shuts a project to the sessions of every other one from the next call on. Its own sessions notice nothing. Open is the default. Of two projects of one name, closing one opens the way to the other.
   - A prompt that names such a project says once that it has memory ([the line](delivery.md#the-line-on-another-project)).
   - Known limits. A name counts wherever it is typed as a word, in an ordinary sentence too, so a project called by a common word (`notes`, `api`) is opened by any prompt that uses it; closing it or renaming its folder prevents that. What a session read stays in its context: a later turn, also one that a background agent's result opens, can repeat it, and a summary of that turn may store it in this project; an agent can record it by its own call or in a commit subject. Text that another program types into the terminal counts as typed. A project with the name of the session's own one is read only after a rename.
@@ -91,7 +91,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 ## Forgetting
 
 - Who may forget, and how a forget is restored, stay as the forget rules of [storage](storage.md#lifetime-rules) say: an agent forgets only what agents wrote, and a forget can be restored within grace. A restore brings back neither removed handoff entries nor consumed excerpts.
-- One transaction hides the item, its chain, the legacy checkpoints that rely on it, and their search words and index rows, with today's plan and confirmation when others are affected. These keep the item from being written back:
+- One transaction hides the item and its chain, with their search words and index rows. These keep the item from being written back:
   - Today's topic and event tombstones stay, and the summarizer's writes respect them as an agent's do. Forgetting an item without a topic leaves one on the digest of the normalized title and body of each row of its chain, which every write checks in the same way.
   - A generation number is raised, so a summary already running is refused, and so are the items of a later summary that holds a turn from before it ([items](summarizer-runs.md#items)).
   - Waiting excerpts of every session that wrote the item or was shown it are consumed without a summary, as a clear does today, and the answer says how many. Other sessions' excerpts go on.
@@ -100,13 +100,13 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 
 ## The handoff
 
-Until T4 the handoff document stays, with the changes the owner placed at T1 and T2 ([U245](decisions.md#u245)):
+The handoff document stays, with the changes the owner placed at T1 and T2 ([U245](decisions.md#u245)):
 
 - **T1, renewal.** The goal and each entry expire 30 days after their own last edit. Editing one renews no other. An expired one is hidden, does not count toward its section's limits, is deleted by prune `retention.grace` later, and never makes the document say that nothing is open, also not once deleted; `retention apply` recomputes each.
 - **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting, retiring or correcting the item removes the entry in the same transaction; a new revision with the same text takes it over. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
 - **T2, corrections.** What a summary wrote as an item and, in other words, as an entry goes together when the item is corrected, retired or forgotten: the program compares the words ([U368](decisions.md#u368), [U369](decisions.md#u369); [storage](storage.md#handoff-documents), Copies). Built beside it: a goal [ends](summarizer-runs.md#goal-end), and the summarizer's [instruction](summarizer-runs.md#input) asks to remove the entry a new value replaces, and [answers of Claude's question tool](summarizer-runs.md#answers) are captured, so a choice made there reaches it.
 
-From T4 the document a session starts with is rendered from its work, which stays in the handoff's own tables and is no item ([U273](decisions.md#u273)). It never states that work is finished because a section is empty, and a work needs no named task boundary ([0051 spec](../changes/0051-several-works/spec.md)).
+The document a session starts with is rendered from its work, which stays in the handoff's own tables and is no item. It never states that work is finished because a section is empty. A work has no named task boundary ([U273](decisions.md#u273), [0051 spec](../changes/0051-several-works/spec.md)), and E10 of [evaluation](evaluation.md) is met ([U309](decisions.md#u309)).
 
 ## Cost
 
@@ -115,13 +115,13 @@ From T4 the document a session starts with is rendered from its work, which stay
 
 ## Moving to the core
 
-- Each stage's schema change is additive until T4 and makes one backup first. Live decisions become `decision` items with their id, revision, writer, times, expiry and standing mark; standing ones and those written by the user are `confirmed`, the others `unverified`. Nothing is extracted again.
-- Legacy checkpoints stay readable until their own expiry and never enter the core ([U244](decisions.md#u244)).
+- Each stage makes one backup before its schema change. Every change is additive but the last of T4, which deletes the legacy checkpoints ([storage](storage.md#data-model)). Live decisions become `decision` items with their id, revision, writer, times, expiry and standing mark; standing ones and those written by the user are `confirmed`, the others `unverified`. Nothing is extracted again.
+- Legacy checkpoints never enter the core ([U244](decisions.md#u244)). They are deleted ([U360](decisions.md#u360), [U371](decisions.md#u371)).
 
 | Stage | Kinds written, and by whom | Replaces or extends |
 | --- | --- | --- |
 | T1 | All, by agents and the CLI (`preference` by agents only, since the CLI makes no standing item) | Decision rows, their lifetime and forget rules ([storage](storage.md)), except the standing rules, which stay; the record, detail and forget tools and the wordings of a recall ([mcp-tools](mcp-tools.md)); indexed text ([search](search.md)); renewal and copies in the handoff document |
 | T2 | `decision`, `fact`, `lesson`, `reference`, also by the summarizer | What a run reads and changes ([summarizer-runs](summarizer-runs.md)) |
 | T3 | As before | Index entries and their detail; the block on other projects ([network-auth](network-auth.md), [scope-session](scope-session.md)) |
-| T4 | As before | Handoff documents ([storage](storage.md#handoff-documents)), [injection](injection.md), [delivery](delivery.md); legacy checkpoint reading |
+| T4 | As before | Handoff documents ([storage](storage.md#handoff-documents)), [injection](injection.md), [delivery](delivery.md); the legacy checkpoints, which are deleted |
 | T5 | Personal items | Personal scope and allow-listed sources |

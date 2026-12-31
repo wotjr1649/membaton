@@ -1442,24 +1442,6 @@ fn the_usage_line_counts_reached_calls_by_backend_with_known_and_unknown_tokens(
 /// (no count of a retry that waits on a removed checkpoint: that outcome is retired); never text, and no wording of a stale wait, a refused input, a
 /// blocked source or "eligible again".
 #[test]
-fn source_gone_runs_of_the_last_7_days_are_counted_only_when_there_are_some() {
-    let lab = Lab::good();
-    let line = |n: i64| format!("{n} runs ended source_gone in the last 7 days (a source was forgotten during a run; the session retries later)");
-    let add = |dt: i64, o: &str| {
-        let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
-        conn.execute("INSERT INTO summary_log(at_ms, outcome) VALUES (?1, ?2)", rusqlite::params![membaton::auth::now_ms() - dt, o]).unwrap();
-    };
-    add(8 * 86_400_000, "source_gone");
-    add(1000, "written");
-    let r = lab.run();
-    assert!(!r.text().contains("source_gone"), "none at 0, the 8-day-old row not counted: {}", r.text());
-    add(3_600_000, "source_gone");
-    add(6 * 86_400_000, "source_gone");
-    let r = lab.run();
-    assert!(has(&r, "[warn] summarizer:", &line(2)), "{}", r.text());
-}
-
-#[test]
 fn the_waits_line_counts_pending_delayed_policy_holds_circuits_and_pauses() {
     let lab = Lab::good();
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"backends": ["codex"]}}).to_string()).unwrap();

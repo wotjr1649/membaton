@@ -351,9 +351,9 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
     Ok(out)
 }
 
-// ---- the freshness mark of a checkpoint's head line (item 3) ----
+// ---- the freshness mark of a document's head line (item 3) ----
 
-/// The count of newer turns for the checkpoints one answer renders, read once (the transaction does not change under it).
+/// The count of newer turns for the head lines one answer renders, read once (the transaction does not change under it).
 pub struct Fresh<'a> {
     ev: Option<&'a Evidence>,
     ses: &'a Session,

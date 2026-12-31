@@ -58,7 +58,7 @@ N more facts, lessons and references (memory_recall searches them)
 - Room. The rest of the block is assembled and reduced as if there were no list. Then the list is added with as many lines, from the first, as fit: it makes the block longer by at most the lesser of 300 estimated tokens and a quarter of `inject.session_start.max_tokens`, its heading and last line included and, where nothing else is in the block, the block's frame too. The printed output with its notice stays within the host limit.
 - Last line. N is the project's live facts, lessons and references that are not listed, those passed included. With N 0 the line is absent. Without a title line the whole list is absent.
 - A start with nothing else is a block of the list; where not one line has room it is empty. Its delivery is judged as any start's ([delivery.md](delivery.md)).
-- Each line counts as an item in the start's metrics row. The two reads, the newest 40 and the count, go by the index `memory_titles` alone, so neither visits a decision, a checkpoint or another project ([storage.md](storage.md#bounded-reads)).
+- Each line counts as an item in the start's metrics row. The two reads, the newest 40 and the count, go by the index `memory_titles` alone, so neither visits a decision or another project ([storage.md](storage.md#bounded-reads)).
 
 ### Works beside the document
 
@@ -86,7 +86,7 @@ N more facts, lessons and references (memory_recall searches them)
 
 ### What a session is given
 
-Every start block, delta, `memory_recall` answer, `memory_get` detail and handoff document given to a session records, before the answer leaves, its items and the items that its document entries and the [lines of works](#works-beside-the-document) in it record in `item_shown` (one row per session and item; a legacy checkpoint is no item, and its detail records the decisions its `relies_on` lists). An item of the [list of titles](#titles-at-the-first-start) gets its row with `title_only` 1, unless it has a row; an answer that gives the item sets it to 0. A session was *given* the items whose row has 0. Only a [forget](storage.md#lifetime-rules) (item 5) goes by every row, since a title is part of its item. When that write fails, a tool call fails and a hook answers without the block, as for any database error. What the command line prints is given to no session and records nothing.
+Every start block, delta, `memory_recall` answer, `memory_get` detail and handoff document given to a session records, before the answer leaves, its items and the items that its document entries and the [lines of works](#works-beside-the-document) in it record in `item_shown` (one row per session and item). An item of the [list of titles](#titles-at-the-first-start) gets its row with `title_only` 1, unless it has a row; an answer that gives the item sets it to 0. A session was *given* the items whose row has 0. Only a [forget](storage.md#lifetime-rules) (item 5) goes by every row, since a title is part of its item. When that write fails, a tool call fails and a hook answers without the block, as for any database error. What the command line prints is given to no session and records nothing.
 
 ### Recent turns at a switch
 
@@ -118,7 +118,6 @@ Git at a take-over ([0044 spec](../changes/0044-handoff-defects/spec.md)). After
 - Label boundaries are inclusive.
 - `[reverify]`: `inject.stale.reverify_after` (default 60 days) has passed since verification. A standing decision is labelled only for a conflict, drift or age flag, or when `inject.stale.standing_review_after` (default 180 days) has passed ([storage.md](storage.md#standing-decisions)).
 - `[expiring]`: expiry is within `inject.stale.promote_before_expiry` (default 14 days). The agent is not told to write it again; promotion to instruction files is on hold ([U58](decisions.md#u58)). A standing decision never expires and never shows it.
-- A legacy checkpoint's `Relies on: #<id> <title>` line lists the live standing decisions its body cites (title cut to 40), resolved at every render from live rows, in `memory_get` and `membaton show`. A retired, forgotten or purged target disappears from it. It is never stored.
 - The preface sentence "Labels: [reverify] check code; [expiring] expires soon." is rendered only when a decision line of the block, after the reduction above, carries one of these labels. A block with no label has no such sentence.
 
 ### Codes of a start with no document

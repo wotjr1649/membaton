@@ -580,11 +580,14 @@ fn no_tool_names_a_checkpoint_a_rows_sources_or_dependents() {
     let mut texts: Vec<String> = v["result"]["tools"].as_array().unwrap().iter().map(Value::to_string).collect();
     let call = |tool: &str, args: Value| env.call_ok(Era::Init, tool, args, None, Some("f"));
     let d = call("decision_upsert", json!({"topic_key": "one", "title": "first rule", "body": "needle"}));
-    call("handoff_edit", json!({"goal": "a goal"}));
+    texts.push(call("handoff_edit", json!({"goal": "a goal"})).to_string());
     texts.push(d.to_string());
     texts.push(call("memory_recall", json!({"query": "needle"})).to_string());
     texts.push(call("memory_get", json!({"id": d["id"]})).to_string());
     texts.push(call("memory_forget", json!({"id": d["id"]})).to_string());
+    let (err, text) = env.call(Era::Init, "memory_get", json!({"id": d["id"]}), None, Some("f"));
+    assert!(err, "{text}");
+    texts.push(text);
     for t in &texts {
         for gone in ["checkpoint", "sources", "relies_on", "dependents", "depend on", "cascade", "\"confirm\"", "\"scope\""] {
             assert!(!t.to_lowercase().contains(gone), "{gone} in {t}");

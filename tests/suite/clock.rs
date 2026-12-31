@@ -20,7 +20,7 @@ fn held(o: &PruneOutcome) -> bool {
 }
 
 fn cp_at(c: &mut Connection, goal: &str, s: &Settings, w: i64) -> i64 {
-    Legacy { expires_ms: Some(w + policy::ms(s.retention_checkpoint)), ..Legacy::new("s1", goal, &[]) }.seed(c, w)
+    Legacy { expires_ms: Some(w + policy::ms(s.retention_checkpoint)), ..Legacy::new("s1", goal, &[]) }.seed_item(c, w)
 }
 
 fn count(c: &Connection) -> i64 {

@@ -575,7 +575,7 @@ fn pages_of_the_list_are_the_whole_list_in_both_modes() {
 }
 
 #[test]
-fn an_unpaged_list_that_fits_is_the_old_answer_and_one_that_does_not_is_an_error() {
+fn an_unpaged_list_that_fits_is_the_old_answer() {
     let l = lab();
     mixed_list(&l, 60);
     for all in [false, true] {
@@ -911,7 +911,7 @@ fn a_range_that_no_longer_fits_stops_rendering_is_not_sent_in_part_and_goes_out_
 // ---- review R9: forget, purge and restore read a chain or cascade without its bodies ----
 
 #[test]
-fn forget_purge_and_restore_of_a_long_chain_take_no_bodies_and_keep_their_token_and_effect() {
+fn forget_purge_and_restore_of_a_long_chain_take_no_bodies_and_read_each_row_once() {
     let mut d = db();
     let c = &mut d.conn;
     let big = "b".repeat(150_000);

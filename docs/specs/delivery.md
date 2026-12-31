@@ -70,7 +70,7 @@ MemBaton: "<name>" is another project with stored memory (<n>); memory_recall wi
 ```
 
 - The name is looked for in the text the hook brings, by the borders, the length limit and the paste rule of a [typed project name](transcript.md#typed-project-name). The hook does not say where the session runs, so the line can come where the read is refused, as in a run without a terminal. None for a sub-agent's prompt, a host record or a session with memory off.
-- `<name>` is the folder's name, `<n>` the number of its live items, legacy checkpoints aside.
+- `<name>` is the folder's name, `<n>` the number of its live items.
 - Once for each session and project, kept in the daemon's memory, so a restart can bring it once more. At most one line a prompt, for the name that stands first among those that have not had theirs.
 - It is left out when it does not fit the host limit, and is then not counted as given. It has no ledger row and is not sent again. Its `metrics` point is `project_line`. A lookup that fails costs the line, with one line in `hook.log`, and never the answer.
 

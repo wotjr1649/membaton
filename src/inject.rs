@@ -369,7 +369,7 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
     (a.cli_ids, a.agent_ids) = (cli.iter().map(|r| r.id).collect(), agent.iter().map(|r| r.id).collect());
     (a.cli, a.cli_previews) = (cli.iter().map(line).collect(), cli.iter().map(|r| preview(&r.body)).collect());
     (a.agent, a.agent_previews) = (agent.iter().map(line).collect(), agent.iter().map(|r| preview(&r.body)).collect());
-    // counted per trust group, so each count walks the decision index and not the project's checkpoints
+    // counted per trust group, so each count walks the decision index and not every row of the project
     let count = |trust: &str| policy::live_count(conn, "INDEXED BY memory_dec_trust", &ses.project_id, now, "m.kind = 'decision' AND m.trust = ?3 AND m.standing = 0", &[&trust]);
     let live_standing = policy::live_count(conn, "INDEXED BY standing_order", &ses.project_id, now, "m.standing = 1", &[])?;
     a.omitted = (live_standing + count("user")? + count("agent")?) as usize - a.standing.len() - a.cli.len() - a.agent.len();

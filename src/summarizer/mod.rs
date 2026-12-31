@@ -2387,7 +2387,7 @@ struct Refs {
     said: Vec<String>,
 }
 
-/// The most conflicts one new checkpoint flags (the answer's size is bounded by the call's output limit, and every entry is judged on its own).
+/// The most conflicts one summary flags (the answer's size is bounded by the call's output limit, and every entry is judged on its own).
 const MAX_CONFLICTS: usize = 3;
 
 fn refs_of(core: &Core, p: &Pending, a: &Answer, listed: &[i64], sent: &[SentLine]) -> Refs {

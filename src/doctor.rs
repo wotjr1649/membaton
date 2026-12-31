@@ -547,10 +547,6 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     if rejected > 0 {
         r.warn("summarizer", format!("{rejected} handoff edit(s) rejected in the last 7 days"));
     }
-    let gone: i64 = conn.query_row("SELECT count(*) FROM summary_log WHERE at_ms >= ?1 AND outcome='source_gone'", [week], |row| row.get(0)).unwrap_or(0);
-    if gone > 0 {
-        r.warn("summarizer", format!("{gone} runs ended source_gone in the last 7 days (a source was forgotten during a run; the session retries later)"));
-    }
     delivery(&conn, now, zone, r);
     outcomes(&conn, now, s, r);
     documents(c, &conn, now, r);
