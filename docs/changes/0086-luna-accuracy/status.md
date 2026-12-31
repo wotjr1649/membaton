@@ -12,4 +12,4 @@
 - The owner has `medium` and `high` with these checks compared on new cases over the Codex plan, then over the API when it shows no problem ([U362](../../specs/decisions.md#u362)).
 - P3b: [spec 6](spec.md#6-the-second-screen-luna-whose-answers-are-checked) audited: two HOLDs, then **PASS** at 49246ba with two minor clauses added after it. The forty cases are written, solved by strangers and mended.
 - Paid calls of P3c: approved by the owner on 2026-12-31 ([U362](../../specs/decisions.md#u362)), begun after the script's review was **ACCEPT** (second round) and its files fixed by hash. The run over the API is asked for apart.
-- Next: the 160 runs, two readings, the count.
+- P3c, read on 2026-12-31: 160 runs, 192 starts, both readers sound. Serious runs M 5 and H 3 of 80, light alone 34 and 34 (marks 3 and 10): **neither comes through**, so by 6.7 nothing goes to the API. Next: the owner's choice of the way on.
