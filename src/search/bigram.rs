@@ -43,6 +43,29 @@ fn word(run: &str) -> Option<String> {
     Some(word.trim_end_matches(punct).to_string())
 }
 
+/// Whether two words are one up to its ending: equal, or from four bytes on one the beginning of the other.
+pub fn alike(a: &str, b: &str) -> bool {
+    a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
+}
+
+/// Where the numbers of a text stand (0041 spec 5.5): each runs from a digit to the last digit with only digits and `.`, `,`, `:`, `/` or `-`
+/// between.
+pub fn number_spans(text: &str) -> impl Iterator<Item = (usize, usize)> {
+    let part = |c: char| c.is_numeric() || ".,:/-".contains(c);
+    let mut from = 0;
+    text.split_inclusive(move |c| !part(c)).filter_map(move |piece| {
+        let start = from;
+        from += piece.len();
+        let run = piece.trim_end_matches(|c| !part(c));
+        let first = run.find(char::is_numeric)?;
+        Some((start + first, start + run.trim_end_matches(|c: char| !c.is_numeric()).len()))
+    })
+}
+
+pub fn numbers(text: &str) -> impl Iterator<Item = &str> {
+    number_spans(text).map(move |(a, b)| &text[a..b])
+}
+
 /// NFC, then lowercase. Used for `norm_text` (instr search) and for the instr query.
 pub fn normalize(s: &str) -> String {
     s.nfc().collect::<String>().to_lowercase().nfc().collect()

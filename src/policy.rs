@@ -1619,10 +1619,12 @@ fn in_conflict(a: i64, b: i64) -> Outcome {
 }
 
 /// An item that a summary writes (0041 spec 5): its source, and whether the run checked the user's words for it.
-pub(crate) struct Summary {
+pub(crate) struct Summary<'a> {
     pub source_turn: i64,
     pub source_ms: i64,
     pub confirmed: bool,
+    /// The typed spans of the prompts it was sent (0088 spec 1.5.6).
+    pub typed: &'a [String],
 }
 
 /// The one write path of items (0034 spec 2): one transaction after git ran, the quote was checked and the anchors were read.
@@ -1994,7 +1996,10 @@ pub(crate) fn write_in(tx: &Connection, o: &Origin, d: &ItemInput, it: &Intent, 
             tx.execute("UPDATE memory SET by_summary = 1, source_turn = ?2, source_ms = ?3 WHERE id = ?1", params![id, b.source_turn, b.source_ms])?;
         }
         if !aside && let Some(thread) = t.thread {
-            follow_entries(tx, o, by.is_some(), s, thread, (id, &title, &body), w)?;
+            let live: Vec<&Row> = t.active.iter().chain(&t.beside).filter(|h| h.expires_ms > n.now).collect();
+            let by_whom = crate::copies::Correction { user: confirmed || matches!(o.trust, Trust::User), typed: by.map_or(&[], |b| b.typed), until: by.map(|b| (b.source_ms, b.source_turn)) };
+            let copies = crate::copies::corrected(tx, o.project_id, thread, &live, (&title, &body), &by_whom, n.now)?;
+            follow_entries(tx, o, by.is_some(), s, thread, (id, &title, &body), &copies, w)?;
         }
         crate::handoff::link_item(tx, o.project_id, id, &title, &body)?;
         for (i, a) in d.anchors.iter().enumerate() {
@@ -2020,9 +2025,23 @@ pub(crate) fn write_in(tx: &Connection, o: &Origin, d: &ItemInput, it: &Intent, 
     Ok(out)
 }
 
+/// The item whose write superseded this one, with its source time: until when this one held (0088 spec 3). None for one that was retired, had
+/// expired before, was restored, or whose successor is gone.
+pub fn replaced_by(conn: &Connection, id: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.query_row(
+        "SELECT r.id, coalesce(r.source_ms, r.created_ms) FROM memory m JOIN memory r ON r.thread = m.thread
+          WHERE m.id = ?1 AND m.state = 'superseded' AND m.expires_ms > m.state_changed_ms AND r.revision > m.revision AND r.aside = 0
+            AND r.state <> 'forgotten' AND r.created_ms = m.state_changed_ms ORDER BY r.revision LIMIT 1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
 /// The handoff entries that record an earlier row of the chain follow the row that replaced it (0034 spec 7): the same title and body take
-/// them over, other words remove them, one revision to a document.
-fn follow_entries(tx: &Connection, o: &Origin, summary: bool, s: &Settings, thread: i64, (new, title, body): (i64, &str, &str), w: i64) -> rusqlite::Result<()> {
+/// them over, other words remove them, and `copies` go with those (0088 spec 1.7), one revision to a document.
+#[allow(clippy::too_many_arguments)]
+fn follow_entries(tx: &Connection, o: &Origin, summary: bool, s: &Settings, thread: i64, (new, title, body): (i64, &str, &str), copies: &[i64], w: i64) -> rusqlite::Result<()> {
     let old: Vec<(i64, bool)> = tx
         .prepare_cached(
             "SELECT m.id, m.title = ?3 AND m.body = ?4 FROM memory m INDEXED BY chain_history
@@ -2034,7 +2053,7 @@ fn follow_entries(tx: &Connection, o: &Origin, summary: bool, s: &Settings, thre
         tx.execute("UPDATE handoff_item SET source_memory_id = ?2 WHERE source_memory_id = ?1", [*id, new])?;
     }
     let gone: Vec<i64> = old.iter().filter(|(_, same)| !same).map(|(id, _)| *id).collect();
-    if !gone.is_empty() {
+    if !gone.is_empty() || !copies.is_empty() {
         let who = match o.trust {
             Trust::User => crate::handoff::Who::USER,
             Trust::Agent => {
@@ -2042,7 +2061,7 @@ fn follow_entries(tx: &Connection, o: &Origin, summary: bool, s: &Settings, thre
                 crate::handoff::Who { actor, host: o.host, session: o.session_id }
             }
         };
-        crate::handoff::cut(tx, &crate::handoff::Within::Project(o.project_id), &crate::handoff::Cut::Sources(&gone), &who, ms(s.retention_checkpoint), w)?;
+        crate::handoff::cut(tx, &crate::handoff::Within::Project(o.project_id), &crate::handoff::Cut::Sources(&gone, copies), &who, ms(s.retention_checkpoint), w)?;
     }
     Ok(())
 }
@@ -2216,10 +2235,11 @@ pub fn retire_decision(conn: &mut Connection, project: &str, target: Target, g: 
                 standing_event(&tx, project, r.id, "retired", n.now)?;
             }
         }
-        // the handoff entries that record a retired row go with it
+        // the handoff entries that record a retired row go with it, and those that say it in other words
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let copies = crate::copies::withdrawn(&tx, project, &ids, true, n.now)?;
         let who = crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: g.host, session: g.session };
-        crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&ids), &who, ms(s.retention_checkpoint), w)?;
+        crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&ids, &copies), &who, ms(s.retention_checkpoint), w)?;
         Ok(DecisionRetire::Retired { id: h.id, restore_until: retired_until(&Row { retired_ms: Some(n.now), state_changed_ms: Some(n.now), ..h.clone() }, s) })
     })()?;
     tx.commit()?;
@@ -2484,12 +2504,14 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
         };
         let set: Vec<i64> = affected.iter().map(|r| r.id).collect();
         if !set.is_empty() {
-            reach.entries_removed = tx.query_row(
+            // and those that say an item of it in other words
+            let copies = crate::copies::withdrawn(&tx, project, &set, matches!(trust, Trust::User), now)?;
+            reach.entries_removed = copies.len() + tx.query_row(
                 &format!("SELECT count(*) FROM handoff_item i JOIN handoff h ON h.id = i.work_id WHERE h.project_id = ?1 AND i.source_memory_id IN ({})", id_list(&set)),
                 [project],
                 |r| r.get::<_, i64>(0),
             )? as usize;
-            crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&set), &who, ms(s.retention_checkpoint), w)?;
+            crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&set, &copies), &who, ms(s.retention_checkpoint), w)?;
             // a summary run in flight drops its result, and what waits in a session that knows the text is never summarized
             forgotten_now(&tx, project)?;
             reach.turns_consumed = crate::summarizer::turn::consume_reached(&tx, &set, ms(s.retention_checkpoint))?;

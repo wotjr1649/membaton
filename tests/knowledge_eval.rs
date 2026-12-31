@@ -58,8 +58,12 @@ fn texts(v: &Value) -> Vec<String> {
 /// The 585 records with their search words. An ordinary agent write stores no `preference` and no `procedure`: they become `decision` and
 /// `reference`, and a legacy checkpoint record a `fact`; the kind changes nothing in the index.
 fn records() -> Vec<Record> {
-    let words: HashMap<String, String> =
-        ["a", "b", "c", "k"].iter().flat_map(|s| lines(&format!("keywords-{s}.jsonl"))).map(|v| (text(&v["id"]), text(&v["keywords"]))).collect();
+    records_with(["a", "b", "c", "k"].iter().flat_map(|s| lines(&format!("keywords-{s}.jsonl"))).collect())
+}
+
+/// The records with these search words, one line to a record.
+fn records_with(words: Vec<Value>) -> Vec<Record> {
+    let words: HashMap<String, String> = words.iter().map(|v| (text(&v["id"]), text(&v["keywords"]))).collect();
     let record = |id: String, lang: String, kind: &str, title: String, body: String| {
         let kind = match kind {
             "preference" | "decision" => "decision",
@@ -167,7 +171,7 @@ impl Bed {
             topic_key: None,
             title: &r.title,
             body: &r.body,
-            words: Some(&r.words),
+            words: Some(r.words.as_str()).filter(|w| !w.is_empty()),
             cites: &[],
             anchors: &[],
             evidence: None,
@@ -305,6 +309,34 @@ fn further(records: &[Record], qs: &[Question], n: usize, rng: &mut Rng) -> Vec<
             Record { id: String::new(), lang: records[t].lang.clone(), kind: records[t].kind, title: records[t].title.clone(), body, words }
         })
         .collect()
+}
+
+/// E1 at T2 (0088 spec 5): the records with search words that the product's model wrote, asked by the fixture's questions and by those of
+/// another vendor's model. `MEMBATON_E1` names the folder with `count-words.jsonl` and `count-questions.jsonl`.
+#[test]
+#[ignore = "judges a paid run: MEMBATON_E1=<folder> cargo test --test knowledge_eval -- --ignored --nocapture the_products_own_words"]
+fn the_products_own_words_meet_the_marks_of_e1() {
+    let dir = std::path::PathBuf::from(std::env::var_os("MEMBATON_E1").expect("MEMBATON_E1 names the folder of the run"));
+    let run = |name: &str| -> Vec<Value> { std::fs::read_to_string(dir.join(name)).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect() };
+    let new = || -> Vec<Question> {
+        run("count-questions.jsonl")
+            .iter()
+            .map(|v| Question { id: text(&v["qid"]), class: text(&v["class"]), text: text(&v["text"]), rewrites: texts(&v["rewrites"]), gold: texts(&v["gold"]) })
+            .collect()
+    };
+    let both = || questions().into_iter().chain(new()).collect::<Vec<_>>();
+    let mut missed = Vec::new();
+    for (whose, records, judged) in [("the fixture's words", records(), false), ("the product's words", records_with(run("count-words.jsonl")), true)] {
+        let mut bed = Bed::new(false);
+        bed.store_all(&records);
+        for (name, qs, cross) in [("old and new questions", both(), true), ("new questions alone", new(), false)] {
+            println!("== {whose}, {name}");
+            // on the new ones alone only both languages together have a mark; the identifiers are reported
+            let below = bed.marks(&qs);
+            missed.extend(below.into_iter().filter(|m| judged && (m.starts_with("natural, both") || cross && m.starts_with("natural, other"))).map(|m| format!("{name}: {m}")));
+        }
+    }
+    assert!(missed.is_empty(), "marks missed:\n{}", missed.join("\n"));
 }
 
 #[test]

@@ -242,7 +242,7 @@ fn a_work_that_was_left_counts_again_by_an_edit_that_writes_and_by_no_deletion()
                 lab.sql(&format!("UPDATE handoff_item SET source_memory_id=77 WHERE id={entry}"));
                 let c = lab.core.conn();
                 let who = handoff::Who { actor: handoff::Actor::Agent, host: "codex", session: Some("E") };
-                assert_eq!(handoff::cut(&c, &handoff::Within::Work(a), &handoff::Cut::Sources(&[77]), &who, 1_000_000_000, t + 40 * MIN).unwrap().len(), 1);
+                assert_eq!(handoff::cut(&c, &handoff::Within::Work(a), &handoff::Cut::Sources(&[77], &[]), &who, 1_000_000_000, t + 40 * MIN).unwrap().len(), 1);
             }
             // two edits: at 100 minutes, and at 10 minutes once the clock was right
             _ => lab.sql(&format!(

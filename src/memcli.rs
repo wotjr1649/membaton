@@ -195,7 +195,8 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
         let session = v["origin"]["session"].as_str().map_or(String::new(), |x| format!(" session {x}"));
         ui.say(&format!("Verification: {verification}{other}; recorded by {}{session} at {at}", s(&v["origin"], "host")));
         if let Some(since) = v["since_ms"].as_i64() {
-            ui.say(&format!("since {}", zone.at(since)));
+            let until = v["until_ms"].as_i64().map_or(String::new(), |t| format!(" until {}, replaced by {}", zone.at(t), v["replaced_by"]));
+            ui.say(&format!("since {}{until}", zone.at(since)));
         }
         for a in v["anchors"].as_array().into_iter().flatten() {
             let holds = match a["holds"].as_bool() {

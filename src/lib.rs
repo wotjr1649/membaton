@@ -3,6 +3,7 @@ pub mod anchor;
 pub mod auth;
 pub mod backups;
 pub mod client;
+mod copies;
 pub mod core;
 pub mod daemon;
 pub mod git;

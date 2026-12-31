@@ -1975,11 +1975,12 @@ pub enum Within<'a> {
     Everywhere,
 }
 
-/// What a deletion removes: what one session wrote, what came from checkpoints, or the whole goal and every item.
+/// What a deletion removes: what one session wrote, what records the first ids (of items or checkpoints) with the entries of the second, or
+/// the whole goal and every item.
 #[derive(Debug, Clone, Copy)]
 pub enum Cut<'a> {
     Author(&'a str, &'a str),
-    Sources(&'a [i64]),
+    Sources(&'a [i64], &'a [i64]),
     All,
 }
 
@@ -1992,10 +1993,10 @@ fn conds(c: &Cut, h: &str, i: &str) -> (String, String, Vec<Value>) {
             format!("{i}host=?2 AND {i}session_id=?3"),
             vec![Value::Text((*host).into()), Value::Text((*session).into())],
         ),
-        Cut::Sources(ids) => (
+        Cut::Sources(ids, entries) => (
             format!("{h}goal_source IN (SELECT value FROM json_each(?2))"),
-            format!("{i}source_memory_id IN (SELECT value FROM json_each(?2))"),
-            vec![Value::Text(json!(ids).to_string())],
+            format!("({i}source_memory_id IN (SELECT value FROM json_each(?2)) OR {i}id IN (SELECT value FROM json_each(?3)))"),
+            vec![Value::Text(json!(ids).to_string()), Value::Text(json!(entries).to_string())],
         ),
         Cut::All => (format!("{h}goal<>''"), "1=1".into(), vec![]),
     }
@@ -2013,9 +2014,10 @@ fn candidates(conn: &Connection, within: &Within, what: &Cut) -> rusqlite::Resul
     let collect = |sql: &str, args: Vec<Value>| -> rusqlite::Result<Vec<i64>> { conn.prepare_cached(sql)?.query_map(params_from_iter(args), |r| r.get(0))?.collect() };
     Ok(match what {
         Cut::Author(host, session) => collect(AUTHOR_DOCS, vec![t(host), t(session)])?,
-        Cut::Sources(ids) => {
+        Cut::Sources(ids, entries) => {
             let ids = t(&json!(ids).to_string());
             let mut v = collect("SELECT work_id FROM handoff_item WHERE source_memory_id IN (SELECT value FROM json_each(?1))", vec![ids.clone()])?;
+            v.extend(collect("SELECT work_id FROM handoff_item WHERE id IN (SELECT value FROM json_each(?1))", vec![t(&json!(entries).to_string())])?);
             v.extend(match within {
                 Within::Worktree(_, x) => collect("SELECT id FROM handoff WHERE worktree_id=?2 AND goal_source IN (SELECT value FROM json_each(?1))", vec![ids, t(x)])?,
                 Within::Project(x) => collect("SELECT id FROM handoff WHERE project_id=?2 AND goal_source IN (SELECT value FROM json_each(?1))", vec![ids, t(x)])?,

@@ -469,6 +469,42 @@ fn a_new_value_replaces_the_old_one_in_every_place_a_session_reads() {
     }
 }
 
+/// 0088 spec 1.5: an entry of another work of the project, by its basis and its position (in minutes after the lab's start), as the summary that
+/// wrote `item` added it.
+fn elsewhere(s: &S, item: i64, text: &str, basis: &str, at: i64) -> i64 {
+    let who = membaton::handoff::Who { actor: membaton::handoff::Actor::Summarizer, host: "claude", session: Some("earlier") };
+    let e = membaton::handoff::Edit { add: vec![(membaton::handoff::Section::Agreed, text)], ..Default::default() };
+    let project = s.project(); // it takes the connection too
+    let mut c = s.lab.core.conn();
+    membaton::handoff::edit(&mut c, &project, "elsewhere", &who, &e, &membaton::handoff::Ctx { token: None, language: None, retention_ms: 30 * policy::DAY }, s.lab.t).unwrap();
+    let id = c.query_row("SELECT id FROM handoff_item WHERE text=?1", [text], |r| r.get(0)).unwrap();
+    c.execute("UPDATE memory SET by_summary=1 WHERE id=?1", [item]).unwrap();
+    c.execute("UPDATE handoff_item SET basis=?2, pos_ms=?3, written_ms=(SELECT created_ms FROM memory WHERE id=?4) WHERE id=?1", params![id, basis, s.lab.t + at * MIN, item]).unwrap();
+    id
+}
+
+#[test]
+fn a_summarys_correction_takes_the_copies_of_other_works_but_none_said_later_and_none_of_the_user_without_the_users_words() {
+    let (old, new) = ("Overdue invoices are followed up after 14 days by email.", "Overdue invoices are followed up after 7 days by email.");
+    let copy = "Overdue invoices: follow up by email after 14 days";
+    for (prompt, basis, at, stays) in [
+        ("look at the billing code", "agent", 0, false),
+        ("look at the billing code", "agent", 600, true),
+        ("look at the billing code", "user", 0, true),
+        ("fix the 7 failing tests first", "user", 0, true),
+        ("chase them after 7 days", "user", 0, false),
+        ("chase them after 7 days", "user", 600, true),
+    ] {
+        let s = S::new();
+        let id = s.agent("decision", "Follow-up", old);
+        let entry = elsewhere(&s, id, copy, basis, at);
+        s.lab.core.hook_at(Host::Claude, &start_req(&s, "C"), s.now());
+        s.run(&format!("{prompt}, about overdue invoices and the follow-up"), answer(&[correct(id, "Follow-up", new)]));
+        assert_eq!((s.counts(), s.live()), (counted(0, 1, 0, 0), vec![new.to_string()]), "{prompt}");
+        assert_eq!(s.lab.n(&format!("SELECT count(*) FROM handoff_item WHERE id={entry}")) == 1, stays, "{prompt}, {basis}, {at}");
+    }
+}
+
 fn policy_search(s: &S, q: &str) -> Vec<String> {
     let p = membaton::search::Params { project_id: &s.project(), now_ms: s.lab.t + MIN, limit: 10 };
     membaton::search::recall(&s.lab.core.conn(), q, &["rule".into()], &p, &Default::default()).unwrap().0.into_iter().map(|h| h.body).collect()

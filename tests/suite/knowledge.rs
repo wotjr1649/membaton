@@ -405,6 +405,10 @@ fn the_cli_adds_replaces_and_shows_items_and_makes_no_preference() {
     b.env.db().execute("UPDATE memory SET source_ms=12345 WHERE id=?1", [id(&r)]).unwrap();
     assert_eq!(b.cli("show", json!({"id": id(&r)}))["since_ms"], json!(12345));
     assert_eq!((s["kind"].as_str(), s["verification"].as_str(), s["origin"]["host"].as_str()), (Some("reference"), Some("confirmed"), Some("cli")), "{s}");
+    // 0088 spec 3: until when the one before held, and what took its place
+    let before = b.cli("show", json!({"id": id(&a)}));
+    assert_eq!((&before["replaced_by"], &before["until_ms"]), (&json!(id(&r)), &json!(12345)), "{before}");
+    assert!(s["until_ms"].is_null() && s["replaced_by"].is_null(), "{s}");
     let (status, v) = b.admin("item-add", json!({"kind": "preference", "title": "t", "body": "b", "topic": "x"}));
     assert!(status >= 400 && v["error"].as_str().unwrap().contains("preference"), "{status} {v}");
     // an agent cannot change what the CLI entered

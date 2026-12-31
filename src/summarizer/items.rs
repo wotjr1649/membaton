@@ -5,6 +5,7 @@
 use super::*;
 use crate::policy::{ItemInput, Origin, Outcome, Summary, Trust};
 use crate::search;
+use crate::search::bigram::{alike, number_spans, numbers};
 
 /// The known items of an input: at most these many, of which the session's own (given to it or stored by its summaries), and characters.
 const KNOWN_MAX: usize = 20;
@@ -199,11 +200,6 @@ fn script(text: &str) -> Option<&'static str> {
     n.into_iter().max_by_key(|x| x.1).map(|x| x.0)
 }
 
-/// Whether two words are one up to its ending: equal, or from four bytes on one the beginning of the other.
-fn alike(a: &str, b: &str) -> bool {
-    a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
-}
-
 /// Whether somebody gave the value of a change, whose `new` words its `part` lacks (0041 spec 4.4): each new number stands whole in `said`;
 /// without one, a new word does, up to its ending, unless the item (`text`) is written in the script of the new words and `said` in another.
 fn given(c: &Change, new: &[String], text: &str, said: &str) -> bool {
@@ -298,24 +294,8 @@ pub(super) struct Proposals {
     /// The turns of the group, and the last one with its close: the source of what is stored.
     turns: Vec<i64>,
     source: (i64, i64),
-}
-
-/// Where the numbers of a text stand (0041 spec 5.5): each runs from a digit to the last digit with only digits and `.`, `,`, `:`, `/` or `-`
-/// between.
-fn number_spans(text: &str) -> impl Iterator<Item = (usize, usize)> {
-    let part = |c: char| c.is_numeric() || ".,:/-".contains(c);
-    let mut from = 0;
-    text.split_inclusive(move |c| !part(c)).filter_map(move |piece| {
-        let start = from;
-        from += piece.len();
-        let run = piece.trim_end_matches(|c| !part(c));
-        let first = run.find(char::is_numeric)?;
-        Some((start + first, start + run.trim_end_matches(|c: char| !c.is_numeric()).len()))
-    })
-}
-
-fn numbers(text: &str) -> impl Iterator<Item = &str> {
-    number_spans(text).map(move |(a, b)| &text[a..b])
+    /// The typed spans of the prompts the call sent.
+    typed: Vec<String>,
 }
 
 fn words_of(title: &str, body: &str) -> Vec<String> {
@@ -389,7 +369,7 @@ pub(super) fn prepare(
     };
     let list = items.iter().enumerate().map(|(i, x)| ready(x, i < PROPOSALS)).collect();
     let changes = changes.iter().map(|(x, new)| (ready(x, true), new.clone())).collect();
-    Some(Proposals { list, changes, listed: listed.to_vec(), standing: standing.to_vec(), turns: turns.iter().map(|t| t.0).collect(), source })
+    Some(Proposals { list, changes, listed: listed.to_vec(), standing: standing.to_vec(), turns: turns.iter().map(|t| t.0).collect(), source, typed: sent.iter().flat_map(|l| l.runs.iter().cloned()).collect() })
 }
 
 /// How a judged proposal ends.
@@ -552,7 +532,7 @@ fn judge_one(core: &Core, tx: &Connection, p: &Pending, all: &Proposals, x: &Pre
         event_id: Some(event_id),
         ..ItemInput::default()
     };
-    let by = Summary { source_turn: all.source.0, source_ms: all.source.1, confirmed };
+    let by = Summary { source_turn: all.source.0, source_ms: all.source.1, confirmed, typed: &all.typed };
     tx.execute_batch("SAVEPOINT summary_item")?;
     let out = policy::write_in(tx, &origin, &d, &policy::Intent::default(), &core.settings, w, Some(&by))?;
     let end = match out {

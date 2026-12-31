@@ -7,6 +7,7 @@ mod backups;
 mod bounded;
 mod client;
 mod clock;
+mod copies;
 mod daemon;
 mod db;
 mod delivery;

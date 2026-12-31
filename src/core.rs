@@ -927,7 +927,7 @@ impl Core {
                     let now = policy::clock(&conn, w).map_err(db)?.now;
                     // an item's source time (0041 spec 2): the close of its source turn, else when it was recorded
                     let since: i64 = conn.query_row("SELECT coalesce(source_ms, created_ms) FROM memory WHERE id=?1", [r.id], |x| x.get(0)).map_err(db)?;
-                    Some((policy::item_meta(&conn, r.id, now).map_err(db)?, since))
+                    Some((policy::item_meta(&conn, r.id, now).map_err(db)?, since, policy::replaced_by(&conn, r.id).map_err(db)?))
                 };
                 let text = if r.kind == "checkpoint" {
                     let conn = self.conn();
@@ -969,8 +969,12 @@ impl Core {
                 v["evidence"] = json!(evidence);
                 v["sources"] = json!(sources.titles);
                 v["sources_more"] = json!(sources.more);
-                if let Some((m, since)) = meta {
+                if let Some((m, since, replaced)) = meta {
                     v["since_ms"] = json!(since);
+                    if let Some((by, until)) = replaced {
+                        v["replaced_by"] = json!(by);
+                        v["until_ms"] = json!(until);
+                    }
                     // judged for the worktree the command runs in, without the connection
                     let holds = anchor::check(Some(Path::new(&sc.worktree_path)), &m.anchors);
                     v["verification"] = json!(m.label(&holds));

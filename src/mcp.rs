@@ -177,7 +177,8 @@ pub struct UpsertArgs {
     #[schemars(length(max = 2000))]
     pub body: String,
     /// Synonyms, English+user's language
-    #[schemars(length(max = 160))]
+    // asked for by the schema and still taken without: a session from before has the old one (0088 spec 2)
+    #[schemars(length(max = 160), required)]
     pub words: Option<String>,
     /// Proving lines
     #[schemars(length(max = 5))]
