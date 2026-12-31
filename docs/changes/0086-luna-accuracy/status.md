@@ -11,5 +11,5 @@
 - Both are done, read by one reader, on the cases that the checks were made from: the checks take the serious runs of M from 8 to 3 of 72, and the second question mends about three of four answers. Over the API Luna has 6 serious runs of 72 and fewer light ones; the fault of ending a goal while naming another task comes there too. The other 80 sealed cases are written and mended.
 - The owner has `medium` and `high` with these checks compared on new cases over the Codex plan, then over the API when it shows no problem ([U362](../../specs/decisions.md#u362)).
 - P3b: [spec 6](spec.md#6-the-second-screen-luna-whose-answers-are-checked) audited: two HOLDs, then **PASS** at 49246ba with two minor clauses added after it. The forty cases are written, solved by strangers and mended.
-- Paid calls of P3c: approved by the owner on 2026-12-31 ([U362](../../specs/decisions.md#u362)), to begin once the script's review is ACCEPT. The run over the API is asked for apart.
-- Next: the review of the script (first round HOLD, corrected), the freeze, the 160 runs, two readings, the count.
+- Paid calls of P3c: approved by the owner on 2026-12-31 ([U362](../../specs/decisions.md#u362)), begun after the script's review was **ACCEPT** (second round) and its files fixed by hash. The run over the API is asked for apart.
+- Next: the 160 runs, two readings, the count.
