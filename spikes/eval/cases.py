@@ -1816,7 +1816,7 @@ def selfcheck():
             except Stopped as e:
                 return str(e)
         full = "the calls reserved for this part are used"
-        check("0065: a part stops while a summary under way still fits its reservation", [stops(40, 29), stops(40, 30), stops(40, 3, 30), stops(40, None), stops(None, 10 ** 6)], [None, full, full, full, None])
+        check("0065: a part stops while a summary under way still fits its reservation", [stops(40, 27), stops(40, 28), stops(40, 3, 28), stops(40, None), stops(None, 10 ** 6)], [None, full, full, full, None])
         check("0065: the runs of a stage", [[n for _, n in plan_of(ns(**{**two, "runs": k}), cases)] for k in ((1, 2), (3, 5), None)], [[2, 2], [5, 5], [5, 5]])
         said({**one, "dir": "x", "out": "y"}, {"close": "1", "at": "z", "calls": 15, "cut": False, "whole": True}, begun(2, "draft", None))
         check("a part whose daemon did not end gets no end in the ledger, so it is not whole", (end_line(begun(1, "alarm", "steps"), False, 30, True), {k: v for k, v in end_line(begun(1, "alarm", "steps"), True, 30, True).items() if k != "at"}),

@@ -1357,7 +1357,7 @@ def bootstrap_token(home):
 
 TEST_DIR_RE = r"eval-[A-Za-z0-9._+-]{1,120}"  # a repetition's folder: run name (directions joined by '+') and repetition id; launch-lib.ps1 validates the same shape
 HOMES_RE = r"tmp[0-9a-f]{12}"
-SUMMARY_MODEL, SUMMARY_EFFORT = "gpt-6-luna", "medium"  # the product's default Codex summarizer model and effort (settings.rs)
+SUMMARY_MODEL, SUMMARY_EFFORT = "gpt-6-luna", "high"  # the product's default Codex summarizer model and effort (settings.rs)
 # SHA-256 of the exact four-line official noninteractive approval advisory of the reviewed CLI (its lines joined by LF): the only stderr a turn may have unnoticed
 ADVISORY = "10002EF5D318D1C716212C0EA4ECF015D404EDB3D1C2396D9FD517D32894DF85"
 
@@ -2059,13 +2059,14 @@ class SummaryNotFinal(EvalAbort):
 
 
 # Every outcome the product logs in summary_log (summarizer/digest.rs, setup.rs, turn.rs; selfcheck scans them): without a fault, the seed check 'test';
-# a written or skipped summary; the language rule's corrective round; a rejected, superseded or vanished one; a malformed answer, which the product retries once on
+# a written or skipped summary; the language rule's corrective round; the question about an answer, whose one of two calls has no effect of its own
+# ('asked_again'); a rejected, superseded or vanished one; a malformed answer, which the product retries once on
 # the same turns ('malformed') and then skips ('skipped_malformed'); a legacy session's work consumed without a call ('skipped_legacy'); the retention drop of old
 # turns ('dropped_old'); the check call after a summary, whose failure changes nothing of the run ('items', 'items_failed'); the first call of a run that asks
 # again with another work's document ('other_work': the second call's row ends the group, so it ends no wait); an answer cut at the output limit, sent once
 # more in the same run ('cut': the last row ends the group). Every other word is a fault; the product names setup_error, limited and failed, and only those words are ever kept (an
 # unknown one is stored as "unknown").
-SUMMARY_OK = ("test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy", "dropped_old",
+SUMMARY_OK = ("test", "written", "skip", "skipped_clean", "asked_again", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy", "dropped_old",
               "items", "items_failed", "other_work", "cut")
 # The outcomes after which a group's turns are consumed (its pending work cleared). Not 'malformed' (retried), 'skipped_legacy' (no new turn's summary),
 # 'rejected' (Take::Hold): those consume nothing, and pending can clear later by the retention drop alone.
@@ -2200,7 +2201,7 @@ def wait_limit(rep, until):
 # The product's reasons of a failed call (src/summarizer), each from a list: first those of a call that was under way, then those around it.
 CALL_OWN = ("time limit", "Codex exited before answering", "a line from Codex is too long", "the turn ended failed", "the turn ended interrupted", "the turn ended inProgress", "the turn ended without a status")
 RELAY_FAILED = "HTTP 529"  # what the relay to Claude (cases.py) says of a call that failed
-AROUND = ("no HTTP status", "the daemon is stopping", "cannot build the minimal environment", "Claude's output is not one JSON result object")
+AROUND = ("no HTTP status", "the daemon is stopping", "cannot build the minimal environment", "Claude's output has no result line")
 JOB_STEPS = ("create", "limits", "assign", "resume")  # proc.rs
 OS_KINDS = ("entity not found", "permission denied", "entity already exists", "invalid input parameter", "invalid data", "timed out", "out of memory", "no storage space", "resource busy", "unexpected end of file", "other error", "uncategorized error")
 ITEM_KINDS = ("plan", "commandExecution", "mcpToolCall", "dynamicToolCall", "collabToolCall", "collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration", "enteredReviewMode", "exitedReviewMode",
@@ -2234,7 +2235,7 @@ def own_failure(texts):
 LOG_UNREAD, UNSTORED = "the log cannot be read", "cannot store the run's result (database error)"
 BACKEND = r"(codex|claude|openai|anthropic)"
 DB_FAILED = r"((?:branch reads? at start|branch read for a turn|branch read after Stop|source judgment after Stop|check|catch-up|retention drop) failed): database error: .*"
-NO_FAILURE = ("language: ", "format_unknown: a transcript record of kind ", "the work pending before the turn digest was consumed", "the settings changed during the run")
+NO_FAILURE = ("language: ", "answer checked: ", "format_unknown: a transcript record of kind ", "the work pending before the turn digest was consumed", "the settings changed during the run")
 
 
 def failure_text(cause):
@@ -2250,8 +2251,8 @@ def failure_text(cause):
         return f"{m[1]} (database error)"
     if m := re.fullmatch("(claude result is_error: .*), prefix .*", cause):
         return why(m[1]) or "other"
-    if m := re.fullmatch(f"usage limit, backend {BACKEND} paused until .*", cause):
-        return f"usage limit, backend {m[1]} paused"
+    if m := re.fullmatch(f"(usage limit|[0-9]{{1,3}} percent of the quota is used), backend {BACKEND} paused until .*", cause):
+        return f"{m[1]}, backend {m[2]} paused"
     m = re.fullmatch(f"setup error, backend {BACKEND} stopped: (.*)", cause)
     fixed = {t for f in (REPO / "src" / "summarizer").glob("*.rs") for t in re.findall(r'const [A-Z_]+: &str = "([^"\\]+)";', f.read_text(encoding="utf-8"))}  # the causes that the product names
     return cause if (m[2] if m else cause) in fixed else "other"
@@ -3210,9 +3211,9 @@ def guard_checks(check, tmp, planted):
         words = set()
         for t in sources.values():
             for pat in (r'(?:\brow2?|LogRow::none)\("([a-z_]+)"', r'LogRow::of\(core, "([a-z_]+)"', r'\boutcome(?:: | = )"([a-z_]+)"', r'\("([a-z_]+)", (?:None|Some)\b',
-                        r"INSERT INTO summary_log\([^)]*\)\s*VALUES\s*\([^)]*'([a-z_]+)'", r'\boutcome = if [^;]*?\{ "([a-z_]+)" \}', r'\boutcome = if [^;]*\belse \{ "([a-z_]+)" \}'):
+                        r"INSERT INTO summary_log\([^)]*\)\s*VALUES\s*\([^)]*'([a-z_]+)'", r'\boutcome = if [^;]*?\{ "([a-z_]+)" \}', r'\boutcome = if [^;]*\belse \{ "([a-z_]+)" \}', r'(?:once_more\(&mut m, &again|\.take\(row2), "([a-z_]+)"\)'):
                 words |= set(re.findall(pat, t))
-        product = {"test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy",
+        product = {"test", "written", "skip", "skipped_clean", "asked_again", "language", "rejected", "stale", "malformed", "skipped_malformed", "skipped_legacy",
                    "dropped_old", "items", "items_failed", "setup_error", "limited", "failed", "other_work", "cut"}
         done_words = {"written", "skip", "skipped_clean", "skipped_malformed"}  # the outcomes that consume a group (rejected is held: Take::Hold)
         check("the outcome words the product logs", sorted(words), sorted(product))
@@ -3308,14 +3309,14 @@ def guard_checks(check, tmp, planted):
                ["claude result is_error: api_error_status 500, subtype other"]])
         check("the job steps are the product's", sorted(set(re.findall(r'\bstep\((?:fail|None), "(\w+)"', (REPO / "src" / "proc.rs").read_text(encoding="utf-8")))), sorted(JOB_STEPS))
         check("the product's log lines around a call stand as this harness reads them", [x in sources[n] for n, x in (("digest.rs", '"call to {b} failed ({m}); retried later"'), ("digest.rs", '"the check call to {b} failed{why}; the summary is applied without it"'),
-              ("digest.rs", '"cannot store the run\'s result (database error: {e}); retried later"'), ("mod.rs", '"setup error, backend {b} stopped: {cause}"'), ("mod.rs", '"usage limit, backend {b} paused until {} UTC"'), ("mod.rs", 'hooklog::append(&core.summarizer.home, host, "summarizer", cause)'))], [True] * 6)
+              ("digest.rs", '"cannot store the run\'s result (database error: {e}); retried later"'), ("mod.rs", '"setup error, backend {b} stopped: {cause}"'), ("mod.rs", '"{why}, backend {b} paused until {} UTC"'), ("mod.rs", 'format!("{} percent of the quota is used", s.quota_hold_percent) } else { "usage limit".to_string() }'), ("mod.rs", 'hooklog::append(&core.summarizer.home, host, "summarizer", cause)'), ("digest.rs", '"answer checked: {} mended{names}{asked}"'))], [True] * 8)
         raw = f"C:\\Users\\x {rep.secret}"
         check("known failures are kept without a database's own words, a path or a time; lines that tell of no failure are left out",
               told(f"cannot store the run's result (database error: {raw}); retried later", "the check call to codex failed (time limit); the summary is applied without it", "the check call to codex failed; the summary is applied without it",
-                   f"catch-up failed: database error: {raw}", "setup error, backend codex stopped: Codex rejected the login", f"setup error, backend codex stopped: {raw}", "usage limit, backend codex paused until 2026-12-26 11:00 UTC", f"claude result is_error: api_error_status 500, subtype success, prefix {raw}",
-                   "the source could not be judged again after the call; its result is not applied", "language: Cyrillic, 2 items left out", "format_unknown: a transcript record of kind x was consumed"),
+                   f"catch-up failed: database error: {raw}", "setup error, backend codex stopped: Codex rejected the login", f"setup error, backend codex stopped: {raw}", "usage limit, backend codex paused until 2026-12-26 11:00 UTC", "95 percent of the quota is used, backend claude paused until 2026-12-26 11:00 UTC", f"claude result is_error: api_error_status 500, subtype success, prefix {raw}",
+                   "the source could not be judged again after the call; its result is not applied", "language: Cyrillic, 2 items left out", "answer checked: 1 mended (goal), asked again for open: taken", "format_unknown: a transcript record of kind x was consumed"),
               {"cannot store the run's result (database error)": 1, "check call to codex failed (time limit)": 1, "check call to codex failed": 1, "catch-up failed (database error)": 1, "setup error, backend codex stopped: Codex rejected the login": 1,
-               "other": 1, "usage limit, backend codex paused": 1, "claude result is_error: api_error_status 500, subtype success": 1, "the source could not be judged again after the call; its result is not applied": 1})
+               "other": 1, "usage limit, backend codex paused": 1, "95 percent of the quota is used, backend claude paused": 1, "claude result is_error: api_error_status 500, subtype success": 1, "the source could not be judged again after the call; its result is not applied": 1})
         check("any other text is kept as other, never raw", told(f"call to codex failed ({raw}); retried later", f"call to codex failed (the turn ended {raw}); retried later", f"call to {raw} failed (time limit); retried later", f"call to codex failed (time limit); retried later {raw}", raw), {"other": 5})
         check("lines of others are not read", told("call to codex failed (time limit); retried later", what="session-start"), {})
         old = told("call to codex failed (time limit); retried later", name="hook.log.1")
@@ -3463,7 +3464,7 @@ def guard_checks(check, tmp, planted):
         else:
             check("summary child TEMP collision refused", False, True)
 
-        def seeded(fail=None, home=home_ok, sum_exit=0, pair="gpt-6-luna medium"):
+        def seeded(fail=None, home=home_ok, sum_exit=0, pair=f"{SUMMARY_MODEL} {SUMMARY_EFFORT}"):
             g["summary_pair"] = lambda db: pair
             rep = mk("seed-" + secrets.token_hex(3), codex_home=home)
             seen = []

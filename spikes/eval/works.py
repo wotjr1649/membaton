@@ -381,7 +381,7 @@ RESERVE = {"e10": 10, "e11": 6}  # the most calls that one run is expected to ma
 
 
 def cost(r):
-    """The calls that a run may have spent: those in its log, and four when a summary may have been cut, whose calls no log shows. Without a count
+    """The calls that a run may have spent: those in its log, and five when a summary may have been cut, whose calls no log shows. Without a count
     nothing more is spent."""
     if r.get("provider_calls") is None:
         raise Abort("setup", f"the calls of a run are not counted: {r.get('rep')}")
@@ -1030,7 +1030,7 @@ def selfcheck(check, tmp):
     check("part: the caps hold before a run starts", (part("p5", {k: [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for k in o}, spent=[lost_one] * (runs - 16))[:2], part("p6", {o[i]: [{"provider_calls": each}] for i in range(8)})[:2], part("p7", {o[i]: [{"provider_calls": None}] for i in range(8)})[:2]),
           ((13, at_cap(13, 26)), (4, at_cap(4, 4 * each)), (1, f"setup: the calls of a run are not counted: {o[0]} 1")))
     check("part: a run starts only while its calls and those of STOP_AT are left", (part("p7b", {}, earlier=[{**miss, "provider_calls": room, "order": o[0], "pair": "x"}])[0], part("p7c", {}, earlier=[{**miss, "provider_calls": room + 1, "order": o[0], "pair": "x"}])[0]), (1, 0))
-    check("part: a run that was cut, or whose daemon was stopped while a summary was due, counts four calls more", (part("p6c", {o[i]: [{"provider_calls": each - 4, "cut": True}] for i in range(8)})[:2], part("p6d", {}, earlier=[{**miss, "abort": {"reason": "host"}, "provider_calls": each - 4, "order": o[0], "pair": "x"}] * 4)[:2]),
+    check("part: a run that was cut, or whose daemon was stopped while a summary was due, counts five calls more", (part("p6c", {o[i]: [{"provider_calls": each - M["ONE_SUMMARY"], "cut": True}] for i in range(8)})[:2], part("p6d", {}, earlier=[{**miss, "abort": {"reason": "host"}, "provider_calls": each - M["ONE_SUMMARY"], "order": o[0], "pair": "x"}] * 4)[:2]),
           ((4, at_cap(4, 4 * each)), (0, at_cap(4, 4 * each))))
     check("part: what another declaration spent counts for the cap", part("p6e", {}, spent=[lost_one] * (runs - 8))[:2], (8, "ended"))
     check("part: none starts when the runs left are too few for what is planned", part("p6j", {}, spent=[lost_one] * (runs - 7))[:2], (0, at_cap(runs - 7, 2 * (runs - 7))))
@@ -1060,8 +1060,8 @@ def selfcheck(check, tmp):
     got += [closing(ask=ask, wait=0), closing(ask=ask, wait=0)]
     check("part: the end of a killed run: its daemon is stopped and starts no summary again, then its own database is counted; without a count it stays open",
           (got, asked, json.loads((home / "settings.json").read_text())["summarizer"]["backends"], [(r.get("provider_calls"), cost(r)) for r in results(root / "p6f")][1:] if got[0] != "not there" else None),
-          (["the build of the run is no debug build", "its summary log cannot be read", "its daemon still runs", [(f"{o[1]} 1", 1)], []], ["stop", "status", "status"], [], [(1, 5)]))
-    check("part: and what follows counts it with four more", part("p6h", {}, earlier=[results(root / "p6f")[1]] + [{**miss, "provider_calls": room - 5, "order": o[0], "pair": "x"}])[:2], (1, at_cap(3, room + 6)))
+          (["the build of the run is no debug build", "its summary log cannot be read", "its daemon still runs", [(f"{o[1]} 1", 1)], []], ["stop", "status", "status"], [], [(1, 6)]))
+    check("part: and what follows counts it with five more", part("p6h", {}, earlier=[results(root / "p6f")[1]] + [{**miss, "provider_calls": room - M["ONE_SUMMARY"] - 1, "order": o[0], "pair": "x"}])[:2], (1, at_cap(3, room + 6)))
     (root / "p6i" / f"{o[1]} 1").mkdir(parents=True)
     gone_home = lambda: results(root / "p6i")[0].get("provider_calls")
     (root / "p6i" / "started.jsonl").write_text(json.dumps({"rep": f"{o[1]} 1", "order": o[1], "pair": "x", "n": 1, "home": str(root / "nowhere"), "exe": str(root / "nowhere")}) + "\n")
@@ -1076,8 +1076,8 @@ def selfcheck(check, tmp):
     check("part: a killed run whose test home is gone: no count once a prompt was sent, none spent before", (first_try, no_home(), gone_home()), ("its test home is gone", [(f"{o[1]} 1", 0)], 0))
     E["Rep"].count_records(early := types.SimpleNamespace(mbhome=root / "nowhere", out={}))
     check("a run that ended before its daemon started has made no call", (early.out["provider_calls"], early.out["cut"]), (0, False))
-    check("part: E11's caps, 24 runs and 70 calls", (part("p5b", {f"{p} {i}": [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for p in ("claude-codex", "codex-claude") for i in range(1, 9)}, "e11")[:2], part("p6b", {f"claude-codex {i}": [{"provider_calls": 13}] for i in range(1, 9)}, "e11")[:2]),
-          ((13, "setup: the cap of the part: 13 runs, 26 calls"), (5, "setup: the cap of the part: 5 runs, 65 calls")))
+    check("part: E11's caps, 48 runs and 150 calls for the two runs of 0089", (M["CAPS"]["e11"], part("p5b", {f"{p} {i}": [{**miss, "provider_calls": 2}] * 2 + [{"provider_calls": 2}] for p in ("claude-codex", "codex-claude") for i in range(1, 9)}, "e11", spent=[lost_one] * 24)[:2], part("p6b", {f"claude-codex {i}": [{"provider_calls": 19}] for i in range(1, 9)}, "e11")[:2]),
+          ({"change": "0089", "runs": 48, "calls": 150}, (13, "setup: the cap of the part: 37 runs, 74 calls"), (7, "setup: the cap of the part: 7 runs, 133 calls")))
 
     def capped(room, faults=()):
         """The stop inside a run: one call in the log, "room" calls left."""
@@ -1170,7 +1170,7 @@ def selfcheck(check, tmp):
     tests.mkdir()
     (tests / "exe").write_bytes(b"build")
     def declared(name, before=None, change=None, which="e10"):
-        d = M["declare"](which, tests / "exe", [HERE / "scenario.json"], {**say, "claude_version": "1", "codex_version": "2", "summarizer": "codex gpt-6-luna medium"}, "run", str(before) if before else None)
+        d = M["declare"](which, tests / "exe", [HERE / "scenario.json"], {**say, "claude_version": "1", "codex_version": "2", "summarizer": "codex gpt-6-luna high"}, "run", str(before) if before else None)
         (change or (lambda d: None))(d)
         M["record"](d, tests / f"{name}.json")
         return tests / f"{name}.json"
@@ -1210,7 +1210,7 @@ def selfcheck(check, tmp):
             return e.detail
         return len(args.earlier), len(args.spent), part(f"p283-{n}", {}, earlier=args.earlier, spent=args.spent)[:2]
     check("part: a declaration that replaces another one goes on with its whole runs when one failed call had stopped it; the run that was hit starts again, all that was spent counts",
-          (opening([*three, stop("failed")]), sum(cost(r) for r in [*three, stop("failed")])), ((4, 2, (5, "ended")), 19))
+          (opening([*three, stop("failed")]), sum(cost(r) for r in [*three, stop("failed")])), ((4, 2, (5, "ended")), 15 + M["ONE_SUMMARY"]))
     check("part: only a whole run in which no call failed is taken over", opening([*three[:2], good(o[2], **count(1)), stop("failed")]), (4, 2, (6, "ended")))
     no = "only one failed call lets the runs of a replaced declaration go on: "
     check("part: no other stop of the replaced declaration is allowed", [opening(rows, **k) for rows, k in (([*three, stop("failed", **count(2))], {}), ([*three, stop("failed", **count(None))], {}), ([*three, stop("failed", "limited")], {}), ([*three, stop("limited")], {}), ([*three, stop("cap")], {}),
@@ -1240,7 +1240,7 @@ def selfcheck(check, tmp):
     got = shown(a, b)
     check("marks: both folders are one part under the new declaration, in any order: eight whole runs, one stopped, the failed calls beside them",
           ([l for l in shown(b, a) if " of 8 (at most" in l] == got[1:8] or got, sum(" of 8 (at most" in l for l in got), [l for l in got if l.startswith(("runs made", "failed calls", "taken over"))]),
-          (True, len(M["E10"]), ["runs made 9, discarded 0, stopped 1; summarizer calls 35, not counted in 0 runs; for the cap 39",
+          (True, len(M["E10"]), ["runs made 9, discarded 0, stopped 1; summarizer calls 35, not counted in 0 runs; for the cap 40",
                                  f"failed calls: x-{o[3]}-1: 1: reason not kept; x-{o[4]}-1: 1: call to codex failed (time limit)", "taken over from a replaced declaration (U283): 3 whole runs of a"]))
     check("marks: a folder that may not go on is not judged with it", (shown(c, b), shown(d2, b)), ([no + "host"], ["run folders of different parts or declarations are not mixed"]))
     later = {**vers, "codex": "9"}
@@ -1277,7 +1277,9 @@ def selfcheck(check, tmp):
             seen_due.append(is_due(due))
     check("a summary may be under way: a session waits and is idle for a minute, or another one has begun; a log that cannot be read says yes", seen_due + [is_due(root / "no-such.db")], [False, False, True, True, False, True])
     src_calls = src("summarizer/digest.rs")
-    check("the product's calls of one summary are at most six, four of them unlogged at once", (src_calls.count("attempt(core, s, b,"), src_calls.count("send(&input,"), src_calls.count("call(input, "), src_calls.count("call(&again, false)"), M["ONE_SUMMARY"], M["STOP_AT"]), (2, 2, 2, 1, 4, 10))
+    # digest.rs: the two sites of attempt are the run's calls and the check call; send goes out for the first answer and for another work's; call(input is
+    # send's call and its repeat after a cut answer, and once_more's, which the question about an answer and the language correction use
+    check("the product's calls of one summary are at most seven, five of them unlogged at once", (src_calls.count("attempt(core, s, b,"), src_calls.count("send(&input,"), src_calls.count("call(input, "), src_calls.count("once_more(&mut m, &again,"), src_calls.count("check_call(core, p,"), M["ONE_SUMMARY"], M["STOP_AT"]), (2, 2, 3, 2, 1, 5, 12))
     dec = root / "decl.json"
     args = types.SimpleNamespace(part="e10", declaration=str(dec), declaration_sha256=None, resume=None, harness_cause=None, claude_model="m", claude_effort="e", codex_model="m", codex_effort="e", release_sha256=None, continuation_sha256=None)
     vs = {"claude": "1", "codex": "2", "membaton": "3"}
@@ -1299,7 +1301,7 @@ def selfcheck(check, tmp):
         dead = e.detail
     check("part: the declared settings name the summarizer: with the relay Claude and the model that the relay says, else the product's own; a relay that does not answer stops the run (U289)",
           ({k: v for k, v in named.items() if v != settings_of(args, vs)[k]}, settings_of(args, vs)["summarizer"], asked, dead, E["summary_backend"](with_relay), E["summary_backend"](args), E["relay_env"](args)),
-          ({"summarizer": "claude haiku"}, "codex gpt-6-luna medium", [b"GET / HTTP/1.1"], "the summarizer relay", "anthropic", "codex", {}))
+          ({"summarizer": "claude haiku"}, "codex gpt-6-luna high", [b"GET / HTTP/1.1"], "the summarizer relay", "anthropic", "codex", {}))
 
     def opens(a=args, versions=vs, **k):
         try:
