@@ -8,7 +8,7 @@ The contract for MemBaton's long-term memory: what is stored, how it is checked,
 
 - A **source** is where a claim came from: the bounded excerpts of a closed turn ([capture](summarizer-runs.md#capture)), a direct record by an agent or the CLI, or, from T5, a document or tool output the user put on an allow-list. An excerpt's text is deleted once used; the item keeps its origin (host, session, turn, time) without text.
 - An **item** is one claim, small enough that correcting it leaves every other claim alone.
-- A **relation** is `supersedes` (item to item) or `derived_from` (item to source or item, written from T2). There is no other graph.
+- A **relation** is `supersedes` (item to item) or `derived_from` (item to source: the turn that a summary's item came from, in columns of the item). No relation from item to item besides `supersedes` is built ([U360](decisions.md#u360)), so nothing else goes with a forgotten item as derived from it. There is no other graph.
 
 | Kind | Holds |
 | --- | --- |
@@ -18,7 +18,7 @@ The contract for MemBaton's long-term memory: what is stored, how it is checked,
 | `reference` | Where an answer is (path, commit, address) and what it answers |
 | `preference` | How the user wants to work; always standing |
 
-An item has a kind, a scope, an optional topic, a title, a body, search words, a state, a verification, a standing mark, a revision, a writer, its anchors, the time the claim holds from and to when known (from T2), and its recorded, verified and expiry times.
+An item has a kind, a scope, an optional topic, a title, a body, search words, a state, a verification, a standing mark, a revision, a writer, its anchors, the time the claim holds from (its source time) and to (the source time of what replaced it, which `membaton show` prints), and its recorded, verified and expiry times.
 
 A `decision` can be **standing** and a `preference` always is. The rules of [standing decisions](storage.md#standing-decisions) apply to both unchanged: the strong quote that makes one, the topic's pair, the admission limits, retirement, restoration, labels and notices. A conflict, drift or age only labels a standing item and never hides it.
 
@@ -66,7 +66,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
   4. The active item is `confirmed` and the write is not: the active item stays as it is, and the new one is stored `conflicted`. A summary's write stores nothing aside: it replaces a `confirmed` item only on the user's typed words and is else refused ([items](summarizer-runs.md#items)). Rule 5 does not arise for it, since it replaces only what its input listed.
   5. The write names neither the active item's id nor its revision, and comes from another session that began before the active item was recorded and was never given it, so it did not know it, and the write is not `confirmed`: both become `conflicted`.
 - A write that says what the active item says stores nothing when it verifies nothing, or when the active item is `confirmed` and the write is not.
-- The writer supplies **search words**: one line of at most 160 characters, in English and the user's language, with the names, synonyms and terms someone would search by. They pass redaction, are indexed, and are never shown, injected or used as evidence. An item without them is stored; [doctor](distribution.md#doctor) shows the share that lacks them, and from T2 the summarizer adds them when it next handles that project, in a call it makes anyway.
+- The writer supplies **search words**: one line of at most 160 characters, in English and the user's language, with the names, synonyms and terms someone would search by. They pass redaction, are indexed, and are never shown, injected or used as evidence. An item without them is stored; [doctor](distribution.md#doctor) shows the share that lacks them. The summarizer always writes them, the tool's schema asks an agent for them, and nobody fills them in later ([U368](decisions.md#u368)).
 - **Recalled memory is not new knowledge.** The summarizer is told which items a session was shown. Repeating one stores nothing and verifies nothing. A turn that read [another project](#another-project) gives only the user's typed text as a source, to items and to the handoff document alike ([capture](summarizer-runs.md#read-elsewhere)).
 
 ## Search
@@ -104,7 +104,7 @@ Until T4 the handoff document stays, with the changes the owner placed at T1 and
 
 - **T1, renewal.** The goal and each entry expire 30 days after their own last edit. Editing one renews no other. An expired one is hidden, does not count toward its section's limits, is deleted by prune `retention.grace` later, and never makes the document say that nothing is open, also not once deleted; `retention apply` recomputes each.
 - **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting, retiring or correcting the item removes the entry in the same transaction; a new revision with the same text takes it over. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
-- **T2, corrections.** The summarizer records the item each entry restates, and an edit that brings a new value removes the entry holding the old one. Built of it: a goal [ends](summarizer-runs.md#goal-end), and the summarizer's [instruction](summarizer-runs.md#input) asks to remove the entry a new value replaces, and [answers of Claude's question tool](summarizer-runs.md#answers) are captured, so a choice made there reaches it.
+- **T2, corrections.** What a summary wrote as an item and, in other words, as an entry goes together when the item is corrected, retired or forgotten: the program compares the words ([U368](decisions.md#u368), [U369](decisions.md#u369); [storage](storage.md#handoff-documents), Copies). Built beside it: a goal [ends](summarizer-runs.md#goal-end), and the summarizer's [instruction](summarizer-runs.md#input) asks to remove the entry a new value replaces, and [answers of Claude's question tool](summarizer-runs.md#answers) are captured, so a choice made there reaches it.
 
 From T4 the document a session starts with is rendered from its work, which stays in the handoff's own tables and is no item ([U273](decisions.md#u273)). It never states that work is finished because a section is empty, and a work needs no named task boundary ([0051 spec](../changes/0051-several-works/spec.md)).
 
