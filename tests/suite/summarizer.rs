@@ -2348,7 +2348,12 @@ fn a_goal_ends_only_with_goal_done_beside_a_blank_goal_or_the_same_one() {
             lab.fake.push(edit_answer(goal, done, &[], &[]));
         }
         lab.check(t + 6 * MIN);
-        assert_eq!(lab.outcomes().iter().filter(|o| *o == "written").count(), 1, "{done} {goal:?}");
+        let rows = match goal {
+            "— src/ghost.rs" | "src/ghost.rs" => &["written", "asked_again"][..],
+            JP => &["language", "asked_again", "written"],
+            _ => &["written"],
+        };
+        assert_eq!((lab.outcomes(), lab.fake.inputs().len()), (rows.iter().map(|r| r.to_string()).collect(), rows.len()), "{done} {goal:?}");
         let d = lab.document().unwrap();
         assert_eq!(d.goal, want, "{done} {goal:?}");
         assert_eq!(d.items, before.items, "{done} {goal:?}: the other entries and their expiries");

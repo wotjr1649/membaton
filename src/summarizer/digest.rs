@@ -1817,9 +1817,11 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             if let Some(ran) = gone {
                 return Ok(ran);
             }
-            first = Some(settled(&first_shown, &others.lines, false, None, &a).answer);
+            // as the model wrote it, and mended: the one that the next answer is held against
+            let mended = settled(&first_shown, &others.lines, false, None, &a).answer;
+            first = Some((a, mended));
         }
-        let named = first.as_ref().map(|a| a.work);
+        let named = first.as_ref().map(|f| f.0.work);
         let eid = event_id(p.host, &p.session_id, &input);
         // what the model was shown: a path in it is not made up
         let paths = wt.as_deref().filter(|_| facts.whole()).map(|wt| PathCheck {
@@ -1905,7 +1907,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
                 let of_shown = |a: Answer| Answer { work: named.filter(|_| a.work != 0).unwrap_or(a.work), ..a };
                 // the checks of the answer, and one question more where only the model can say what it meant (0086 spec 8)
                 let x = of_shown(x);
-                let judged = settled(&shown, list, false, first.as_ref(), &x);
+                let judged = settled(&shown, list, false, first.as_ref().map(|f| &f.1), &x);
                 let (mut applied, mut mended, mut said) = (judged.answer, judged.mended, "not made");
                 if !judged.ask.is_empty() && may_ask(&mut m) {
                     let again = compose(&head, &asked, &settle::note(&judged.ask));
@@ -1967,7 +1969,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
                     applied.work = id;
                 }
                 // what the first answer takes out of the turns' own entries is read before the path check (5.4)
-                let first = (first.clone().unwrap_or_else(|| uncorrected.clone()), first_shown.ids.clone());
+                let first = (first.as_ref().map_or_else(|| uncorrected.clone(), |f| f.0.clone()), first_shown.ids.clone());
                 let (mut answer, loss) = fit(&checked(applied));
                 let bad = violating(core, &answer);
                 let (n, lost) = if bad.is_empty() { (0, Vec::new()) } else { leave_out(core, &mut answer, &bad) };

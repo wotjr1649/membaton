@@ -916,7 +916,7 @@ fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
         hours.set(hours.get() + 1);
         hours.get()
     };
-    // the default is medium: an entry that does not advertise it, by its list or by having none (a legacy one), starts no Codex until low is set
+    // the default is high: an entry that does not advertise it, by its list or by having none (a legacy one), starts no Codex until low is set
     for levels in [json!([{"effort": "low"}]), Value::Null] {
         advertise(&rig, levels, at());
         put_codex(&rig, "effort", Value::Null, at());

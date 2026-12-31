@@ -240,7 +240,9 @@ pub(super) fn settle(seen: &Seen, before: Option<&Answer>, last: &Answer) -> Set
         // words that no entry of the user holds are the model's own, and are not put behind anything
         if !words.is_empty() && seen.users.iter().any(|u| u.contains(&words)) && (pattern || excludes(&quote) && !excludes(&text)) {
             let more = format!(" ({})", quote.split_whitespace().collect::<Vec<_>>().join(" "));
-            if fits(&a, Section::Agreed, more.chars().count(), 0) {
+            // what the entry grows by as it is stored
+            let grows = (seen.chars)(&format!("{text}{more}")).saturating_sub((seen.chars)(&text));
+            if fits(&a, Section::Agreed, grows, 0) {
                 all[i].1 += &more;
                 put(&mut a, Section::Agreed, all);
                 mended.push(if pattern { "pattern lost" } else { "exclusion lost" });
@@ -383,6 +385,12 @@ mod tests {
         rules(&mut a, &[(quote, "holds")]);
         agreed(&mut a, &[(quote, "방 번호는 층-호로 쓴다")]);
         assert_eq!(run(None, None, &a).answer.add.agreed, ["방 번호는 층-호로 쓴다 (방 번호는 3-07처럼 써)"]);
+        // room is that of the stored form, where a quote can be longer than it was typed
+        let (typed, longer) = (users(), |t: &str| t.chars().count() + if t.contains("3-07") { 600 } else { 0 });
+        let seen = Seen { doc: None, listed: &[], users: &typed, uncommitted: None, dirty: false, korean: true, corrected: false, chars: &longer };
+        assert_eq!(settle(&seen, None, &a).answer.add.agreed, ["방 번호는 층-호로 쓴다"]);
+        agreed(&mut a, &[(quote, "방 번호는 3-07 형식")]);
+        assert!(!run(None, None, &a).mended.contains(&"pattern lost"), "the text has the value");
     }
 
     #[test]
