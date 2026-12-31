@@ -20,7 +20,7 @@ The two numbers, three and 60, are set on the cases to build with (4) and writte
 
 **1.4 The places of a correction.** The words of the old body and those of the new one are aligned by a longest common subsequence; where two are equally long, the one that drops the old word first. A *place* is a run of old words between two aligned ones (or an end) with the new words that stand between the same two. A side's *own* words are its different words that the other side lacks; the old side's leave out those of at most three bytes that hold no digit. A place counts when it has one to six old words, an own word among them, and at least one new word: a longer run is a rewording, one without new words a loss, and a short old word (`and`, one syllable) says no value.
 
-A word *is in* a text when a word there is equal or [alike](../../specs/summarizer-runs.md#check-call); one that holds a number, when that number stands whole in the text and the same character follows it as in the word, or none in both: `30g씩` is in `30g`, `2시` is not in `2번`. A text *holds* a side when the side has an own word, at least half of its own words are in the text and, where some hold numbers, at least one of these.
+A word *is in* a text when a word there is equal or [alike](../../specs/summarizer-runs.md#check-call); one that holds a number, when a word of the text, by rule 2, holds that number whole with the same character after it within the word, or none after it in both: `30g씩` is in `30g`, `2시` is not in `2번`, and `5만` is in `5만 원`, since rule 2 takes `만` off both. A text *holds* a side when the side has an own word, at least half of its own words are in the text and, where some hold numbers, at least one of these.
 
 **1.5 After a correction** an entry goes only when all of this is true:
 
@@ -37,7 +37,7 @@ A word *is in* a text when a word there is equal or [alike](../../specs/summariz
 
 **1.8 Known limits.**
 
-- Copies that stay: one in another language; one that shares fewer words or has under three; an old value of one short word (`two`); a number followed by another character (`14-day` for `14 days`); a value of more than six words, or an item reworded as a whole; a new body so short that every old word is found again in it (`after 7 days instead of 14 days`); a correction of the title alone; an entry of the user after a correction that the user did not say, and after an agent's forget; one that a second item with the old value still says.
+- Copies that stay: one in another language; one that shares fewer words or has under three; an old value of one short word (`two`); a number followed by another character (`14-day` for `14 days`), while `3시` counts as in `3시간`; a value of more than six words, or an item reworded as a whole; a new body so short that every old word is found again in it (`after 7 days instead of 14 days`); a correction of the title alone; an entry of the user after a correction that the user did not say, and after an agent's forget; one that a second item with the old value still says.
 - An entry that goes takes with it what it said beside the item, at most four words of ten. On the real wording of 4 none of the four entries that hold a rule beside the copy came near the 60.
 - A summary that misreads a value which the user did type removes the user's entry too, as [U257](../../specs/decisions.md#u257) accepts for the item.
 - A rule of the user that was meant for one work alone goes when the user gives another value for the same words in another work, as the item itself is then corrected for the whole project.
@@ -48,7 +48,7 @@ A word *is in* a text when a word there is equal or [alike](../../specs/summariz
 
 ## 3. Until when an item held
 
-`membaton show` of a superseded item prints `since <local time> until <local time>, replaced by <id>` in the place of `since <local time>`: the source time and the id of the row whose write superseded it. That is the row of its chain with a higher revision that is neither aside nor forgotten and was recorded at the moment when this one's state changed, the lowest such revision; and this row had not expired by that moment. Without such a row (retired, expired and settled, restored, the replacement deleted) the line stays as it is. `memory_get` does not change: its `until` is the time of deletion.
+`membaton show` of a superseded item prints `since <local time> until <local time>, replaced by <id>` in the place of `since <local time>`: the source time and the id of the row whose write superseded it. That is the row of its chain with a higher revision that is neither aside nor forgotten and was recorded at the moment when this one's state changed, the lowest such revision; and the shown item had not expired by that moment: its expiry is later. Without such a row (retired, expired and settled, restored, the replacement deleted) the line stays as it is. `memory_get` does not change: its `until` is the time of deletion.
 
 ## 4. What shows that 1 works
 
