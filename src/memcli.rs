@@ -1,4 +1,4 @@
-//! The memory commands (0005 spec sections 2, 4 and 5): `decision add`, `list`, `forget [--confirm|--purge]`, `restore`,
+//! The memory commands (0005 spec sections 2, 4 and 5): `decision add`, `list`, `forget [--purge]`, `restore`,
 //! `prune` and `retention apply`, each a request to the running daemon's `/admin/memory/<op>`.
 
 use crate::setup::{self, Ui};
@@ -180,7 +180,7 @@ fn print_rows(ui: &mut dyn Ui, rows: &[Value]) {
     }
 }
 
-/// `membaton show <id>` (0009 spec section 8): the state line, the whole body, then evidence and source titles.
+/// `membaton show <id>` (0009 spec section 8): the state line, the whole body, then the evidence.
 pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, String> {
     let v = call("show", json!({"cwd": cwd, "id": id}))?;
     let zone = Zone::detect();
@@ -236,43 +236,18 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
     if let Some(e) = v["evidence"].as_str() {
         ui.say(&format!("Evidence: {e}"));
     }
-    let sources = v["sources"].as_array().cloned().unwrap_or_default();
-    if !sources.is_empty() {
-        ui.say("Sources:");
-        sources.iter().for_each(|t| ui.say(&format!("- {}", t.as_str().unwrap_or(""))));
-        if let Some(n) = v["sources_more"].as_u64().filter(|&n| n > 0) {
-            ui.say(&format!("+{n} more"));
-        }
-    }
     Ok(true)
 }
 
-/// `forget`: a forget that marks prints what it hid; a plan (0012 spec 5) prints the others and the token, exit 1.
+/// `forget`: one step, then what it hid and how to bring it back.
 pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> {
     let v = call("forget", body)?;
-    if let Some(token) = v["confirm"].as_str() {
-        if v["changed"] == true {
-            ui.say("The checkpoints changed since the plan; nothing was forgotten.");
-        }
-        match v["would_hide"].as_u64().unwrap_or(0) {
-            0 => ui.say("This forget now hides no other checkpoint."),
-            n => {
-                let more = v["more"].as_u64().filter(|&m| m > 0).map_or(String::new(), |m| format!(" +{m} more"));
-                ui.say(&format!("This forget would also hide {n} other checkpoint(s): {}{more}", ids(&v["ids"])));
-            }
-        }
-        ui.say(&format!("To forget, run the same command with --confirm {token}"));
-        return Ok(false);
+    // a daemon from before 0089 can answer with a plan instead, and then it forgot nothing
+    if v["root_id"].is_null() {
+        return Err("the running daemon is older than this command and forgot nothing; run `membaton daemon stop`, then try again".into());
     }
     let root = &v["root_id"];
     ui.say(&format!("forgot: {} (root {root})", ids(&v["forgotten"])));
-    for c in v["cascade"].as_array().into_iter().flatten() {
-        ui.say(&format!("cascade: {} {}", c["id"], s(c, "title")));
-    }
-    let superseded = v["superseded"].as_array().filter(|a| !a.is_empty());
-    if let Some(a) = superseded {
-        ui.say(&format!("cascade (superseded): {}", ids(&json!(a))));
-    }
     if let Some(u) = v["restore_until"].as_i64() {
         ui.say(&format!("restore with `membaton restore {root}` until {}", Zone::detect().at(u)));
     }
@@ -281,9 +256,6 @@ pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> 
     }
     if v["documents_may_hold_copies"] == true {
         ui.say("A handoff document may still hold a copy of the forgotten text: run `membaton handoff show`, and `membaton handoff clear --yes` to delete its goal and items.");
-    }
-    if superseded.is_some() || !v["cascade"].as_array().is_none_or(Vec::is_empty) {
-        ui.say(&format!("These later checkpoints may also hold later work. `membaton restore {root}` undoes the whole forget, the forgotten text included; to keep only the later work, ask an agent in that session for a new handoff; for a secret, use `forget --purge`."));
     }
     Ok(true)
 }

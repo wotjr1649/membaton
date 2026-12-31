@@ -161,7 +161,7 @@ pub fn holder(conn: &Connection, own: &str, id: i64, now: i64) -> rusqlite::Resu
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT s.id, s.display_path FROM memory m JOIN scope s ON s.id = m.project_id AND s.kind = 'project'
-              WHERE m.id = ?1 AND m.project_id <> ?2 AND m.kind <> 'checkpoint' AND m.state = 'active' AND m.expires_ms > ?3",
+              WHERE m.id = ?1 AND m.project_id <> ?2 AND m.state = 'active' AND m.expires_ms > ?3",
             params![id, own, now],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

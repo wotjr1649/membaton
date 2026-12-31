@@ -100,7 +100,7 @@ fn retention_apply_asks_its_own_question() {
 }
 
 #[test]
-fn show_prints_the_state_line_the_text_evidence_and_sources() {
+fn show_prints_the_state_line_the_text_and_evidence_and_no_sources() {
     let _zone = common::utc_labels();
     let mut call = |op: &str, body: Value| {
         assert_eq!((op, body["id"].as_i64()), ("show", Some(7)));
@@ -109,7 +109,8 @@ fn show_prints_the_state_line_the_text_evidence_and_sources() {
     };
     let mut ui = Script::default();
     assert!(memcli::show(&mut call, &mut ui, "D:/p", 7).unwrap());
-    assert_eq!(ui.lines, ["7 decision forgotten user r2 expires 1970-01-01 UTC topic -", "title\nbody", "Evidence: {\"k\":1}", "Sources:", "- src one"]);
+    // an older daemon's `sources` are not printed (0089 spec 3)
+    assert_eq!(ui.lines, ["7 decision forgotten user r2 expires 1970-01-01 UTC topic -", "title\nbody", "Evidence: {\"k\":1}"]);
 }
 
 #[test]
@@ -133,37 +134,6 @@ fn show_prints_since_when_an_items_claim_holds() {
 }
 
 #[test]
-fn show_prints_how_many_more_source_titles_exist() {
-    let mut call = |_: &str, _: Value| {
-        Ok(json!({"id": 7, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 0, "topic": null,
-            "text": "t", "evidence": null, "sources": ["a", "b"], "sources_more": 2}))
-    };
-    let mut ui = Script::default();
-    assert!(memcli::show(&mut call, &mut ui, "D:/p", 7).unwrap());
-    assert_eq!(&ui.lines[2..], ["Sources:", "- a", "- b", "+2 more"]);
-}
-
-#[test]
-fn forget_prints_the_superseded_ids_and_one_guidance_line_only_after_a_cascade() {
-    let run = |answer: Value| {
-        let mut call = |_: &str, _: Value| Ok(answer.clone());
-        let mut ui = Script::default();
-        assert!(memcli::forget(&mut call, &mut ui, json!({"cwd": "D:/p"})).unwrap());
-        ui.lines
-    };
-    let guidance = "These later checkpoints may also hold later work. `membaton restore 5` undoes the whole forget, the forgotten text included; to keep only the later work, ask an agent in that session for a new handoff; for a secret, use `forget --purge`.";
-    let lines = run(json!({"root_id": 5, "forgotten": [5], "cascade": [{"id": 8, "title": "later"}], "superseded": [6, 7], "restore_until": 1_800_000_000_000i64}));
-    assert_eq!(lines[0], "forgot: 5 (root 5)");
-    assert!(lines.contains(&"cascade: 8 later".to_string()) && lines.contains(&"cascade (superseded): 6, 7".to_string()), "{lines:?}");
-    assert_eq!(lines.iter().filter(|l| *l == guidance).count(), 1, "{lines:?}");
-    // only superseded dependents also count as a cascade
-    assert!(run(json!({"root_id": 5, "forgotten": [5], "cascade": [], "superseded": [6]})).contains(&guidance.to_string()));
-    // no cascade: no line
-    let lines = run(json!({"root_id": 5, "forgotten": [5], "cascade": [], "superseded": [], "restore_until": null}));
-    assert_eq!(lines, ["forgot: 5 (root 5)"]);
-}
-
-#[test]
 fn a_404_names_the_daemon_without_memory_commands() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -181,7 +151,7 @@ fn a_404_names_the_daemon_without_memory_commands() {
     assert_eq!(e, "the running daemon 0.2.1 has no memory commands; run `membaton daemon stop`, then try again");
 }
 
-// ---- 0012 P4 and P5: restore <id>, list --all, the two-step forget ----
+// ---- 0012 P4 and P5: restore <id>, list --all, forget ----
 
 #[test]
 fn restore_and_list_print_their_lines() {
@@ -207,41 +177,22 @@ fn restore_and_list_print_their_lines() {
     ]);
 }
 
-fn forget_with(answer: Value) -> (bool, Vec<String>, Value) {
-    let mut sent = Value::Null;
-    let mut call = |op: &str, body: Value| {
+fn forget_with(answer: Value) -> Result<Vec<String>, String> {
+    let mut call = |op: &str, _: Value| {
         assert_eq!(op, "forget");
-        sent = body;
         Ok(answer.clone())
     };
     let mut ui = Script::default();
-    let ok = memcli::forget(&mut call, &mut ui, json!({"cwd": "D:/p", "id": 5, "confirm": "abc"})).unwrap();
-    (ok, ui.lines, sent)
+    memcli::forget(&mut call, &mut ui, json!({"cwd": "D:/p", "id": 5}))?;
+    Ok(ui.lines)
 }
 
+/// 0089 spec 3: a forget is one step. A daemon from before can still answer with a plan; then nothing was forgotten and the command says so.
 #[test]
-fn a_forget_plan_prints_the_others_and_the_token_and_exits_1() {
-    // the hint to retire an outdated checkpoint is gone with the retirement (0028): the plan ends with the token line
-    let tail = ["To forget, run the same command with --confirm 0123456789abcdef"];
-    let ids: Vec<i64> = (10..30).collect();
-    let (ok, lines, sent) = forget_with(json!({"would_hide": 23, "ids": ids, "more": 3, "confirm": "0123456789abcdef", "changed": false}));
-    assert!(!ok, "a plan exits 1");
-    assert_eq!(sent["confirm"], "abc", "the token goes to the daemon");
-    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-    assert_eq!(lines, [format!("This forget would also hide 23 other checkpoint(s): {list} +3 more"), tail[0].into()]);
-    // a stale token: the changed line, then the new plan; nothing forgotten
-    let (ok, lines, _) = forget_with(json!({"would_hide": 1, "ids": [8], "more": 0, "confirm": "0123456789abcdef", "changed": true}));
-    assert!(!ok);
-    assert_eq!(lines, ["The checkpoints changed since the plan; nothing was forgotten.", "This forget would also hide 1 other checkpoint(s): 8", tail[0]]);
-    // n 0
-    let (ok, lines, _) = forget_with(json!({"would_hide": 0, "ids": [], "more": 0, "confirm": "0123456789abcdef", "changed": true}));
-    assert!(!ok);
-    assert_eq!(lines[1], "This forget now hides no other checkpoint.");
-    assert!(!lines.iter().any(|l| l.contains("retire")), "{lines:?}");
-    // a forget that marks prints today's output, exit 0
-    let (ok, lines, _) = forget_with(json!({"root_id": 5, "forgotten": [5], "cascade": [], "superseded": [], "restore_until": null}));
-    assert!(ok);
-    assert_eq!(lines, ["forgot: 5 (root 5)"]);
+fn a_forget_prints_its_one_step_and_an_older_daemons_plan_is_an_error() {
+    assert_eq!(forget_with(json!({"root_id": 5, "forgotten": [5], "restore_until": null})).unwrap(), ["forgot: 5 (root 5)"]);
+    let e = forget_with(json!({"would_hide": 1, "ids": [8], "more": 0, "confirm": "0123456789abcdef", "changed": false})).unwrap_err();
+    assert_eq!(e, "the running daemon is older than this command and forgot nothing; run `membaton daemon stop`, then try again");
 }
 
 #[test]

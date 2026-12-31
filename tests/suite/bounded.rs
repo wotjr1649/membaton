@@ -35,6 +35,13 @@ fn put_cp(c: &Connection, project: &str, wt: &str, session: &str, branch: Option
     c.last_insert_rowid()
 }
 
+/// The same row as a reference item, what the list holds since schema 21.
+fn put_item(c: &Connection, project: &str, wt: &str, session: &str, branch: Option<&str>, goal: &str, expires: i64) -> i64 {
+    let id = put_cp(c, project, wt, session, branch, goal, expires);
+    c.execute("UPDATE memory SET kind='reference', worktree_id=NULL, thread=id WHERE id=?1", [id]).unwrap();
+    id
+}
+
 /// Counts the SQLite virtual-machine steps (in units of 100) of a connection while it lives.
 struct Steps(Box<AtomicU64>, *mut rusqlite::ffi::sqlite3);
 
@@ -496,11 +503,11 @@ fn mixed_list(l: &Lab, n: usize) {
     let tx = c.transaction().unwrap();
     let far = policy::wall_ms() + 30 * D;
     for i in 0..n {
-        let id = put_cp(&tx, &l.project, &l.worktree, "s", Some("main"), &korean_goal(i), far);
+        let id = put_item(&tx, &l.project, &l.worktree, "s", Some("main"), &korean_goal(i), far);
         match i % 9 {
             1 => tx.execute("UPDATE memory SET expires_ms=1 WHERE id=?1", [id]).unwrap(),
             2 => tx.execute("UPDATE memory SET state='superseded', state_changed_ms=5 WHERE id=?1", [id]).unwrap(),
-            3 => tx.execute("UPDATE memory SET state='superseded', retired_ms=5, state_changed_ms=5 WHERE id=?1", [id]).unwrap(),
+            3 => tx.execute("UPDATE memory SET state='superseded', decision_retired=1, retired_ms=5, state_changed_ms=5 WHERE id=?1", [id]).unwrap(),
             4 => tx.execute("UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=?1 WHERE id=?1", [id]).unwrap(),
             5 => tx.execute("UPDATE memory SET state='forgotten', forgotten_from='active' WHERE id=?1", [id]).unwrap(),
             _ => 0,
@@ -581,7 +588,7 @@ fn an_unpaged_list_that_fits_is_the_old_answer_and_one_that_does_not_is_an_error
 }
 
 #[test]
-fn a_bad_cursor_is_refused_and_so_is_a_row_that_cannot_fit() {
+fn a_bad_cursor_is_refused() {
     let l = lab();
     mixed_list(&l, 40);
     let ask = |extra: serde_json::Value| {
@@ -605,28 +612,6 @@ fn a_bad_cursor_is_refused_and_so_is_a_row_that_cannot_fit() {
     }
     let e = l.core.admin_memory("list", &json!({"cwd": l.cwd, "cursor": {"project": l.project, "all": false, "before": 5}}), policy::wall_ms()).unwrap_err();
     assert!(e.starts_with("invalid list cursor"), "an older client sends no cursor: {e}");
-    // a row whose title alone is over the page: an error that names it, not a silent gap
-    let big = put_cp(&l.core.conn(), &l.project, &l.worktree, "s", Some("main"), &"x".repeat(3 * 1024 * 1024), FAR + policy::wall_ms());
-    let e = ask(json!({})).unwrap_err();
-    assert_eq!(e, format!("row {big} is too large to list"));
-}
-
-#[test]
-fn a_page_ends_at_its_byte_budget_and_the_walk_goes_on() {
-    let l = lab();
-    let far = FAR + policy::wall_ms();
-    let ids: Vec<i64> = (0..30).map(|_| put_cp(&l.core.conn(), &l.project, &l.worktree, "s", Some("main"), &"y".repeat(100_000), far)).collect();
-    let (rows, requests) = walk(&l, false);
-    assert_eq!(rows.iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), ids.iter().rev().copied().collect::<Vec<_>>());
-    assert!(requests >= 2, "3 MB of titles do not fit one 2 MiB page: {requests}");
-    // an older client is told to update rather than sent a partial list
-    let e = l.core.admin_memory("list", &json!({"cwd": l.cwd}), policy::wall_ms());
-    assert!(e.is_ok(), "3 MB still fits the client's 4 MiB");
-    for _ in 0..20 {
-        put_cp(&l.core.conn(), &l.project, &l.worktree, "s", Some("main"), &"z".repeat(100_000), far);
-    }
-    let e = l.core.admin_memory("list", &json!({"cwd": l.cwd}), policy::wall_ms()).unwrap_err();
-    assert!(e.contains("update membaton"), "{e}");
 }
 
 #[test]
@@ -779,26 +764,26 @@ fn an_eligible_source_is_decided_by_an_existence_query_over_its_whole_reach() {
     }
     let tip = *chain.last().unwrap();
     let before = policy::rows_built();
-    assert_eq!(policy::eligible_source(c, "p", tip).unwrap().map(|r| r.id), Some(tip));
+    assert_eq!(membaton::db::eligible_source(c, "p", tip).unwrap().map(|r| r.id), Some(tip));
     if cfg!(debug_assertions) {
         assert_eq!(policy::rows_built() - before, 1, "only the candidate is built, never an ancestor");
     }
     // an ancestor forgotten by a root hides everything below it; one forgotten by a limit eviction does not
     c.execute("UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=NULL WHERE id=?1", [chain[7]]).unwrap();
-    assert!(policy::eligible_source(c, "p", tip).unwrap().is_some(), "a limit eviction is not a block");
+    assert!(membaton::db::eligible_source(c, "p", tip).unwrap().is_some(), "a limit eviction is not a block");
     c.execute("UPDATE memory SET forget_root_id=?1 WHERE id=?1", [chain[7]]).unwrap();
-    assert!(policy::eligible_source(c, "p", tip).unwrap().is_none());
-    assert!(policy::eligible_source(c, "p", chain[6]).unwrap().is_some(), "the ancestors of the forgotten one are not below it");
-    assert!(policy::eligible_source(c, "p", chain[8]).unwrap().is_none());
+    assert!(membaton::db::eligible_source(c, "p", tip).unwrap().is_none());
+    assert!(membaton::db::eligible_source(c, "p", chain[6]).unwrap().is_some(), "the ancestors of the forgotten one are not below it");
+    assert!(membaton::db::eligible_source(c, "p", chain[8]).unwrap().is_none());
     // a missing ancestor ends its path and blocks nothing; another project or a forgotten candidate is not eligible
     c.execute("DELETE FROM memory WHERE id=?1", [chain[7]]).unwrap();
-    assert!(policy::eligible_source(c, "p", tip).unwrap().is_some());
-    assert!(policy::eligible_source(c, "q", tip).unwrap().is_none());
+    assert!(membaton::db::eligible_source(c, "p", tip).unwrap().is_some());
+    assert!(membaton::db::eligible_source(c, "q", tip).unwrap().is_none());
     c.execute("UPDATE memory SET state='forgotten' WHERE id=?1", [tip]).unwrap();
-    assert!(policy::eligible_source(c, "p", tip).unwrap().is_none());
+    assert!(membaton::db::eligible_source(c, "p", tip).unwrap().is_none());
     // a cycle in the copied links ends too
     link(c, chain[0], chain[3], "loop");
-    assert!(policy::eligible_source(c, "p", chain[2]).unwrap().is_some());
+    assert!(membaton::db::eligible_source(c, "p", chain[2]).unwrap().is_some());
 }
 
 // ---- review R4: retention counts and the doctor list without reading the rows ----
@@ -945,13 +930,7 @@ fn forget_purge_and_restore_of_a_long_chain_take_no_bodies_and_keep_their_token_
     let before_bytes = bytes(c);
     let s = Settings::default();
 
-    // a token that does not fit answers with the one a reference computes from the table, and changes nothing
-    let affected: Vec<(i64, String)> = chain.iter().map(|&i| (i, state(c, i))).filter(|x| x.1 != "forgotten").collect();
-    let token = membaton::scope::sha256_hex(format!("forget|p|topic:auth|{}", affected.iter().map(|(i, s)| format!("{i}:{s}")).collect::<Vec<_>>().join(",")).as_bytes())[..16].to_string();
     let snap = snapshot(c);
-    let wrong = policy::forget(c, "p", policy::Target::Topic("auth"), Trust::User, Some("0000000000000000"), &s, T0).unwrap();
-    assert_eq!(wrong, policy::ForgetOutcome::Plan { others: vec![], token: token.clone(), changed: true });
-    assert_eq!(snapshot(c), snap, "a rejected token changes nothing");
 
     // the purge plan lists the same rows without any body
     let built = policy::rows_built();
@@ -967,10 +946,15 @@ fn forget_purge_and_restore_of_a_long_chain_take_no_bodies_and_keep_their_token_
     assert!(p.rows.iter().all(|r| r.body.is_empty()), "no body was read");
     assert!(p.rows.iter().all(|r| r.state == state(c, r.id)));
 
-    // the forget marks exactly the affected rows; the restore returns them and every body is intact
-    let policy::ForgetOutcome::Done { root_id, forgotten, .. } = policy::forget(c, "p", policy::Target::Topic("auth"), Trust::User, Some(&token), &s, T0).unwrap() else { panic!() };
+    // the forget marks exactly the affected rows, reading the chain's rows once; the restore returns them and every body is intact
+    let affected: Vec<i64> = chain.iter().copied().filter(|&i| state(c, i) != "forgotten").collect();
+    let built = policy::rows_built();
+    let policy::ForgetOutcome::Done { root_id, forgotten } = policy::forget(c, "p", policy::Target::Topic("auth"), Trust::User, &s, T0).unwrap() else { panic!() };
+    if cfg!(debug_assertions) {
+        assert_eq!(policy::rows_built() - built, chain.len() as u64, "the chain, one row each");
+    }
     assert_eq!(forgotten.len(), 57);
-    assert!(affected.iter().all(|(i, _)| state(c, *i) == "forgotten") && state(c, outside) == "active");
+    assert!(affected.iter().all(|&i| state(c, i) == "forgotten") && state(c, outside) == "active");
     assert_eq!(bytes(c), before_bytes);
     let policy::RestoreOutcome::Restored(back) = policy::restore(c, "p", root_id, &s, T0).unwrap() else { panic!() };
     assert_eq!(back.len(), 57);

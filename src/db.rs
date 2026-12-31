@@ -1,6 +1,7 @@
 //! SQLite storage: pragmas, schema and meta keys (spec section 5).
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::policy::{self, Row};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params, params};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -187,6 +188,9 @@ fn finish_13(tx: &Connection, expires: i64) -> rusqlite::Result<()> {
 ///
 /// The indexes hold one active row on each side of a chain, one active row of a topic that is not aside, and serve the topic and chain reads and the
 /// equality of a title or of the first 64 characters of a body. A fresh database runs it after the end of schema 13.
+///
+/// `item_title` and `item_body` hold items alone, and the trigger `memory_thread` starts no chain for a checkpoint. Outside the migration steps a
+/// condition `kind <> 'checkpoint'` is written for that alone: to let a query use one of these indexes.
 const MIGRATE_14: &str = "
 CREATE TABLE memory_14(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -691,7 +695,7 @@ UPDATE task SET touched_ms = created_ms
 
 /// Schema 8 to 9 (0017 task-continuity): tasks, and the storage the later steps of that change use, all in this one migration so
 /// version 9 means one layout. A fresh database runs it right after `MIGRATE_8`; a migrated one then protects its unfinished
-/// checkpoints (`policy::protect_legacy`), a fresh one has none. No existing column, id, receipt number or position is touched.
+/// checkpoints (`protect_legacy`), a fresh one has none. No existing column, id, receipt number or position is touched.
 ///
 /// - `task`: a never-reused number (`AUTOINCREMENT`); `head_id` is the exact checkpoint that holds its
 ///   protected position (no foreign key: a purged head leaves the number, which is how an older row is kept from taking its place; the
@@ -709,10 +713,10 @@ UPDATE task SET touched_ms = created_ms
 ///   binding (both the raw 32 bytes of a SHA-256, never a path or text; P8d3, P8d4).
 ///
 /// Two earlier indexes are made again under the same names (P8d4): `memory_ckpt_worktree` holds the worktree's active checkpoints in two
-/// ordered groups, by the expression `expires_ms = <the literal of policy::HELD_EXPIRES>` (protected or not) and then `seq`, and also
+/// ordered groups, by the expression `expires_ms = <the literal of HELD_EXPIRES>` (protected or not) and then `seq`, and also
 /// carries the deadline and the task of a row. The protected rows (the open tasks) are read and counted without touching an ordinary row,
-/// the newest rows of both groups are the merge of two ordered reads (`policy::HELD_SQL` is the very literal; a query names the expression
-/// exactly as it is written here), and `standing_order` holds only the standing decisions it is read for. `memory_delta` is made again
+/// the newest rows of both groups are the merge of two ordered reads (a query names the expression exactly as it is
+/// written here), and `standing_order` holds only the standing decisions it is read for. `memory_delta` is made again
 /// the same way (U133): the active decisions by project and `seq`, with the host, session and expiry the prompt delta filters and counts
 /// on; the selected task's head is read by its key.
 const MIGRATE_9: &str = "
@@ -1169,7 +1173,7 @@ fn migration_steps(conn: &mut Connection, backup: &str, to: &str) -> rusqlite::R
     if meta_get(&tx, "schema_version")?.as_deref() == Some("8") {
         tx.execute_batch(MIGRATE_9)?;
         // each unfinished, active and unexpired checkpoint of the store holds its own protected position (never regrouped)
-        crate::policy::protect_legacy(&tx, crate::policy::wall_ms())?;
+        protect_legacy(&tx, policy::wall_ms())?;
         indexed = true;
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("9") {
@@ -1240,7 +1244,7 @@ fn migration_steps(conn: &mut Connection, backup: &str, to: &str) -> rusqlite::R
 fn migrate_5(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(MIGRATE_5_INDEXES)?;
     reduce_closures(conn)?;
-    trim_missing_sources(conn, None)?;
+    trim_missing_sources(conn)?;
     conn.execute_batch(MIGRATE_5)
 }
 
@@ -1272,21 +1276,95 @@ pub fn reduce_closures(conn: &Connection) -> rusqlite::Result<()> {
 
 /// The missing-source cleanup (0012 spec 3): of the rows naming a source that no longer exists, each checkpoint keeps
 /// per topic only its anchor with the greatest `source_id`, and only its 10 ghosts (no topic) with the greatest
-/// `source_id`. Rows naming existing sources are never removed. `only`: the checkpoints to trim, None for all.
-/// Returns the rows deleted.
-pub fn trim_missing_sources(conn: &Connection, only: Option<&[i64]>) -> rusqlite::Result<usize> {
-    let only = only.map_or(String::new(), |ids| {
-        format!(" AND s.memory_id IN ({})", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","))
-    });
+/// `source_id`. Rows naming existing sources are never removed. Returns the rows deleted.
+pub fn trim_missing_sources(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute(
-        &format!(
-            "DELETE FROM memory_source WHERE rowid IN (SELECT r FROM (SELECT s.rowid AS r, s.source_topic AS t,
-               row_number() OVER (PARTITION BY s.memory_id, s.source_topic ORDER BY s.source_id DESC) AS n
-               FROM memory_source s WHERE NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = s.source_id){only})
-             WHERE n > CASE WHEN t IS NULL THEN 10 ELSE 1 END)"
-        ),
+        "DELETE FROM memory_source WHERE rowid IN (SELECT r FROM (SELECT s.rowid AS r, s.source_topic AS t,
+           row_number() OVER (PARTITION BY s.memory_id, s.source_topic ORDER BY s.source_id DESC) AS n
+           FROM memory_source s WHERE NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = s.source_id))
+         WHERE n > CASE WHEN t IS NULL THEN 10 ELSE 1 END)",
         [],
     )
+}
+
+// ---- the checkpoints of the migration steps 5, 9 and 13 ----
+// No checkpoint is written or read after schema 21. What follows, with `reduce_closures`, `trim_missing_sources`, `ANCESTORS` and `RELEASE_13`, is
+// called by those steps alone and is kept as they were tested.
+
+/// Whether a row `:id` has a forgotten ancestor with a root: the very text of the source check, so a test reads its plan. CROSS JOIN fixes
+/// the order: each ancestor id looks up its row by primary key, never the table scanned for forgotten rows first (P8d4).
+pub fn forgotten_ancestor_sql() -> String {
+    format!("{ANCESTORS} SELECT EXISTS(SELECT 1 FROM up CROSS JOIN memory a ON a.id = up.id WHERE a.state = 'forgotten' AND a.forget_root_id IS NOT NULL)")
+}
+
+/// An eligible source (0012 spec 3), of step 9: a row of the project that is `active` or `superseded` (expired or not) and has no
+/// ancestor that still exists `forgotten` with a root. A limit eviction (no root) does not count, and a missing
+/// ancestor ends its path.
+pub fn eligible_source(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<Row>> {
+    let Some(r) = policy::row_any(conn, project, id)? else { return Ok(None) };
+    if !matches!(r.state.as_str(), "active" | "superseded") {
+        return Ok(None);
+    }
+    // an existence query over the recursive reach: no ancestor is read as a row, and a missing one ends its path
+    let blocked: bool = conn.prepare_cached(&forgotten_ancestor_sql())?.query_row(named_params! {":id": id}, |r| r.get(0))?;
+    Ok((!blocked).then_some(r))
+}
+
+/// Unfinished work of a stored checkpoint body (0017 task-continuity), of step 9: an open item or a next action that is not empty once
+/// sanitized and trimmed.
+fn unfinished(body: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    ["open", "next"].iter().any(|k| v[*k].as_array().is_some_and(|a| a.iter().filter_map(serde_json::Value::as_str).any(|x| !x.trim().is_empty())))
+}
+
+/// The stored expiry of a checkpoint that holds the protected position of an open task: the sentinel a standing decision uses, so every
+/// read that asks "live?" is right without a new condition. Never on a standing decision, and never a deadline: the head's own ordinary
+/// deadline is `task.head_expires_ms`.
+pub const HELD_EXPIRES: i64 = policy::STANDING_EXPIRES;
+
+/// A new task whose head is the checkpoint `id`, which keeps its ordinary `deadline` in the task. Returns the task; the row is linked by the caller.
+fn new_task(tx: &Connection, id: i64, deadline: i64, now: i64) -> rusqlite::Result<i64> {
+    tx.execute("INSERT INTO task(created_ms, head_id, head_expires_ms) VALUES (?1, ?2, ?3)", params![now, id, deadline])?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// A task for an existing checkpoint `id` (the migration of earlier rows): its stored deadline moves into the task and the row is held.
+fn hold(tx: &Connection, id: i64, now: i64) -> rusqlite::Result<i64> {
+    let deadline: i64 = tx.query_row("SELECT expires_ms FROM memory WHERE id = ?1", [id], |r| r.get(0))?;
+    let task = new_task(tx, id, deadline, now)?;
+    tx.execute("UPDATE memory SET expires_ms = ?2, task_id = ?3 WHERE id = ?1", params![id, HELD_EXPIRES, task])?;
+    Ok(task)
+}
+
+/// How many rows `protect_legacy` reads at once.
+const LEGACY_PAGE: i64 = 200;
+
+/// The migration to schema 9: each active, unexpired (by the guarded clock), eligible (no forgotten ancestor, like every source) and
+/// unfinished checkpoint holds a position of its own, with its stored deadline kept as it is. Nothing is regrouped by name and no
+/// expired, retired, superseded or forgotten row is touched. Read in pages by id, so a large store is never held in memory.
+pub fn protect_legacy(tx: &Connection, w: i64) -> rusqlite::Result<usize> {
+    if !tx.query_row("SELECT EXISTS (SELECT 1 FROM memory WHERE kind = 'checkpoint' AND state = 'active')", [], |r| r.get::<_, bool>(0))? {
+        return Ok(0); // a fresh store: the clock is not even read
+    }
+    let now = policy::clock(tx, w)?.now;
+    let (mut last, mut held) = (0_i64, 0);
+    loop {
+        let page: Vec<(i64, String, String)> = tx
+            .prepare_cached(
+                "SELECT id, project_id, body FROM memory
+                 WHERE id > ?1 AND kind = 'checkpoint' AND state = 'active' AND expires_ms > ?2 ORDER BY id LIMIT ?3",
+            )?
+            .query_map(params![last, now, LEGACY_PAGE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let Some(&(end, ..)) = page.last() else { return Ok(held) };
+        for (id, project, body) in &page {
+            if unfinished(body) && eligible_source(tx, project, *id)?.is_some() {
+                hold(tx, *id, now)?;
+                held += 1;
+            }
+        }
+        last = end;
+    }
 }
 
 /// Refreshes the planner statistics (0018 spec 6): `ANALYZE` over at most 10,000 rows of each index, so it stays bounded on a large
@@ -1300,21 +1378,19 @@ pub fn meta_get(conn: &Connection, k: &str) -> rusqlite::Result<Option<String>> 
         .optional()
 }
 
-/// Rebuilds `norm_text` and `fts_text` exactly as a write does (a checkpoint indexes its goal and the
-/// plain text of its fields, not the JSON body), and the index, when `meta.tokenizer_version` differs
+/// Rebuilds `norm_text` and `fts_text` exactly as a write does, and the index, when `meta.tokenizer_version` differs
 /// from this build's. Returns whether a reindex ran. The update trigger keeps the FTS index in step.
 pub fn reindex_if_stale(conn: &mut Connection) -> rusqlite::Result<bool> {
     if meta_get(conn, "tokenizer_version")?.as_deref() == Some(TOKENIZER_VERSION) {
         return Ok(false);
     }
     let tx = conn.transaction()?;
-    let rows: Vec<(i64, String, String, String, Option<String>)> = {
-        let mut st = tx.prepare("SELECT id, kind, title, body, words FROM memory")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_, _>>()?
+    let rows: Vec<(i64, String, String, Option<String>)> = {
+        let mut st = tx.prepare("SELECT id, title, body, words FROM memory")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?
     };
-    for (id, kind, title, body, words) in rows {
-        let indexed = if kind == "checkpoint" { crate::policy::Checkpoint::from_parts(&title, &body).text() } else { crate::policy::indexed_body(&body, words.as_deref()) };
-        let (norm, fts) = crate::search::index_row(&title, &indexed);
+    for (id, title, body, words) in rows {
+        let (norm, fts) = crate::search::index_row(&title, &crate::policy::indexed_body(&body, words.as_deref()));
         tx.execute("UPDATE memory SET norm_text=?1, fts_text=?2 WHERE id=?3", params![norm, fts, id])?;
     }
     tx.execute(

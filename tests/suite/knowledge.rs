@@ -750,7 +750,7 @@ fn a_handoff_answer_is_composed_from_the_document_as_it_stands_after_the_files_w
             std::fs::write(&next, &header).unwrap();
             std::fs::rename(&next, &path).unwrap();
         } else if what == "header S" && !flag.swap(true, Ordering::SeqCst) {
-            policy::forget(&mut c.conn(), &project, policy::Target::Id(gone), Trust::User, None, &settings, policy::wall_ms()).unwrap();
+            policy::forget(&mut c.conn(), &project, policy::Target::Id(gone), Trust::User, &settings, policy::wall_ms()).unwrap();
         }
     }));
     let answer = edit(json!({}));

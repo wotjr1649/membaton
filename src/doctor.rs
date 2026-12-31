@@ -600,20 +600,20 @@ fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, limit: u
     r.ok("summarizer usage", format!("today: {}. Last 7 calendar dates ({basis}): {}", by_backend(from, to), by_backend(week, to)));
 }
 
-/// The sessions with pending work and since when the oldest waits, the delayed ones and their next retry, policy holds and retries that wait on a
-/// removed checkpoint: one aggregate over the sessions.
-pub(crate) type WaitCounts = (i64, Option<i64>, i64, Option<i64>, i64, i64);
+/// The sessions with pending work and since when the oldest waits, the delayed ones and their next retry, and policy holds: one aggregate
+/// over the sessions.
+pub(crate) type WaitCounts = (i64, Option<i64>, i64, Option<i64>, i64);
 pub(crate) fn wait_counts(conn: &rusqlite::Connection, now: i64) -> rusqlite::Result<WaitCounts> {
     conn.query_row(
         "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1), 0), min(CASE WHEN retry_ms > ?1 THEN retry_ms END),
-                coalesce(sum(hold_reason = 'policy'), 0), coalesce(sum(retry_reason = 'source_gone'), 0)
+                coalesce(sum(hold_reason = 'policy'), 0)
          FROM session WHERE pending_ms IS NOT NULL OR retry_ms IS NOT NULL OR hold_reason IS NOT NULL",
         [now],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     )
 }
 
-/// Pending and delayed work, the oldest wait, the next retry, policy holds, retries that wait on a removed checkpoint, open circuits and usage
+/// Pending and delayed work, the oldest wait, the next retry, policy holds, open circuits and usage
 /// pauses (0018 spec 7, as 0022 amends it): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
 /// times only, no transcript text, provider output or credential.
 pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) {
@@ -635,7 +635,7 @@ pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report)
             Ok(())
         });
     // a read that failed is unknown: never zero pending, never "none"
-    let (Ok((pending, oldest, delayed, next, policy, gone)), Ok(())) = (counts, found) else {
+    let (Ok((pending, oldest, delayed, next, policy)), Ok(())) = (counts, found) else {
         return r.warn("summarizer waits", "unknown: the sessions or the backend state cannot be read");
     };
     keys.sort();
@@ -645,12 +645,12 @@ pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report)
     };
     let wait = oldest.map_or_else(|| "none".to_string(), |t| format!("oldest {} min", (now - t).max(0) / 60_000));
     let text = format!(
-        "{pending} pending ({wait}), {delayed} delayed (next retry {}); policy holds: {policy}; {gone} retrying after a removed checkpoint; open circuits: {}; usage pauses: {}",
+        "{pending} pending ({wait}), {delayed} delayed (next retry {}); policy holds: {policy}; open circuits: {}; usage pauses: {}",
         next.map_or_else(|| "none".to_string(), |t| zone.at(t)),
         list("summary_breaker_"),
         list("summary_limit_until_"),
     );
-    if policy + gone > 0 || keys.iter().any(|(k, _)| k.starts_with("summary_breaker_")) {
+    if policy > 0 || keys.iter().any(|(k, _)| k.starts_with("summary_breaker_")) {
         r.warn("summarizer waits", text);
     } else {
         r.ok("summarizer waits", text);

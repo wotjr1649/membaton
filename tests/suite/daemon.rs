@@ -525,6 +525,25 @@ fn admin_memory_routes() {
     assert_eq!(ok(&h, "retention-apply", json!({"plan": plan})), plan);
 }
 
+/// 0089 spec 7.8: the admin forget takes one step, also with the `confirm` of an older command line, and the purge plan holds the chain alone.
+#[test]
+fn admin_forget_is_one_step_and_the_purge_plan_holds_the_chain_alone() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let p = project();
+    let cwd = p.path().to_string_lossy().to_string();
+    let add = |topic: &str, title: &str| ok(&h, "decision-add", json!({"cwd": cwd, "topic": topic, "title": title, "body": "b"}))["id"].as_i64().unwrap();
+    let (v1, v2) = (add("chain", "v1"), add("chain", "v2"));
+    add("other", "another decision");
+    let f = ok(&h, "forget", json!({"cwd": cwd, "topic": "chain", "confirm": "0123456789abcdef"}));
+    assert_eq!(f["forgotten"], json!([v1, v2]), "{f}");
+    assert!(f.get("cascade").is_none() && f.get("superseded").is_none() && f.get("confirm").is_none(), "{f}");
+    let plan = ok(&h, "purge-plan", json!({"cwd": cwd, "topic": "chain"}));
+    let mut ids: Vec<i64> = plan["rows"].as_array().unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [v1, v2], "{plan}");
+}
+
 #[test]
 fn admin_show_route() {
     let h = home(true);
@@ -559,26 +578,18 @@ fn a_daemon_test_home_gives_git_the_loaded_machine_limit() {
     assert_eq!(std::fs::read_to_string(home(true).dir.path().join("test-git-timeout-ms")).unwrap(), "20000");
 }
 
-/// An old checkpoint row (the retired writer's; nothing writes one any more) is still shown whole, with its evidence.
+/// 0089 spec 3: `show` gives the title, the body and the evidence, and no field of a row's sources.
 #[test]
-fn show_prints_an_old_checkpoint_whole_with_evidence() {
+fn show_gives_an_items_title_body_and_evidence_and_no_sources() {
     let h = home(false);
     let core = core_in(&h);
     let p = project();
     let cwd = p.path().to_string_lossy().to_string();
-    let sc = core.scoper.identify(&cwd).unwrap();
-    let long = "x".repeat(250);
-    let id = common::Legacy {
-        changed: &[&long], why: "because", open: &["running"], next: &["do this"], worktree: &sc.worktree_id, project: &sc.project_id,
-        ..common::Legacy::new("s1", "the goal", &[])
-    }
-    .seed(&core.conn(), policy::wall_ms());
+    let id = core.admin_memory("decision-add", &json!({"cwd": cwd, "topic": "shown", "title": "the title", "body": "the body"}), policy::wall_ms()).unwrap()["id"].as_i64().unwrap();
     core.conn().execute("UPDATE memory SET evidence='{\"k\": 1}' WHERE id=?1", [id]).unwrap();
     let v = core.admin_memory("show", &json!({"cwd": cwd, "id": id}), policy::wall_ms()).unwrap();
-    let text = v["text"].as_str().unwrap();
-    assert!(text.starts_with("[codex · ") && text.contains(&format!("Goal: the goal\nChanged:\n- {long}\nWhy: because")), "{text}");
-    assert!(text.contains("Open:\n- running\nNext:\n- do this"), "{text}");
-    assert_eq!((v["evidence"].as_str(), v["sources"].clone()), (Some("{\"k\":1}"), json!([])));
+    assert_eq!((v["text"].as_str(), v["evidence"].as_str()), (Some("the title\nthe body"), Some("{\"k\":1}")));
+    assert!(v.get("sources").is_none() && v.get("sources_more").is_none(), "{v}");
 }
 
 #[test]
@@ -929,6 +940,10 @@ fn memory_commands_outputs_and_exit_codes() {
     assert_eq!(count(&h, "SELECT count(*) FROM memory WHERE body='read from stdin'"), 1);
     let (code, out, _) = run(&["list"]);
     assert!(code == Some(0) && out.lines().any(|l| l.starts_with(&format!("{id} decision active user r1 expires ")) && l.ends_with("use tokens")), "{out}");
+    // 0089 spec 3: a forget takes one step, so `--confirm` belongs to nothing
+    let (code, _, err) = run(&["forget", &id.to_string(), "--confirm", "0123456789abcdef"]);
+    assert!(code == Some(2) && err.contains("--confirm does not apply to a forget"), "{code:?} {err}");
+    assert_eq!(count(&h, &format!("SELECT count(*) FROM memory WHERE id={id} AND state='active'")), 1, "nothing forgotten");
     let (code, out, _) = run(&["forget", &id.to_string()]);
     assert!(code == Some(0) && out.contains(&format!("forgot: {id} (root {id})")) && out.contains(&format!("restore with `membaton restore {id}` until ")), "{out}");
     let (_, out, _) = run(&["list", "--all"]);
@@ -1008,7 +1023,7 @@ fn list_prints_over_4_mib_in_both_modes_and_tells_an_unpaging_client_to_update()
     let db_path = h.dir.path().join("membaton.db");
     let conn = membaton::db::open(&db_path).unwrap();
     let scope = |kind: &str| -> String { conn.query_row("SELECT id FROM scope WHERE kind=?1", [kind], |r| r.get(0)).unwrap() };
-    let (project_id, worktree_id) = (scope("project"), scope("worktree"));
+    let project_id = scope("project");
     let now = policy::wall_ms();
     let insert = |c: &rusqlite::Connection, n: usize, expires: i64, state: &str| {
         let goal = format!("{n:06}{}", "가".repeat(114));
@@ -1017,13 +1032,13 @@ fn list_prints_over_4_mib_in_both_modes_and_tells_an_unpaging_client_to_update()
         c.execute(
             "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
                branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms, state)
-             VALUES (?1, ?2, ?3, 'checkpoint', ?4, '{}', ?5, ?6, 'agent', 1, ?7, 'codex', 's', 'main', ?8, ?7, ?7, ?7, ?9, ?10)",
-            rusqlite::params![seq, project_id, worktree_id, goal, norm, fts, now, "a".repeat(40), expires, state],
+             VALUES (?1, ?2, NULL, 'reference', ?3, '{}', ?4, ?5, 'agent', 1, ?6, 'codex', 's', 'main', ?7, ?6, ?6, ?6, ?8, ?9)",
+            rusqlite::params![seq, project_id, goal, norm, fts, now, "a".repeat(40), expires, state],
         )
         .unwrap();
     };
-    // a line of the listing is about 400 bytes: 11,900 live rows are over 4.7 MB of stdout in the default mode
-    const ROWS: usize = 14_000;
+    // a title is cut in a listing, so a line is about 160 bytes: 27,200 live rows are over the 4 MiB of stdout in the default mode
+    const ROWS: usize = 32_000;
     let tx = conn.unchecked_transaction().unwrap();
     for n in 0..ROWS {
         match n % 20 {

@@ -290,26 +290,24 @@ fn a_name_names_the_only_open_project_with_items_and_never_the_sessions_own() {
     assert!(refusal("repo").contains("own project"), "{}", refusal("repo"));
     let copy = two.lab.n("SELECT min(id) FROM memory WHERE title LIKE '%copy/repo'");
     assert_eq!(two.get(host, "S", copy).unwrap_err(), format!("not found: {copy}"));
-    // the two scopes do not go together
-    let both = two.recall(host, "S", json!({"project": "shared", "scope": "worktree"})).unwrap_err();
-    assert!(both.contains("scope") && !both.contains("shared"), "{both}");
+    // the `scope` a session with the old schema sends changes nothing here either (0089 spec 2)
+    let plain = two.recall(host, "S", json!({"project": "shared"})).unwrap();
+    assert_eq!(two.recall(host, "S", json!({"project": "shared", "scope": "worktree"})).unwrap(), plain);
 }
 
 #[test]
-fn only_live_items_of_another_project_are_given_and_no_checkpoint() {
+fn only_live_items_of_another_project_are_given() {
     let host = Host::Codex;
     let two = Two::new();
     let (dir, ids) = two.other("x/quetzal-box");
     let keep = two.add(&dir, "lesson", &format!("{MARK} lesson"));
-    let project: String = two.lab.core.conn().query_row("SELECT project_id FROM memory WHERE id = ?1", [keep], |r| r.get(0)).unwrap();
-    let cp = Legacy { project: &project, expires_ms: Some(policy::wall_ms() + 30 * policy::DAY), ..Legacy::new("old", &format!("{MARK} goal"), &[]) }.seed(&two.lab.core.conn(), policy::wall_ms());
     two.session(host, "S", &typed(host, "S", "look in quetzal-box"));
-    assert_eq!(two.recall(host, "S", json!({"project": "quetzal-box", "limit": 10})).unwrap()["items"].as_array().unwrap().len(), 3, "the checkpoint is none of them");
+    assert_eq!(two.recall(host, "S", json!({"project": "quetzal-box", "limit": 10})).unwrap()["items"].as_array().unwrap().len(), 3);
     assert_eq!(two.recall(host, "S", json!({"project": "quetzal-box", "kinds": ["checkpoint"]})).unwrap()["items"], json!([]));
     // expired in its grace, and retired in its grace: the own project's detail shows both, another's shows neither
     two.lab.sql(&format!("UPDATE memory SET expires_ms = {} WHERE id = {}", policy::wall_ms() - 1000, ids[0]));
     two.lab.sql(&format!("UPDATE memory SET state = 'superseded', decision_retired = 1, retired_ms = {} WHERE id = {}", policy::wall_ms(), ids[1]));
-    for id in [ids[0], ids[1], cp] {
+    for id in [ids[0], ids[1]] {
         assert_eq!(two.get(host, "S", id).unwrap_err(), format!("not found: {id}"));
     }
     assert!(two.get(host, "S", keep).is_ok());

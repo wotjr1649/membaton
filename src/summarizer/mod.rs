@@ -2528,9 +2528,9 @@ impl Facts {
     }
 }
 
-/// The rule skip's first failed condition (1 to 8, 0009 spec section 4), None when all hold. A git failure, a time-out
+/// The rule skip's first failed condition (1 to 6 and 8, 0009 spec section 4; 7 went with the checkpoints), None when all hold. A git failure, a time-out
 /// or any other uncertainty fails the condition it touches; conditions are tried in order.
-fn rule_failed(core: &Core, p: &Pending, wt: Option<&str>, part: &Part, facts: &Facts, w: i64) -> rusqlite::Result<Option<u8>> {
+fn rule_failed(core: &Core, p: &Pending, wt: Option<&str>, part: &Part, facts: &Facts) -> rusqlite::Result<Option<u8>> {
     let g = &core.scoper.git;
     let dir = wt.map(Path::new);
     let attached = p.stop_head.is_some() && ![UNKNOWN_BRANCH, NO_GIT_BRANCH].contains(&p.stop_branch.as_str()) && !p.stop_branch.starts_with("(detached@");
@@ -2538,16 +2538,6 @@ fn rule_failed(core: &Core, p: &Pending, wt: Option<&str>, part: &Part, facts: &
     let ignored = || {
         let rel = part.files.iter().map(|f| relative_to(wt?, f)).collect::<Option<Vec<_>>>()?;
         g.any_ignored(dir?, &rel.iter().map(String::as_str).collect::<Vec<_>>())
-    };
-    // an existence query: the rule needs to know that this session has a live checkpoint here, not the checkpoints
-    let own_live = || -> rusqlite::Result<bool> {
-        let conn = core.conn();
-        let now = policy::clock(&conn, w)?.now;
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory WHERE project_id=?1 AND worktree_id=?2 AND host=?3 AND session_id=?4 AND kind='checkpoint' AND state='active' AND expires_ms > ?5)",
-            params![p.project_id, p.stop_worktree, p.host.as_str(), p.session_id, now],
-            |r| r.get(0),
-        )
     };
     Ok(Some(if part.files.is_empty() {
         1
@@ -2561,8 +2551,6 @@ fn rule_failed(core: &Core, p: &Pending, wt: Option<&str>, part: &Part, facts: &
         5
     } else if part.files.len() >= transcript::FILES_MAX || ignored() != Some(false) {
         6
-    } else if own_live()? {
-        7
     } else if !facts.commits.as_ref().is_some_and(|c| !c.0.is_empty()) {
         8
     } else {

@@ -110,35 +110,22 @@ fn the_daemon_token_is_redacted_from_stored_writes() {
 }
 
 #[test]
-fn reindex_rebuilds_norm_text_and_keeps_json_keys_out_of_fts_text() {
+fn reindex_rebuilds_norm_text_and_fts_text_as_a_write_made_them() {
     let mut d = db();
     let g = gs("main", Some('a'));
     let o = origin(Trust::Agent, "s", &g);
     let (did, _) = written(policy::write_decision(&mut d.conn, &o, &dec("dec", "Decision Title"), &Default::default(), T0).unwrap());
-    // an old checkpoint row (nothing writes one any more, but its row stays readable and searchable, so its index must survive a reindex)
-    let cid = Legacy { changed: &["Alpha Edit"], why: "Because", open: &["Pending Item"], next: &["Following Step"], ..Legacy::new("s", "Checkpoint Goal", &[]) }.seed(&d.conn, T0);
-    // the seed leaves `verified` empty and indexes no line for it; the retired writer had one, so the row is made whole as it wrote it: the body holds
-    // every field and the index text is the goal, then changed, why, verified, open and next
-    let body = serde_json::json!({"changed": ["Alpha Edit"], "why": "Because", "verified": ["cargo test passes"], "open": ["Pending Item"], "next": ["Following Step"]});
-    let (norm, fts) = search::index_row("Checkpoint Goal", "Alpha Edit\nBecause\ncargo test passes\nPending Item\nFollowing Step");
-    d.conn.execute("UPDATE memory SET body=?2, norm_text=?3, fts_text=?4 WHERE id=?1", rusqlite::params![cid, body.to_string(), norm, fts]).unwrap();
     let texts = |c: &rusqlite::Connection| -> Vec<(i64, String, String)> {
         let mut st = c.prepare("SELECT id, norm_text, fts_text FROM memory ORDER BY id").unwrap();
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
     };
     let written_texts = texts(&d.conn);
-    let cp_fts = &written_texts.iter().find(|t| t.0 == cid).unwrap().2;
-    for key in ["changed", "verified", "open", "next", "why"] {
-        assert!(!cp_fts.split_whitespace().any(|w| w == key), "a JSON key {key} is not indexed: {cp_fts}");
-    }
     d.conn.execute("UPDATE meta SET v='0' WHERE k='tokenizer_version'", []).unwrap();
     d.conn.execute("UPDATE memory SET fts_text='stale', norm_text='stale'", []).unwrap();
     assert!(db::reindex_if_stale(&mut d.conn).unwrap());
     assert_eq!(texts(&d.conn), written_texts, "norm_text and fts_text are exactly what a write made");
     let p = search::Params { project_id: "p", now_ms: T0, limit: 10 };
     let ids = |q: &str| search::search(&d.conn, q, &p).unwrap().iter().map(|h| h.id).collect::<Vec<_>>();
-    assert_eq!(ids("alpha"), [cid]);
-    assert_eq!(ids("verified"), Vec::<i64>::new(), "no hit on a JSON key");
     assert_eq!(ids("decision"), [did]);
     assert!(ids("stale").is_empty());
 }

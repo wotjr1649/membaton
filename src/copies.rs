@@ -72,7 +72,7 @@ fn others(conn: &Connection, project: &str, chain: Option<i64>, gone: &[i64], fo
     let long: Vec<Vec<&String>> = found.iter().map(|e| e.words.iter().filter(|w| !short(w)).collect()).collect();
     // a word of an item stands in its `norm_text` as it is, so what lacks too many there need not be cut into words
     let may = |norm: &str| long.iter().any(|l| l.iter().filter(|w| norm.contains(w.as_str())).count() * 100 >= l.len() * LONG_SHARE);
-    let mut st = conn.prepare_cached("SELECT id, thread, title, body, norm_text FROM memory WHERE project_id = ?1 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?2")?;
+    let mut st = conn.prepare_cached("SELECT id, thread, title, body, norm_text FROM memory WHERE project_id = ?1 AND state = 'active' AND expires_ms > ?2")?;
     let mut rows = st.query(params![project, now])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -216,7 +216,7 @@ pub(crate) fn corrected(conn: &Connection, project: &str, thread: i64, old: &[&R
 /// The entries that go with the retired or forgotten rows `gone`, of which only items count (0088 spec 1.6), without the user's where the act
 /// is an agent's own.
 pub(crate) fn withdrawn(conn: &Connection, project: &str, gone: &[i64], user: bool, now: i64) -> rusqlite::Result<Vec<i64>> {
-    let mut st = conn.prepare_cached("SELECT thread, title, body FROM memory WHERE id = ?1 AND kind <> 'checkpoint'")?;
+    let mut st = conn.prepare_cached("SELECT thread, title, body FROM memory WHERE id = ?1")?;
     let mut chains = Vec::new();
     let mut texts = Vec::new();
     for id in gone {

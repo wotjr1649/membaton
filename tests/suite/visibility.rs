@@ -297,16 +297,16 @@ fn get_view_reads_live_and_expired_decisions_to_the_exact_millisecond_and_never_
         policy::get_view(&d.conn, project, id, w, &s).unwrap()
     };
     // live up to the last millisecond, expired from expires_ms, readable until expires_ms + grace and not at it
-    let (_, _, v) = at(T0 + 5 * D - 1, id, "p").unwrap();
-    assert_eq!(v, Some(policy::DecisionView { state: "live", standing: false, until: None, current_revision: 1, current_state: "active" }));
-    let (r, _, v) = at(T0 + 5 * D, id, "p").unwrap();
-    assert_eq!((r.id, v.as_ref().map(|v| (v.state, v.until))), (id, Some(("expired", Some(T0 + 5 * D + grace)))));
+    let (_, v) = at(T0 + 5 * D - 1, id, "p").unwrap();
+    assert_eq!(v, policy::DecisionView { state: "live", standing: false, until: None, current_revision: 1, current_state: "active" });
+    let (r, v) = at(T0 + 5 * D, id, "p").unwrap();
+    assert_eq!((r.id, v.state, v.until), (id, "expired", Some(T0 + 5 * D + grace)));
     let last = T0 + 5 * D + grace - 1;
     walk(&d.conn, last);
     assert!(at(last, id, "p").is_some(), "one millisecond before the deadline");
     assert!(at(last + 1, id, "p").is_none(), "gone at the deadline although the row is still stored");
     assert_eq!(d.conn.query_row("SELECT count(*) FROM memory WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap(), 1);
-    // another project's id, a missing id, a superseded, a forgotten row and a checkpoint that expired are all just absent
+    // another project's id, a missing id, a superseded and a forgotten row are all just absent
     let live = put_dec(&d.conn, "live", T0 + 400 * D);
     assert!(at(last + 1, live, "other").is_none() && at(last + 1, live + 99, "p").is_none());
     for (state, extra) in [("superseded", ""), ("forgotten", ", forgotten_from='active'")] {
@@ -314,15 +314,6 @@ fn get_view_reads_live_and_expired_decisions_to_the_exact_millisecond_and_never_
         d.conn.execute(&format!("UPDATE memory SET state='{state}'{extra} WHERE id=?1"), [x]).unwrap();
         assert!(at(last + 1, x, "p").is_none(), "{state}");
     }
-    let cp = put_cp(&d.conn, "p", "w", 1, T0 + 20 * D);
-    assert!(at(last + 1, cp, "p").unwrap().2.is_none(), "a live checkpoint has no decision fields");
-    d.conn.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![cp, last]).unwrap();
-    assert!(at(last + 1, cp, "p").is_none(), "an expired checkpoint stays unreadable");
-}
-
-/// An old checkpoint row (the retired writer's; nothing writes one any more) of the worktree, expiring at `expires`.
-fn put_cp(c: &Connection, project: &str, wt: &str, tag: u64, expires: i64) -> i64 {
-    Legacy { project, worktree: wt, expires_ms: Some(expires), ..Legacy::new("s", &format!("goal {tag}"), &[]) }.seed(c, T0)
 }
 
 #[test]
@@ -362,13 +353,6 @@ fn memory_get_over_http_tells_state_head_and_deadline_and_hides_what_recall_hide
     let (e_missing, t_missing) = env.call(Era::Init, "memory_get", json!({"id": 99999}), None, Some("two"));
     let (err, text) = env.call(Era::Init, "memory_get", json!({"id": id}), None, Some("two"));
     assert!(err && e_missing && text.replace(&id.to_string(), "N") == t_missing.replace("99999", "N"), "{text}");
-    // an old checkpoint row (the retired writer's) keeps its answer, with no decision fields, and an expired one is not readable
-    let (project, worktree): (String, String) = db.query_row("SELECT project_id, worktree_id FROM session WHERE session_id='one'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    let c = put_cp(&db, &project, &worktree, 1, now + 20 * D);
-    let got = env.call_ok(Era::Init, "memory_get", json!({"id": c}), None, Some("one"));
-    assert!(got.get("state").is_none() && got.get("until").is_none() && got.get("current_state").is_none(), "{got}");
-    db.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![c, now - D]).unwrap();
-    assert!(env.call(Era::Init, "memory_get", json!({"id": c}), None, Some("one")).0, "an expired checkpoint is not readable");
 }
 
 // ---- doctor (spec 4, 8) ----

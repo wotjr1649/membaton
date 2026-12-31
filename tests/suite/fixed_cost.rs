@@ -11,10 +11,12 @@ const PREFACE_MAX: usize = 60;
 const TOTAL_MAX: usize = 500;
 /// 0017 U121: M + P + the parameter documents D, all disclosed prose.
 const ALL_PROSE_MAX: usize = 300;
+/// The whole catalog, descriptions and schemas, at what it measures since the old parameters left it (0089 spec 2): a change that grows it says so.
+const CATALOG_MAX: usize = 1268;
 /// The catalog without any description string: names, schemas, bounds, requiredness, enums. Re-pinned when `memory_recall` took further
 /// wordings and the schemas took the date form, the defaults and the handoff sections' bounds the parameter texts had carried, and when
 /// `handoff_edit` took `work` (0051 spec 4), and when `memory_recall` took `project` (0064).
-const SHAPE_SHA: &str = "b20e5b8c92a692fb9d712593d017ebbd27d0d2828d036c931452f37135136338";
+const SHAPE_SHA: &str = "c6c01ad36cb1df16f25bcaf022c7d87badd71a1d6066629d3b9a44c8f7e48989";
 
 fn catalog() -> Vec<Value> {
     mcp::tools_list_result(None)["tools"].as_array().expect("tools").clone()
@@ -69,6 +71,7 @@ fn the_fixed_cost_stays_within_its_limits() {
     assert!(preface <= PREFACE_MAX, "preface: {preface} estimated tokens");
     assert!(mcp_tokens + preface <= TOTAL_MAX, "old total: {} estimated tokens", mcp_tokens + preface);
     assert!(all <= ALL_PROSE_MAX, "all prose: {all} estimated tokens");
+    assert!(est_tokens(&json) <= CATALOG_MAX, "catalog: {} estimated tokens", est_tokens(&json));
 }
 
 /// Prose is the only thing a wording change touches: a canonical hash of the catalog without its description strings.

@@ -837,9 +837,7 @@ impl Core {
             (None, Some(t)) => Ok(Target::Topic(t)),
             _ => Err("give an id or a topic".to_string()),
         };
-        // reading: injection cuts decision titles only; checkpoint goals print whole
-        let title = |r: &Row| if r.kind != "checkpoint" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
-        let item = |r: &Row| json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title(r)});
+        let item = |r: &Row| json!({"id": r.id, "kind": r.kind, "state": r.state, "title": crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS)});
         match op {
             "handoff-show" => {
                 // several live works: the list (0051 spec 10.2)
@@ -919,23 +917,15 @@ impl Core {
             "list" => self.list_answer(p, b, s, w),
             "show" => {
                 let id = b["id"].as_i64().ok_or("give an id")?;
-                let (r, sources) = policy::show(&self.conn(), p, id).map_err(db)?.ok_or(NOT_FOUND_ID)?;
-                let meta = if r.kind == "checkpoint" {
-                    None
-                } else {
+                let r = policy::show(&self.conn(), p, id).map_err(db)?.ok_or(NOT_FOUND_ID)?;
+                let (m, since, replaced) = {
                     let conn = self.conn();
                     let now = policy::clock(&conn, w).map_err(db)?.now;
                     // an item's source time (0041 spec 2): the close of its source turn, else when it was recorded
                     let since: i64 = conn.query_row("SELECT coalesce(source_ms, created_ms) FROM memory WHERE id=?1", [r.id], |x| x.get(0)).map_err(db)?;
-                    Some((policy::item_meta(&conn, r.id, now).map_err(db)?, since, policy::replaced_by(&conn, r.id).map_err(db)?))
+                    (policy::item_meta(&conn, r.id, now).map_err(db)?, since, policy::replaced_by(&conn, r.id).map_err(db)?)
                 };
-                let text = if r.kind == "checkpoint" {
-                    let conn = self.conn();
-                    let now = policy::clock(&conn, w).map_err(db)?.now;
-                    crate::inject::checkpoint_block(&conn, &r, now).map_err(db)?
-                } else {
-                    format!("{}\n{}", r.title, r.body)
-                };
+                let text = format!("{}\n{}", r.title, r.body);
                 let evidence = r.evidence.as_deref().and_then(|e| serde_json::from_str::<Value>(e).ok()).map(|e| e.to_string());
                 let mut v = item(&r);
                 v["trust"] = json!(r.trust);
@@ -967,40 +957,35 @@ impl Core {
                 v["topic"] = json!(r.topic_key);
                 v["text"] = json!(text);
                 v["evidence"] = json!(evidence);
-                v["sources"] = json!(sources.titles);
-                v["sources_more"] = json!(sources.more);
-                if let Some((m, since, replaced)) = meta {
-                    v["since_ms"] = json!(since);
-                    if let Some((by, until)) = replaced {
-                        v["replaced_by"] = json!(by);
-                        v["until_ms"] = json!(until);
-                    }
-                    // judged for the worktree the command runs in, without the connection
-                    let holds = anchor::check(Some(Path::new(&sc.worktree_path)), &m.anchors);
-                    v["verification"] = json!(m.label(&holds));
-                    v["origin"] = json!({"host": r.host, "session": r.session_id, "recorded_ms": r.created_ms});
-                    if let Some(o) = m.conflicts_with {
-                        v["conflicts_with"] = json!(o);
-                    }
-                    if !m.anchors.is_empty() {
-                        v["anchors"] = m.anchors.iter().zip(holds).map(|(a, h)| json!({"path": a.path, "lines": a.lines, "holds": h})).collect();
-                    }
+                v["since_ms"] = json!(since);
+                if let Some((by, until)) = replaced {
+                    v["replaced_by"] = json!(by);
+                    v["until_ms"] = json!(until);
+                }
+                // judged for the worktree the command runs in, without the connection
+                let holds = anchor::check(Some(Path::new(&sc.worktree_path)), &m.anchors);
+                v["verification"] = json!(m.label(&holds));
+                v["origin"] = json!({"host": r.host, "session": r.session_id, "recorded_ms": r.created_ms});
+                if let Some(o) = m.conflicts_with {
+                    v["conflicts_with"] = json!(o);
+                }
+                if !m.anchors.is_empty() {
+                    v["anchors"] = m.anchors.iter().zip(holds).map(|(a, h)| json!({"path": a.path, "lines": a.lines, "holds": h})).collect();
                 }
                 Ok(v)
             }
             "forget" => {
-                let (o, reach) = policy::forget_reaching(&mut self.conn(), p, target()?, Trust::User, b["confirm"].as_str(), &Default::default(), s, w).map_err(db)?;
+                // `confirm` of an older command line is taken and ignored (0089 spec 3)
+                let (o, reach) = policy::forget_reaching(&mut self.conn(), p, target()?, Trust::User, &Default::default(), s, w).map_err(db)?;
                 match o {
-                    ForgetOutcome::Plan { others, token, changed } => Ok(policy::plan_fields(&others, &token, changed)),
-                    ForgetOutcome::Done { root_id, forgotten, cascade, superseded } => {
+                    ForgetOutcome::Done { root_id, forgotten } => {
                         let since: Option<i64> = self
                             .conn()
                             .query_row("SELECT min(state_changed_ms) FROM memory WHERE forget_root_id=?1 AND state='forgotten'", [root_id], |r| r.get(0))
                             .map_err(db)?;
-                        let cascade: Vec<Value> = cascade.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
                         // a document may hold a copy of what was forgotten (0028 spec 8): the answer says so whenever the project has one; documents are not searched
                         let documents = crate::handoff::has_documents(&self.conn(), p, w).map_err(db)?;
-                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "superseded": superseded, "restore_until": since.map(|x| x + policy::ms(s.retention_grace)), "documents_may_hold_copies": documents, "entries_removed": reach.entries_removed, "turns_consumed": reach.turns_consumed}))
+                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "restore_until": since.map(|x| x + policy::ms(s.retention_grace)), "documents_may_hold_copies": documents, "entries_removed": reach.entries_removed, "turns_consumed": reach.turns_consumed}))
                     }
                     ForgetOutcome::NotFound => Err(NOT_FOUND.into()),
                     ForgetOutcome::NotAllowed(m) => Err(m),
@@ -1087,8 +1072,7 @@ impl Core {
             // the byte budget ended the page before its last row
             let mut stopped = false;
             for r in &page {
-                let title = if r.kind != "checkpoint" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
-                let mut v = json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title, "trust": r.trust, "revision": r.revision, "expires_ms": r.expires_ms});
+                let mut v = json!({"id": r.id, "kind": r.kind, "state": r.state, "title": crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS), "trust": r.trust, "revision": r.revision, "expires_ms": r.expires_ms});
                 if r.state == "forgotten" {
                     v["forget_root_id"] = json!(r.forget_root_id);
                 }

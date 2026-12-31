@@ -1628,7 +1628,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
     };
     let first_input = compose(&doc_text, &first_asked, "");
     // the rule skip's verdict, once per run: a digest holds none of its observations, so it records "no" and the switch stays off
-    let failed = rule_failed(core, p, wt.as_deref(), &Part::default(), &facts, w)?;
+    let failed = rule_failed(core, p, wt.as_deref(), &Part::default(), &facts)?;
     let metrics: Vec<MetricRow> = if core.settings.metrics_enabled { vec![rule_row(failed, now(), t0)] } else { vec![] };
     let consumed = |rows: Vec<LogRow>| Fin { take: Take::Consume, metrics: metrics.clone(), ..Fin::new(rows, Fails::Reset) };
     if rule_skip(core.summarizer.rule_on(), failed) {

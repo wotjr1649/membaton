@@ -1460,7 +1460,7 @@ fn source_gone_runs_of_the_last_7_days_are_counted_only_when_there_are_some() {
 }
 
 #[test]
-fn the_waits_line_counts_pending_delayed_policy_holds_removed_checkpoints_circuits_and_pauses() {
+fn the_waits_line_counts_pending_delayed_policy_holds_circuits_and_pauses() {
     let lab = Lab::good();
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"backends": ["codex"]}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
@@ -1489,7 +1489,7 @@ fn the_waits_line_counts_pending_delayed_policy_holds_removed_checkpoints_circui
     .unwrap();
     let l = line(&lab);
     assert!(l.starts_with("[warn] summarizer waits: 5 pending (oldest 12"), "{l}");
-    assert!(l.contains(", 2 delayed (next retry ") && l.contains("; policy holds: 1; 1 retrying after a removed checkpoint;"), "{l}");
+    assert!(l.contains(", 2 delayed (next retry ") && l.contains("; policy holds: 1; open circuits: ") && !l.contains("checkpoint"), "{l}");
     assert!(l.contains("open circuits: codex until ") && !l.contains("claude until ") && l.contains("usage pauses: codex until "), "{l}");
     for gone in ["held input", "refused", "missing source", "eligible again", "stale"] {
         assert!(!l.contains(gone), "{gone}: {l}");

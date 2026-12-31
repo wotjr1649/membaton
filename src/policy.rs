@@ -1,4 +1,4 @@
-//! Lifetime rules (spec sections 5-7): the clock rule, decision and checkpoint writes,
+//! Lifetime rules (spec sections 5-7): the clock rule, item writes,
 //! supersede, `event_id` retransmission, forget and restore, purge, tombstones, prune and eviction.
 //! Every time is integer UTC milliseconds; the caller passes the wall clock `w`, so tests inject it.
 
@@ -10,7 +10,7 @@ use crate::sanitize::{self, Excess};
 use crate::scope::{GitState, Host, sha256_hex};
 use crate::settings::{Cap, Loaded, Settings};
 use crate::{db, search};
-use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, named_params, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,10 +44,8 @@ fn test_offset() -> i64 {
     })
 }
 
-/// The kinds of an item; a row of any other kind is a `checkpoint`.
+/// The kinds of an item, the only rows there are.
 pub const ITEM_KINDS: [&str; 5] = ["decision", "fact", "lesson", "reference", "preference"];
-/// Every kind a row can have.
-pub const KINDS: [&str; 6] = ["decision", "fact", "lesson", "reference", "preference", "checkpoint"];
 
 // ---- seq ----
 
@@ -220,7 +218,7 @@ pub struct Row {
     pub created_ms: i64,
     pub expires_ms: i64,
     pub state_changed_ms: Option<i64>,
-    /// Set by a retire (0012 spec 4): the row is `superseded` without a cascade.
+    /// Set by a retire (0012 spec 4): the row is `superseded` and no tombstone is left.
     pub retired_ms: Option<i64>,
     /// 0017 spec 5.2: a standing decision (never expires; its history keeps the flag).
     pub standing: bool,
@@ -233,7 +231,7 @@ pub const COLS: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topi
   m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms, m.retired_ms,
   m.standing, m.decision_retired";
 
-/// `COLS` without the body: the management paths (forget, purge, restore) read a whole chain or cascade, so they take
+/// `COLS` without the body: the management paths (forget, purge, restore) read a whole chain, so they take
 /// what they decide on and never collect the bodies of a range (0018 spec 6). `Row.body` is empty in these rows.
 pub const META: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_key, m.title, '' AS body, m.trust, m.state,
   m.forgotten_from, m.forget_root_id, m.revision, m.chain_created_ms, m.host, m.session_id, m.event_id, m.payload_sha,
@@ -305,7 +303,7 @@ pub(crate) fn rows_of(conn: &Connection, sql: &str, args: &[&dyn ToSql]) -> rusq
     conn.prepare_cached(sql)?.query_map(args, row)?.collect()
 }
 
-/// `rows` without the bodies (`META`), for a chain or cascade of unbounded size.
+/// `rows` without the bodies (`META`), for a chain of unbounded size.
 fn meta_rows(conn: &Connection, where_: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Vec<Row>> {
     let mut st = conn.prepare_cached(&format!("SELECT {META} FROM memory m WHERE {where_} ORDER BY m.seq"))?;
     st.query_map(args, row)?.collect()
@@ -317,8 +315,7 @@ fn rows_by(conn: &Connection, via: &str, where_: &str, args: &[&dyn ToSql], tail
     st.query_map(args, row)?.collect()
 }
 
-/// The one recall path (section 6 item 1): id lookup, injection, delta and the checkpoint source
-/// check all read through here. `cond` adds conditions with parameters from `?3`. Ascending `seq`.
+/// The one recall path (section 6 item 1): id lookup, injection and delta all read through here. `cond` adds conditions with parameters from `?3`. Ascending `seq`.
 pub fn live(conn: &Connection, project: &str, now: i64, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Vec<Row>> {
     let mut all: Vec<&dyn ToSql> = vec![&now, &project];
     all.extend_from_slice(args);
@@ -415,8 +412,7 @@ pub fn list_page(conn: &Connection, project: &str, all: bool, w: i64, before: Op
             built(1);
             let (state, retired_ms, root): (String, Option<i64>, Option<i64>) = (r.get(3)?, r.get(9)?, r.get(8)?);
             let (changed, created, expires): (Option<i64>, i64, i64) = (r.get(10)?, r.get(11)?, r.get(7)?);
-            let kind: String = r.get(2)?;
-            let left = Left { kind: &kind, state: &state, retired_ms, standing: r.get(12)?, explicit: r.get(13)? };
+            let left = Left { state: &state, retired_ms, standing: r.get(12)?, explicit: r.get(13)? };
             Ok(ListRow {
                 retired: left.retired(),
                 standing: left.standing,
@@ -431,7 +427,7 @@ pub fn list_page(conn: &Connection, project: &str, all: bool, w: i64, before: Op
                 revision: r.get(6)?,
                 expires_ms: expires,
                 forget_root_id: root,
-                kind,
+                kind: r.get(2)?,
                 state,
             })
         })?
@@ -453,12 +449,11 @@ pub fn list_page(conn: &Connection, project: &str, all: bool, w: i64, before: Op
 /// When prune may delete a forgotten or retired row and restore stops: `min(state_changed_ms, expires_ms) + retention.grace`;
 /// None for a limit eviction (no root), which is never restored, and for a row neither forgotten by a root nor retired.
 pub fn restorable_until(r: &Row, s: &Settings) -> Option<i64> {
-    restore_deadline(&Left { kind: &r.kind, state: &r.state, retired_ms: r.retired_ms, standing: r.standing, explicit: r.decision_retired }, r.forget_root_id, r.state_changed_ms, r.created_ms, r.expires_ms, s)
+    restore_deadline(&Left { state: &r.state, retired_ms: r.retired_ms, standing: r.standing, explicit: r.decision_retired }, r.forget_root_id, r.state_changed_ms, r.created_ms, r.expires_ms, s)
 }
 
-/// A retired decision or checkpoint, or a standing row replaced by a revision: it carries `retired_ms`.
+/// A retired decision, or a standing row replaced by a revision: it carries `retired_ms`.
 struct Left<'a> {
-    kind: &'a str,
     state: &'a str,
     retired_ms: Option<i64>,
     standing: bool,
@@ -466,9 +461,9 @@ struct Left<'a> {
 }
 
 impl Left<'_> {
-    /// An explicit retirement (a checkpoint's, or a decision's marked one): what `retired` labels.
+    /// An explicit retirement, marked on the decision: what `retired` labels.
     fn retired(&self) -> bool {
-        self.state == "superseded" && self.retired_ms.is_some() && (self.kind == "checkpoint" || self.explicit)
+        self.state == "superseded" && self.retired_ms.is_some() && self.explicit
     }
 }
 
@@ -482,14 +477,13 @@ fn restore_deadline(l: &Left, root: Option<i64>, changed: Option<i64>, created: 
         return Some(r.saturating_add(ms(s.retention_grace)));
     }
     // reading: a row without state_changed_ms counts from created_ms, as prune does
-    (root.is_some() || l.retired()).then(|| changed.unwrap_or(created).min(expires) + ms(s.retention_grace))
+    root.is_some().then(|| changed.unwrap_or(created).min(expires) + ms(s.retention_grace))
 }
 
 /// `memory_get`: a live row of the bound project.
-pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Result<Option<(Row, Sources)>> {
+pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Result<Option<Row>> {
     let now = clock(conn, w)?.now;
-    let Some(r) = live(conn, project, now, "m.id = ?3", &[&id])?.pop() else { return Ok(None) };
-    Ok(Some((r, Sources::default())))
+    Ok(live(conn, project, now, "m.id = ?3", &[&id])?.pop())
 }
 
 /// The visibility selections of 0017 spec 4 as narrow relations of (id, project_id, worktree_id, expires_ms), so doctor and the
@@ -527,7 +521,7 @@ macro_rules! expired_decisions {
 /// same text without the verification clause.
 pub const EXPIRING_OR_OLD_DECISIONS: &str = expiring_decisions!("", " OR :now - m.verified_ms >= :old", "");
 /// The scoped forms read the project's active decisions through the partial decision index (`memory_dec_trust`), so the project's
-/// checkpoints, other worktrees and other projects are never crossed.
+/// other items and other projects are never crossed.
 pub const EXPIRING_DECISIONS_IN: &str = expiring_decisions!(" INDEXED BY memory_dec_trust", "", " AND m.project_id = :project");
 pub const EXPIRED_DECISIONS: &str = expired_decisions!("", "");
 pub const EXPIRED_DECISIONS_IN: &str = expired_decisions!(" INDEXED BY memory_dec_trust", " AND m.project_id = :project");
@@ -547,31 +541,22 @@ pub struct DecisionView {
     pub current_state: &'static str,
 }
 
-/// `memory_get` (0017 spec 4): `get`, and for an item also its expired, retired or superseded state until its deadline, with the
-/// chain's head read in one snapshot. A checkpoint stays live only; no forgotten, ordinary superseded or other project's row is returned.
-pub fn get_view(conn: &Connection, project: &str, id: i64, w: i64, s: &Settings) -> rusqlite::Result<Option<(Row, Sources, Option<DecisionView>)>> {
+/// `memory_get` (0017 spec 4): `get`, and also a row's expired, retired or superseded state until its deadline, with the
+/// chain's head read in one snapshot. No forgotten, ordinary superseded or other project's row is returned.
+pub fn get_view(conn: &Connection, project: &str, id: i64, w: i64, s: &Settings) -> rusqlite::Result<Option<(Row, DecisionView)>> {
     let now = clock(conn, w)?.now;
     let tx = conn.unchecked_transaction()?; // read only: it ends with the snapshot
     let Some(r) = row_any(&tx, project, id)? else { return Ok(None) };
-    let view = if r.kind != "checkpoint" {
-        let (state, until) = match r.state.as_str() {
-            "active" if r.expires_ms > now => ("live", None),
-            "active" if !r.standing && r.expires_ms.saturating_add(ms(s.retention_grace)) > now => ("expired", Some(r.expires_ms.saturating_add(ms(s.retention_grace)))),
-            "superseded" if r.decision_retired && retired_until(&r, s) > now => ("retired", Some(retired_until(&r, s))),
-            "superseded" if r.standing && r.retired_ms.is_some() && retired_until(&r, s) > now => ("superseded", Some(retired_until(&r, s))),
-            _ => return Ok(None),
-        };
-        let Some((t, _)) = chain_for(&tx, project, Some(id), None, now, s)? else { return Ok(None) };
-        Some(DecisionView { state, standing: r.standing, until, current_revision: t.revision(), current_state: t.state() })
-    } else if r.state == "active" && r.expires_ms > now {
-        None
-    } else {
-        return Ok(None);
+    let (state, until) = match r.state.as_str() {
+        "active" if r.expires_ms > now => ("live", None),
+        "active" if !r.standing && r.expires_ms.saturating_add(ms(s.retention_grace)) > now => ("expired", Some(r.expires_ms.saturating_add(ms(s.retention_grace)))),
+        "superseded" if r.decision_retired && retired_until(&r, s) > now => ("retired", Some(retired_until(&r, s))),
+        "superseded" if r.standing && r.retired_ms.is_some() && retired_until(&r, s) > now => ("superseded", Some(retired_until(&r, s))),
+        _ => return Ok(None),
     };
-    let mut titles = Sources::default();
-    // resolved in this snapshot with the same `now`, so the read advances the clock once
-    (titles.relies_ids, titles.relies) = crate::inject::relies_items(&tx, &r, now)?.into_iter().unzip();
-    Ok(Some((r, titles, view)))
+    let Some((t, _)) = chain_for(&tx, project, Some(id), None, now, s)? else { return Ok(None) };
+    let view = DecisionView { state, standing: r.standing, until, current_revision: t.revision(), current_state: t.state() };
+    Ok(Some((r, view)))
 }
 
 /// What a read says of an item beside its text (0034 spec 5): how it was verified, the other row of its conflict and its anchors. Whether an
@@ -611,8 +596,8 @@ pub fn item_meta(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<ItemM
     Ok(ItemMeta { verification, conflicts_with, anchors })
 }
 
-/// Records the items a session is given (0034 spec 5): those of an answer and those its document entries record. A checkpoint is no
-/// item, and a session that is not registered has nothing to record.
+/// Records the items a session is given (0034 spec 5): those of an answer and those its document entries record. A session that is
+/// not registered has nothing to record.
 pub fn record_shown(conn: &Connection, host: &str, session: &str, ids: &[i64]) -> rusqlite::Result<()> {
     record_rows(conn, host, session, ids, "0", "DO UPDATE SET title_only = 0 WHERE title_only <> 0")
 }
@@ -625,7 +610,7 @@ pub fn record_listed(conn: &Connection, host: &str, session: &str, ids: &[i64]) 
 fn record_rows(conn: &Connection, host: &str, session: &str, ids: &[i64], title_only: &str, there: &str) -> rusqlite::Result<()> {
     let mut st = conn.prepare_cached(&format!(
         "INSERT INTO item_shown(host, session_id, memory_id, title_only)
-         SELECT ?1, ?2, id, {title_only} FROM memory WHERE id = ?3 AND kind <> 'checkpoint' AND EXISTS(SELECT 1 FROM session WHERE host = ?1 AND session_id = ?2)
+         SELECT ?1, ?2, id, {title_only} FROM memory WHERE id = ?3 AND EXISTS(SELECT 1 FROM session WHERE host = ?1 AND session_id = ?2)
          ON CONFLICT(host, session_id, memory_id) {there}"
     ))?;
     for id in ids {
@@ -741,42 +726,8 @@ pub fn standing_ids(conn: &Connection, project: &str, now: i64) -> rusqlite::Res
 }
 
 /// `membaton show` (0009 spec section 8): any row of the project still in the database, in any state.
-pub fn show(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<(Row, Sources)>> {
-    let Some(r) = row_any(conn, project, id)? else { return Ok(None) };
-    Ok(Some((r, Sources::default())))
-}
-
-/// The source titles shown for a checkpoint (0011 spec 3).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Sources {
-    /// A checkpoint's `Relies on` references (`#id title`), resolved from the live standing decisions in the snapshot that read it; empty for
-    /// every other row and for a reference that is no longer live. Never part of `titles`: a reference is no source.
-    pub relies: Vec<String>,
-    /// The ids of the decisions `relies` lists: a detail that shows the line gives them.
-    pub relies_ids: Vec<i64>,
-    /// Distinct titles of the closure: the 10 whose newest `source_id` is greatest, oldest first.
-    pub titles: Vec<String>,
-    /// Distinct titles beyond those.
-    pub more: usize,
-}
-
-/// Whether a row `:id` has a forgotten ancestor with a root: the very text of the source check, so a test reads its plan. CROSS JOIN fixes
-/// the order: each ancestor id looks up its row by primary key, never the table scanned for forgotten rows first (P8d4).
-pub fn forgotten_ancestor_sql() -> String {
-    format!("{} SELECT EXISTS(SELECT 1 FROM up CROSS JOIN memory a ON a.id = up.id WHERE a.state = 'forgotten' AND a.forget_root_id IS NOT NULL)", db::ANCESTORS)
-}
-
-/// An eligible source (0012 spec 3): a row of the project that is `active` or `superseded` (expired or not) and has no
-/// ancestor that still exists `forgotten` with a root. A limit eviction (no root) does not count, and a missing
-/// ancestor ends its path.
-pub fn eligible_source(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<Row>> {
-    let Some(r) = row_any(conn, project, id)? else { return Ok(None) };
-    if !matches!(r.state.as_str(), "active" | "superseded") {
-        return Ok(None);
-    }
-    // an existence query over the recursive reach: no ancestor is read as a row, and a missing one ends its path
-    let blocked: bool = conn.prepare_cached(&forgotten_ancestor_sql())?.query_row(named_params! {":id": id}, |r| r.get(0))?;
-    Ok((!blocked).then_some(r))
+pub fn show(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<Row>> {
+    row_any(conn, project, id)
 }
 
 // ---- keys ----
@@ -862,7 +813,7 @@ pub(crate) fn red(s: &str, token: Option<&str>) -> String {
 /// Where a write comes from. `trust` is decided by the path (CLI or MCP), never by the model.
 pub struct Origin<'a> {
     pub project_id: &'a str,
-    /// The bound worktree: the target of a checkpoint.
+    /// The bound worktree.
     pub worktree_id: &'a str,
     /// "claude", "codex" or "cli".
     pub host: &'a str,
@@ -945,22 +896,6 @@ pub struct ItemInput<'a> {
     pub event_id: Option<&'a str>,
 }
 
-/// The most standing decisions one summary can refer to (0017 spec 7).
-pub const MAX_REFERENCES: usize = 5;
-
-/// The reference ids of a stored checkpoint body: positive integers, no duplicates, at most `MAX_REFERENCES`; anything else in
-/// the member (an older body has none) is ignored, so a changed or damaged body never supplies a reference.
-pub fn decisions_of(body: &str) -> Vec<i64> {
-    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let mut out: Vec<i64> = Vec::new();
-    for id in v["decisions"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|i| *i > 0) {
-        if !out.contains(&id) && out.len() < MAX_REFERENCES {
-            out.push(id);
-        }
-    }
-    out
-}
-
 /// The titles of the live standing decisions and preferences of `project` among `ids`, in the order given: each id is one primary-key probe.
 /// A reference to one that is retired, expired, forgotten, purged, ordinary or of another project resolves to nothing.
 pub fn live_standing_titles(conn: &Connection, project: &str, now: i64, ids: &[i64]) -> rusqlite::Result<Vec<(i64, String)>> {
@@ -968,53 +903,12 @@ pub fn live_standing_titles(conn: &Connection, project: &str, now: i64, ids: &[i
         "SELECT title FROM memory WHERE id = ?1 AND project_id = ?2 AND standing = 1 AND state = 'active' AND expires_ms > ?3",
     )?;
     let mut out = Vec::new();
-    for id in ids.iter().take(MAX_REFERENCES) {
+    for id in ids {
         if let Some(t) = st.query_row(params![id, project, now], |r| r.get::<_, String>(0)).optional()? {
             out.push((*id, t));
         }
     }
     Ok(out)
-}
-
-/// A stored checkpoint: `title` is the goal, `body` holds the other fields as JSON.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Checkpoint {
-    pub goal: String,
-    pub changed: Vec<String>,
-    pub why: String,
-    pub verified: Vec<String>,
-    pub open: Vec<String>,
-    pub next: Vec<String>,
-}
-
-impl Checkpoint {
-    pub fn from_row(r: &Row) -> Checkpoint {
-        Checkpoint::from_parts(&r.title, &r.body)
-    }
-    /// From the stored `title` (the goal) and the JSON `body`.
-    pub fn from_parts(title: &str, body: &str) -> Checkpoint {
-        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-        let list = |k: &str| -> Vec<String> {
-            v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
-        };
-        Checkpoint {
-            goal: title.to_string(),
-            changed: list("changed"),
-            why: v["why"].as_str().unwrap_or("").to_string(),
-            verified: list("verified"),
-            open: list("open"),
-            next: list("next"),
-        }
-    }
-    /// Unfinished work (0017 task-continuity): an open item or a next action that is not empty once sanitized and trimmed.
-    pub fn unfinished(&self) -> bool {
-        self.open.iter().chain(&self.next).any(|x| !x.trim().is_empty())
-    }
-    /// Plain text of the fields other than the goal, for the search index.
-    pub fn text(&self) -> String {
-        [self.changed.join("\n"), self.why.clone(), self.verified.join("\n"), self.open.join("\n"), self.next.join("\n")]
-            .join("\n")
-    }
 }
 
 struct NewRow<'a> {
@@ -1328,7 +1222,7 @@ fn chain_for(conn: &Connection, project: &str, id: Option<i64>, topic: Option<&s
         return Ok(Some((chain, None)));
     };
     let found: Option<(Option<i64>, Option<String>)> = conn
-        .query_row("SELECT thread, topic_key FROM memory WHERE id = ?1 AND project_id = ?2 AND kind <> 'checkpoint' AND state <> 'forgotten'", params![id, project], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT thread, topic_key FROM memory WHERE id = ?1 AND project_id = ?2 AND state <> 'forgotten'", params![id, project], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((thread, own)) = found else { return Ok(None) };
     let chain = match (&own, thread) {
@@ -2107,66 +2001,6 @@ fn come_back(conn: &Connection, thread: i64, now: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-// ---- held checkpoints: the head of an open task (0017 P8d1) ----
-
-/// The stored expiry of a checkpoint that holds the protected position of an open task: the sentinel a standing decision uses, so every
-/// read that asks "live?" is right without a new condition. Never on a standing decision, and never a deadline: the head's own ordinary
-/// deadline is `task.head_expires_ms`, and every way out of the position (a successor, a closure, a retirement, a forget, a restore
-/// that is not the exact head) puts it back, raised to the time of the release when it has passed, so the grace is not a new lifetime.
-pub const HELD_EXPIRES: i64 = STANDING_EXPIRES;
-/// `HELD_EXPIRES` as the literal of the partial index `memory_held` (a test keeps the two equal).
-pub const HELD_SQL: &str = "253402300799999";
-
-/// A result kept apart (0017 P8d2): written by a run whose selection had changed by its commit, or over a range that spans a switch.
-/// It is stored and protected like any other, under the input's own event id, but is never taken for work of the selection that follows it
-/// however late it was stored. The mark is one `meta` row under the exact memory id (ids are never reused), removed with the row.
-pub const NOT_SEGREGATED: &str = "NOT EXISTS (SELECT 1 FROM meta WHERE k = 'seg_' || m.id)";
-
-/// A new task whose head is the checkpoint `id`, which keeps its ordinary `deadline` in the task. Returns the task; the row is linked by the caller.
-fn new_task(tx: &Connection, id: i64, deadline: i64, now: i64) -> rusqlite::Result<i64> {
-    tx.execute("INSERT INTO task(created_ms, head_id, head_expires_ms) VALUES (?1, ?2, ?3)", params![now, id, deadline])?;
-    Ok(tx.last_insert_rowid())
-}
-
-/// A task for an existing checkpoint `id` (the migration of earlier rows): its stored deadline moves into the task and the row is held.
-fn hold(tx: &Connection, id: i64, now: i64) -> rusqlite::Result<i64> {
-    let deadline: i64 = tx.query_row("SELECT expires_ms FROM memory WHERE id = ?1", [id], |r| r.get(0))?;
-    let task = new_task(tx, id, deadline, now)?;
-    tx.execute("UPDATE memory SET expires_ms = ?2, task_id = ?3 WHERE id = ?1", params![id, HELD_EXPIRES, task])?;
-    Ok(task)
-}
-
-/// How many rows `protect_legacy` reads at once.
-const LEGACY_PAGE: i64 = 200;
-
-/// The migration to schema 9: each active, unexpired (by the guarded clock), eligible (no forgotten ancestor, like every source) and
-/// unfinished checkpoint holds a position of its own, with its stored deadline kept as it is. Nothing is regrouped by name and no
-/// expired, retired, superseded or forgotten row is touched. Read in pages by id, so a large store is never held in memory.
-pub fn protect_legacy(tx: &Connection, w: i64) -> rusqlite::Result<usize> {
-    if !tx.query_row("SELECT EXISTS (SELECT 1 FROM memory WHERE kind = 'checkpoint' AND state = 'active')", [], |r| r.get::<_, bool>(0))? {
-        return Ok(0); // a fresh store: the clock is not even read
-    }
-    let now = clock(tx, w)?.now;
-    let (mut last, mut held) = (0_i64, 0);
-    loop {
-        let page: Vec<(i64, String, String, String)> = tx
-            .prepare_cached(
-                "SELECT id, project_id, title, body FROM memory
-                 WHERE id > ?1 AND kind = 'checkpoint' AND state = 'active' AND expires_ms > ?2 ORDER BY id LIMIT ?3",
-            )?
-            .query_map(params![last, now, LEGACY_PAGE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<Result<_, _>>()?;
-        let Some(&(end, ..)) = page.last() else { return Ok(held) };
-        for (id, project, title, body) in &page {
-            if Checkpoint::from_parts(title, body).unfinished() && eligible_source(tx, project, *id)?.is_some() {
-                hold(tx, *id, now)?;
-                held += 1;
-            }
-        }
-        last = end;
-    }
-}
-
 // ---- retire, forget, restore, purge ----
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2179,14 +2013,14 @@ pub enum DecisionRetire {
 }
 
 /// 0017 spec 6: a verified user reversal retires a live item (by its id that row, by the topic every active row of the chain) without
-/// tombstone or cascade: `superseded`, `retired_ms` and the explicit marker. It needs the user's words and the current pair; a live CLI
+/// tombstone: `superseded`, `retired_ms` and the explicit marker. It needs the user's words and the current pair; a live CLI
 /// item is never retired by an agent.
 pub fn retire_decision(conn: &mut Connection, project: &str, target: Target, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<DecisionRetire> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let n = clock(&tx, w)?;
     let out = (|| -> rusqlite::Result<DecisionRetire> {
         let (id, topic) = match target {
-            Target::Id(id) => (live(&tx, project, n.now, "m.id = ?3 AND m.kind <> 'checkpoint'", &[&id])?.pop().map(|r| r.id), None),
+            Target::Id(id) => (live(&tx, project, n.now, "m.id = ?3", &[&id])?.pop().map(|r| r.id), None),
             Target::Topic(t) => (None, stored_topic(t, None)),
         };
         if id.is_none() && topic.is_none() {
@@ -2220,7 +2054,7 @@ pub fn retire_decision(conn: &mut Connection, project: &str, target: Target, g: 
         let said: Vec<i64> = match t.thread {
             // those of its earlier rows too, unless a side of a conflict stays live: then only one value was withdrawn
             Some(thread) if all => tx
-                .prepare_cached("SELECT id FROM memory INDEXED BY chain_history WHERE thread = ?1 AND state = 'superseded' AND kind <> 'checkpoint'")?
+                .prepare_cached("SELECT id FROM memory INDEXED BY chain_history WHERE thread = ?1 AND state = 'superseded'")?
                 .query_map([thread], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?,
             _ => ids.clone(),
@@ -2242,12 +2076,8 @@ pub enum Target<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetOutcome {
-    /// `forgotten`: chain rows changed now; `cascade`: dependent checkpoints forgotten (id, title).
-    /// `superseded`: superseded dependents forgotten with them (0011 spec 3); the MCP result lists live rows only.
-    Done { root_id: i64, forgotten: Vec<i64>, cascade: Vec<(i64, String)>, superseded: Vec<i64> },
-    /// Two-step forget (0012 spec 5): nothing was marked. `others`: the affected rows outside the chain, ascending;
-    /// `token`: the precondition of the confirming call; `changed`: a given token differed.
-    Plan { others: Vec<i64>, token: String, changed: bool },
+    /// `forgotten`: chain rows changed now.
+    Done { root_id: i64, forgotten: Vec<i64> },
     NotFound,
     NotAllowed(String),
     /// The pair given is not the topic's (0017 table F).
@@ -2264,7 +2094,7 @@ struct Found {
 /// live rows (id lookup goes through `live`); the CLI sees every row of the project.
 /// What an agent sees by id besides live rows: an item `memory_get` shows as retired or superseded (0017 table C).
 fn agent_sees(r: &Row, now: i64, s: &Settings) -> bool {
-    r.kind != "checkpoint" && r.state == "superseded" && (r.decision_retired || (r.standing && r.retired_ms.is_some())) && retired_until(r, s) > now
+    r.state == "superseded" && (r.decision_retired || (r.standing && r.retired_ms.is_some())) && retired_until(r, s) > now
 }
 
 fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: i64, s: &Settings) -> rusqlite::Result<Option<Found>> {
@@ -2275,9 +2105,6 @@ fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: 
                 Trust::User => row_any(tx, project, *id)?,
             };
             let Some(r) = r else { return Ok(None) };
-            if r.kind == "checkpoint" {
-                return Ok(Some(Found { root: r.id, chain: vec![r], topic: None }));
-            }
             let thread = thread_at(tx, r.id)?;
             // a chain that got its topic from a later row is protected by it
             let topic = match r.topic_key.clone() {
@@ -2295,8 +2122,8 @@ fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: 
     };
     let chain = meta_rows(
         tx,
-        "m.project_id = ?1 AND m.kind <> 'checkpoint' AND (m.topic_key = ?2 OR m.thread = ?3
-           OR m.thread IN (SELECT thread FROM memory WHERE project_id = ?1 AND topic_key = ?2 AND kind <> 'checkpoint'))",
+        "m.project_id = ?1 AND (m.topic_key = ?2 OR m.thread = ?3
+           OR m.thread IN (SELECT thread FROM memory WHERE project_id = ?1 AND topic_key = ?2))",
         &[&project, &topic, &thread],
     )?;
     if chain.is_empty() || (trust == Trust::Agent && !chain.iter().any(|r| (r.state == "active" && r.expires_ms > now) || (r.state == "superseded" && r.decision_retired && retired_until(r, s) > now))) {
@@ -2312,7 +2139,7 @@ pub(crate) fn id_list(ids: &[i64]) -> String {
 
 /// The `text` tombstone keys of the items without a topic among `ids`, one row's text at a time.
 fn text_keys(tx: &Connection, ids: &[i64]) -> rusqlite::Result<std::collections::BTreeSet<String>> {
-    tx.prepare(&format!("SELECT title, body FROM memory WHERE id IN ({}) AND topic_key IS NULL AND kind <> 'checkpoint'", id_list(ids)))?
+    tx.prepare(&format!("SELECT title, body FROM memory WHERE id IN ({}) AND topic_key IS NULL", id_list(ids)))?
         .query_map([], |r| Ok(text_key(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)))?
         .collect()
 }
@@ -2338,22 +2165,10 @@ fn tombstones(tx: &Transaction, project: &str, f: &Found, now: i64, until: i64) 
     Ok(())
 }
 
-/// The ids a plan lists (0012 spec 5); the rest are counted.
-pub const PLAN_IDS: usize = 20;
-
-/// A forget plan's fields, shared by the CLI route and MCP: n, at most `PLAN_IDS` ids ascending, the rest's count,
-/// the token and `changed`.
-pub fn plan_fields(others: &[i64], token: &str, changed: bool) -> Value {
-    let shown = &others[..others.len().min(PLAN_IDS)];
-    json!({"would_hide": others.len(), "ids": shown, "more": others.len() - shown.len(), "confirm": token, "changed": changed})
-}
-
-/// Section 6 item 5. An agent may forget only a chain whose every row has `trust='agent'`. Two-step (0012 spec 5): in
-/// the one transaction, after the trust checks, the affected set (chain rows not yet forgotten and descendants
-/// `active` or `superseded`) and its token are computed; a given token that differs, or no token while the set holds
-/// rows outside the chain, returns the plan and changes nothing; otherwise the rows are marked as before.
-pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust, confirm: Option<&str>, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
-    forget_as(conn, project, target, trust, confirm, &Guard::default(), s, w)
+/// Section 6 item 5. An agent may forget only a chain whose every row has `trust='agent'`. One step: in the one transaction,
+/// after the trust checks, the chain's rows not yet forgotten are marked.
+pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
+    forget_as(conn, project, target, trust, &Guard::default(), s, w)
 }
 
 /// The user's words and the pair of table F that an agent gives to retire a decision or forget a chain with standing history.
@@ -2389,8 +2204,8 @@ fn guard_check(tx: &Connection, project: &str, g: &Guard, topic: &Topic) -> rusq
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Trust, confirm: Option<&str>, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
-    Ok(forget_reaching(conn, project, target, trust, confirm, g, s, w)?.0)
+pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Trust, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
+    Ok(forget_reaching(conn, project, target, trust, g, s, w)?.0)
 }
 
 /// What a forget took besides the rows: handoff entries that recorded one, and closed turns left without a summary.
@@ -2402,15 +2217,15 @@ pub struct Reach {
 
 /// [`forget_as`], with its [`Reach`].
 #[allow(clippy::too_many_arguments)]
-pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, trust: Trust, confirm: Option<&str>, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<(ForgetOutcome, Reach)> {
+pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, trust: Trust, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<(ForgetOutcome, Reach)> {
     let mut reach = Reach::default();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let out = (|| -> rusqlite::Result<ForgetOutcome> {
         let Some(mut f) = resolve(&tx, project, &target, trust, now, s)? else { return Ok(ForgetOutcome::NotFound) };
-        // settled first, and then read again: a row's state is part of the plan's token
+        // settled first, and then read again: what is marked goes by each row's state
         let mut threads = std::collections::BTreeSet::new();
-        for r in f.chain.iter().filter(|r| r.kind != "checkpoint") {
+        for r in &f.chain {
             threads.extend(thread_at(&tx, r.id)?);
         }
         let before = tx.total_changes();
@@ -2436,18 +2251,7 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
                 }
             }
         }
-        let mut affected: Vec<&Row> = f.chain.iter().filter(|r| r.state != "forgotten").collect();
-        affected.sort_by_key(|r| r.id);
-        let target_text = match target {
-            Target::Id(id) => format!("id:{id}"),
-            Target::Topic(_) => format!("topic:{}", f.topic.as_deref().unwrap_or_default()),
-        };
-        let list: Vec<String> = affected.iter().map(|r| format!("{}:{}", r.id, r.state)).collect();
-        let token = sha256_hex(format!("forget|{project}|{target_text}|{}", list.join(",")).as_bytes())[..16].to_string();
-        // nothing outside the chain can be affected, so only a token that no longer fits gets a plan
-        if confirm.is_some_and(|t| t != token) {
-            return Ok(ForgetOutcome::Plan { others: Vec::new(), token, changed: true });
-        }
+        let set: Vec<i64> = f.chain.iter().filter(|r| r.state != "forgotten").map(|r| r.id).collect();
         let mark = |r: &Row| {
             tx.execute(
                 "UPDATE memory SET forgotten_from=state, state='forgotten', forget_root_id=?2, state_changed_ms=?3 WHERE id=?1",
@@ -2470,7 +2274,6 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
             Trust::User => crate::handoff::Who::USER,
             Trust::Agent => crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: g.host, session: g.session },
         };
-        let set: Vec<i64> = affected.iter().map(|r| r.id).collect();
         if !set.is_empty() {
             // and those that say an item of it in other words
             let copies = crate::copies::withdrawn(&tx, project, &set, matches!(trust, Trust::User), now)?;
@@ -2484,7 +2287,7 @@ pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, tru
             forgotten_now(&tx, project)?;
             reach.turns_consumed = crate::summarizer::turn::consume_reached(&tx, &set, ms(s.retention_checkpoint))?;
         }
-        Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade: Vec::new(), superseded: Vec::new() })
+        Ok(ForgetOutcome::Done { root_id: f.root, forgotten })
     })()?;
     tx.commit()?;
     Ok((out, reach))
@@ -2527,7 +2330,7 @@ pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings,
             return Ok(RestoreOutcome::GraceOver);
         }
         // any active row of the chain or topic holds the place, one stored aside included: settling would give it that place for good
-        for r in rs.iter().filter(|r| r.kind != "checkpoint" && r.forgotten_from.as_deref() == Some("active")) {
+        for r in rs.iter().filter(|r| r.forgotten_from.as_deref() == Some("active")) {
             let taken: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM memory a JOIN memory r ON r.id = ?1
                    WHERE a.state = 'active' AND (a.thread = r.thread OR (a.project_id = r.project_id AND a.topic_key = r.topic_key)))",
@@ -2578,7 +2381,7 @@ pub struct Purged {
 
 pub const PURGE_INCOMPLETE: &str = "Data may remain in the DB files (.db, -wal). Close other programs that have the DB open and run `membaton prune`.";
 
-/// What `forget --purge` would delete (0005 spec section 2), deleting nothing: the chain in any state; `tombstone_until` when the target leaves a topic or event tombstone.
+/// What `forget --purge` would delete (0005 spec section 2), deleting nothing: the chain in any state; `tombstone_until`: until when its tombstones (topic, event ids, text digests) last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgePlan {
     pub rows: Vec<Row>,
@@ -2593,8 +2396,7 @@ pub fn purge_plan(conn: &mut Connection, project: &str, target: Target, s: &Sett
     let plan = match resolve(&tx, project, &target, Trust::User, now, s)? {
         None => None,
         Some(f) => {
-            let keys = f.chain.iter().any(|r| r.kind != "checkpoint" || r.event_id.is_some());
-            Some(PurgePlan { rows: f.chain, tombstone_until: keys.then(|| now + ms(s.retention_grace)), documents: crate::handoff::documents(&tx, project)? })
+            Some(PurgePlan { rows: f.chain, tombstone_until: Some(now + ms(s.retention_grace)), documents: crate::handoff::documents(&tx, project)? })
         }
     };
     tx.commit()?;
@@ -2872,7 +2674,7 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
     }
     // the new expiry of every live row by the write rules, computed in SQL: the plan is three counts per kind and the apply one
     // UPDATE, so no row is read into memory. A row hidden at once (new == now) is not also counted as earlier.
-    // items only: a legacy checkpoint expires and is pruned by the rule it was written under (0028 spec 7)
+    // `kind <> 'checkpoint'` lets both reads of the items go by a partial index of the active ones
     let new = "max(min(verified_ms + ?2, chain_created_ms + ?3), ?1)";
     let args = params![n.now, ms(s.retention_decision), DECISION_ABS_LIMIT];
     let mut plan = RetentionPlan::default();

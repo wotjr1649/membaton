@@ -785,7 +785,7 @@ fn equal_item(conn: &Connection, project: &str, text: &str, now: i64) -> rusqlit
 pub(crate) fn item_holds(conn: &Connection, project: &str, source: Option<i64>, text: &str, now: i64) -> rusqlite::Result<bool> {
     if let Some(id) = source
         && conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND project_id = ?2 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?3)",
+            "SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND project_id = ?2 AND state = 'active' AND expires_ms > ?3)",
             params![id, project, now],
             |r| r.get(0),
         )?
@@ -1611,7 +1611,7 @@ fn edit_prepared(tx: &Connection, project: &str, worktree: &str, target: Target,
     }
     for id in add.iter().filter_map(|(_, _, id, _)| *id) {
         let live: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND project_id = ?2 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?3)",
+            "SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND project_id = ?2 AND state = 'active' AND expires_ms > ?3)",
             params![id, project, now],
             |r| r.get(0),
         )?;
@@ -2128,7 +2128,7 @@ pub fn has_documents(conn: &Connection, project: &str, now: i64) -> rusqlite::Re
         "SELECT EXISTS (SELECT 1 FROM handoff h WHERE h.project_id=?1 AND h.expires_ms > ?2
            AND ((h.goal<>'' AND coalesce(h.goal_expires_ms, h.expires_ms) > ?2)
              OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.work_id = h.id AND coalesce(i.expires_ms, h.expires_ms) > ?2
-                          AND NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = i.source_memory_id AND m.kind <> 'checkpoint'))))",
+                          AND NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = i.source_memory_id))))",
         params![project, now],
         |r| r.get(0),
     )

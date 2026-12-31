@@ -17,13 +17,13 @@ fn agent_dec(c: &mut Connection, topic: &str, title: &str, git: &GitState, w: i6
     policy::write_decision(c, &origin(Trust::Agent, "s1", git), &dec(topic, title), &st(), w).unwrap()
 }
 
-/// A checkpoint row of the retired writer, as old data holds it: expiry `w + retention.checkpoint` of the settings it was written under.
-fn agent_cp(c: &mut Connection, goal: &str, s: &Settings, w: i64) -> i64 {
-    Legacy { expires_ms: Some(w + s.retention_checkpoint.as_millis() as i64), ..Legacy::new("s1", goal, &[]) }.seed(c, w)
+/// A reference item of an agent with no topic, written straight into the table: expiry `w + retention.checkpoint` of the given settings.
+fn agent_item(c: &mut Connection, title: &str, s: &Settings, w: i64) -> i64 {
+    Legacy { expires_ms: Some(w + s.retention_checkpoint.as_millis() as i64), ..Legacy::new("s1", title, &[]) }.seed_item(c, w)
 }
 
 fn forget(c: &mut Connection, t: Target, trust: Trust, w: i64) -> ForgetOutcome {
-    forget_confirmed(c, "p", t, trust, &st(), w).unwrap()
+    policy::forget(c, "p", t, trust, &st(), w).unwrap()
 }
 
 fn state(c: &Connection, id: i64) -> String {
@@ -85,7 +85,7 @@ fn forget_by_topic_and_restore_recovers() {
     let mut d = db();
     let g = gs("main", Some('a'));
     let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &g, T0));
-    let unrelated = agent_cp(&mut d.conn, "unrelated", &st(), T0);
+    let unrelated = agent_item(&mut d.conn, "unrelated", &st(), T0);
     let out = forget(&mut d.conn, Target::Topic("AUTH"), Trust::Agent, T0 + H);
     let ForgetOutcome::Done { root_id, forgotten, .. } = out else { panic!("{out:?}") };
     assert_eq!(root_id, dec_id);
@@ -115,7 +115,7 @@ fn restore_after_the_grace_period_is_refused() {
 fn restore_judges_an_expired_forgotten_row_by_min_of_state_change_and_expiry() {
     let mut d = db();
     let short = Settings { retention_checkpoint: std::time::Duration::from_secs(3600), ..st() };
-    let e = agent_cp(&mut d.conn, "expired, then forgotten", &short, T0);
+    let e = agent_item(&mut d.conn, "expired, then forgotten", &short, T0);
     forget(&mut d.conn, Target::Id(e), Trust::User, T0 + 2 * H);
     let (_, all) = policy::list(&d.conn, "p", true, T0 + 2 * H).unwrap();
     let until = policy::restorable_until(all.iter().find(|r| r.id == e).unwrap(), &st()).unwrap();
@@ -123,6 +123,32 @@ fn restore_judges_an_expired_forgotten_row_by_min_of_state_change_and_expiry() {
     walk(&d.conn, until + 60_000);
     assert_eq!(policy::restore(&mut d.conn, "p", e, &st(), until + 60_000).unwrap(), RestoreOutcome::GraceOver, "past min(state change, expiry) + grace");
     assert_eq!(state(&d.conn, e), "forgotten");
+}
+
+/// 0089 spec 7.6: a checkpoint that relied on an item is gone with schema 21, so a forget of the item asks nothing and takes its chain and its
+/// entries in one step.
+#[test]
+fn a_forget_of_an_item_a_checkpoint_relied_on_takes_its_chain_and_entries_in_one_step() {
+    let dir = TempDir::new("relied");
+    let path = dir.path().join("m.db");
+    let g = gs("main", Some('a'));
+    let mut c = membaton::db::open_at_20(&path, None).unwrap();
+    policy::clock(&c, T0).unwrap();
+    let (v1, _) = written(agent_dec(&mut c, "auth", "v1", &g, T0));
+    let (v2, _) = written(agent_dec(&mut c, "auth", "v2", &g, T0));
+    let cp = Legacy { ..Legacy::new("s1", "goal", &[]) }.seed(&c, T0);
+    c.execute("UPDATE memory SET body=json_set(body, '$.decisions', json_array(?2)) WHERE id=?1", [cp, v2]).unwrap();
+    c.execute("INSERT INTO memory_source VALUES (?1, ?2, 'auth', 'v2')", [cp, v2]).unwrap();
+    drop(c);
+    let mut c = membaton::db::open(&path).unwrap();
+    assert!(!exists(&c, cp));
+    let who = membaton::handoff::Who { actor: membaton::handoff::Actor::Agent, host: "codex", session: Some("s1") };
+    let edit = membaton::handoff::Edit { add: vec![(membaton::handoff::Section::Agreed, "copy")], ..Default::default() };
+    membaton::handoff::edit(&mut c, "p", "w", &who, &edit, &membaton::handoff::Ctx { token: None, language: None, retention_ms: 30 * D }, T0).unwrap();
+    c.execute("UPDATE handoff_item SET source_memory_id=?1", [v2]).unwrap();
+    let (o, reach) = policy::forget_reaching(&mut c, "p", Target::Topic("auth"), Trust::Agent, &Default::default(), &st(), T0 + 1).unwrap();
+    assert_eq!(o, ForgetOutcome::Done { root_id: v2, forgotten: vec![v1, v2] });
+    assert_eq!(reach.entries_removed, 1);
 }
 
 #[test]
@@ -156,10 +182,10 @@ fn ids_and_seqs_are_not_reused_after_deletion() {
     let (b, _) = written(agent_dec(&mut d.conn, "other", "rule", &g, T0));
     assert!(b > a && row(&d.conn, b).seq > seq_a);
     // after prune deletes the newest row as well
-    let c = agent_cp(&mut d.conn, "cp", &st(), T0);
+    let c = agent_item(&mut d.conn, "cp", &st(), T0);
     walk(&d.conn, T0 + 400 * D);
     assert!(matches!(policy::prune(&mut d.conn, &loaded(st()), T0 + 400 * D, false).unwrap(), PruneOutcome::Done { deleted: 2, .. }));
-    let e = agent_cp(&mut d.conn, "cp2", &st(), T0 + 400 * D);
+    let e = agent_item(&mut d.conn, "cp2", &st(), T0 + 400 * D);
     assert!(e > c && row(&d.conn, e).seq > seq_a + 2);
 }
 
@@ -261,7 +287,7 @@ fn a_second_forget_finishes_without_a_tombstone_conflict() {
     let (id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
     assert!(matches!(forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0), ForgetOutcome::Done { .. }));
     let o = forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0 + D);
-    assert_eq!(o, ForgetOutcome::Done { root_id: id, forgotten: vec![], cascade: vec![], superseded: vec![] });
+    assert_eq!(o, ForgetOutcome::Done { root_id: id, forgotten: vec![] });
     let until: i64 = d.conn.query_row("SELECT until_ms FROM tombstone WHERE key_type='topic'", [], |r| r.get(0)).unwrap();
     assert_eq!(until, T0 + 8 * D); // extended
 }
@@ -395,7 +421,7 @@ fn restore_of_another_projects_root_is_not_found() {
     let g = gs("main", Some('a'));
     let other = policy::Origin { project_id: "q", ..origin(Trust::Agent, "s9", &g) };
     let (q, _) = written(policy::write_decision(&mut d.conn, &other, &dec("auth", "q rule"), &st(), T0).unwrap());
-    assert!(matches!(forget_confirmed(&mut d.conn, "q", Target::Id(q), Trust::User, &st(), T0).unwrap(), ForgetOutcome::Done { .. }));
+    assert!(matches!(policy::forget(&mut d.conn, "q", Target::Id(q), Trust::User, &st(), T0).unwrap(), ForgetOutcome::Done { .. }));
     assert_eq!(policy::restore(&mut d.conn, "p", q, &st(), T0 + H).unwrap(), RestoreOutcome::NotFound);
     assert!(matches!(policy::restore(&mut d.conn, "q", q, &st(), T0 + H).unwrap(), RestoreOutcome::Restored(_)));
 }
@@ -407,8 +433,8 @@ fn list_forms_and_restorable_until() {
     let short = Settings { retention_checkpoint: std::time::Duration::from_secs(3600), ..st() };
     let (a, _) = written(agent_dec(&mut d.conn, "a", "kept", &g, T0));
     let (b, _) = written(agent_dec(&mut d.conn, "b", "forgotten", &g, T0));
-    let c = agent_cp(&mut d.conn, "evicted", &st(), T0);
-    let e = agent_cp(&mut d.conn, "expired, then forgotten", &short, T0);
+    let c = agent_item(&mut d.conn, "evicted", &st(), T0);
+    let e = agent_item(&mut d.conn, "expired, then forgotten", &short, T0);
     forget(&mut d.conn, Target::Id(b), Trust::User, T0 + 2 * H);
     forget(&mut d.conn, Target::Id(e), Trust::User, T0 + 2 * H);
     d.conn
@@ -526,63 +552,16 @@ fn retention_apply_is_refused_during_a_jump_or_a_hold() {
     assert!(matches!(policy::retention_apply(&mut d.conn, &st(), w + D, None).unwrap(), RetentionOutcome::Plan(_)));
 }
 
-// ---- 0009 supersession of automatic checkpoints ----
-
-/// A checkpoint row of the retired summarizer write, as the old data holds it: event id `eid` (also the goal), session `sess`, worktree `wt`,
-/// and the rows in `supersede` left superseded at `w` (nothing writes such a row any more).
-fn sum_cp(c: &mut Connection, sess: &str, wt: &str, _branch: &str, eid: &str, supersede: &[i64], w: i64) -> Outcome {
-    let l = Legacy { event_id: Some(eid), worktree: wt, expires_ms: Some(w + st().retention_checkpoint.as_millis() as i64), ..Legacy::new(sess, eid, &[]) };
-    let id = l.seed(c, w);
-    for s in supersede.iter().filter(|s| **s != id) {
-        c.execute("UPDATE memory SET state='superseded', state_changed_ms=?2 WHERE id=?1 AND state='active'", rusqlite::params![s, w]).unwrap();
-    }
-    let (revision, seq): (i64, i64) = c.query_row("SELECT revision, seq FROM memory WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    Outcome::Written { id, revision, seq, replayed: false }
-}
-
-fn sum_id(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, supersede: &[i64], w: i64) -> i64 {
-    written(sum_cp(c, sess, wt, branch, eid, supersede, w)).0
-}
-
-#[test]
-fn forget_restore_and_prune_handle_a_superseded_checkpoint() {
-    let mut d = db();
-    let c = &mut d.conn;
-    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", &[], T0);
-    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", &[a1], T0 + 1);
-    // an agent cannot reach it (not live); the CLI forgets it and restore returns it to superseded
-    assert_eq!(forget(c, Target::Id(a1), Trust::Agent, T0 + 2), ForgetOutcome::NotFound);
-    let ForgetOutcome::Done { root_id, .. } = forget(c, Target::Id(a1), Trust::User, T0 + 2) else { panic!("forgotten") };
-    assert_eq!((state(c, a1), row(c, a1).forgotten_from.as_deref()), ("forgotten".into(), Some("superseded")));
-    assert_eq!(policy::restore(c, "p", root_id, &st(), T0 + 3).unwrap(), RestoreOutcome::Restored(vec![a1]));
-    assert_eq!(state(c, a1), "superseded");
-    // prune deletes it after retention.grace from the supersession, and keeps the live row
-    walk(&d.conn, T0 + 6 * D);
-    policy::prune(&mut d.conn, &loaded(st()), T0 + 6 * D, false).unwrap();
-    assert!(exists(&d.conn, a1) && exists(&d.conn, a2));
-    walk(&d.conn, T0 + 8 * D);
-    policy::prune(&mut d.conn, &loaded(st()), T0 + 8 * D, false).unwrap();
-    assert!(!exists(&d.conn, a1) && exists(&d.conn, a2));
-}
-
 // ---- 0012 P4: retire and restore ----
 
-// ---- 0012 P5: two-step forget ----
-
-fn plan(c: &mut Connection, t: Target, trust: Trust, confirm: Option<&str>, w: i64) -> ForgetOutcome {
-    policy::forget(c, "p", t, trust, confirm, &st(), w).unwrap()
-}
-
 #[test]
-fn the_agent_refusals_hold_on_the_plan_and_on_the_confirming_call() {
+fn an_agent_is_refused_a_user_decision_by_id_and_by_topic() {
     let mut d = db();
     let c = &mut d.conn;
     let g = gs("main", Some('a'));
-    // a user decision: not allowed, with a token or without
     let u = written(policy::write_decision(c, &origin(Trust::User, "cli", &g), &dec("u", "user rule"), &st(), T0).unwrap()).0;
-    for confirm in [None, Some("0000000000000000")] {
-        assert_eq!(plan(c, Target::Topic("u"), Trust::Agent, confirm, T0), ForgetOutcome::NotAllowed(policy::USER_DECISION.into()));
-        assert_eq!(plan(c, Target::Id(u), Trust::Agent, confirm, T0), ForgetOutcome::NotAllowed(policy::USER_DECISION.into()));
+    for t in [Target::Topic("u"), Target::Id(u)] {
+        assert_eq!(policy::forget(c, "p", t, Trust::Agent, &st(), T0).unwrap(), ForgetOutcome::NotAllowed(policy::USER_DECISION.into()));
     }
     assert_eq!(state(c, u), "active");
 }
@@ -635,14 +614,16 @@ fn event_tombstones_hold_digests_for_forget_replay_and_restore() {
     let g = gs("main", Some('a'));
     let o = with_token(&g);
     let (dec_id, _) = written(policy::write_decision(&mut d.conn, &o, &dec_e("auth", "rule", "d-1"), &st(), T0).unwrap());
-    // a checkpoint of the retired writer, left in place with its event id
-    let lone = Legacy { event_id: Some("c-1"), ..Legacy::new("s1", "alone", &[]) }.seed(&d.conn, T0);
+    // an item with no topic, with its event id
+    let lone = Legacy { event_id: Some("c-1"), ..Legacy::new("s1", "alone", &[]) }.seed_item(&d.conn, T0);
     forget(&mut d.conn, Target::Id(dec_id), Trust::Agent, T0 + H);
     forget(&mut d.conn, Target::Id(lone), Trust::Agent, T0 + H);
     let mut want: Vec<(String, String)> = ["c-1", "d-1"].iter().map(|e| ("event".to_string(), policy::event_key(e))).collect();
     want.push(("topic".into(), "auth".into()));
     want.sort();
-    assert!(keys(&d.conn) == want, "digests for both kinds; the topic tombstone unchanged");
+    // the item with no topic also leaves the digest of its text
+    let found: Vec<(String, String)> = keys(&d.conn).into_iter().filter(|k| k.0 != "text").collect();
+    assert!(found == want, "digests for both kinds; the topic tombstone unchanged");
     assert!(keys(&d.conn).iter().filter(|k| k.0 == "event").all(|k| policy::is_event_key(&k.1)));
     // the same ids replay forgotten
     let t = T0 + 2 * H;

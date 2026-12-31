@@ -133,8 +133,8 @@ enum Cmd {
         /// The decision topic instead of an id (it stays in shell history)
         #[arg(long, conflicts_with = "id")]
         topic: Option<String>,
-        /// The token an earlier forget printed with its plan; the forget runs only while that plan still holds
-        #[arg(long)]
+        // no longer taken (0089 spec 3); kept out of the help so that giving it is told why
+        #[arg(long, hide = true)]
         confirm: Option<String>,
         /// Delete the rows permanently after a question that --yes and MEMBATON_YES do not answer
         #[arg(long)]
@@ -376,6 +376,10 @@ fn main() -> ExitCode {
         }
         Cmd::List { all } => return memory(|call, ui, cwd, _| memcli::list(call, ui, cwd, all)),
         Cmd::Show { id } => return memory(|call, ui, cwd, _| memcli::show(call, ui, cwd, id)),
+        Cmd::Forget { confirm: Some(_), purge: false, .. } => {
+            let why = "--confirm does not apply to a forget: it takes one step and prints no token";
+            <Cli as clap::CommandFactory>::command().error(clap::error::ErrorKind::ArgumentConflict, why).exit()
+        }
         Cmd::Forget { id, topic, confirm, purge } => {
             return memory(|call, ui, cwd, home| {
                 let mut body = memcli::target(cwd, id, topic.as_deref());

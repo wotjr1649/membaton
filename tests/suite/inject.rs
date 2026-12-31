@@ -1266,17 +1266,18 @@ fn a_later_start_that_serves_the_document_clears_the_debt_and_leaves_no_second_c
 }
 
 #[test]
-fn a_forget_of_the_checkpoint_an_item_came_from_is_an_edit_by_the_user_and_the_next_prompt_announces_it() {
+fn a_forget_of_the_row_an_item_came_from_is_an_edit_by_the_user_and_the_next_prompt_announces_it() {
     let mut d = db();
     let ses = session(&d.conn, Host::Codex, "me", "w");
-    // an old checkpoint and the document items the migration seeded from it (the link is the source id; nothing writes one any more)
+    // a row and a document item that names it as its source, as the migration seeded items (nothing writes a source any more)
     let cp = seed_cp(&d.conn, "old", "retired goal", &[], T0);
+    d.conn.execute("UPDATE memory SET kind='reference', worktree_id=NULL, thread=id WHERE id=?1", [cp]).unwrap();
     let r0 = put_doc(&mut d.conn, "claude", "other", Some("goal"), &[(Section::Open, "item from the old checkpoint"), (Section::Next, "item of the agent")], T0 + 1);
     d.conn.execute("UPDATE handoff_item SET source_memory_id=?1 WHERE text='item from the old checkpoint'", [cp]).unwrap();
     let text = start(&mut d.conn, &ses, &main_git(), &Settings::default(), T0 + 2);
     assert!(text.contains("item from the old checkpoint") && text.contains("item of the agent"), "{text}");
     assert_eq!(ask(&mut d.conn, &ses, T0 + 3), "", "nothing changed since the start");
-    forget_confirmed(&mut d.conn, "p", policy::Target::Id(cp), Trust::User, &Settings::default(), T0 + 4).unwrap();
+    policy::forget(&mut d.conn, "p", policy::Target::Id(cp), Trust::User, &Settings::default(), T0 + 4).unwrap();
     let (actor, removed): (String, i64) = d.conn.query_row("SELECT actor, removed FROM handoff_rev ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((actor.as_str(), removed), ("user", 1));
     let a = answer(&mut d.conn, &ses, &Settings::default(), T0 + 5);

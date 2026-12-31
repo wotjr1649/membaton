@@ -88,7 +88,7 @@ fn judge(path: &std::path::Path) -> Judged {
             }
             "retire" => retire(&mut d.conn, id, 1, T0 + 2000),
             _ => {
-                forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &Settings::default(), T0 + 2000).unwrap();
+                policy::forget(&mut d.conn, "p", Target::Id(id), Trust::User, &Settings::default(), T0 + 2000).unwrap();
             }
         }
         for (n, (id, e)) in entries.iter().enumerate() {
@@ -216,7 +216,7 @@ fn an_entry_that_another_live_item_says_stays() {
     let entry = note(c, "w1", Section::Agreed, COPY);
     item(c, Trust::Agent, Some(id), NEW, T0 + 2000);
     assert!(there(c, entry));
-    forget_confirmed(c, "p", Target::Id(other), Trust::User, &Settings::default(), T0 + 3000).unwrap();
+    policy::forget(c, "p", Target::Id(other), Trust::User, &Settings::default(), T0 + 3000).unwrap();
     assert!(!there(c, entry), "no live item says it any more");
 }
 
@@ -234,7 +234,7 @@ fn a_rule_of_the_user_goes_only_with_the_users_correction_or_forget() {
         item(&mut d.conn, trust, Some(id), NEW, T0 + 2000);
         assert_eq!(there(&d.conn, entry), stays, "corrected: {basis} {trust:?}");
         let (mut d, id, entry) = set(basis);
-        let (_, reach) = policy::forget_reaching(&mut d.conn, "p", Target::Id(id), trust, None, &Guard::default(), &Settings::default(), T0 + 2000).unwrap();
+        let (_, reach) = policy::forget_reaching(&mut d.conn, "p", Target::Id(id), trust, &Guard::default(), &Settings::default(), T0 + 2000).unwrap();
         assert_eq!((there(&d.conn, entry), reach.entries_removed), (stays, usize::from(!stays)), "forgotten: {basis} {trust:?}");
     }
     let (mut d, id, entry) = set("user");

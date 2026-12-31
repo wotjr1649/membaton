@@ -1,6 +1,5 @@
 //! 0017 P8f (U124): retrieval through the served MCP path, both protocol eras and both synthetic hosts: ranking before the page is cut, the one result
-//! look-ahead (`more`), scope, corrections and deletion between calls. Checkpoints in these tests are old rows seeded into the database (0028: no tool writes one;
-//! the selected-task rank went with the tasks).
+//! look-ahead (`more`), worktrees, corrections and deletion between calls. Reference items in some tests are rows seeded into the database.
 // MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
 #![cfg(debug_assertions)]
 use crate::common;
@@ -51,13 +50,13 @@ fn decision_with(env: &Env, era: Era, w: &Who, topic: &str, title: &str, body: &
     call(env, era, w, "decision_upsert", json!({"topic_key": topic, "title": title, "body": body}))["id"].as_i64().unwrap()
 }
 
-/// A checkpoint row of the retired writer in the worktree of the registered session `sid`, written straight into the database at the real clock (0028 left
-/// the old rows in place and no tool writes one any more; recall, get and search still read them). Returns its id.
+/// A reference item of the project of the registered session `sid`, written straight into the database at the real clock: its title is `goal`, its body the
+/// JSON of the other fields. Returns its id.
 fn legacy(env: &Env, sid: &str, host: &str, goal: &str, open: &[&str], why: &str) -> i64 {
     let c = env.db();
     let (project, worktree): (String, String) = c.query_row("SELECT project_id, worktree_id FROM session WHERE session_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     let w = membaton::auth::now_ms();
-    Legacy { project: &project, worktree: &worktree, host, open, why, expires_ms: Some(w + 30 * D), ..Legacy::new(sid, goal, &[]) }.seed(&c, w)
+    Legacy { project: &project, worktree: &worktree, host, open, why, expires_ms: Some(w + 30 * D), ..Legacy::new(sid, goal, &[]) }.seed_item(&c, w)
 }
 
 fn host_of(w: &Who) -> &'static str {
@@ -95,10 +94,7 @@ fn recall_says_more_only_when_another_eligible_result_exists_and_never_displaces
         legacy(&env, &w.id, host_of(w), &format!("{tag} needle checkpoint"), &[], "");
         let dec = q(json!({"limit": 3, "kinds": ["decision"]}));
         assert!(dec.as_array().unwrap().iter().all(|i| i.get("more").is_none()), "{dec}");
-        let plan = call(&env, era, w, "memory_forget", json!({"topic_key": format!("{tag}-t0")}));
-        if let Some(token) = plan.get("confirm") {
-            call(&env, era, w, "memory_forget", json!({"topic_key": format!("{tag}-t0"), "confirm": token}));
-        }
+        call(&env, era, w, "memory_forget", json!({"topic_key": format!("{tag}-t0")}));
         let rest = q(json!({"limit": 2, "kinds": ["decision"]}));
         assert_eq!(rest.as_array().unwrap().len(), 2);
         assert!(rest.as_array().unwrap().iter().all(|i| i.get("more").is_none()), "the forgotten row is no extra result: {rest}");
@@ -109,7 +105,7 @@ fn recall_says_more_only_when_another_eligible_result_exists_and_never_displaces
 }
 
 #[test]
-fn an_exact_identifier_is_ranked_before_the_page_is_cut_and_scope_never_widens() {
+fn an_exact_identifier_is_ranked_before_the_page_is_cut_in_every_worktree() {
     let env = Env::start();
     let (t, r) = repo("p8f-rank");
     let fake = Fake::start();
@@ -129,22 +125,19 @@ fn an_exact_identifier_is_ranked_before_the_page_is_cut_and_scope_never_widens()
             assert_eq!(ids(&hits)[0], target, "{q}: {hits}");
             assert_ne!(ids(&hits).get(1), Some(&longer), "{q}: a longer identifier is no exact match");
         }
-        // the only exact match is in another worktree: a worktree-scoped call neither returns it nor broadens
+        // the only exact match was recorded in another worktree: the project's items are read from every worktree, and an old call's `scope` changes nothing
         let other = legacy(&env, "other", "codex", &format!("exactonly{tag} getExactOnly{tag}"), &[], "");
         let scoped = call(&env, era, w, "memory_recall", json!({"query": format!("getExactOnly{tag}"), "scope": "worktree"}));
-        assert!(!ids(&scoped).contains(&other) && ids(&scoped).is_empty(), "{scoped}");
         let wide = call(&env, era, w, "memory_recall", json!({"query": format!("getExactOnly{tag}")}));
         assert_eq!(ids(&wide), [other]);
+        assert_eq!(scoped, wide);
         // the target is corrected, then forgotten between two calls: the old text and the forgotten row never come back
         call(&env, era, w, "decision_upsert", json!({"topic_key": format!("{tag}-x"), "title": format!("renamedThing {tag}"), "body": LONG, "expected_revision": 1}));
         let after = call(&env, era, w, "memory_recall", json!({"query": "getUser", "limit": 10}));
         assert!(!ids(&after).contains(&target), "a corrected decision's old revision is not returned: {after}");
         let renamed = call(&env, era, w, "memory_recall", json!({"query": format!("renamedThing {tag}")}));
         assert_eq!(renamed.as_array().unwrap().len(), 1, "{renamed}");
-        let mut plan = call(&env, era, w, "memory_forget", json!({"topic_key": format!("{tag}-x")}));
-        if let Some(token) = plan.get("confirm") {
-            plan = call(&env, era, w, "memory_forget", json!({"topic_key": format!("{tag}-x"), "confirm": token}));
-        }
+        let plan = call(&env, era, w, "memory_forget", json!({"topic_key": format!("{tag}-x")}));
         assert!(plan["forgotten"].as_array().is_some_and(|f| !f.is_empty()), "{plan}");
         let gone = call(&env, era, w, "memory_recall", json!({"query": format!("renamedThing {tag}")}));
         // the words still reach the decoys through the OR retry, as before, but never the forgotten rows
@@ -187,7 +180,7 @@ fn a_single_identifier_recalls_only_exact_rows_and_every_other_query_stays_ordin
         let tag = ["Alpha", "Beta", "Gamma", "Delta"][n];
         let (id, miss, path, only) = (format!("load{tag}Item"), format!("save{tag}Thing"), format!("src/lib{}/mod.rs", tag.to_lowercase()), format!("scoped{tag}Only"));
         let lower = tag.to_lowercase();
-        // exact: a title, a body next to a Korean particle, a checkpoint's plain field
+        // exact: a title, a body next to a Korean particle, a seeded item's body
         let a = dec("a", &format!("{id} first"), "");
         let b = dec("b", &format!("note {n}"), &format!("see {id}를 and more"));
         let c = legacy(&env, &w.id, host_of(w), &format!("handoff n{n}"), &[&format!("finish {id}")], "");
@@ -201,7 +194,7 @@ fn a_single_identifier_recalls_only_exact_rows_and_every_other_query_stays_ordin
             assert_eq!(sorted(&recall(&q, json!({}))), exact, "{q}");
         }
         assert_eq!(sorted(&recall(&id, json!({"kinds": ["decision"]}))), set([a, b]));
-        assert_eq!(sorted(&recall(&id, json!({"kinds": ["checkpoint"]}))), [c]);
+        assert_eq!(sorted(&recall(&id, json!({"kinds": ["reference"]}))), [c]);
         let two = recall(&id, json!({"limit": 2}));
         assert_eq!(two.as_array().unwrap().len(), 2, "{two}");
         assert!(two[0].get("more").is_none() && two[1]["more"] == json!(true), "a further exact row sets `more`: {two}");
@@ -217,11 +210,11 @@ fn a_single_identifier_recalls_only_exact_rows_and_every_other_query_stays_ordin
         assert!(near.iter().all(|i| spaced.contains(i)) && spaced.contains(&a), "{spaced:?}");
         // several identifiers are ordinary: AND, then the OR retry reaches the near rows
         assert!(ids(&recall(&format!("{id} {miss}"), json!({}))).contains(&s));
-        // scope: the exact row is in another worktree, a near row is visible; a worktree-scoped call returns nothing and never broadens
+        // the exact row was recorded in another worktree: it is the project's, and an old call's `scope` changes nothing
         let oc = legacy(&env, &other.id, "codex", &format!("handoff other{n}"), &[&format!("see {only}")], "");
         dec("os", &format!("scoped {lower} only spaced"), "");
-        assert_eq!(recall(&only, json!({"scope": "worktree"})), json!([]));
         assert_eq!(ids(&recall(&only, json!({}))), [oc]);
+        assert_eq!(recall(&only, json!({"scope": "worktree"})), recall(&only, json!({})));
         // a path matches whole (the basename alone or a longer path does not), also with a particle
         let p = dec("path", "edit", &format!("see {path} today"));
         dec("bak", "backup", &format!("{path}.bak and src lib{lower} mod rs"));
@@ -238,10 +231,7 @@ fn a_single_identifier_recalls_only_exact_rows_and_every_other_query_stays_ordin
         // a correction replaces the old revision, a correction without the name retires it, a deleted row is gone, between calls
         let a2 = call(&env, era, w, "decision_upsert", json!({"topic_key": format!("n{n}-a"), "title": format!("{id} corrected"), "body": "", "expected_revision": 1}))["id"].as_i64().unwrap();
         assert_eq!(sorted(&recall(&id, json!({}))), set([a2, b, c]));
-        let mut plan = call(&env, era, w, "memory_forget", json!({"topic_key": format!("n{n}-b")}));
-        if let Some(token) = plan.get("confirm") {
-            plan = call(&env, era, w, "memory_forget", json!({"topic_key": format!("n{n}-b"), "confirm": token}));
-        }
+        let plan = call(&env, era, w, "memory_forget", json!({"topic_key": format!("n{n}-b")}));
         assert!(plan["forgotten"].as_array().is_some_and(|f| !f.is_empty()), "{plan}");
         assert_eq!(sorted(&recall(&id, json!({}))), set([a2, c]));
         call(&env, era, w, "decision_upsert", json!({"topic_key": format!("n{n}-a"), "title": format!("renamed{n}"), "body": "", "expected_revision": 2}));
@@ -352,12 +342,5 @@ fn a_single_identifier_preview_shows_the_first_whole_match_the_prefix_hides() {
         let d = dec("dot", "note dot", &body);
         assert_eq!(preview(&id, d), prefix(&body));
         assert!(!prefix(&body).contains(&id));
-        // a checkpoint: the plain fields, the goal is its title
-        let id = format!("late_cp_{n}");
-        let why = format!("{}{id} done", ab(80));
-        let c = legacy(&env, &w.id, host_of(w), &format!("handoff p8o{n}"), &[], &why);
-        let want = excerpt(&why, 240, 240 + id.len());
-        assert_eq!(preview(&id, c), want);
-        assert!(want.ends_with(" done") && want.starts_with('…'));
     }
 }

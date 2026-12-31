@@ -208,7 +208,7 @@ fn retire_and_restore_follow_the_pair_and_the_limits() {
     assert_eq!(kinds(&d.conn), vec!["added", "retired"]);
     assert_eq!(retire(&mut d, &guard(&weak, 1, "retired"), T0 + 4), DecisionRetire::NotFound, "only a live head retires");
     // the retired head is the topic's pair, and the view says so until the end of its grace
-    let v = policy::get_view(&d.conn, "p", id, T0 + 5, &s).unwrap().unwrap().2.unwrap();
+    let v = policy::get_view(&d.conn, "p", id, T0 + 5, &s).unwrap().unwrap().1;
     assert_eq!((v.state, v.standing, v.until, v.current_revision, v.current_state), ("retired", true, Some(T0 + 3 + grace), 1, "retired"));
     // no silent demotion, no plain write: false never restores; a restoration needs the pair "retired" and the window slot
     let body = |x: W<'static>| W { rev: Some(1), state: Some("retired"), body: "again", ..x };
@@ -593,14 +593,13 @@ fn forget_restore_and_purge_of_a_standing_chain() {
     let id = stand(&mut d, "rule", &s);
     let p = strong("s1");
     // the CLI never forgets it; a purge is the CLI's way for a secret
-    let r = common::forget_confirmed(&mut d.conn, "p", Target::Topic("rule"), Trust::User, &s, T0 + 2).unwrap();
+    let r = policy::forget(&mut d.conn, "p", Target::Topic("rule"), Trust::User, &s, T0 + 2).unwrap();
     assert_eq!(r, ForgetOutcome::NotAllowed(policy::STANDING_FORGET_CLI.into()));
     // an agent needs the quote and the current pair
-    let ask = |d: &mut Db, g: &Guard, confirm: Option<&str>, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, confirm, g, &s, at).unwrap();
-    assert!(matches!(ask(&mut d, &Guard::default(), None, T0 + 2), ForgetOutcome::NotAllowed(_)));
-    assert_eq!(ask(&mut d, &guard(&p, 4, "active"), None, T0 + 2), ForgetOutcome::Stale { current_revision: 1, current_state: "active" });
-    // with nothing depending on it there is no plan step at all
-    let ForgetOutcome::Done { root_id, forgotten, .. } = ask(&mut d, &guard(&p, 1, "active"), None, T0 + 4) else { panic!("done") };
+    let ask = |d: &mut Db, g: &Guard, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, g, &s, at).unwrap();
+    assert!(matches!(ask(&mut d, &Guard::default(), T0 + 2), ForgetOutcome::NotAllowed(_)));
+    assert_eq!(ask(&mut d, &guard(&p, 4, "active"), T0 + 2), ForgetOutcome::Stale { current_revision: 1, current_state: "active" });
+    let ForgetOutcome::Done { root_id, forgotten } = ask(&mut d, &guard(&p, 1, "active"), T0 + 4) else { panic!("done") };
     assert_eq!(forgotten, vec![id]);
     assert_eq!(kinds(&d.conn), vec!["added", "retired"]);
     assert_eq!(n(&d.conn, "SELECT count(*) FROM decision_attest"), 0);
@@ -659,7 +658,7 @@ fn forgetting_a_standing_chain_needs_the_words_and_the_current_pair() {
     let s = Settings::default();
     stand(&mut d, "rule", &s);
     let p = strong("s1");
-    let ask = |d: &mut Db, g: &Guard, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, None, g, &s, at).unwrap();
+    let ask = |d: &mut Db, g: &Guard, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, g, &s, at).unwrap();
     assert!(matches!(ask(&mut d, &Guard::default(), T0 + 2), ForgetOutcome::NotAllowed(_)), "nothing without the words");
     assert_eq!(ask(&mut d, &guard(&p, 4, "active"), T0 + 2), ForgetOutcome::Stale { current_revision: 1, current_state: "active" });
     assert_eq!(n(&d.conn, "SELECT count(*) FROM memory WHERE state='active'"), 1, "a refusal changes nothing");
@@ -833,7 +832,7 @@ fn nothing_refunds_a_rate_slot_and_a_removed_last_standing_decision_keeps_the_co
     let mut d = db();
     sessions(&d.conn);
     let id = stand(&mut d, "a", &s);
-    let gone = policy::forget_as(&mut d.conn, "p", Target::Id(id), Trust::Agent, None, &guard(&p, 1, "active"), &s, T0 + 2).unwrap();
+    let gone = policy::forget_as(&mut d.conn, "p", Target::Id(id), Trust::Agent, &guard(&p, 1, "active"), &s, T0 + 2).unwrap();
     assert!(matches!(gone, ForgetOutcome::Done { .. }));
     assert_eq!(n(&d.conn, "SELECT count(*) FROM memory WHERE standing=1 AND state='active'"), 0, "the last live standing decision is gone");
     // purge removes the rows for good; the entry events and the session's count are held
@@ -960,7 +959,7 @@ fn a_proof_of_a_claude_session_that_lost_the_binding_is_unbound() {
         DecisionRetire::Refused(m) => assert!(m.contains("unbound"), "{m}"),
         o => panic!("retire: {o:?}"),
     }
-    match policy::forget_as(&mut d.conn, "p", Target::Id(id), Trust::Agent, None, &g, &s, T0 + 2).unwrap() {
+    match policy::forget_as(&mut d.conn, "p", Target::Id(id), Trust::Agent, &g, &s, T0 + 2).unwrap() {
         ForgetOutcome::NotAllowed(m) => assert!(m.contains("unbound"), "{m}"),
         o => panic!("forget: {o:?}"),
     }
@@ -992,7 +991,7 @@ fn an_ordinary_retirement_keeps_its_deadline_through_forget_and_restore() {
     let (id, _) = written(put(&mut d.conn, "s1", &w("rule"), t, &s));
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(id), &guard(&p, 1, "active"), &s, t).unwrap(), DecisionRetire::Retired { restore_until, .. } if restore_until == t + hour));
     walk(&d.conn, t + hour / 6);
-    let ForgetOutcome::Done { root_id, .. } = common::forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &s, t + hour / 6).unwrap() else { panic!("forgotten") };
+    let ForgetOutcome::Done { root_id, .. } = policy::forget(&mut d.conn, "p", Target::Id(id), Trust::User, &s, t + hour / 6).unwrap() else { panic!("forgotten") };
     walk(&d.conn, t + hour / 3);
     assert!(matches!(policy::restore(&mut d.conn, "p", root_id, &s, t + hour / 3).unwrap(), RestoreOutcome::Restored(_)));
     let r = row(&d.conn, id);
@@ -1000,7 +999,7 @@ fn an_ordinary_retirement_keeps_its_deadline_through_forget_and_restore() {
     let list = |d: &Db, at: i64| policy::list_page(&d.conn, "p", true, at, None, 50, &s).unwrap().1.into_iter().find(|r| r.id == id).and_then(|r| r.restorable_until);
     walk(&d.conn, t + hour - 1);
     assert_eq!(list(&d, t + hour - 1), Some(t + hour));
-    let v = policy::get_view(&d.conn, "p", id, t + hour - 1, &s).unwrap().unwrap().2.unwrap();
+    let v = policy::get_view(&d.conn, "p", id, t + hour - 1, &s).unwrap().unwrap().1;
     assert_eq!((v.state, v.until, v.current_state), ("retired", Some(t + hour), "retired"));
     policy::prune(&mut d.conn, &loaded, t + hour - 1, false).unwrap();
     assert!(exists(&d.conn, id), "one millisecond before the deadline");
@@ -1015,7 +1014,7 @@ fn an_ordinary_retirement_keeps_its_deadline_through_forget_and_restore() {
     let (id, _) = written(put(&mut d.conn, "s1", &w("rule"), t, &s));
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(id), &guard(&p, 1, "active"), &s, t).unwrap(), DecisionRetire::Retired { .. }));
     walk(&d.conn, t + hour / 6);
-    assert!(matches!(common::forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &s, t + hour / 6).unwrap(), ForgetOutcome::Done { .. }));
+    assert!(matches!(policy::forget(&mut d.conn, "p", Target::Id(id), Trust::User, &s, t + hour / 6).unwrap(), ForgetOutcome::Done { .. }));
     walk(&d.conn, t + hour);
     policy::prune(&mut d.conn, &loaded, t + hour, false).unwrap();
     assert!(exists(&d.conn, id), "forgotten: the forget grace (to t + 70 min) governs");
@@ -1053,7 +1052,7 @@ fn an_observed_head_is_bound_to_its_row_not_only_to_its_number() {
     walk(&d.conn, T0 + 1 + day);
     let (b, _) = written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
     let observed = policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day, &s).unwrap();
-    let ForgetOutcome::Done { root_id, .. } = common::forget_confirmed(&mut d.conn, "p", Target::Id(b), Trust::User, &s, T0 + 1 + day + 1).unwrap() else { panic!("forgotten") };
+    let ForgetOutcome::Done { root_id, .. } = policy::forget(&mut d.conn, "p", Target::Id(b), Trust::User, &s, T0 + 1 + day + 1).unwrap() else { panic!("forgotten") };
     assert!(matches!(policy::restore(&mut d.conn, "p", root_id, &s, T0 + 1 + day + 2).unwrap(), RestoreOutcome::Restored(_)));
     assert_eq!(policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day + 2, &s).unwrap(), observed, "the same head again");
     assert!(matches!(put(&mut d.conn, "s2", &W { proof: Some(&p), observed, ..w("rule") }, T0 + 1 + day + 3, &s), Outcome::Written { .. }));
@@ -1131,14 +1130,14 @@ fn a_forgotten_retirement_is_no_agent_target_again_by_id_or_topic_and_renews_not
     let t = T0 + 1;
     let mut d = db();
     sessions(&d.conn);
-    let forget = |c: &mut Connection, target: Target, confirm: Option<&str>, guard: &Guard, at: i64| policy::forget_as(c, "p", target, Trust::Agent, confirm, guard, &s, at).unwrap();
+    let forget = |c: &mut Connection, target: Target, guard: &Guard, at: i64| policy::forget_as(c, "p", target, Trust::Agent, guard, &s, at).unwrap();
     // an ordinary decision with an event id and the retirement with the user's words
     let (id, _) = written(put(&mut d.conn, "s1", &W { event: Some("ev-d"), ..w("rule") }, t, &s));
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(id), &guard(&p, 1, "active"), &s, t + 2).unwrap(), DecisionRetire::Retired { restore_until, .. } if restore_until == t + 2 + hour));
     // the first forget of a retired decision inside its grace is a success, by the topic
     walk(&d.conn, t + hour / 6);
     let forgot_at = t + hour / 6;
-    let ForgetOutcome::Done { root_id, forgotten, .. } = forget(&mut d.conn, Target::Topic("rule"), None, &Guard::default(), forgot_at) else { panic!("the retired decision is forgotten once") };
+    let ForgetOutcome::Done { root_id, forgotten, .. } = forget(&mut d.conn, Target::Topic("rule"), &Guard::default(), forgot_at) else { panic!("the retired decision is forgotten once") };
     assert_eq!(forgotten, vec![id]);
     let after_first = lifecycle(&d.conn);
     let r = row(&d.conn, id);
@@ -1148,14 +1147,12 @@ fn a_forgotten_retirement_is_no_agent_target_again_by_id_or_topic_and_renews_not
     };
     let first_tombs = tomb(&d.conn);
     assert!(first_tombs.iter().any(|x| x.0 == "topic" && x.1 == forgot_at && x.2 == forgot_at + hour), "{first_tombs:?}");
-    // the same request again, inside the original retirement grace (to t + 2 + 1 h) and the forget grace: by id and by topic, with and
-    // without a token. The clock is walked step by step and the dependent's own grace (it was forgotten at t + 3, so it ends at t + 3 + 1 h)
-    // is kept in mind: the high water never passes it before the dependent is restored.
+    // the same request again, inside the original retirement grace (to t + 2 + 1 h) and the forget grace: by id and by topic. The clock
+    // is walked step by step.
     let repeat = |d: &mut Db, at: i64, expect: &[String]| {
         walk(&d.conn, at);
         for target in [Target::Id(id), Target::Topic("rule")] {
-            assert_eq!(forget(&mut d.conn, target, None, &Guard::default(), at), ForgetOutcome::NotFound, "{target:?} at {at}");
-            assert_eq!(forget(&mut d.conn, target, Some("0000000000000000"), &Guard::default(), at), ForgetOutcome::NotFound, "a token changes nothing: {target:?} at {at}");
+            assert_eq!(forget(&mut d.conn, target, &Guard::default(), at), ForgetOutcome::NotFound, "{target:?} at {at}");
         }
         assert_eq!(lifecycle(&d.conn), expect, "nothing was renewed at {at}");
     };
@@ -1183,8 +1180,8 @@ fn a_forgotten_retirement_is_no_agent_target_again_by_id_or_topic_and_renews_not
     assert!(matches!(policy::retire_decision(&mut e.conn, "p", Target::Id(e_id), &guard(&p, 1, "active"), &s, t).unwrap(), DecisionRetire::Retired { .. }));
     let e_forgot = t + hour / 6;
     walk(&e.conn, e_forgot);
-    assert!(matches!(forget(&mut e.conn, Target::Topic("other"), None, &Guard::default(), e_forgot), ForgetOutcome::Done { .. }));
-    assert_eq!(forget(&mut e.conn, Target::Topic("other"), None, &Guard::default(), e_forgot + 1), ForgetOutcome::NotFound);
+    assert!(matches!(forget(&mut e.conn, Target::Topic("other"), &Guard::default(), e_forgot), ForgetOutcome::Done { .. }));
+    assert_eq!(forget(&mut e.conn, Target::Topic("other"), &Guard::default(), e_forgot + 1), ForgetOutcome::NotFound);
     // a fresh agent write while the topic tombstone is live stays blocked: the guard is not what this fix touches
     match put(&mut e.conn, "s1", &w("other"), e_forgot + 2, &s) {
         Outcome::Rejected(m) => assert_eq!(m, policy::FORGOTTEN_TOPIC),
@@ -1193,7 +1190,7 @@ fn a_forgotten_retirement_is_no_agent_target_again_by_id_or_topic_and_renews_not
     // once the tombstone has expired a new head is written, and then the topic is a target as ever, whatever forgotten history sits under it
     walk(&e.conn, e_forgot + hour + 1);
     let (live, _) = written(put(&mut e.conn, "s1", &w("other"), e_forgot + hour + 1, &s));
-    assert!(matches!(forget(&mut e.conn, Target::Topic("other"), None, &Guard::default(), e_forgot + hour + 2), ForgetOutcome::Done { forgotten, .. } if forgotten == vec![live]));
+    assert!(matches!(forget(&mut e.conn, Target::Topic("other"), &Guard::default(), e_forgot + hour + 2), ForgetOutcome::Done { forgotten, .. } if forgotten == vec![live]));
 }
 
 /// The same for a chain with standing history: the verified words and the pair do not reopen a forgotten chain either, and no standing
@@ -1207,7 +1204,7 @@ fn a_forgotten_standing_chain_is_no_target_again_even_with_the_words_and_the_cur
     sessions(&d.conn);
     let id = stand(&mut d, "rule", &s);
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(id), &guard(&p, 1, "active"), &s, T0 + 2).unwrap(), DecisionRetire::Retired { .. }));
-    let ask = |d: &mut Db, target: Target, g: &Guard, at: i64| policy::forget_as(&mut d.conn, "p", target, Trust::Agent, None, g, &s, at).unwrap();
+    let ask = |d: &mut Db, target: Target, g: &Guard, at: i64| policy::forget_as(&mut d.conn, "p", target, Trust::Agent, g, &s, at).unwrap();
     assert!(matches!(ask(&mut d, Target::Topic("rule"), &guard(&p, 1, "retired"), T0 + 3), ForgetOutcome::Done { .. }), "the first forget, with the words and the pair of the retired head");
     let after_first = lifecycle(&d.conn);
     let kinds_first = kinds(&d.conn);
@@ -1446,9 +1443,9 @@ fn the_list_flags_every_row_of_a_forget_root_that_holds_a_standing_row_even_afte
     assert!(!row(&d.conn, head).standing && row(&d.conn, id).standing, "setup: an ordinary head over an older standing revision");
     let other = written(put(&mut d.conn, "s1", &W { body: "x", ..w("plain") }, T0 + 3, &s)).0;
     // the topic has a standing past, so the CLI refuses it and an agent forgets it with the quote and the pair: at once
-    assert!(matches!(common::forget_confirmed(&mut d.conn, "p", Target::Topic("rule"), Trust::User, &s, T0 + 3), Ok(ForgetOutcome::NotAllowed(_))));
+    assert!(matches!(policy::forget(&mut d.conn, "p", Target::Topic("rule"), Trust::User, &s, T0 + 3), Ok(ForgetOutcome::NotAllowed(_))));
     let rev = row(&d.conn, head).revision;
-    let out = policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, None, &guard(&p, rev, "active"), &s, T0 + 4).unwrap();
+    let out = policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, &guard(&p, rev, "active"), &s, T0 + 4).unwrap();
     let ForgetOutcome::Done { root_id, forgotten, .. } = out else { panic!("{out:?}") };
     assert!(forgotten.contains(&head) && forgotten.contains(&id), "{forgotten:?}");
     let rows = |d: &Db, at: i64| policy::list_page(&d.conn, "p", true, at, None, 50, &s).unwrap().1;
@@ -1468,39 +1465,9 @@ fn the_list_flags_every_row_of_a_forget_root_that_holds_a_standing_row_even_afte
     assert_eq!(by(&after, id), Some(("forgotten".to_string(), true)));
     // and a forgotten chain with no standing row stays restorable
     let plain = written(put(&mut d.conn, "s1", &W { body: "y", ..w("ordinary") }, T0 + 7, &s)).0;
-    let ForgetOutcome::Done { root_id: r2, .. } = common::forget_confirmed(&mut d.conn, "p", Target::Id(plain), Trust::User, &s, T0 + 8).unwrap() else { panic!("done") };
+    let ForgetOutcome::Done { root_id: r2, .. } = policy::forget(&mut d.conn, "p", Target::Id(plain), Trust::User, &s, T0 + 8).unwrap() else { panic!("done") };
     assert_eq!(by(&rows(&d, T0 + 9), plain), Some(("forgotten".to_string(), false)));
     assert!(matches!(policy::restore(&mut d.conn, "p", r2, &s, T0 + 9).unwrap(), RestoreOutcome::Restored { .. }));
-}
-
-/// 0017 P6: a decision that only a checkpoint relies on (a reference, no source link) is forgotten by an agent with a verified quote and the
-/// expected pair (table B, `policy::forget_as` with `Trust::Agent`): no plan step, no cascade, the checkpoint and its why stay as they were.
-/// The CLI path (`Trust::User`) is refused for a standing chain (`STANDING_FORGET_CLI`); retire and purge are covered in tests/suite/summarizer.rs.
-/// SYNTHETIC: the reference is written to the checkpoint's body by this test; the product writes it only from a summary.
-#[test]
-fn p6_a_decision_only_referenced_by_a_checkpoint_is_forgotten_by_an_agent_without_a_cascade_and_the_checkpoint_stays() {
-    let mut d = db();
-    sessions(&d.conn);
-    let s = Settings::default();
-    let id = stand(&mut d, "rule", &s);
-    let cp_id = Legacy { why: "the original why of this work", ..Legacy::new("s1", "a goal", &[]) }.seed(&d.conn, T0 + 2);
-    d.conn.execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![cp_id, format!("[{id}]")]).unwrap();
-    let relies = |d: &Db, at: i64| policy::get_view(&d.conn, "p", cp_id, at, &s).unwrap().unwrap().1.relies;
-    assert_eq!(relies(&d, T0 + 3), vec![format!("#{id} Rule rule")], "live while the decision is");
-    // the CLI never forgets a standing chain
-    assert_eq!(common::forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &s, T0 + 4).unwrap(), ForgetOutcome::NotAllowed(policy::STANDING_FORGET_CLI.into()));
-    assert_eq!((row(&d.conn, id).state.as_str(), row(&d.conn, cp_id).state.as_str()), ("active", "active"));
-    // an agent with the verified quote and the current pair forgets it at once: nothing depends on it
-    let p = strong("s1");
-    let out = policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, None, &guard(&p, 1, "active"), &s, T0 + 5).unwrap();
-    let ForgetOutcome::Done { forgotten, cascade, superseded, .. } = out else { panic!("done: {out:?}") };
-    assert_eq!((forgotten, cascade, superseded), (vec![id], vec![], vec![]));
-    assert_eq!(row(&d.conn, id).state, "forgotten", "the target is really forgotten");
-    let cp_row = row(&d.conn, cp_id);
-    assert_eq!(cp_row.state, "active", "the checkpoint is untouched");
-    assert!(cp_row.body.contains("the original why of this work"));
-    assert!(relies(&d, T0 + 6).is_empty(), "the reference is gone from the live view");
-    assert_eq!(kinds(&d.conn), vec!["added", "retired"]);
 }
 
 /// A restore is refused while any active row of the chain or topic stands, one stored aside included: with two chains on a topic, the prune
@@ -1513,7 +1480,7 @@ fn a_restore_is_refused_beside_a_row_stored_aside_and_prune_still_runs() {
     let g = gs("main", Some('a'));
     let p = strong("s1");
     let loaded = Loaded { settings: s.clone(), errors: vec![], warnings: vec![] };
-    let forget = |c: &mut Connection, at: i64| match policy::forget(c, "p", Target::Topic("t"), Trust::User, None, &s, at).unwrap() {
+    let forget = |c: &mut Connection, at: i64| match policy::forget(c, "p", Target::Topic("t"), Trust::User, &s, at).unwrap() {
         ForgetOutcome::Done { root_id, .. } => root_id,
         o => panic!("{o:?}"),
     };
@@ -1550,7 +1517,7 @@ fn a_chain_forgotten_in_conflict_comes_back_with_both_rows() {
     let (b, _) = written(put(&mut d.conn, "s2", &W { body: "second", ..w("t") }, T0 + 2, &s));
     let other = |d: &Db, id: i64, at: i64| policy::item_meta(&d.conn, id, at).unwrap().conflicts_with;
     assert_eq!((other(&d, a, T0 + 2), other(&d, b, T0 + 2)), (Some(b), Some(a)), "setup");
-    let ForgetOutcome::Done { root_id, .. } = policy::forget(&mut d.conn, "p", Target::Id(b), Trust::User, None, &s, T0 + 3).unwrap() else { panic!("done") };
+    let ForgetOutcome::Done { root_id, .. } = policy::forget(&mut d.conn, "p", Target::Id(b), Trust::User, &s, T0 + 3).unwrap() else { panic!("done") };
     let RestoreOutcome::Restored(mut back) = policy::restore(&mut d.conn, "p", root_id, &s, T0 + 4).unwrap() else { panic!("restored") };
     back.sort_unstable();
     assert_eq!(back, vec![a, b]);

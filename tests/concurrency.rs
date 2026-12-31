@@ -34,10 +34,12 @@ fn no_power_throttling() {
         // SAFETY: the pointer and size are those of a live struct of the class named, and the handle is this process's own
         let ok = unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const state).cast(), size) };
         let failed = (ok == 0).then(std::io::Error::last_os_error);
-        eprintln!("load tests: power throttling off for this process: {}", failed.as_ref().map_or("ok".to_string(), |e| e.to_string()));
+        // written to the process's stderr itself: the test harness keeps what `eprintln!` of a test thread says, and `exit` would drop it
+        let say = |line: String| std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).ok();
+        say(format!("load tests: power throttling off for this process: {}\n", failed.as_ref().map_or("ok".to_string(), |e| e.to_string())));
         if let Some(e) = failed {
             // `call_once` would be poisoned by a panic and the next test would fail with that alone: the program ends here
-            eprintln!("load tests: stopping, {e}");
+            say(format!("load tests: stopping, {e}\n"));
             std::process::exit(1);
         }
     });
@@ -874,7 +876,7 @@ impl membaton::summarizer::backend::Backend for Doc {
 }
 
 /// A shared `Core` on a test home (no daemon), 20 registered Codex sessions in a real repository, and `seed` live
-/// rows of old checkpoints (the retired kind that stays in a database until it expires) in another project that a test makes due.
+/// reference items in another project that a test makes due.
 struct L7 {
     core: Arc<Core>,
     mh: daemon::Home,
@@ -907,11 +909,10 @@ impl L7 {
             l.hook(&format!("t{c:02}"), "session-start", &|| {});
         }
         let now = policy::wall_ms();
-        // old checkpoint rows as a migrated database holds them; nothing writes one any more
         l.seeds = (0..seed)
             .map(|i| {
                 let goal = format!("seed {}", word(i));
-                Legacy { project: "seed-p", worktree: "seed-w", ..Legacy::new("seed", &goal, &[]) }.seed(&l.core.conn(), now)
+                Legacy { project: "seed-p", worktree: "seed-w", ..Legacy::new("seed", &goal, &[]) }.seed_item(&l.core.conn(), now)
             })
             .collect();
         l
@@ -1527,9 +1528,9 @@ impl Drop for Steps {
     }
 }
 
-/// 0018 P5: 10,000 live checkpoints in each of three worktrees and 20,000 in a fourth (skew: 97% of a worktree's rows on one
+/// 0018 P5: 50,000 live reference items, written in four batches as old worktrees would (skew: 97% of a batch's rows on one
 /// branch, a NULL and an unknown group, expired-within-grace and superseded rows among them, the newest row of each worktree
-/// not live), written by the product's own write path with every checkpoint field at its limit; 1,000 live agent decisions;
+/// not live), with the bodies of the old checkpoints at their limits; 1,000 live agent decisions;
 /// linked sources; another project; and 600 seed rows for prune. The database and its WAL are over 512 MiB. A reader walks the
 /// paged list and starts sessions while 20 clients write, and a tick that prunes overlaps a client hook. Each bounded read is
 /// checked against a full scan of the same data, by its plan, by what it builds and by the steps SQLite takes.
@@ -1548,7 +1549,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     let (project, mine): (String, String) = l.core.conn().query_row("SELECT project_id, worktree_id FROM session WHERE session_id='t00'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     let now = policy::wall_ms();
     let wts: Vec<(String, usize)> = vec![(mine.clone(), 10_000), ("cap-w1".into(), 10_000), ("cap-w2".into(), 10_000), ("cap-w3".into(), 20_000)];
-    // ---- the fixture: old checkpoint rows as a migrated database holds them (nothing writes one any more), fields at their old limits (goal 120,
+    // ---- the fixture: rows as large as the largest old checkpoint, kept as items; their fields are at the old limits (goal 120,
     // why 400, changed 5x60, verified 3x66, open 3x50, next 3x66); the seeded row has no verified list, so those lines join the changed ones and the
     // row is as large as the one the write path made ----
     let (changed, verified, open, next): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = (
@@ -1569,7 +1570,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         let tx = c.transaction().unwrap();
         let mut put = |tx: &rusqlite::Transaction, project: &str, wt: &str, branch: Option<&str>, goal: &str| -> i64 {
             let l = Legacy { changed: &chr, why: &why, open: &opr, next: &ner, worktree: wt, project, branch: branch.unwrap_or("main"), ..Legacy::new("fx", goal, &[]) };
-            let id = l.seed(tx, now);
+            let id = l.seed_item(tx, now);
             if branch.is_none() {
                 tx.execute("UPDATE memory SET branch = NULL WHERE id = ?1", [id]).unwrap();
             }
@@ -1626,17 +1627,10 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     assert!(db_mib + wal_mib >= CAP_MIB, "the synthetic database and WAL are {} MiB", db_mib + wal_mib);
     let count = |sql: &str| -> i64 { l.core.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
     let live_where = format!("project_id='{project}' AND state='active' AND expires_ms > {now}");
-    for (wt, n) in &wts {
-        assert_eq!(count(&format!("SELECT count(*) FROM memory WHERE {live_where} AND kind='checkpoint' AND worktree_id='{wt}'")), (*n) as i64, "live checkpoints of {wt}");
-    }
+    assert_eq!(count(&format!("SELECT count(*) FROM memory WHERE {live_where} AND kind='reference'")), wts.iter().map(|x| x.1 as i64).sum::<i64>(), "live seeded items");
     assert_eq!(count(&format!("SELECT count(*) FROM memory WHERE {live_where} AND kind='decision' AND trust='agent'")), 1_000);
     let live_rows = count(&format!("SELECT count(*) FROM memory WHERE {live_where}"));
     assert_eq!(live_rows, 50_000 + 1_020);
-    // the shape the renderer reads: a stored body parses to the fields that went in
-    let (title, body): (String, String) = l.core.conn().query_row(&format!("SELECT title, body FROM memory WHERE {live_where} AND kind='checkpoint' ORDER BY seq DESC LIMIT 1"), [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    let newest_id = count(&format!("SELECT id FROM memory WHERE {live_where} AND kind='checkpoint' ORDER BY seq DESC LIMIT 1"));
-    let stored = policy::Checkpoint::from_row(&policy::row_any(&l.core.conn(), &project, newest_id).unwrap().unwrap());
-    assert_eq!((stored.goal.as_str(), stored.changed.len(), stored.why.chars().count(), stored.verified.len(), stored.open.len(), stored.next.len()), (title.as_str(), 8, 400, 0, 3, 3), "{}", body.chars().take(80).collect::<String>());
     // the worktree's live document, written by another session: what the start carries as its second block, read next to the old rows
     {
         let who = Who { actor: Actor::Agent, host: "codex", session: Some("fx") };
@@ -1655,7 +1649,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     {
         let c = l.core.conn();
         let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
-        // the checkpoint reads of the start (by worktree, branch and session) are retired with the injection of a checkpoint: the start reads
+        // the start reads
         // the document by its primary key and the decisions by their index, so the decision read is the one plan left to pin here
         {
             let (index, tail, extra) = ("memory_dec_trust", "m.kind = 'decision' AND m.trust = ?3 ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 15", vec![&"agent" as &dyn rusqlite::ToSql]);
@@ -1709,8 +1703,8 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         if units >= 3_000 {
             problems.push(format!("start took {units} step units: it walks indexes, not the project"));
         }
-        // no old checkpoint is ever a start part: the second block is the worktree's document and nothing else carries a goal
-        assert!(!a.render().contains("w0 09999") && !a.render().contains("zqjjjj"), "an old checkpoint reached the start");
+        // no reference item is a start part: the second block is the worktree's document and nothing else carries a goal
+        assert!(!a.render().contains("w0 09999") && !a.render().contains("zqjjjj"), "a reference item reached the start");
         let handoff::Read::Doc(Some(doc)) = read else { panic!("the worktree's document is the second block of the start") };
         // the document read by a plain query, not through the read under test: its revision, goal and items
         let (rev, goal): (i64, String) = c.query_row("SELECT revision, goal FROM handoff WHERE worktree_id = ?1 AND project_id = ?2", [&mine, &project], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -1785,8 +1779,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         assert!(a.agent.iter().take(10).all(|l| l.ends_with(" [expiring]") || l.ends_with(" [reverify]")), "{:?}", a.agent);
         // an expired decision within grace reads with its state and deadline from one snapshot; one past the grace is gone
         let expired: i64 = c.query_row(&format!("SELECT id FROM memory WHERE project_id = '{project}' AND kind = 'decision' AND state = 'active' AND expires_ms <= {now} LIMIT 1"), [], |r| r.get(0)).unwrap();
-        let (_, _, view) = policy::get_view(&c, &project, expired, now, &s).unwrap().expect("expired within grace");
-        let view = view.unwrap();
+        let (_, view) = policy::get_view(&c, &project, expired, now, &s).unwrap().expect("expired within grace");
         assert_eq!((view.state, view.current_state), ("expired", "active"));
         assert_eq!(view.until, Some(now - policy::DAY + policy::ms(s.retention_grace)));
         assert!(policy::get_view(&c, &project, expired, now + 7 * policy::DAY, &s).unwrap().is_none());
@@ -1985,8 +1978,8 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     assert!(!log.contains("failed") && !log.contains("incomplete"), "{log}");
     eprintln!("P5 capacity: database {db_mib} MiB + WAL {wal_mib} MiB at the end");
     // ---- 0017 P4: the decision lookup, retained revision, attestation transfer and admission at the warning size ----
-    // The project holds about 52,000 live and superseded old checkpoint rows and 1,350 decisions beside the topic these writes touch: each
-    // statement must walk an index by its topic or by the standing and rate keys, never the project's old checkpoint rows.
+    // The project holds about 52,000 live and superseded reference items and 1,350 decisions beside the topic these writes touch: each
+    // statement must walk an index by its topic or by the standing and rate keys, never the project's other items.
     {
         use membaton::evidence::{Bound, Proof, Verified};
         use membaton::policy::Intent;

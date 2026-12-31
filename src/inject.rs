@@ -4,7 +4,7 @@ use crate::anchor::Anchor;
 use crate::delivery::{self, Entry, Missed, Record};
 use crate::exclusion::{self, State};
 use crate::handoff::{self, Document, Section};
-use crate::policy::{self, Checkpoint, Row};
+use crate::policy::{self, Row};
 use crate::sanitize;
 use crate::scope::{GitState, Host, Session, UNKNOWN_BRANCH};
 use crate::settings::Settings;
@@ -143,56 +143,6 @@ pub fn ymd(ms: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
-}
-
-// ---- legacy checkpoint rows (read by `memory show` only: no checkpoint is written any more) ----
-
-/// The head line `[host · date · branch@sha7]` of a checkpoint row.
-pub fn head_line(r: &Row) -> String {
-    let sha7 = r.head_sha.as_deref().map_or("-", |s| &s[..7]);
-    format!("[{} · {} · {}@{}]", r.host, ymd(r.occurred_ms), r.branch.as_deref().unwrap_or(UNKNOWN_BRANCH), sha7)
-}
-
-fn checkpoint_lines(line: &mut dyn FnMut(&str), head: &str, c: &Checkpoint, relies: &[String]) {
-    // continuation lines of a multi-line field are indented so they cannot pose as a heading
-    let list = |line: &mut dyn FnMut(&str), name: &str, items: &[String]| {
-        if !items.is_empty() {
-            line(&format!("{name}:"));
-            for it in items {
-                line(&format!("- {}", it.replace('\n', "\n  ")));
-            }
-        }
-    };
-    line(head);
-    line(&format!("Goal: {}", c.goal));
-    list(line, "Changed", &c.changed);
-    if !c.why.is_empty() {
-        line(&format!("Why: {}", c.why.replace('\n', "\n  ")));
-    }
-    if !relies.is_empty() {
-        line(&format!("Relies on: {}", relies.join("; ")));
-    }
-    list(line, "Tried", &c.verified);
-    list(line, "Open", &c.open);
-    list(line, "Next", &c.next);
-}
-
-/// The references of the `Relies on` line of a legacy checkpoint (0017 spec 7, table D): the standing decisions its body refers to that are
-/// live in the row's project now, each with its id and as `#id title` with the title cut to 40; empty when none is left.
-pub fn relies_items(conn: &Connection, r: &Row, now: i64) -> rusqlite::Result<Vec<(i64, String)>> {
-    if r.kind != "checkpoint" {
-        return Ok(Vec::new());
-    }
-    let found = policy::live_standing_titles(conn, &r.project_id, now, &policy::decisions_of(&r.body))?;
-    Ok(found.iter().map(|(id, t)| (*id, format!("#{id} {}", cut(&t.replace('\n', " "), DECISION_TITLE_CHARS)))).collect())
-}
-
-/// A legacy checkpoint row in its old format, nothing cut, with its `Relies on` line resolved at `now` (`membaton show`).
-pub fn checkpoint_block(conn: &Connection, r: &Row, now: i64) -> rusqlite::Result<String> {
-    let mut out = Vec::new();
-    let relies: Vec<String> = relies_items(conn, r, now)?.into_iter().map(|(_, line)| line).collect();
-    checkpoint_lines(&mut |l| out.push(l.to_string()), &head_line(r), &Checkpoint::from_row(r), &relies);
-    Ok(out.join("\n"))
 }
 
 // ---- the document in an injection ----

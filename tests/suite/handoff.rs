@@ -84,6 +84,14 @@ fn ckpt(c: &mut Connection, host: &str, sid: &str, wt: &str, goal: &str, changed
     id
 }
 
+/// `ckpt`'s row as a reference item: what a document's source can name, and a forget or a purge reach, since schema 21.
+#[allow(clippy::too_many_arguments)]
+fn source_item(c: &mut Connection, host: &str, sid: &str, wt: &str, goal: &str, changed: &[&str], open: &[&str], next: &[&str], sources: &[i64], w: i64) -> i64 {
+    let id = ckpt(c, host, sid, wt, goal, changed, open, next, sources, w);
+    c.execute("UPDATE memory SET kind='reference', worktree_id=NULL, thread=id WHERE id=?1", [id]).unwrap();
+    id
+}
+
 /// A document as a pre-0029 migration left it, built directly: worktree "w" holds a goal and three items of the session `A`, and the goal and every item name
 /// the checkpoint `id` as their source (`goal_source` and `source_memory_id`; nothing writes either any more).
 fn migrated_document(c: &mut Connection, id: i64, at: i64) {
@@ -634,7 +642,7 @@ fn a_forget_answer_says_a_document_may_hold_a_copy_whenever_the_bound_project_ha
     rig.two_authors();
     assert_eq!(may(decide("with-document")), json!(true));
     let (project, worktree) = (rig.project.clone(), rig.worktree.clone());
-    let cp = Legacy { changed: &["c"], worktree: &worktree, project: &project, ..Legacy::new("S1", "G", &[]) }.seed(&rig.core.conn(), policy::wall_ms());
+    let cp = Legacy { changed: &["c"], worktree: &worktree, project: &project, ..Legacy::new("S1", "G", &[]) }.seed_item(&rig.core.conn(), policy::wall_ms());
     assert_eq!(may(cp), json!(true));
 }
 
@@ -668,22 +676,22 @@ fn reads_and_writes_by_key_stay_within_the_hook_budget_for_a_full_document_of_24
 // ---- forget, purge, clear against documents; the consumption of closed turns ----
 
 #[test]
-fn a_forget_removes_the_goal_and_items_that_name_its_checkpoint_as_their_source_and_nothing_else() {
-    // a document as a pre-0029 migration left it, built directly: the goal and the items carry the checkpoint's id in both source columns
+fn a_forget_removes_the_goal_and_items_that_name_the_row_as_their_source_and_nothing_else() {
+    // a document as a pre-0029 migration left it, built directly: the goal and the items carry the row's id in both source columns
     let mut d = db();
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
-    let other = ckpt(&mut d.conn, "codex", "S1", "w", "Another old goal", &["another"], &[], &[], &[], T0 + 1);
+    let id = source_item(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
+    let other = source_item(&mut d.conn, "codex", "S1", "w", "Another old goal", &["another"], &[], &[], &[], T0 + 1);
     migrated_document(&mut d.conn, id, T0 + 500);
     let before = doc(&d.conn);
     assert_eq!(before.goal, "Goal X");
     assert!(before.goal_by.as_ref().unwrap().source == Some(id) && before.items.len() == 3 && before.items.iter().all(|i| i.by.source == Some(id)), "{before:?}");
-    // unrelated content: a note of another author with no source, and one that names another checkpoint
+    // unrelated content: a note of another author with no source, and one that names another row
     applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
-    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Item of another checkpoint"), T0 + 1500));
-    d.conn.execute("UPDATE handoff_item SET source_memory_id = ?1 WHERE text = 'Item of another checkpoint'", [other]).unwrap();
-    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &st(), T0 + 2000).unwrap();
+    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Item of another row"), T0 + 1500));
+    d.conn.execute("UPDATE handoff_item SET source_memory_id = ?1 WHERE text = 'Item of another row'", [other]).unwrap();
+    policy::forget(&mut d.conn, "p", Target::Id(id), Trust::User, &st(), T0 + 2000).unwrap();
     let after = doc(&d.conn);
-    assert_eq!((after.goal.as_str(), after.items.len(), texts_of(&after, Section::Agreed)), ("", 2, vec!["Manual note".to_string(), "Item of another checkpoint".to_string()]));
+    assert_eq!((after.goal.as_str(), after.items.len(), texts_of(&after, Section::Agreed)), ("", 2, vec!["Manual note".to_string(), "Item of another row".to_string()]));
     assert_eq!(after.base_rev, before.base_rev, "a cut keeps the content's beginning");
     let last: (String, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed FROM handoff_rev WHERE work_id=(SELECT id FROM handoff WHERE worktree_id='w') ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!(last, ("user".to_string(), 1, 1));
@@ -692,7 +700,7 @@ fn a_forget_removes_the_goal_and_items_that_name_its_checkpoint_as_their_source_
 #[test]
 fn a_purge_clears_every_document_of_the_project_whatever_its_sources_and_nothing_of_another_project() {
     let mut d = db();
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
+    let id = source_item(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
     migrated_document(&mut d.conn, id, T0 + 500);
     applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
     applied(&handoff::edit(&mut d.conn, "p", "w2", &A, &add(Section::Open, "elsewhere"), &ctx(), T0 + 2000).unwrap());
@@ -711,7 +719,7 @@ fn a_purge_clears_every_document_of_the_project_whatever_its_sources_and_nothing
 #[test]
 fn a_purge_plan_is_refused_after_a_same_count_other_document_or_a_new_revision() {
     let mut d = db();
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Goal X", &[], &[], &[], &[], T0);
+    let id = source_item(&mut d.conn, "codex", "S1", "w", "Goal X", &[], &[], &[], &[], T0);
     applied(&put(&mut d.conn, &A, add(Section::Open, "first"), T0 + 1000));
     let plan = policy::purge_plan(&mut d.conn, "p", Target::Id(id), &st(), T0 + 2000).unwrap().unwrap();
     assert_eq!(plan.documents.len(), 1);
@@ -783,7 +791,7 @@ fn a_clear_and_a_purge_consume_the_scopes_earlier_closed_turns_and_no_others() {
     let again = handoff::clear(&mut d.conn, "p", "w", MONTH, T0 + 20).unwrap();
     assert_eq!((again.cleared, again.turns), (false, 1));
     // purge: every closed turn of the project, none of another project's
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "G", &[], &[], &[], &[], T0 + 30);
+    let id = source_item(&mut d.conn, "codex", "S1", "w", "G", &[], &[], &[], &[], T0 + 30);
     let plan = policy::purge_plan(&mut d.conn, "p", Target::Id(id), &st(), T0 + 40).unwrap().unwrap();
     let PurgeOutcome::Done(p) = policy::purge_planned(&mut d.conn, "p", Target::Id(id), &[id], &plan.documents, &st(), T0 + 50).unwrap() else { panic!("done") };
     assert_eq!(p.turns, 1);
@@ -829,12 +837,12 @@ fn a_deleting_edit_on_an_expired_document_restarts_it_and_uses_the_current_reten
 #[test]
 fn a_forget_on_an_expired_document_wipes_it_with_the_settings_retention() {
     let mut d = db();
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
+    let id = source_item(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
     migrated_document(&mut d.conn, id, T0 + 500);
     applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
     let late = T0 + 31 * D;
     walk(&d.conn, late);
-    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &days(7), late).unwrap();
+    policy::forget(&mut d.conn, "p", Target::Id(id), Trust::User, &days(7), late).unwrap();
     let now = doc(&d.conn);
     assert!(now.is_empty(), "the note of another author is not revived: {now:?}");
     assert_eq!((now.base_rev, now.expires_ms - now.updated_ms), (now.revision, 7 * D));
@@ -1041,7 +1049,7 @@ fn a_migration_creates_no_document_whatever_the_checkpoints_and_task_heads_and_r
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("20"));
     let held = |c: &Connection| ["Task one", "Task closed", "Held work"].map(|t| n(c, &format!("SELECT expires_ms FROM memory WHERE title = '{t}'")));
     let released = held(&c);
-    assert_eq!(n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", policy::HELD_EXPIRES)), 0, "no row keeps the sentinel");
+    assert_eq!(n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", db::HELD_EXPIRES)), 0, "no row keeps the sentinel");
     assert!(released.iter().all(|e| *e >= at_ms + MONTH), "each held head is released to max(its deadline, now + retention): {released:?}");
     assert_eq!(n(&c, "SELECT expires_ms FROM memory WHERE title = 'Finished'"), at_ms + 3000 + MONTH, "a finished checkpoint keeps its own expiry");
     drop(c);
@@ -1078,7 +1086,7 @@ fn the_migration_takes_one_backup_releases_held_heads_changes_no_other_checkpoin
     assert_eq!(snapshot(&c), before, "no checkpoint changed identity or state, no marker row changed");
     // spec 6 Removed: the task objects are dropped and the protected sentinel is released in that transaction, to max(the head's own deadline, :now + retention)
     assert_eq!(n(&c, "SELECT count(*) FROM sqlite_master WHERE name IN ('task', 'memory_range', 'memory_task')"), 0);
-    assert_eq!(n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", policy::HELD_EXPIRES)), 0, "no row keeps the sentinel");
+    assert_eq!(n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", db::HELD_EXPIRES)), 0, "no row keeps the sentinel");
     let released = n(&c, "SELECT expires_ms FROM memory WHERE title = 'A'");
     assert!(released >= deadline && released >= at_ms + MONTH, "released to max(deadline {deadline}, now + retention): {released}");
     assert_eq!(n(&c, "SELECT expires_ms FROM memory WHERE title = 'B'"), at_ms + 10 + MONTH, "a finished checkpoint keeps its own expiry");
@@ -1359,11 +1367,11 @@ fn memory_off_and_clear_reach_an_ended_work() {
 
 #[test]
 fn forget_and_purge_reach_an_ended_work_and_prune_deletes_it() {
-    let source = |c: &mut Connection| ckpt(c, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
+    let source = |c: &mut Connection| source_item(c, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
     let mut d = db();
     let id = source(&mut d.conn);
     let (ended, current) = an_ended_work_beside_a_current_one(&mut d.conn, "p", "w", Some(id), T0 + 500);
-    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &st(), T0 + 2000).unwrap();
+    policy::forget(&mut d.conn, "p", Target::Id(id), Trust::User, &st(), T0 + 2000).unwrap();
     assert_eq!((held(&d.conn, ended), held(&d.conn, current)), ((String::new(), 0), (String::new(), 1)));
 
     let mut d = db();

@@ -21,7 +21,7 @@ pub struct Hit {
     pub seq: i64,
     pub title: String,
     pub kind: String,
-    /// The stored body (a checkpoint's is JSON).
+    /// The stored body.
     pub body: String,
     /// The time `since` filters by.
     pub occurred_ms: i64,
@@ -32,8 +32,6 @@ pub struct Hit {
 pub struct Filter<'a> {
     /// Empty: every kind. Unknown kinds match nothing.
     pub kinds: &'a [&'a str],
-    /// `scope = worktree`: the items of the project and the checkpoints of this worktree.
-    pub worktree_id: Option<&'a str>,
     /// `occurred_ms >= since_ms`.
     pub since_ms: Option<i64>,
 }
@@ -44,16 +42,17 @@ impl Filter<'_> {
         let ks: Vec<String> = self
             .kinds
             .iter()
-            .filter_map(|k| crate::policy::KINDS.iter().find(|n| *n == k))
+            .filter_map(|k| crate::policy::ITEM_KINDS.iter().find(|n| *n == k))
             .map(|n| format!("'{n}'"))
             .collect();
         let kinds = match (self.kinds.is_empty(), ks.is_empty()) {
             (true, _) => String::new(),
-            (false, true) => " AND 0".into(),
+            // not a constant false: a query pinned to an index would have no plan
+            (false, true) => " AND m.kind = ''".into(),
             (false, false) => format!(" AND m.kind IN ({})", ks.join(",")),
         };
         format!(
-            "{OUTER} AND (:wt IS NULL OR m.kind <> 'checkpoint' OR m.worktree_id = :wt) AND (:since IS NULL OR m.occurred_ms >= :since){kinds}"
+            "{OUTER} AND (:since IS NULL OR m.occurred_ms >= :since){kinds}"
         )
     }
 }
@@ -120,7 +119,6 @@ fn collect(conn: &Connection, sql: &str, p: &Params, f: &Filter, more: &[(&str, 
     let mut args = vec![
         (":project", &p.project_id as &dyn rusqlite::ToSql),
         (":now", &p.now_ms),
-        (":wt", &f.worktree_id),
         (":since", &f.since_ms),
     ];
     let limit = p.limit as i64;
@@ -151,7 +149,7 @@ const RRF_K: f64 = 60.0;
 /// The search of `memory_recall`: `query` and the further wordings `also` of the same question, at most `p.limit` rows and whether more
 /// are left. Each wording is searched alone; the first [`JOINED`] of each are joined by the sum of 1 / (60 + rank), ties by the best rank,
 /// then the newer. A wording that is one clear code identifier (U185) finds only the rows that hold it as a whole token (the same SQL
-/// exactness as the ranking, so a checkpoint's plain fields count), and a `query` that is one ignores `also`.
+/// exactness as the ranking), and a `query` that is one ignores `also`.
 pub fn recall(conn: &Connection, query: &str, also: &[String], p: &Params, f: &Filter) -> rusqlite::Result<(Vec<Hit>, bool)> {
     let exact = |q: &str| bigram::single_identifier(q).is_some();
     let also = if exact(query) { &[] } else { also };
@@ -240,7 +238,7 @@ mod tests {
         let plan: Vec<String> = c
             .prepare(&sql)
             .unwrap()
-            .query_map(rusqlite::named_params! {":q": "x", ":project": "p", ":now": 0, ":wt": None::<String>, ":since": None::<i64>, ":limit": 5, ":ids": None::<String>}, |r| r.get(3))
+            .query_map(rusqlite::named_params! {":q": "x", ":project": "p", ":now": 0, ":since": None::<i64>, ":limit": 5, ":ids": None::<String>}, |r| r.get(3))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();

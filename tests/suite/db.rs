@@ -457,7 +457,7 @@ fn schema_4_closures_reduce_to_direct_provenance_phase_by_phase() {
     assert_eq!(held(&c, i("Q")).len(), 13);
 
     // phase 3: per checkpoint one missing-source anchor per topic, every row naming an existing source, at most 10 ghosts
-    db::trim_missing_sources(&c, None).unwrap();
+    db::trim_missing_sources(&c).unwrap();
     let trimmed = source_rows(&c);
     let naming_existing = |s: &Sources| -> Sources { s.iter().filter(|r| existing.contains(&r.1)).cloned().collect() };
     assert_eq!(naming_existing(&trimmed), naming_existing(&reduced), "rows naming existing sources are never removed");
@@ -705,15 +705,15 @@ fn the_source_check_judges_every_row_as_before_and_looks_each_ancestor_up_by_key
     for id in [s0, f, u, v, z, w, l1, l2, y, y2, none, m, r, q] {
         let state: String = c.query_row("SELECT state FROM memory WHERE id = ?1", [id], |r| r.get(0)).unwrap();
         let expected = matches!(state.as_str(), "active" | "superseded") && !old(id);
-        assert_eq!(policy::eligible_source(&c, "p", id).unwrap().is_some(), expected, "row {id} ({state})");
+        assert_eq!(db::eligible_source(&c, "p", id).unwrap().is_some(), expected, "row {id} ({state})");
     }
     // the rows that matter: behind a forgotten root nothing stands (even after a limit eviction below it); no ancestor, a missing one,
     // a limit eviction alone and an unrelated chain are sources
-    let ok = |id: i64| policy::eligible_source(&c, "p", id).unwrap().is_some();
+    let ok = |id: i64| db::eligible_source(&c, "p", id).unwrap().is_some();
     assert!(!ok(u) && !ok(z), "behind the forgotten root");
     assert!(ok(s0) && ok(none) && ok(m) && ok(w) && ok(y2) && ok(q), "no ancestor, a missing one, the diamond, an unrelated chain");
     // the plan: the recursive ancestors first, each looked up by the primary key; the memory table is never scanned for forgotten rows
-    let plan = plan(&c, &policy::forgotten_ancestor_sql().replace(":id", "5"));
+    let plan = plan(&c, &db::forgotten_ancestor_sql().replace(":id", "5"));
     assert!(plan.contains("SEARCH a USING INTEGER PRIMARY KEY") && !plan.contains("SCAN a"), "{plan}");
 }
 
@@ -3398,9 +3398,17 @@ fn schema_20_migrates_to_21_taking_the_checkpoints_and_keeping_everything_else()
         assert_eq!(count(&c, &format!("SELECT count(*) FROM {t} WHERE memory_id IN {CKPT_21}")), 1, "setup: {t}");
     }
     assert_eq!(count(&c, &format!("SELECT (SELECT count(*) FROM handoff_item WHERE source_memory_id IN {CKPT_21}) + (SELECT count(*) FROM handoff WHERE goal_source IN {CKPT_21})")), 2);
+    // the ids handed out so far: a deleted checkpoint's id is never used again
+    const SEQUENCES: &str = "SELECT json_array(name, seq) FROM sqlite_sequence WHERE name<>'memory_source' ORDER BY name";
+    let sequences = strings(&c, SEQUENCES);
+    assert!(!sequences.is_empty(), "setup: sqlite_sequence");
+    // no statistics before the step, so those after it are its own refresh
+    c.execute_batch("DELETE FROM sqlite_stat1").unwrap();
     drop(c);
     let mut c = db::open(&p).unwrap();
     assert_21(&c, &dir);
+    assert!(count(&c, "SELECT count(*) FROM sqlite_stat1 WHERE tbl='memory'") > 0, "step 21 refreshes the statistics");
+    assert_eq!(strings(&c, SEQUENCES), sequences);
     let objects = |c: &Connection| strings(c, "SELECT json_array(type, name, tbl_name, sql) FROM sqlite_master WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type, name");
     assert_eq!(objects(&c), objects(&db::open(&dir.path().join("fresh.db")).unwrap()));
     assert_eq!(survivors(&c, &of), before);
@@ -3442,8 +3450,24 @@ fn the_oldest_schema_and_schema_14_reach_21_in_one_open() {
             (strings(&c, ITEMS), entries)
         };
         assert!(!items.is_empty(), "setup {from}");
+        // a copy taken to schema 20 says what every row must be after step 21, and what a search of each item's title finds
+        let apart = TempDir::new("m21-at20");
+        let at_20 = apart.path().join("at20.db");
+        std::fs::copy(&p, &at_20).unwrap();
+        let c20 = db::open_at_20(&at_20, None).unwrap();
+        let of = tables_of(&c20);
+        let words: Vec<(String, String)> = c20.prepare("SELECT project_id, title FROM memory WHERE kind<>'checkpoint' ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        let found = |c: &Connection| -> Vec<Vec<i64>> {
+            words.iter().map(|(project_id, w)| membaton::search::search(c, w, &membaton::search::Params { project_id, now_ms: 0, limit: 10 }).unwrap().iter().map(|h| h.id).collect()).collect()
+        };
+        // the clock's mark is each open's own
+        let kept_rows = |c: &Connection| -> Vec<String> { survivors(c, &of).into_iter().filter(|r| !r.starts_with("meta:'high_water_ms'")).collect() };
+        let (before, hits) = (kept_rows(&c20), found(&c20));
+        assert!(hits.iter().any(|f| !f.is_empty()), "setup {from}: {hits:?}");
+        drop(c20);
         let c = db::open(&p).unwrap();
         assert_21(&c, &dir);
+        assert_eq!((kept_rows(&c), found(&c)), (before, hits), "from {from}");
         assert_eq!(strings(&c, ITEMS), items, "from {from}");
         if from == 14 {
             assert_eq!(strings(&c, "SELECT json_array(id, section, text) FROM handoff_item ORDER BY id"), entries);
@@ -3476,6 +3500,15 @@ fn schema_21_stopped_before_any_statement_or_losing_a_row_leaves_20_whole_and_th
     let c = Connection::open(&p).unwrap();
     assert_eq!(dump(&c), before);
     c.execute_batch("DROP TRIGGER lose").unwrap();
+    // the key check: a row that points at no memory rolls the step back too
+    c.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO item_shown(host, session_id, memory_id) VALUES ('claude','idle',999999)").unwrap();
+    let before = dump(&c);
+    drop(c);
+    let e = db::open(&p).unwrap_err().to_string();
+    assert!(e.contains("schema 21 would lose or orphan rows") && e.ends_with("1 dangling keys"), "{e}");
+    let c = Connection::open(&p).unwrap();
+    assert_eq!(dump(&c), before);
+    c.execute_batch("DELETE FROM item_shown WHERE memory_id=999999").unwrap();
     drop(c);
     assert_21(&db::open(&p).unwrap(), &dir);
 }

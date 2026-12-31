@@ -622,9 +622,8 @@ pub mod m2c;
 
 // ---- part 2 helpers ----
 
-use membaton::policy::{self, DecisionInput, ForgetOutcome, Origin, Outcome, Row, Target, Trust};
+use membaton::policy::{self, DecisionInput, Origin, Outcome, Row, Trust};
 use membaton::scope::GitState;
-use membaton::settings::Settings;
 
 pub const T0: i64 = 1_800_000_000_000;
 pub const H: i64 = policy::HOUR;
@@ -704,6 +703,13 @@ impl<'a> Legacy<'a> {
     pub fn new(session: &'a str, goal: &'a str, sources: &'a [i64]) -> Legacy<'a> {
         Legacy { session, goal, changed: &[], why: "", open: &[], next: &[], sources, event_id: None, worktree: "w", project: "p", host: "codex", branch: "main", expires_ms: None }
     }
+    /// The same row as a reference item of its project, which is what a database holds since schema 21: the load fixtures and the tests of what
+    /// stays with every row seed it so.
+    pub fn seed_item(&self, conn: &Connection, w: i64) -> i64 {
+        let id = self.seed(conn, w);
+        conn.execute("UPDATE memory SET kind='reference', worktree_id=NULL, thread=id WHERE id=?1", [id]).unwrap();
+        id
+    }
     pub fn seed(&self, conn: &Connection, w: i64) -> i64 {
         let body = serde_json::json!({"changed": self.changed, "why": self.why, "verified": [], "open": self.open, "next": self.next}).to_string();
         let text = [self.changed.join("\n"), self.why.to_string(), self.open.join("\n"), self.next.join("\n")].join("\n");
@@ -730,14 +736,6 @@ impl<'a> Legacy<'a> {
 /// `Legacy::new(session, goal, sources).seed(conn, w)`.
 pub fn seed_cp(conn: &Connection, session: &str, goal: &str, sources: &[i64], w: i64) -> i64 {
     Legacy::new(session, goal, sources).seed(conn, w)
-}
-
-/// A one-step forget as before 0012: a plan (0012 spec 5) is confirmed at once with its token.
-pub fn forget_confirmed(conn: &mut Connection, project: &str, t: Target, trust: Trust, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
-    match policy::forget(conn, project, t, trust, None, s, w)? {
-        ForgetOutcome::Plan { token, .. } => policy::forget(conn, project, t, trust, Some(&token), s, w),
-        o => Ok(o),
-    }
 }
 
 /// (id, revision) of a successful write.
