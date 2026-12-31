@@ -90,7 +90,7 @@ None of M, H and E came through and the owner ruled T out, so 4.4 applied: the o
    | 16 | 24 | 16 | 8 | 1 |
    | 20, about what 6.2 shows | 7 | 4 | 2 | 0 |
 
-   times in 100 an arm comes through. So at the light rate of the first cases the light mark decides almost alone, and the likely word is "none". The new mix holds fewer of the kind that gave half of those light faults (`n6`), but nobody has measured by how much that helps. Whether the light mark stays is asked with the approval of the runs, before the first call. Like the first screen this one sorts out and proves nothing.
+   times in 100 an arm comes through. So at the light rate of the first cases the light mark decides almost alone, and the likely word is "none". The new mix holds fewer of the kind that gave half of those light faults (`n6`), but nobody has measured by how much that helps. The owner was told so and keeps the light mark ([U362](../../specs/decisions.md#u362)). Like the first screen this one sorts out and proves nothing.
 
 ## 7. What it cannot show
 
