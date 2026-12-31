@@ -27,7 +27,7 @@ struct Two {
     tb: PathBuf,
 }
 
-fn ses(lab: &Lab, host: Host, sid: &str) -> Session {
+pub(crate) fn ses(lab: &Lab, host: Host, sid: &str) -> Session {
     scope::load_session(&lab.core.conn(), host, sid).unwrap().unwrap()
 }
 
@@ -1050,7 +1050,7 @@ fn finished(changed: &[&str]) -> Step {
 }
 
 /// (who ended it, its goal) of a work.
-fn state_of(lab: &Lab, id: i64) -> (Option<String>, String) {
+pub(crate) fn state_of(lab: &Lab, id: i64) -> (Option<String>, String) {
     lab.core.conn().query_row("SELECT ended_by, goal FROM handoff WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
 }
 
@@ -1402,7 +1402,7 @@ fn said(texts: &[&str]) -> Value {
     texts.iter().map(|t| json!({"quote": "", "step": "", "text": t})).collect()
 }
 
-fn entry(lab: &Lab, text: &str) -> i64 {
+pub(crate) fn entry(lab: &Lab, text: &str) -> i64 {
     lab.n(&format!("SELECT id FROM handoff_item WHERE text='{text}'"))
 }
 
@@ -5421,7 +5421,7 @@ fn an_outcome_that_is_rolled_back_leaves_no_mark() {
 // ---- 0071: the document shown first, a stop of the daemon and the vendor notice ----
 
 /// Runs `f` when the daemon reaches `stage` for the `nth` time, from 0.
-fn when(lab: &Lab, stage: &'static str, nth: usize, f: impl Fn(&membaton::core::Core) + Send + Sync + 'static) {
+pub(crate) fn when(lab: &Lab, stage: &'static str, nth: usize, f: impl Fn(&membaton::core::Core) + Send + Sync + 'static) {
     let (core, n) = (std::sync::Arc::downgrade(&lab.core), std::sync::atomic::AtomicUsize::new(0));
     lab.core.summarizer.set_test_probe(std::sync::Arc::new(move |at: &str| {
         if at == stage && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == nth {

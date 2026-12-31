@@ -53,6 +53,7 @@ mod scope;
 mod search;
 mod session_off;
 mod settings;
+mod settled;
 mod setup;
 mod standing;
 mod standing_review;
