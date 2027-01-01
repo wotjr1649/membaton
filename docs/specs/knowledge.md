@@ -2,7 +2,7 @@
 
 The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U246](decisions.md#u246).
 
-**Status: T1, T2 and T3 are built; what T2 still has to show stands in the [status of 0088](../changes/0088-rest-of-t2/status.md). T4 is built but for the verdict of E11, whose place is the [status of 0089](../changes/0089-rest-of-t4/status.md); T5 is not ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)).** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1 and T2. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
+**Status: T1, T2 and T3 are built; what T2 still has to show stands in the [status of 0088](../changes/0088-rest-of-t2/status.md). T4 is built and its scenarios are met ([status of 0089](../changes/0089-rest-of-t4/status.md)); T5 is not built ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)).** Built are the kinds, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1 and T2. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
 
 ## Units
 
