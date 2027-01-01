@@ -25,6 +25,8 @@ pub struct Call {
     pub after_forget: bool,
     /// Its answer begins a work, and no session began one of its own.
     pub new_work: bool,
+    /// The work that its answer says is done.
+    pub done: Option<i64>,
 }
 
 /// What an event may do to the work of a held turn (summarizer-runs, the retry unit: a `handoff_edit`, a session's binding, a summary
@@ -54,6 +56,8 @@ pub struct RowM {
     pub marks: BTreeSet<usize>,
     pub closed: bool,
     closed_at: Option<i64>,
+    /// The close time that the row holds: what a summary's position is made of.
+    stamp: i64,
     /// When the row came to be, and whether its close was a stand-in's, whose time is only known to lie from then on (summarizer-runs,
     /// paths and closure: the last activity, never before the capture).
     pub captured_at: i64,
@@ -74,6 +78,9 @@ pub struct Causes {
     pub must_consume: Vec<Key>,
     pub purged: Option<usize>,
     pub cleared: Option<usize>,
+    pub cleared_work: Option<i64>,
+    /// The session that a prompt of this event is of.
+    pub prompted: Option<usize>,
     pub off: Option<usize>,
     pub pruned: bool,
     /// (session, mark): a row of the session must hold the mark now.
@@ -91,6 +98,15 @@ pub struct Ledger {
     pub purged: Vec<(usize, Vec<usize>)>,
     /// The works that the user ended, and when.
     pub ended: Vec<(i64, i64)>,
+    /// Per work, the position of the last summary that said it is done: the close time and number of its last turn.
+    done_at: BTreeMap<i64, (i64, i64)>,
+    /// The works that are said to be done and not ended, and those that a summary ended, with when.
+    marked: BTreeSet<i64>,
+    summed: BTreeMap<i64, i64>,
+    /// The rows after the last event: whether closed, and the work.
+    before: BTreeMap<Key, (bool, Option<i64>)>,
+    /// The sessions whose host process ended: their open turns may hold no end up.
+    pub dead: [bool; 4],
     /// The sessions that a call of the current summary event summarized.
     pub summarized: BTreeSet<usize>,
     log_seen: i64,
@@ -102,7 +118,7 @@ pub struct Ledger {
 
 impl Default for Ledger {
     fn default() -> Ledger {
-        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), log_seen: 0, drain: None, turns: 0, probes: 0 }
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], log_seen: 0, drain: None, turns: 0, probes: 0 }
     }
 }
 
@@ -110,12 +126,13 @@ impl Ledger {
     /// Reads the turn rows and keeps those that are gone for `judge`.
     pub fn note_rows(&mut self, w: &World, m: &mut Model) {
         let conn = w.core.conn();
-        let mut st = conn.prepare("SELECT session_id, turn, coalesce(prompt,''), coalesce(answer,''), closed_ms IS NOT NULL, work_id, retry_unit, quiet FROM turn").unwrap();
-        type Read = (String, i64, String, String, bool, Option<i64>, Option<i64>, bool);
+        let mut st = conn.prepare("SELECT session_id, turn, coalesce(prompt,''), coalesce(answer,''), closed_ms, work_id, retry_unit, quiet FROM turn").unwrap();
+        type Read = (String, i64, String, String, Option<i64>, Option<i64>, Option<i64>, bool);
         let rows: Vec<Read> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap().map(Result::unwrap).collect();
         let mut seen = BTreeSet::new();
         let mut units: BTreeMap<i64, u32> = BTreeMap::new();
-        for (id, turn, prompt, answer, closed, work, unit, quiet) in rows {
+        for (id, turn, prompt, answer, stamp, work, unit, quiet) in rows {
+            let closed = stamp.is_some();
             let Some(s) = w.ses.iter().position(|x| x.id == id) else { continue };
             if quiet {
                 m.stats.add("a turn that read another project");
@@ -129,7 +146,7 @@ impl Ledger {
             texts.extend(marks(&answer));
             let row = self.rows.entry(key).or_insert_with(|| {
                 self.turns += 1;
-                RowM { marks: texts.clone(), closed: false, closed_at: None, captured_at: m.clock.now, moved_at: m.clock.now, stood_in: false, work, cwd: w.ses[s].cwd, malformed: None }
+                RowM { marks: texts.clone(), closed: false, closed_at: None, stamp: 0, captured_at: m.clock.now, moved_at: m.clock.now, stood_in: false, work, cwd: w.ses[s].cwd, malformed: None }
             });
             if row.marks != texts {
                 if row.malformed.take().is_some() {
@@ -153,6 +170,9 @@ impl Ledger {
                 }
                 row.work = work;
                 row.moved_at = if work.is_some() { m.clock.now } else { 0 };
+            }
+            if let Some(at) = stamp {
+                row.stamp = at;
             }
             if closed && !row.closed {
                 row.closed = true;
@@ -210,6 +230,56 @@ impl Ledger {
         let now_works: BTreeMap<Key, (BTreeSet<usize>, Option<i64>, usize)> = self.rows.iter().map(|(k, r)| (*k, (r.marks.clone(), r.work, r.cwd))).chain(gone.iter().map(|(k, r)| (*k, (r.marks.clone(), r.work, r.cwd)))).collect();
         let held_by = |x: &Call, k: &Key| now_works.get(k).is_some_and(|r| !r.0.is_disjoint(&x.marks));
         let moved = |x: &Call| x.snapshot.iter().any(|(k, before)| held_by(x, k) && now_works[k].1 != *before);
+        for x in c.calls.iter().filter(|x| x.outcome == Outcome::Applied) {
+            let Some(work) = x.done else { continue };
+            // the close time and number of the last turn of the group
+            let last = self.rows.iter().chain(gone.iter().map(|(k, r)| (k, r))).filter(|(k, r)| r.closed && !r.marks.is_disjoint(&x.marks) && applied(k.0) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale")).map(|(k, r)| (r.stamp, k.1)).max();
+            if let Some(at) = last {
+                let there = self.done_at.entry(work).or_insert(at);
+                *there = (*there).max(at);
+            }
+        }
+        // the works as they stand now: id, said to be done, who ended it and when
+        let works: BTreeMap<i64, (bool, Option<String>, Option<i64>)> = {
+            let conn = w.core.conn();
+            let mut st = conn.prepare("SELECT id, done_ms IS NOT NULL, ended_by, ended_ms FROM handoff").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).unwrap().map(Result::unwrap).collect()
+        };
+        let by_summary = |x: &(bool, Option<String>, Option<i64>)| x.1.as_deref() == Some("summarizer");
+        // a summary's end that went with its work, or that the user made theirs, or that was taken back
+        let pruned_summed: Vec<i64> = self.summed.keys().copied().filter(|id| !works.contains_key(id)).collect();
+        for &id in self.summed.keys() {
+            if works.get(&id).is_some_and(|x| x.2.is_none()) && c.prompted.is_some() {
+                m.stats.add("state: a prompt brought an ended work back");
+            }
+        }
+        for (&id, x) in works.iter().filter(|(id, x)| by_summary(x) && !self.summed.contains_key(id)) {
+            m.stats.add("state: a work ended by its summary");
+            if self.marked.contains(&id) {
+                m.stats.add("state: a work ended at a later look");
+            }
+            // no session has an open or waiting turn on it in its worktree (storage, end and restore)
+            let on: Vec<(String, i64, bool)> = {
+                let conn = w.core.conn();
+                let mut st = conn.prepare("SELECT t.session_id, t.turn, t.closed_ms IS NOT NULL FROM turn t JOIN handoff h ON h.id = t.work_id AND h.worktree_id = coalesce(t.stop_worktree, t.worktree_id) WHERE h.id = ?1").unwrap();
+                st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+            };
+            for (sid, turn, closed) in on {
+                let Some(s) = w.ses.iter().position(|y| y.id == sid) else { continue };
+                // a session counts as ended by its process, or without one by twelve times the idle interval of silence
+                let live = !self.dead[s] && w.w - w.ses[s].last.get() < HOUR;
+                let holds = if closed { self.before.get(&(s, turn)).is_some_and(|b| b.0) && !self.dead[s] } else { live };
+                if holds {
+                    m.fail("work", format!("a summary's end of work {id} (ended at {:?}) came while the turn row {:?} (closed: {closed}) holds it up", x.2, (s, turn)));
+                }
+            }
+        }
+        self.marked = works.iter().filter(|(_, x)| x.0 && x.2.is_none()).map(|(&id, _)| id).collect();
+        if self.rows.values().any(|r| r.work.is_some_and(|id| self.marked.contains(&id))) {
+            m.stats.add("state: an end held up by a turn");
+        }
+        // when each end by a summary that stood before this event came
+        let summed = std::mem::replace(&mut self.summed, works.iter().filter(|(_, x)| by_summary(x)).map(|(&id, x)| (id, x.2.unwrap())).collect());
         for (k, r) in &gone {
             let (s, closed) = (k.0, r.closed);
             let held = |o: Outcome| c.calls.iter().any(|x| x.outcome == o && !r.marks.is_empty() && r.marks.is_subset(&x.marks));
@@ -224,6 +294,8 @@ impl Ledger {
                 && !m.clock.pending();
             // prune of the user's ended work: the closed rows of it that were captured before the end, once its grace has passed
             let of_ended = c.pruned && self.ended.iter().any(|&(id, at)| r.work == Some(id) && r.captured_at < at && now >= at + GRACE);
+            // prune of a work that its summary ended: the rows closed at or before the position that the summary said
+            let of_summed = c.pruned && r.work.is_some_and(|id| summed.get(&id).is_some_and(|&at| now >= at + GRACE) && self.done_at.get(&id).is_some_and(|&p| (r.stamp, k.1) <= p));
             // both within one event, a check that looks more than once
             let twice: Vec<&Call> = c.calls.iter().filter(|x| x.outcome != Outcome::Other && !r.marks.is_empty() && r.marks.is_subset(&x.marks)).collect();
             let second = second || twice.windows(2).any(|w| w.iter().all(|x| x.outcome == Outcome::Malformed && !moved(x)) && w[0].marks == w[1].marks);
@@ -241,8 +313,12 @@ impl Ledger {
                 "clear"
             } else if closed && old {
                 "retention"
+            } else if closed && c.cleared_work.is_some() && r.work == c.cleared_work {
+                "clear of one work"
             } else if closed && of_ended {
                 "prune of its work"
+            } else if closed && of_summed {
+                "prune of a work its summary ended"
             } else if r.marks.is_empty() {
                 "no eligible text"
             } else {
@@ -268,6 +344,23 @@ impl Ledger {
                 m.fail("R3", format!("an applied answer held the turn row {k:?} and left it, so a second one can take it"));
             }
         }
+        for (k, r) in &self.rows {
+            let (was_closed, was_on) = self.before.get(k).copied().unwrap_or_default();
+            if r.closed && c.cleared_work.is_some() && r.work == c.cleared_work {
+                m.fail("R3", format!("a clear of one work left its closed turn {k:?}"));
+            }
+            if let Some(id) = was_on.filter(|id| was_closed && pruned_summed.contains(id)) {
+                if self.done_at.get(&id).is_some_and(|&p| (r.stamp, k.1) <= p) {
+                    m.fail("R3", format!("the prune of work {id} left the turn row {k:?}, closed at or before the position of the summary that ended it"));
+                } else {
+                    m.stats.add("state: a turn closed after the end of its work at a prune");
+                }
+            }
+        }
+        if c.cleared_work.is_some() && self.rows.values().any(|r| r.closed && r.work.is_some()) {
+            m.stats.add("state: another work's turn waiting at a clear of one work");
+        }
+        self.before = self.rows.iter().map(|(k, r)| (*k, (r.closed, r.work))).collect();
         // a summary that begins a work takes the held turns of that session that have the work of the ones it summarized
         for call in c.calls.iter().filter(|x| x.new_work && x.outcome == Outcome::Applied) {
             for (k, before) in &call.snapshot {

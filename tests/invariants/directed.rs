@@ -78,6 +78,23 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("words of another project in an entry", false, vec![Start(0, 0), Host(0), Start(2, 0), Upsert(2, 0, 0), Prompt(0, 1), ReadOther(0), Edit(0, 3, 0)]),
         // the Stop of the turn comes again with another answer while the summary of the first one is out
         ("an answer that changes in the call", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Write, 3, vec![LateAnswer(0)]), Later(0, 10), Summ(Say::Write, 0, vec![])]),
+        // a summary says that the work is done: it ends with that outcome, a prompt brings it back, and it ends once more
+        ("a work its summary ends and a prompt brings back", false, vec![Start(0, 0), Edit(0, 0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Done, 0, vec![]), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Skip, 0, vec![])]),
+        ("prune of a work its summary ended", false, vec![Start(0, 0), Edit(0, 0, 3), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Done, 0, vec![]), Backends(false), Later(2, 7), Prune, Later(1, 19), Later(1, 19), Prune]),
+        ("an end that a turn holds up", false, vec![Start(0, 0), Start(1, 0), Edit(0, 0, 0), Prompt(0, 0), Stop(0, true), Prompt(1, 0), Later(0, 10), Summ(Say::Done, 0, vec![]), Off(1), Summ(Say::Skip, 0, vec![])]),
+        // the other session counts as ended, by its process or by hours of silence, so its open turn holds nothing up. A stand-in
+        // closes it later and keeps the time of its last activity: after the end's position, or before it
+        (
+            "a turn closed after the end of its work",
+            false,
+            vec![Start(0, 0), Start(1, 0), Edit(0, 0, 0), Prompt(0, 0), Stop(0, true), Later(0, 1), Prompt(1, 0), Later(0, 10), HostEnds(1), Summ(Say::Done, 0, vec![]), Later(1, 1), Summ(Say::Fail, 0, vec![]), Backends(false), Later(2, 7), Prune, Later(1, 19), Later(1, 19), Prune],
+        ),
+        (
+            "a turn that a stand-in closes before the end of its work",
+            false,
+            vec![Start(0, 0), Start(1, 0), Edit(0, 0, 0), Prompt(0, 0), Later(0, 0), Prompt(1, 0), Host(1), Later(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Done, 3, vec![HostEnds(1)]), Later(0, 10), Summ(Say::Fail, 0, vec![]), Backends(false), Later(2, 7), Prune, Later(1, 19), Later(1, 19), Prune],
+        ),
+        ("a clear of one work", false, vec![Start(0, 0), Start(1, 0), Edit(0, 4, 0), Edit(1, 4, 0), Prompt(0, 0), Stop(0, true), Prompt(1, 0), Stop(1, true), ClearWork(0, 0)]),
         ("a prompt overtaken", false, vec![Start(0, 0), Prompt(0, 0), Overtaken(0), Stop(0, true)]),
         ("a retry unit and a newer turn", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![]), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![])]),
         ("a retry unit whose answer changes", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![]), LateAnswer(0), Later(0, 10), Summ(Say::Malformed, 0, vec![])]),

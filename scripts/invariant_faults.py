@@ -111,7 +111,7 @@ fault(14, "R2", "policy.rs",
       "memory_get of an id gives an item of another project as if it were the session's own.",
       r'"m.project_id = ?1 AND m.id = ?2"',
       r'"?1 IS NOT NULL AND m.id = ?2"',
-      behind="src/policy.rs chain_for reads the chain of the id within the project")
+      behind="src/policy.rs chain_for, and resolve for a forget, read the chain of the id within the project")
 
 # 15: user types the name of Q in a P session; CLI project close in Q; recall with project Q, or memory_get of a Q id
 fault(15, "R2", "elsewhere.rs",
@@ -296,6 +296,25 @@ fault(42, "R4", "handoff.rs",
       r'ORDER BY h.revision DESC LIMIT ?4"',
       r'ORDER BY h.revision DESC, h.id DESC LIMIT ?4"', equivalent=True)
 
+# 43 to 45 were written after the test, for review 8 (M1, L1): their catches show less than those above.
+# 43: a summary says that a work is done while another session's turn is open and its host gone; the turn closes later; prune
+fault(43, "R3", "handoff.rs",
+      "A prune of a work that its summary ended also takes the turns closed after the summary's position.",
+      r"CASE h.ended_by WHEN 'summarizer' THEN",
+      r"CASE h.ended_by WHEN 'nobody' THEN")
+
+# 44: two works with a waiting turn each; clear one of them
+fault(44, "R3", "summarizer/turn.rs",
+      "A clear of one work consumes the closed turns of every work.",
+      r'format!("work_id = {id} AND ?1 IS NOT NULL")',
+      r'format!("{id} IS NOT NULL AND ?1 IS NOT NULL")')
+
+# 45: a summary says that a work is done while another session has a turn open on it
+fault(45, "R3", "handoff.rs",
+      "A work that is said to be done ends while a turn holds it up.",
+      "if turn::held_up(core, conn, work, None, others)? {",
+      "if turn::held_up(core, conn, work, None, others)? && now < 0 {")
+
 
 ROOT = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=Path(__file__).resolve().parent,
                            check=True, capture_output=True, text=True).stdout.strip())
@@ -384,6 +403,7 @@ def run(faults, head, results, timeout):
         env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"), RUST_TEST_THREADS="8",
                    MEMBATON_TEST_HOME=str(work / "home"))
         env.pop("MEMBATON_TEST_SEEDS", None)
+        env.pop("MEMBATON_TEST_LENGTH", None)
         with results.open("a", encoding="utf-8") as log:
             def say(row):
                 log.write(json.dumps(row) + "\n")

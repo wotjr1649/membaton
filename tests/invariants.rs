@@ -54,7 +54,8 @@ fn event(r: &mut Rng, nested: bool) -> Ev {
         20..=21 => Ev::Purge(r.below(4), x),
         22..=23 => Ev::Off(s),
         24..=28 => Ev::Edit(s, r.below(6), x),
-        29..=30 => Ev::Clear(r.below(4)),
+        29 => Ev::Clear(r.below(4)),
+        30 => Ev::ClearWork(r.below(4), x),
         31..=32 => Ev::Tick,
         33..=35 => Ev::Later(r.below(4), x),
         36..=40 => Ev::Edge(r.below(6), r.below(3) as i8 - 1),
@@ -82,7 +83,7 @@ fn event(r: &mut Rng, nested: bool) -> Ev {
         78 => Ev::Foreign(s),
         79 => Ev::Backends(r.below(3) != 0),
         80..=93 => {
-            let say = [Say::Write, Say::Write, Say::Write, Say::Write, Say::Skip, Say::Fail, Say::Malformed, Say::Malformed, Say::Stale, Say::NewWork, Say::OtherWork, Say::Limit, Say::Setup][r.below(13) as usize];
+            let say = [Say::Write, Say::Write, Say::Write, Say::Write, Say::Skip, Say::Fail, Say::Malformed, Say::Malformed, Say::Stale, Say::NewWork, Say::OtherWork, Say::Limit, Say::Setup, Say::Done, Say::Done, Say::Done][r.below(16) as usize];
             let during = (0..r.below(3)).map(|_| event(r, true)).collect();
             Ev::Summ(say, r.below(5), during)
         }
@@ -108,6 +109,16 @@ fn sequence(seed: u64, length: usize) -> Vec<Ev> {
         // memory expires, the host's clock is taken as it stands an hour later, and then steps back: random events alone rarely do that
         if r.below(100) == 0 {
             out.extend([Ev::Edge(0, 1), Ev::Later(1, 0), Ev::Back(r.below(2) == 0, r.below(250))]);
+        }
+        // a work is said to be done while another session may hold its end up: a session alone rarely gets that far
+        if r.below(100) == 0 {
+            let (s, t) = (r.below(4), r.below(4));
+            out.extend([Ev::Edit(s, 0, 0), Ev::Prompt(s, 0), Ev::Stop(s, true), Ev::Prompt(t, 0), Ev::Later(0, 10)]);
+            // silent for hours, the other session counts as ended
+            if r.below(2) == 0 {
+                out.push(Ev::Later(1, 1));
+            }
+            out.extend([Ev::Summ(Say::Done, 0, vec![]), Ev::Stop(t, true)]);
         }
         let e = event(&mut r, false);
         // a turn is often finished and summarized soon
@@ -208,6 +219,12 @@ const STATES: &[&str] = &[
     "a typed name that two projects have",
     "one worktree id under two projects",
     "the session's own name typed",
+    "a work ended by its summary",
+    "a work ended at a later look",
+    "an end held up by a turn",
+    "a prompt brought an ended work back",
+    "a turn closed after the end of its work at a prune",
+    "another work's turn waiting at a clear of one work",
     "a retry unit whole",
     "a retry unit split by a move of work",
     "a retry unit with a changed row",
@@ -272,6 +289,8 @@ const CHECKS: &[&str] = &[
     "turn removed: purge",
     "turn removed: clear",
     "turn removed: prune of its work",
+    "turn removed: prune of a work its summary ended",
+    "turn removed: clear of one work",
     "turn removed: a second malformed answer",
     "exception: restore within its grace",
     "exception: a purge whose cleanup is incomplete",

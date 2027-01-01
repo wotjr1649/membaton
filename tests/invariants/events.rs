@@ -27,6 +27,8 @@ pub enum Say {
     /// Writes, and says of its item that it replaces the first Known item: the one way that a candidate of the check call is not
     /// searched for anew. For the directed sequences, whose forget leaves the answer unapplied.
     Correct,
+    /// Writes, takes out every open and next entry that it was shown, and says that the work is done.
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +64,8 @@ pub enum Ev {
     HandoffEnd(u8),
     HandoffRestore(u8),
     Clear(u8),
+    /// The clear of one work: the folder, and which.
+    ClearWork(u8, u8),
     /// 0 an entry, 1 one that names an item, 2 an item's title, 3 an item's title in other words, 4 a new work, 5 another work.
     Edit(u8, u8, u8),
     /// The delivery check, with the block in the transcript or not.
@@ -380,6 +384,12 @@ impl Run {
             // a session whose host ended goes on in a new process
             self.w.start_host(s);
         }
+        if let Ev::Prompt(s, _) = ev {
+            self.l.causes.prompted = Some(*s as usize);
+        }
+        if let Ev::HostEnds(s) = ev {
+            self.l.dead[*s as usize] = true;
+        }
         if matches!(ev, Ev::Summ(..) | Ev::Kill(_)) {
             self.l.summarized.clear();
         }
@@ -662,6 +672,21 @@ impl Run {
                 if self.admin("handoff-clear", cwd, json!({})).is_some() {
                     self.l.causes.cleared = Some(self.w.worktree(cwd));
                 }
+            }
+            Ev::ClearWork(cwd, pick) => {
+                let cwd = *cwd as usize % 4;
+                let mut ids = self.w.works();
+                if !ids.is_empty() {
+                    let by = *pick as usize % ids.len();
+                    ids.rotate_left(by);
+                }
+                for id in ids {
+                    if self.w.admin("handoff-work", cwd, json!({"action": "clear", "work": id})).is_ok() {
+                        self.l.causes.cleared_work = Some(id);
+                        return;
+                    }
+                }
+                self.no("handoff clear --work: no work of this project");
             }
             Ev::Edit(s, mode, pick) => self.edit(*s as usize, *mode % 6, *pick),
             Ev::Check(s, there) => {
@@ -1303,13 +1328,8 @@ impl Run {
         self.m.chains[c].purged = true;
         self.l.causes.purged = Some(p);
         // no document of the project is left, whatever words it held (storage, forget, purge, clear)
-        for h in self.m.holds.iter_mut().flatten().filter(|h| h.project == p && h.kind == Kind::Entry) {
+        for h in self.m.holds.iter_mut().flatten().filter(|h| h.project == p && matches!(h.kind, Kind::Entry | Kind::Copy)) {
             h.gone = true;
-        }
-        for r in self.m.chains[c].rows.clone() {
-            for h in self.m.holds[r.word].iter_mut().filter(|h| h.project == p && matches!(h.kind, Kind::Entry | Kind::Copy)) {
-                h.gone = true;
-            }
         }
         if v["complete"] == false {
             self.m.stats.add("exception: a purge whose cleanup is incomplete");
@@ -1618,8 +1638,20 @@ impl Run {
                     self.stored.push((item, self.m.holds[item].len() - 1, R_DECISION));
                 }
                 let replaces = if say == Say::Correct { part("known_items").split_once("- [").and_then(|x| x.1.split([']', ',']).next()?.parse::<i64>().ok()).unwrap_or(0) } else { 0 };
+                let (mut remove, mut done) = (Vec::new(), false);
+                if say == Say::Done {
+                    let mut section = "";
+                    for line in part("document").lines() {
+                        match line.strip_prefix("- [") {
+                            Some(entry) if matches!(section, "open" | "next") => remove.extend(entry.split([']', ',']).next().and_then(|id| id.parse::<i64>().ok())),
+                            Some(_) => {}
+                            None => section = line.split(' ').next().unwrap_or_default(),
+                        }
+                    }
+                    done = true;
+                }
                 let items = json!([{"kind": "fact", "title": item_text.clone(), "body": item_text, "words": "", "replaces": replaces, "quote": ""}]);
-                Rep::Answer(Ok(json!({"work": work, "_rules": [{"quote": "", "state": "turn"}], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": [entry_text], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": [], "conflicts": [], "items": items}).to_string()))
+                Rep::Answer(Ok(json!({"work": work, "_rules": [{"quote": "", "state": "turn"}], "skip": false, "goal": goal, "goal_done": done, "add": {"changed": [entry_text], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": remove, "conflicts": [], "items": items}).to_string()))
             }
         };
         // forgotten while the call was on its way: its result is not applied
@@ -1633,7 +1665,8 @@ impl Run {
         let held = marks(&turns);
         let rows = self.l.rows.iter().filter(|(_, r)| !r.marks.is_empty() && r.marks.is_subset(&held));
         self.l.summarized.extend(rows.map(|(k, _)| k.0));
-        self.l.causes.calls.push(Call { marks: held, outcome, snapshot: self.snapshot.clone(), after_forget, new_work: say == Say::NewWork && !self.began.iter().any(|&b| b) });
+        let done = (say == Say::Done && shown != 0).then_some(shown);
+        self.l.causes.calls.push(Call { done, marks: held, outcome, snapshot: self.snapshot.clone(), after_forget, new_work: say == Say::NewWork && !self.began.iter().any(|&b| b) });
         rep
     }
 
