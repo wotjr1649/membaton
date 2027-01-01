@@ -5659,3 +5659,76 @@ fn an_ended_work_that_a_summary_empties_keeps_its_time() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// 0091 5.1: a move of work that parts the rows of a retry unit ends the unit: one more malformed answer consumes no turn.
+fn parted(lab: &Lab, sid: &str, w: i64) {
+    assert_eq!(lab.n("SELECT count(*) FROM turn WHERE malformed<>0 OR retry_unit IS NOT NULL"), 0, "the unit ends with the move");
+    let rows = lab.rows(sid);
+    lab.fake.push(Step::BadSchema);
+    lab.check(w);
+    assert_eq!(lab.rows(sid), rows, "{:?}", lab.outcomes());
+    assert!(!lab.outcomes().iter().any(|o| o == "skipped_malformed"), "{:?}", lab.outcomes());
+}
+
+fn works_of(lab: &Lab, sid: &str) -> Vec<Option<i64>> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT work_id FROM turn WHERE session_id=?1 ORDER BY turn").unwrap();
+    st.query_map([sid], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn a_handoff_edit_with_another_work_ends_the_retry_unit_it_splits() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Codex, "C", t);
+    turn(&lab, Host::Codex, "C", "c0", t + 1000);
+    start(&lab, Host::Claude, "A", t + 2000);
+    let a = begin(&lab, Host::Claude, "A", "goal A");
+    turn(&lab, Host::Codex, "C", "c1", t + 3000);
+    start(&lab, Host::Codex, "B", t + 4000);
+    let b = begin(&lab, Host::Codex, "B", "goal B");
+    assert_eq!(works_of(&lab, "C"), [Some(a), Some(a)]);
+    lab.fake.push(Step::BadSchema);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.n("SELECT count(*) FROM turn WHERE malformed=1 AND retry_unit IS NOT NULL"), 2);
+    call(&lab, Host::Codex, "C", json!({"work": b})).unwrap();
+    assert_eq!(works_of(&lab, "C"), [None, Some(a)]);
+    parted(&lab, "C", t + 40 * MIN);
+}
+
+/// No sequence of hooks and tool calls is known to leave a unit that a summary's move parts, so the unit is set by hand.
+#[test]
+fn a_summary_that_moves_the_session_ends_the_retry_unit_it_splits() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "A", t);
+    let a = begin(&lab, Host::Claude, "A", "goal A");
+    start(&lab, Host::Codex, "B", t);
+    let b = begin(&lab, Host::Codex, "B", "goal B");
+    for (i, id) in ["a1", "a2", "a3"].into_iter().enumerate() {
+        turn(&lab, Host::Claude, "A", id, t + 1000 * (i as i64 + 1));
+    }
+    assert_eq!(works_of(&lab, "A"), [Some(a); 3]);
+    lab.sql("UPDATE turn SET work_id=NULL WHERE prompt='words of a2'; UPDATE turn SET malformed=1, retry_unit=7 WHERE prompt IN ('words of a2', 'words of a3')");
+    lab.fake.push(reply(json!({"work": b})));
+    lab.check(t + 20 * MIN);
+    assert_eq!(works_of(&lab, "A"), [None, Some(b)], "{:?}", lab.outcomes());
+    parted(&lab, "A", t + 40 * MIN);
+}
+
+#[test]
+fn the_prune_of_a_work_ends_the_retry_unit_of_its_turns() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "A", t);
+    let a = begin(&lab, Host::Claude, "A", "goal A");
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    turn(&lab, Host::Claude, "A", "a2", t + 2000);
+    lab.fake.push(Step::BadSchema);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.n("SELECT count(*) FROM turn WHERE malformed=1 AND retry_unit IS NOT NULL"), 2);
+    lab.sql(&format!("UPDATE handoff SET expires_ms=1, goal_expires_ms=1 WHERE id={a}; UPDATE handoff_item SET expires_ms=1 WHERE work_id={a}"));
+    handoff::prune(&lab.core.conn(), t + 21 * MIN, 0, 30 * DAY).unwrap();
+    assert_eq!(works_of(&lab, "A"), [None, None]);
+    parted(&lab, "A", t + 40 * MIN);
+}

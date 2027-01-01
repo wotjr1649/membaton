@@ -3018,10 +3018,8 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn:
                 handoff::note_left(tx, work, at.0)?;
             }
             // only this outcome puts them there: they come to that work now, a waiting one too (0057 spec 1.2)
-            tx.execute(
-                "UPDATE turn SET work_id=?4, work_ms=?6 WHERE host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?5",
-                params![h, sid, p.stop_worktree, target, had, now],
-            )?;
+            let theirs = "host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?4";
+            turn::set_work(tx, Some(target), Some(now), theirs, params![h, sid, p.stop_worktree, had])?;
         }
     }
     let live = |id: i64| -> rusqlite::Result<bool> { Ok(!policy::live_standing_titles(tx, &p.project_id, now, &[id])?.is_empty()) };

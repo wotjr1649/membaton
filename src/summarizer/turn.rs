@@ -11,7 +11,7 @@ use crate::redact::{self, Opts};
 use crate::scope::{Host, Session};
 use crate::settings::SummarizerSettings;
 use crate::{policy, proc, sanitize};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, TransactionBehavior, params};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
@@ -349,6 +349,19 @@ pub(crate) fn dissolve(conn: &Connection, host: &str, session_id: &str, turn: i6
            AND retry_unit=(SELECT retry_unit FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3)",
         params![host, session_id, turn],
     )?;
+    Ok(())
+}
+
+/// Every change of the work of held turns, of the rows that `cond` gives (its parameters are `args`, from `?1`): a retry unit that holds one of
+/// them ends, and they get `work`, to which they come at `at`. Their versions stay.
+pub(crate) fn set_work(conn: &Connection, work: Option<i64>, at: Option<i64>, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!("UPDATE turn SET malformed=0, retry_unit=NULL WHERE (host, session_id, retry_unit) IN (SELECT host, session_id, retry_unit FROM turn WHERE {cond})"),
+        args,
+    )?;
+    let n = args.len();
+    let all: Vec<&dyn ToSql> = args.iter().copied().chain([&work as &dyn ToSql, &at]).collect();
+    conn.execute(&format!("UPDATE turn SET work_id=?{}, work_ms=?{} WHERE {cond}", n + 1, n + 2), all.as_slice())?;
     Ok(())
 }
 
