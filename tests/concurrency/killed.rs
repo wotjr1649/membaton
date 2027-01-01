@@ -34,8 +34,12 @@ const SEED: u64 = 91;
 /// A summary input that arrives this long after the answer of a forget was built after it: the daemon judges its rows once more right
 /// before it starts curl, and a forget can commit between that look and the stub's read of the request.
 const SENDING: Duration = Duration::from_secs(2);
-/// The drain takes one to two minutes; three times that is left for a slow machine, within the ten minutes of the run.
+/// The drain took up to 200 s beside a load, and under a minute without one: this limit is what finds a summarizer that stopped.
 const DRAIN_LIMIT: Duration = Duration::from_secs(300);
+/// After the last kill the clients go on for at most this long, until the reached list holds what needs no kill.
+const WAIT_LIMIT: Duration = Duration::from_secs(90);
+/// The whole run: 24 kills of at most 20 s each, the wait, the drain, and half a minute for the start and the end checks.
+const RUN_LIMIT: Duration = Duration::from_secs(24 * 20 + WAIT_LIMIT.as_secs() + DRAIN_LIMIT.as_secs() + 30);
 /// How far the daemon's clock is moved for the drain: past the idle interval and every wait of the kill phase, short of a clock jump.
 const AHEAD: i64 = 3 * 3_600_000;
 
@@ -123,6 +127,8 @@ struct StubState {
     closed: AtomicBool,
     /// By project: the database holds a run of it that ended in the second malformed answer.
     second: [AtomicBool; 2],
+    /// The last kill is placed.
+    last_kill: AtomicBool,
 }
 
 /// The stub's listener; dropped, it takes no more calls and waits for those it took.
@@ -213,13 +219,13 @@ fn serve(mut s: TcpStream, (mut how, again): (Answering, bool), late: u64, delay
         let mut calls = lock(&state.calls);
         // so that two malformed answers to the same turns, which consume them, are met in every run
         let turns = words(part(&input, "turns"));
-        // until a project has had a second malformed answer stored, every call with its turns is answered malformed: the second
-        // project's rows are mostly taken by a forget first, and a call can meet a kill. Not in the drain, which is to consume what
-        // waits by summaries.
+        // half of the calls that send the turns of an earlier malformed answer again answer them so again. After the last kill, which
+        // no answer can then meet, every call of a project is answered malformed until it has had its second one stored. Never while
+        // kills are placed, which are to meet usable answers; and not in the drain, which is to consume what waits by summaries.
         if !turns.is_empty() && !state.ok_only.load(SeqCst) {
             let project = usize::from(part(&input, "turns").contains("vineyard"));
             let sent_before = calls.iter().any(|c| c.how == Answering::Malformed && words(part(&c.input, "turns")) == turns);
-            if !state.second[project].load(SeqCst) || (again && sent_before) {
+            if (state.last_kill.load(SeqCst) && !state.second[project].load(SeqCst)) || (again && sent_before) {
                 how = Answering::Malformed;
             }
         }
@@ -303,6 +309,16 @@ impl Ledger {
         self.taking.iter().filter(|t| t.answered.is_some_and(|a| a < at)).flat_map(|t| t.words.iter().map(String::as_str)).collect()
     }
 
+    /// The entry is to be there: no later edit took it out, no purge came after it and the item it records was not forgotten.
+    fn stands(&self, e: &Entry) -> bool {
+        !e.removed && !(e.project == 1 && self.purged_since(e.sent)) && !e.records.as_ref().is_some_and(|r| self.taking.iter().any(|t| t.words.contains(r)))
+    }
+
+    /// A purge was answered after `at`, or, unanswered, ended after it.
+    fn purged_since(&self, at: Instant) -> bool {
+        self.taking.iter().any(|t| t.purge && t.answered.unwrap_or(t.ended) > at)
+    }
+
     fn pick_item(&self, rng: &mut Rng) -> Option<(i64, String)> {
         let free: Vec<&Written> = self.written.iter().filter(|w| w.project == 1 && !self.targeted.contains(&w.word) && !self.recording.contains(&w.word)).collect();
         (!free.is_empty()).then(|| free[rng.below(free.len() as u64) as usize]).map(|w| (w.id, w.word.clone()))
@@ -348,8 +364,8 @@ struct World {
     bad: Mutex<Vec<String>>,
     /// By project and kind of call: answered, refused, no answer, and of the answered those that had an effect.
     tally: Mutex<BTreeMap<(usize, String), [usize; 4]>>,
-    /// The last kill is placed: no further purge, so that the second project keeps entries to be checked.
-    last_kill: AtomicBool,
+    /// A purge is on its way.
+    purging: AtomicBool,
 }
 
 struct Busy<'a>(&'a AtomicUsize);
@@ -534,7 +550,7 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
                 let output = r.as_ref().and_then(|v| v["output"].as_str()).map(String::from).unwrap_or_default();
                 (output, r.is_some(), if r.is_some() { 0 } else { 2 })
             };
-            w.count(project, &format!("hook {event}{}", if program { " by the program" } else { "" }), column, !output.is_empty());
+            w.count(project, &format!("hook {event}{}", if program { " by the program (exit 0/other)" } else { "" }), column, !output.is_empty());
             w.check_gone("a hook's output", sent, &output);
             answered
         };
@@ -584,6 +600,12 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
 fn entries_of(answer: &Value) -> Vec<(i64, String)> {
     let document = answer["document"].as_str().unwrap_or_default();
     document.lines().filter_map(|l| l.strip_prefix("- [")?.split_once("] (agent) ")).filter(|(_, t)| t.starts_with("next step ") || t.starts_with("orchard ")).filter_map(|(id, t)| Some((id.parse().ok()?, words(t).into_iter().next()?))).collect()
+}
+
+/// Whether the answered document holds the agent's entry `text`, with the label of a conflicted or drifted item or without.
+fn holds(document: &str, text: &str) -> bool {
+    let entries = document.lines().filter_map(|l| l.strip_prefix("- [")?.split_once("] (agent) "));
+    entries.map(|(_, t)| t.trim_start_matches("(conflicted) ").trim_start_matches("(drifted) ")).any(|t| t == text)
 }
 
 /// An agent's tools of one project: upsert, recall, handoff_edit and, in the second, forget.
@@ -642,6 +664,7 @@ fn agent(w: &World, seed: u64, project: usize) {
                     named.map(|(i, e)| (e.removed = true, i).1).collect()
                 };
                 let mut sent = Instant::now();
+                let mut resent = false;
                 let args = json!({"add": {"next": [text]}, "remove": remove.iter().map(|x| x.0).collect::<Vec<_>>()});
                 let mut r = w.call("handoff_edit", args, &sid);
                 // the refusal's first line; the list of works follows it
@@ -657,6 +680,7 @@ fn agent(w: &World, seed: u64, project: usize) {
                     // the agent's task is its own, and its user names no work (mcp-tools, Which work): `work: 0` begins one, needs a
                     // goal, and takes a live work with that goal instead
                     sent = Instant::now();
+                    resent = true;
                     r = w.call("handoff_edit", json!({"add": {"next": [text]}, "goal": format!("orchard work of {sid}"), "work": 0}), &sid);
                 }
                 match r {
@@ -664,16 +688,23 @@ fn agent(w: &World, seed: u64, project: usize) {
                         let mut l = lock(&w.ledger);
                         l.recording.remove(&word);
                         let v: Value = serde_json::from_str(&answer).unwrap_or_default();
-                        // a text that an entry holds already is no edit, and the answer then names a revision that another made; a
-                        // word of its own always is one
-                        if item.is_none() {
+                        // a text that an entry holds already is no edit, and the answer then names a revision that another made
+                        if v["applied"] == true {
                             l.revisions.push((sid.clone(), v["revision"].as_i64().unwrap_or_else(|| panic!("{answer}"))));
                         }
                         let document = v["document"].as_str().unwrap_or_else(|| panic!("{answer}"));
                         mine = entries_of(&v);
                         // a word of its own was stored by this edit whatever the answered document holds
-                        if item.is_none() || super::item_id(document, &text).is_some() {
+                        let shown = holds(document, &text);
+                        if item.is_none() || shown {
                             l.entries.push(Entry { word: word.clone(), sent, project, records: item.map(|_| word), removed: false });
+                        } else if !document.contains("the handoff document is withheld")
+                            // the same edit took out the entry that held the text, so the add can be no edit
+                            && (resent || !remove.iter().any(|r| r.1 == word))
+                            // the document is read after the edit: a purge can have cleared it in between
+                            && !(project == 1 && (w.purging.load(SeqCst) || l.purged_since(sent)))
+                        {
+                            w.fail("answered write missing", format!("handoff entry {word}, not in the answered document"));
                         }
                         l.answered += 1;
                     }
@@ -691,7 +722,7 @@ fn agent(w: &World, seed: u64, project: usize) {
                     }
                 }
             }
-            _ if project == 1 && rng.below(5) == 0 => {
+            _ if project == 1 && !w.stub.last_kill.load(SeqCst) && rng.below(5) == 0 => {
                 let Some((id, word)) = ({
                     let mut l = lock(&w.ledger);
                     let item = l.pick_item(&mut rng);
@@ -754,7 +785,17 @@ fn command_line(w: &World, seed: u64) {
             item
         };
         let Some((id, word)) = item else { continue };
-        let purge = rng.below(4) == 0 && !w.last_kill.load(SeqCst);
+        // after the last kill neither, so that the entries and units of the second project stand; but one purge when none was
+        // answered until then. The flag is up before the look at the last kill, so that no purge goes unseen by the wait.
+        w.purging.store(true, SeqCst);
+        let last = w.stub.last_kill.load(SeqCst);
+        if last && lock(&w.ledger).taking.iter().any(|t| t.purge && t.answered.is_some()) {
+            w.purging.store(false, SeqCst);
+            lock(&w.ledger).targeted.remove(&word);
+            continue;
+        }
+        let purge = last || rng.below(4) == 0;
+        w.purging.store(purge, SeqCst);
         let sent = Instant::now();
         let (mut sent_purge, mut refused) = (false, false);
         let answered = if purge {
@@ -782,7 +823,7 @@ fn command_line(w: &World, seed: u64) {
             None if refused || !purge => 1,
             None => 2,
         };
-        w.count(1, if purge { "purge by the command line" } else { "forget by the command line" }, column, answered.is_some());
+        w.count(1, if purge { "purge by the command line" } else { "forget by the program (exit 0/other)" }, column, answered.is_some());
         let mut l = lock(&w.ledger);
         if answered.is_some() {
             l.answered += 1;
@@ -795,10 +836,23 @@ fn command_line(w: &World, seed: u64) {
         } else {
             l.taking.push(Taking { sent, ended: Instant::now(), answered, purge, words: vec![word] });
         }
+        w.purging.store(false, SeqCst);
     }
 }
 
 // ---- the run ----
+
+/// What the reached list holds that needs no kill and can still be lacking.
+fn lacking(w: &World) -> Vec<&'static str> {
+    let l = lock(&w.ledger);
+    let met = [
+        ("a second malformed answer of project A", w.stub.second[0].load(SeqCst)),
+        ("a second malformed answer of project B", w.stub.second[1].load(SeqCst)),
+        ("an answered purge of project B", l.taking.iter().any(|t| t.purge && t.answered.is_some())),
+        ("a handoff entry to be there of project B", !w.purging.load(SeqCst) && l.entries.iter().any(|e| e.project == 1 && l.stands(e))),
+    ];
+    met.into_iter().filter(|m| !m.1).map(|m| m.0).collect()
+}
 
 /// The turn rows that stand: those that the rule wants gone, and the count by project of those that it leaves. The contract leaves one kind of row
 /// (summarizer-runs, capture): a prompt captured after its turn ended, so that nothing of the transcript lies past its anchor, whose Stop
@@ -979,7 +1033,7 @@ fn kill_one(w: &World, want: Place, rng: &mut Rng, by_stub: &mpsc::Receiver<()>)
 }
 
 #[test]
-#[ignore = "0091 load test, about 4 minutes in a debug build: cargo test --test concurrency a_killed_daemon -- --ignored --nocapture"]
+#[ignore = "0091 load test, about 4 minutes in a debug build, 8 beside a load: cargo test --test concurrency a_killed_daemon -- --ignored --nocapture"]
 fn a_killed_daemon_loses_nothing_it_answered() {
     let _g = super::serial();
     let t0 = Instant::now();
@@ -1023,7 +1077,7 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         view: Mutex::default(),
         bad: Mutex::default(),
         tally: Mutex::default(),
-        last_kill: AtomicBool::new(false),
+        purging: AtomicBool::new(false),
     };
     let _keep = Keep { w: &w, t0, seed };
     for (p, sid) in ["a-agent", "b-agent"].iter().enumerate() {
@@ -1037,6 +1091,8 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     }
     let mut kills: BTreeMap<Place, usize> = BTreeMap::new();
     let mut before_commit = 0;
+    let mut usable_apply = 0;
+    let mut last_killed = t0;
     std::thread::scope(|s| {
         let _stop = super::SetOnDrop(&w.stop);
         let w = &w;
@@ -1057,7 +1113,10 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         for &want in &plan {
             rng.sleep(1000, 4000);
             let (place, uncommitted) = kill_one(w, want, &mut rng, &by_stub);
+            last_killed = Instant::now();
             *kills.entry(place).or_default() += 1;
+            let usable = uncommitted.is_some_and(|n| matches!(lock(&w.stub.calls)[n as usize - 1].how, Answering::AtOnce | Answering::Late));
+            usable_apply += usize::from(place == Place::Apply && usable);
             before_commit += usize::from(uncommitted.is_some());
             w.look().expect("the rows between two lives");
             rng.sleep(0, 700);
@@ -1070,11 +1129,12 @@ fn a_killed_daemon_loses_nothing_it_answered() {
             }
             eprintln!("0091 kill: planned {want:?}, counted {place:?}, {:?} in, restart {up:?}", t0.elapsed());
         }
-        w.last_kill.store(true, SeqCst);
+        w.stub.last_kill.store(true, SeqCst);
+        eprintln!("0091 killed: lacking at the last kill, to be reached only after it: {:?}", lacking(w));
+        let wait = Instant::now();
         rng.sleep(2000, 3000);
-        // with no further kill the clients go on until both projects reached it: every earlier call can have met a kill, and the drain
-        // answers none malformed. The reached list names what still lacks.
-        until(Duration::from_secs(90), || w.stub.second.iter().all(|s| s.load(SeqCst)));
+        until(WAIT_LIMIT, || lacking(w).is_empty());
+        eprintln!("0091 killed: the wait after the last kill took {:?}, still lacking {:?}", wait.elapsed(), lacking(w));
     });
 
     // the drain: idle time has passed and the stub answers
@@ -1154,8 +1214,7 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     }
     let mut entries = [0; 2];
     for e in &ledger.entries {
-        let cleared = e.project == 1 && ledger.taking.iter().any(|t| t.purge && t.answered.unwrap_or(t.ended) > e.sent);
-        if e.removed || cleared || e.records.as_ref().is_some_and(|r| sent.contains(r.as_str())) {
+        if !ledger.stands(e) {
             continue;
         }
         entries[e.project] += 1;
@@ -1328,6 +1387,10 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         ("an answered forget of project B", forgets >= 1),
         ("an answered purge of project B", purges >= 1),
         ("a call that held a word forgotten later or before", held_before >= 1),
+        ("an Apply kill after a usable answer", usable_apply >= 1),
+        ("a summary written from an answer that the stub gave before the last kill", log.iter().any(|(n, o)| {
+            matches!(o.as_str(), "written" | "skip") && as_said(*n, true) && call(*n).is_some_and(|c| c.answered.is_some_and(|a| a < last_killed))
+        })),
     ]
     .map(|(what, met)| (what.to_string(), met))
     .into();
@@ -1343,5 +1406,5 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     }
     let missed: Vec<String> = reached.into_iter().filter(|r| !r.1).map(|r| r.0).collect();
     assert!(missed.is_empty(), "0091 killed, seed {seed}: not reached: {}", missed.join("; "));
-    assert!(t0.elapsed() < Duration::from_secs(600), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < RUN_LIMIT, "{:?}", t0.elapsed());
 }
