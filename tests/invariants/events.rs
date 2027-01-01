@@ -367,7 +367,11 @@ impl Run {
                     return;
                 }
                 let (_, r) = self.answer_req(s, n);
-                let (stop, _) = self.stop_req(s, n, true);
+                let (stop, said) = self.stop_req(s, n, true);
+                // the host has written the end of the turn by the time its Stop is handled
+                if let Some(a) = &said {
+                    self.w.said(s, a);
+                }
                 let host = self.w.ses[s].host;
                 let at = self.w.w;
                 let mut done = false;
@@ -1206,7 +1210,14 @@ impl Run {
             }
         }
         self.out.push((seen.clone(), answer));
-        self.l.causes.calls.push(Call { marks: marks(&turns), outcome });
+        let held = marks(&turns);
+        let works = {
+            let conn = self.w.core.conn();
+            let mut st = conn.prepare("SELECT coalesce(prompt,'') || ' ' || coalesce(answer,''), work_id FROM turn ORDER BY turn").unwrap();
+            let rows: Vec<(String, Option<i64>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+            rows.into_iter().filter(|r| !marks(&r.0).is_disjoint(&held)).map(|r| r.1).collect()
+        };
+        self.l.causes.calls.push(Call { marks: held, outcome, works });
         rep
     }
 

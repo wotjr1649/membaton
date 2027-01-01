@@ -19,6 +19,8 @@ pub struct Call {
     /// The marks of the turns its input held.
     pub marks: BTreeSet<usize>,
     pub outcome: Outcome,
+    /// The works of the rows of its turns when it was answered.
+    pub works: Vec<Option<i64>>,
 }
 
 type Key = (usize, i64);
@@ -166,6 +168,9 @@ impl Ledger {
                     set.iter().all(|(k, t)| gone_keys.get(k) == Some(t)) && c.calls.iter().any(|x| x.outcome == Outcome::Malformed && set.iter().all(|(_, t)| t.is_subset(&x.marks)) && x.marks.len() == set.iter().map(|(_, t)| t.len()).sum::<usize>())
                 });
             let old = r.closed_at.map(|at| if r.stood_in { r.captured_at } else { at }).is_some_and(|at| now - at >= R_CHECKPOINT && self.drain.is_none_or(|start| start - at > R_CHECKPOINT - DRAIN));
+            // both within one event, a check that looks more than once
+            let twice: Vec<&Call> = c.calls.iter().filter(|x| x.outcome != Outcome::Other && !r.marks.is_empty() && r.marks.is_subset(&x.marks)).collect();
+            let second = second || twice.windows(2).any(|w| w.iter().all(|x| x.outcome == Outcome::Malformed) && w[0].marks == w[1].marks && w[0].works == w[1].works);
             let cause = if c.off == Some(s) {
                 "memory off"
             } else if held(Outcome::Applied) && applied(s) {
