@@ -186,6 +186,8 @@ pub struct World {
     pub w: i64,
     pub git: bool,
     pub grown: bool,
+    /// Edits of the settings so far.
+    edits: u64,
     /// After the core, which holds files in it.
     _dir: TempDir,
 }
@@ -252,7 +254,7 @@ impl World {
                 Ses { host, id: format!("s{i}"), cwd, transcript, turn: None, prompts: 0, block: None, ack: None }
             })
             .collect();
-        World { home, _dir: dir, core, port, ses, w: EPOCH, git, grown: false }
+        World { home, _dir: dir, core, port, ses, w: EPOCH, git, grown: false, edits: 0 }
     }
 
     /// The daemon stops and starts again.
@@ -338,12 +340,14 @@ impl World {
         self.record(s, &[r]);
     }
 
-    pub fn write_settings(&self, backends: bool) {
+    pub fn write_settings(&mut self, backends: bool) {
         let p = self.home.join("settings.json");
         let list: &[&str] = if backends { &["anthropic"] } else { &[] };
         std::fs::write(&p, json!({"summarizer": {"backends": list}}).to_string()).unwrap();
         let f = std::fs::File::options().write(true).open(&p).unwrap();
-        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(self.w as u64)).unwrap();
+        // the file is read again when its time is another, and the driver's clock can stand still between two edits
+        self.edits += 1;
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(self.w as u64 + self.edits)).unwrap();
     }
 
     /// An operation of the command line in the folder of `cwd`.

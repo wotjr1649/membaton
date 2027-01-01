@@ -23,11 +23,18 @@ pub struct Call {
 
 type Key = (usize, i64);
 
+/// More than the drain takes: a row this near its retention when the drain begins may be taken in it.
+const DRAIN: i64 = 2 * DAY;
+
 #[derive(Clone)]
 pub struct RowM {
     pub marks: BTreeSet<usize>,
     pub closed: bool,
     closed_at: Option<i64>,
+    /// When the row came to be, and whether its close was a stand-in's, whose time is only known to lie from then on (summarizer-runs,
+    /// paths and closure: the last activity, never before the capture).
+    pub captured_at: i64,
+    stood_in: bool,
     work: Option<i64>,
     cwd: usize,
     /// The rows that the last malformed answer for this one held, each with its texts.
@@ -54,6 +61,8 @@ pub struct Ledger {
     gone: Vec<(Key, RowM)>,
     pub causes: Causes,
     pub backends: bool,
+    /// Whether the event under way is a hook, whose closes are at its time.
+    pub hook_close: bool,
     pub purged: Vec<(usize, Vec<usize>)>,
     ended_ever: bool,
     log_seen: i64,
@@ -65,7 +74,7 @@ pub struct Ledger {
 
 impl Default for Ledger {
     fn default() -> Ledger {
-        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, purged: Vec::new(), ended_ever: false, log_seen: 0, drain: None, turns: 0, probes: 0 }
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hook_close: false, purged: Vec::new(), ended_ever: false, log_seen: 0, drain: None, turns: 0, probes: 0 }
     }
 }
 
@@ -92,7 +101,7 @@ impl Ledger {
             texts.extend(marks(&answer));
             let row = self.rows.entry(key).or_insert_with(|| {
                 self.turns += 1;
-                RowM { marks: texts.clone(), closed: false, closed_at: None, work, cwd: w.ses[s].cwd, malformed: None }
+                RowM { marks: texts.clone(), closed: false, closed_at: None, captured_at: m.clock.now, stood_in: false, work, cwd: w.ses[s].cwd, malformed: None }
             });
             if row.marks != texts {
                 if row.malformed.take().is_some() {
@@ -108,10 +117,13 @@ impl Ledger {
             }
             if closed && !row.closed {
                 row.closed = true;
-                // at the latest now; the session's recent texts are served from then at most a day
-                row.closed_at = Some(m.clock.now);
+                // at the latest now, and never before its capture: a close under a clock set back takes the capture's time. The
+                // session's recent texts are served from then at most a day
+                let at = m.clock.now.max(row.captured_at);
+                row.closed_at = Some(at);
+                row.stood_in = !self.hook_close;
                 for &mark in &row.marks {
-                    crate::events::close_mark(m, mark, m.clock.now);
+                    crate::events::close_mark(m, mark, at);
                 }
             }
         }
@@ -153,7 +165,7 @@ impl Ledger {
                 && r.malformed.as_ref().is_some_and(|set| {
                     set.iter().all(|(k, t)| gone_keys.get(k) == Some(t)) && c.calls.iter().any(|x| x.outcome == Outcome::Malformed && set.iter().all(|(_, t)| t.is_subset(&x.marks)) && x.marks.len() == set.iter().map(|(_, t)| t.len()).sum::<usize>())
                 });
-            let old = r.closed_at.is_some_and(|at| self.drain.unwrap_or(now) - at > R_CHECKPOINT - if self.drain.is_some() { 0 } else { 1 });
+            let old = r.closed_at.map(|at| if r.stood_in { r.captured_at } else { at }).is_some_and(|at| now - at >= R_CHECKPOINT && self.drain.is_none_or(|start| start - at > R_CHECKPOINT - DRAIN));
             let cause = if c.off == Some(s) {
                 "memory off"
             } else if held(Outcome::Applied) && applied(s) {
@@ -379,6 +391,9 @@ pub fn drain(run: &mut Run) {
         // an edit of the settings lifts every stop of a backend
         run.w.write_settings(true);
         run.run(&Ev::Summ(Say::Write, 0, Vec::new()));
+        judge(run);
+        // the daemon's hourly work, which drops turns past their retention
+        run.run(&Ev::Tick);
         judge(run);
     }
     after(run);

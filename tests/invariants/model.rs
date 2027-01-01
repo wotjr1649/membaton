@@ -105,6 +105,8 @@ pub struct Chain {
     pub retired: bool,
     /// The sessions that wrote a row of it or were shown it.
     pub seen_by: BTreeSet<usize>,
+    /// Those whose hook died after the daemon may have given it: their turns may go with a forget, and need not.
+    pub maybe: BTreeSet<usize>,
 }
 
 impl Chain {
@@ -280,7 +282,7 @@ impl Model {
         let now = self.clock.now;
         let on = on.filter(|&c| self.chains[c].forgot.is_none() && !self.chains[c].purged);
         let c = on.unwrap_or_else(|| {
-            self.chains.push(Chain { project, rows: Vec::new(), first: now, verified: now, user, standing, topic, kind, forgot: None, root: 0, purged: false, retired: false, seen_by: BTreeSet::new() });
+            self.chains.push(Chain { project, rows: Vec::new(), first: now, verified: now, user, standing, topic, kind, forgot: None, root: 0, purged: false, retired: false, seen_by: BTreeSet::new(), maybe: BTreeSet::new() });
             self.chains.len() - 1
         });
         let chain = &mut self.chains[c];

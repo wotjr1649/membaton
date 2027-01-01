@@ -108,11 +108,15 @@ pub struct Run {
     stopped: [Option<u32>; 4],
     /// A block that its host did not get: the count of forgets then, and its marks.
     lost: [Option<(u64, std::collections::BTreeSet<usize>)>; 4],
+    /// The texts of the turn under way that went to the daemon as prompts.
+    of_turn: [std::collections::BTreeSet<usize>; 4],
+    /// The holds that the replies of a run under way added: (mark, place, lifetime).
+    stored: Vec<(usize, usize, i64)>,
 }
 
 impl Run {
     pub fn new(git: bool) -> Run {
-        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default() }
+        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new() }
     }
 
     fn project(&self, s: usize) -> usize {
@@ -166,7 +170,18 @@ impl Run {
     /// A text given to session `s`: checked, and the items in it are shown to it from now on.
     pub fn shown(&mut self, s: usize, project: usize, other: Option<usize>, chan: Chan, what: &str, text: &str) {
         self.m.served(project, other, chan, what, text);
+        // a session is given an item where the item itself stands, not where a document's entry or a turn says its words (storage,
+        // forget: the sessions that wrote a row or have an `item_shown` row)
+        let given: std::collections::BTreeSet<usize> = text
+            .split("\\n")
+            .flat_map(|l| l.split('\n'))
+            .filter(|l| !["] (agent) ", "] (user) ", "] (summary) "].iter().any(|t| l.contains(t)))
+            .flat_map(|l| marks(l).into_iter().filter(move |&m| ["title", "body", "learned"].iter().any(|p| l.split(&format!("{} {p}", word(m))).skip(1).any(|after| !after.starts_with(" in other words") && !after.starts_with(" once more")))))
+            .collect();
         for mark in marks(text) {
+            if !given.contains(&mark) {
+                continue;
+            }
             let chains: Vec<usize> = self.m.holds[mark].iter().filter_map(|h| h.chain).collect();
             for c in chains {
                 self.m.chains[c].seen_by.insert(s);
@@ -219,7 +234,7 @@ impl Run {
         if self.l.rows.iter().any(|(k, r)| seen.contains(&k.0) && r.closed) {
             self.m.stats.add("state: a forget with waiting turns of a session that was shown the item");
         }
-        self.l.causes.forgot.extend(seen.iter().copied());
+        self.l.causes.forgot.extend(seen.iter().chain(&self.m.chains[c].maybe).copied());
         self.l.causes.must_consume.extend(self.l.rows.iter().filter(|(k, r)| seen.contains(&k.0) && r.closed).map(|(k, _)| *k));
     }
 
@@ -258,6 +273,7 @@ impl Run {
 
     pub fn run(&mut self, ev: &Ev) {
         self.read_clock();
+        self.l.hook_close = matches!(ev, Ev::Start(..) | Ev::Prompt(..) | Ev::More(_) | Ev::Answer(_) | Ev::Stop(..) | Ev::StopFirst(_) | Ev::AnswerAfterStop(_) | Ev::Move(_) | Ev::Foreign(_) | Ev::LateAnswer(_));
         match ev {
             Ev::Start(s, source) => {
                 let s = *s as usize;
@@ -306,6 +322,11 @@ impl Run {
                     self.m.stats.add("state: a restart between the transactions of a hook");
                     self.w.restart();
                 }
+                // what the answer would have held is not seen
+                let p = self.of(s);
+                for c in self.m.chains.iter_mut().filter(|c| c.project == p) {
+                    c.maybe.insert(s);
+                }
                 self.w.ses[s].turn = None;
                 self.w.typed(s, &t);
                 self.register(s);
@@ -320,7 +341,11 @@ impl Run {
                 r.prompt = Some(t.clone().into());
                 let a = self.w.hook(s, &r);
                 self.w.typed(s, &t);
-                self.expect_row(s, mark);
+                // a further message is taken only while a row of its turn is held (summarizer-runs, capture)
+                if self.l.rows.iter().any(|(k, r)| k.0 == s && !r.marks.is_disjoint(&self.of_turn[s])) {
+                    self.of_turn[s].insert(mark);
+                    self.expect_row(s, mark);
+                }
                 self.after_hook(s, a);
             }
             Ev::Answer(s) => {
@@ -331,7 +356,8 @@ impl Run {
                 }
                 let (mark, r) = self.answer_req(s, n);
                 let a = self.w.hook(s, &r);
-                let _ = mark;
+                // the host records what was chosen, after the hook
+                self.w.typed(s, &format!("{} chosen", word(mark)));
                 self.after_hook(s, a);
             }
             Ev::AnswerAfterStop(s) => {
@@ -624,6 +650,7 @@ impl Run {
         self.w.ses[s].prompts += 1;
         let n = self.w.ses[s].prompts;
         let (mark, mut text) = self.text("prompt");
+        self.of_turn[s] = [mark].into();
         let p = self.of(s);
         self.turn_mark(mark, p);
         match flavor % 5 {
@@ -695,7 +722,7 @@ impl Run {
         for (k, r) in self.l.rows.iter() {
             if k.0 == s && !r.closed {
                 for &mark in &r.marks {
-                    close_mark(&mut self.m, mark, now);
+                    close_mark(&mut self.m, mark, now.max(r.captured_at));
                 }
             }
         }
@@ -1035,7 +1062,8 @@ impl Run {
     }
 
     fn summarize(&mut self, say: Say, point: u8, during: &[Ev]) {
-        let at = self.w.w;
+        let clock = std::sync::atomic::AtomicI64::new(self.w.w);
+        let at = &clock;
         let target = POINTS[point as usize % 5];
         let mut pending = during.to_vec();
         if say == Say::Stale {
@@ -1043,7 +1071,7 @@ impl Run {
             pending.push(Ev::Forget(2, point));
         }
         let (core, port) = self.w.wires();
-        stepped(core, port, move |c| summarizer::check(c, &|| at), |m| match m {
+        stepped(core, port, move |c| summarizer::check(c, &|| at.load(std::sync::atomic::Ordering::SeqCst)), |m| match m {
             Msg::Probe(p) => {
                 // the last check before the dispatch is behind: what the call holds is judged as it stood now
                 if p == "attempt" {
@@ -1053,11 +1081,19 @@ impl Run {
                     for e in std::mem::take(&mut pending) {
                         self.nested(&e);
                     }
+                    // the run reads the clock as it goes on
+                    clock.store(self.w.w, std::sync::atomic::Ordering::SeqCst);
                 }
                 Rep::Go
             }
             Msg::Call(input, check) => self.reply(say, &input, check),
         });
+        // what the run stored, it stored after the events inside it: its times count from then
+        for (mark, hold, life) in std::mem::take(&mut self.stored) {
+            if let Some(h) = self.m.holds[mark].get_mut(hold) {
+                h.until = h.until.map(|u| u.max(self.m.clock.now + life));
+            }
+        }
         self.out.clear();
     }
 
@@ -1072,8 +1108,11 @@ impl Run {
         if !name.is_empty() && !self.out.is_empty() {
             self.m.stats.add(format!("state: {name} during a call"));
         }
+        // what the check did before this window is entered as its own
+        self.l.note_rows(&self.w, &mut self.m);
         self.run(e);
         self.l.note_rows(&self.w, &mut self.m);
+        self.l.hook_close = false;
     }
 
     fn reply(&mut self, say: Say, input: &str, check: bool) -> Rep {
@@ -1138,9 +1177,11 @@ impl Run {
                 let until = Some(self.m.clock.now + R_CHECKPOINT);
                 for &a in &answer {
                     self.m.hold(a, project, Kind::Entry, until, None);
+                    self.stored.push((a, self.m.holds[a].len() - 1, R_CHECKPOINT));
                 }
                 if let Some(w) = copied {
                     self.m.hold(w, project, Kind::Copy, until, None);
+                    self.stored.push((w, self.m.holds[w].len() - 1, R_CHECKPOINT));
                 }
                 // no item of a summary of a turn captured before a forget is stored (R1)
                 let before = marks(&turns).iter().any(|&t| self.captured.get(&t).is_some_and(|&c| c < self.forgot_at[project]));
@@ -1151,6 +1192,7 @@ impl Run {
                 } else {
                     self.m.holds[item] = Vec::new();
                     self.m.hold(item, project, Kind::Item, Some(self.m.clock.now + R_DECISION), None);
+                    self.stored.push((item, self.m.holds[item].len() - 1, R_DECISION));
                 }
                 let items = json!([{"kind": "fact", "title": item_text.clone(), "body": item_text, "words": "", "replaces": 0, "quote": ""}]);
                 Rep::Answer(Ok(json!({"work": work, "_rules": [{"quote": "", "state": "turn"}], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": [entry_text], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": [], "conflicts": [], "items": items}).to_string()))
