@@ -4,6 +4,10 @@
 // tests are debug-only. The in-process tick runs (0005 L7) also run in release builds, for their timings.
 #![cfg_attr(not(debug_assertions), allow(dead_code, unused_imports))]
 mod common;
+// 0091 spec 6, in its own file; it runs with the load tests of this program
+#[cfg(debug_assertions)]
+#[path = "concurrency/killed.rs"]
+mod killed;
 
 use common::harness::*;
 use common::*;

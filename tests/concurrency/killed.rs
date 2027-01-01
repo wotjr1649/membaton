@@ -1,0 +1,1023 @@
+//! 0091 spec 6, the killed process: a real daemon with a stub of a backend over HTTP takes hooks, writes, forgets and summaries from
+//! several clients at once, is ended with TerminateProcess at least 20 times and started again on the same home, and at the end drains
+//! under a clock moved past the idle interval. What was answered, what the stub saw and what the database holds are compared.
+//!
+//! The seed (`MEMBATON_TEST_SEED`, a number) fixes the plan: where each kill is placed, the run times before them and what the clients
+//! and the stub choose. It cannot fix times: threads, processes and the daemon decide what is in flight when a kill comes, so two runs
+//! of one seed are two different runs.
+//!
+//! The clients write in two projects. In the first nothing is forgotten, so every turn row must end in an applied summary or in two
+//! malformed answers. In the second forgets and purges run, which may consume waiting turns; there a row that is gone otherwise is
+//! excused by any forget or purge that was not answered before its prompt was sent.
+#![cfg(debug_assertions)]
+
+use super::common::harness::*;
+use super::common::m2c::{membaton as exe, run};
+use super::common::*;
+use membaton::daemon::{self, Home, LockState};
+use membaton::{client, memcli, proc, setup, upgrade};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
+use std::time::{Duration, Instant};
+
+const SEED: u64 = 91;
+/// A summary input that arrives this long after the answer of a forget was built after it: the daemon judges its rows once more right
+/// before it starts curl, and a forget can commit between that look and the stub's read of the request.
+const SENDING: Duration = Duration::from_secs(2);
+/// The drain takes one to two minutes; three times that is left for a slow machine, within the ten minutes of the run.
+const DRAIN_LIMIT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+enum Place {
+    Idle,
+    Hook,
+    Write,
+    Out,
+    Apply,
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    fn sleep(&mut self, from: u64, to: u64) {
+        std::thread::sleep(Duration::from_millis(from + self.below(to - from)));
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The words of the run in `text`: `qq`, five letters, `z`.
+fn words(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !c.is_ascii_lowercase()).filter(|w| w.len() == 8 && w.starts_with("qq") && w.ends_with('z')).map(String::from).collect()
+}
+
+static NEXT_WORD: AtomicUsize = AtomicUsize::new(1);
+
+/// A word that no other text of the run holds (7919 is prime to 26, so the numbers do not meet again).
+fn new_word() -> String {
+    let mut n = NEXT_WORD.fetch_add(1, SeqCst) * 7919 % 11_881_376;
+    let mut s = String::from("qq");
+    for _ in 0..5 {
+        s.push((b'a' + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    s.push('z');
+    s
+}
+
+fn end_process(pid: u32) {
+    let p = proc::Process::open_to_end(pid).expect("the daemon's process");
+    assert!(p.end(), "the daemon's process could not be ended");
+}
+
+// ---- the stub ----
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+enum Answering {
+    AtOnce,
+    Late,
+    Malformed,
+    Never,
+}
+
+struct Got {
+    at: Instant,
+    answered: Option<Instant>,
+    how: Answering,
+    input: String,
+}
+
+#[derive(Default)]
+struct StubState {
+    /// Call `n` is `calls[n - 1]`; `n` is also the output token count of its answer, which the daemon's ledger keeps.
+    calls: Mutex<Vec<Got>>,
+    /// Calls that were read and are neither answered nor given up by the daemon.
+    open: AtomicUsize,
+    /// 1: end the daemon after the next request, 2: after the next answer.
+    armed: AtomicU32,
+    pid: AtomicU32,
+    ok_only: AtomicBool,
+}
+
+impl StubState {
+    fn fire(&self, which: u32, after: u64, done: &mpsc::Sender<()>) {
+        if self.armed.compare_exchange(which, 0, SeqCst, SeqCst).is_ok() {
+            std::thread::sleep(Duration::from_millis(after));
+            end_process(self.pid.load(SeqCst));
+            let _ = done.send(());
+        }
+    }
+}
+
+fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        let mut rng = Rng::new(seed ^ 0x51);
+        let mut was_never = false;
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            // never two in a row, so the circuit of the backend (three transient failures) stays closed
+            let how = match rng.below(20) {
+                0..=10 => Answering::AtOnce,
+                11..=14 => Answering::Late,
+                15..=17 => Answering::Malformed,
+                _ if was_never => Answering::AtOnce,
+                _ => Answering::Never,
+            };
+            was_never = how == Answering::Never;
+            let how = if state.ok_only.load(SeqCst) { Answering::AtOnce } else { how };
+            let (late, after_request, after_answer) = (300 + rng.below(1200), rng.below(30), rng.below(25));
+            let (state, done) = (state.clone(), done.clone());
+            std::thread::spawn(move || serve(s, how, late, (after_request, after_answer), &state, &done));
+        }
+    });
+    url
+}
+
+fn read_request(s: &mut TcpStream) -> Option<Value> {
+    let (mut all, mut buf) = (Vec::new(), [0u8; 8192]);
+    let mut continued = false;
+    loop {
+        if let Some(at) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&all[..at]).to_ascii_lowercase();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())?;
+            if all.len() >= at + 4 + len {
+                return serde_json::from_slice(&all[at + 4..at + 4 + len]).ok();
+            }
+            if !continued && head.contains("expect: 100-continue") {
+                continued = true;
+                s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
+            }
+        }
+        let n = s.read(&mut buf).ok().filter(|&n| n > 0)?;
+        all.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn serve(mut s: TcpStream, how: Answering, late: u64, delays: (u64, u64), state: &StubState, done: &mpsc::Sender<()>) {
+    let Some(body) = read_request(&mut s) else { return };
+    let input = body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
+    let n = {
+        let mut calls = lock(&state.calls);
+        calls.push(Got { at: Instant::now(), answered: None, how, input });
+        calls.len()
+    };
+    state.open.fetch_add(1, SeqCst);
+    state.fire(1, delays.0, done);
+    if how == Answering::Never {
+        // until curl gives up or the daemon is gone
+        let mut buf = [0u8; 64];
+        while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+    } else {
+        if how == Answering::Late {
+            std::thread::sleep(Duration::from_millis(late));
+        }
+        let text = if how == Answering::Malformed {
+            "not json".to_string()
+        } else {
+            json!({"_rules": [{"quote": "", "state": "turn"}], "skip": false, "goal": "", "goal_done": false, "add": {"changed": [format!("summary {}", new_word())], "agreed": [], "tried": [], "open": [], "next": []},
+                   "remove": [], "conflicts": [], "items": [], "work": -1})
+            .to_string()
+        };
+        let reply = json!({"type": "message", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": n}}).to_string();
+        let sent = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).and_then(|_| s.flush());
+        if sent.is_ok() {
+            lock(&state.calls)[n - 1].answered = Some(Instant::now());
+        }
+        drop(s);
+        state.fire(2, delays.1, done);
+    }
+    state.open.fetch_sub(1, SeqCst);
+}
+
+// ---- the ledger of the clients ----
+
+struct Written {
+    id: i64,
+    word: String,
+    project: usize,
+}
+
+struct Entry {
+    word: String,
+    sent: Instant,
+    project: usize,
+    /// The word of the item that the entry records.
+    records: Option<String>,
+    /// A later edit that names its id was sent.
+    removed: bool,
+}
+
+/// A forget or a purge that was sent; `answered` once the client knows that it committed. It can have committed at any time between
+/// `sent` and `ended`.
+struct Taking {
+    sent: Instant,
+    ended: Instant,
+    answered: Option<Instant>,
+    purge: bool,
+    words: Vec<String>,
+}
+
+#[derive(Default)]
+struct Ledger {
+    written: Vec<Written>,
+    entries: Vec<Entry>,
+    taking: Vec<Taking>,
+    /// Words of items that a forget or purge was sent for, and of items that an edit is recording right now: neither is chosen again.
+    targeted: HashSet<String>,
+    recording: HashSet<String>,
+    /// The revision that each answered `handoff_edit` made, with its session.
+    revisions: Vec<(String, i64)>,
+    refused: BTreeMap<String, usize>,
+    unanswered: usize,
+    answered: usize,
+}
+
+impl Ledger {
+    /// The words that an answered forget or purge took before `at`.
+    fn gone_before(&self, at: Instant) -> HashSet<&str> {
+        self.taking.iter().filter(|t| t.answered.is_some_and(|a| a < at)).flat_map(|t| t.words.iter().map(String::as_str)).collect()
+    }
+
+    fn pick_item(&self, rng: &mut Rng) -> Option<(i64, String)> {
+        let free: Vec<&Written> = self.written.iter().filter(|w| w.project == 1 && !self.targeted.contains(&w.word) && !self.recording.contains(&w.word)).collect();
+        (!free.is_empty()).then(|| free[rng.below(free.len() as u64) as usize]).map(|w| (w.id, w.word.clone()))
+    }
+}
+
+/// A turn row that was seen committed: the last read that held it, and the first that no longer did.
+struct Seen {
+    project: usize,
+    answer: Option<String>,
+    last: Instant,
+    gone: Option<Instant>,
+}
+
+struct World {
+    env: RwLock<Env>,
+    port: u16,
+    home: PathBuf,
+    db: PathBuf,
+    repos: [PathBuf; 2],
+    transcripts: PathBuf,
+    stop: AtomicBool,
+    pause: AtomicBool,
+    hooks: AtomicUsize,
+    writes: AtomicUsize,
+    sessions: AtomicU64,
+    ledger: Mutex<Ledger>,
+    stub: Arc<StubState>,
+    /// Turn rows seen committed, by the word of their prompt.
+    rows: Mutex<BTreeMap<String, Seen>>,
+    /// The prompts whose Stop over HTTP was answered.
+    stopped: Mutex<HashSet<String>>,
+    /// What broke a rule; the run goes on and fails at its end.
+    bad: Mutex<Vec<String>>,
+}
+
+struct Busy<'a>(&'a AtomicUsize);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+impl World {
+    /// Marks an operation as in flight, once no idle kill is being placed.
+    fn begin<'a>(&self, count: &'a AtomicUsize) -> Busy<'a> {
+        loop {
+            while self.pause.load(SeqCst) && !self.stop.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            count.fetch_add(1, SeqCst);
+            if !self.pause.load(SeqCst) || self.stop.load(SeqCst) {
+                return Busy(count);
+            }
+            count.fetch_sub(1, SeqCst);
+        }
+    }
+
+    fn fail(&self, check: &str, what: String) {
+        let mut bad = lock(&self.bad);
+        if bad.iter().filter(|b| b.starts_with(check)).count() < 5 {
+            bad.push(format!("{check}: {what}"));
+        }
+    }
+
+    /// No word of a forget or purge that was answered before `sent` stands in `text`.
+    fn check_gone(&self, surface: &str, sent: Instant, text: &str) {
+        let found = words(text);
+        let l = lock(&self.ledger);
+        let gone = l.gone_before(sent);
+        for w in found.iter().filter(|w| gone.contains(w.as_str())) {
+            self.fail(&format!("forgotten in {surface}"), w.clone());
+        }
+    }
+
+    /// A hook over HTTP, as the hook program sends it; None when no answer came.
+    fn post_hook(&self, route: &str, body: &Value) -> Option<Value> {
+        let auth = format!("Bearer {TOKEN}");
+        let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
+        let r = client::request(self.port, "POST", &format!("/hook/{route}"), &headers, body.to_string().as_bytes(), Duration::from_secs(10)).ok()?;
+        if r.status != 200 {
+            self.fail("hook refused", format!("{route}: {} {}", r.status, r.text()));
+            return None;
+        }
+        Some(r.json())
+    }
+
+    fn call(&self, tool: &str, args: Value, sid: &str) -> Result<(bool, String), String> {
+        let sent = Instant::now();
+        let r = self.env.read().unwrap_or_else(|e| e.into_inner()).try_call(Duration::from_secs(15), Era::Init, tool, args, sid);
+        if let Ok((_, text)) = &r {
+            self.check_gone("a tool answer", sent, text);
+        }
+        r
+    }
+
+    fn query(&self) -> rusqlite::Result<Connection> {
+        let c = Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        Ok(c)
+    }
+
+    /// Reads the committed rows without writing: the turn rows that stand, and the texts of the documents.
+    fn look(&self) -> rusqlite::Result<()> {
+        // one read at a time, so that an older one never marks a row as gone
+        let mut seen = lock(&self.rows);
+        let at = Instant::now();
+        let c = self.query()?;
+        let mut st = c.prepare("SELECT session_id, coalesce(prompt,''), coalesce(answer,'') FROM turn")?;
+        let rows: Vec<(String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+        for (sid, prompt, answer) in rows {
+            let Some(p) = words(&prompt).into_iter().next() else { continue };
+            let row = seen.entry(p).or_insert(Seen { project: usize::from(sid.starts_with('b')), answer: None, last: at, gone: None });
+            (row.last, row.gone) = (at, None);
+            row.answer = words(&answer).into_iter().next().or(row.answer.take());
+        }
+        let read = Instant::now();
+        seen.values_mut().filter(|r| r.last < at && r.gone.is_none()).for_each(|r| r.gone = Some(read));
+        drop(seen);
+        let documents: String = c.query_row("SELECT coalesce((SELECT group_concat(text, ' ') FROM handoff_item), '') || ' ' || coalesce((SELECT group_concat(goal, ' ') FROM handoff), '')", [], |r| r.get(0))?;
+        self.check_gone("a document", at, &documents);
+        Ok(())
+    }
+}
+
+// ---- the clients ----
+
+/// One host session after another, each with a few turns, over HTTP or through the real hook program.
+fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
+    let mut rng = Rng::new(seed);
+    let repo = &w.repos[project];
+    while !w.stop.load(SeqCst) {
+        let sid = format!("{}-{host}-{}", ["a", "b"][project], w.sessions.fetch_add(1, SeqCst));
+        let tp = w.transcripts.join(format!("{sid}.jsonl"));
+        std::fs::write(&tp, "").unwrap();
+        let record = |r: Value| {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            f.write_all(format!("{r}\n").as_bytes()).unwrap();
+        };
+        let id_field = if host == "claude" { "prompt_id" } else { "turn_id" };
+        // (the output, whether an answer is known to have come)
+        let hook = |event: &str, turn: Option<&str>, text: Option<&str>| {
+            let _busy = w.begin(&w.hooks);
+            let sent = Instant::now();
+            let (output, answered) = if program {
+                let mut input = json!({"session_id": sid, "cwd": repo.to_string_lossy(), "transcript_path": tp.to_string_lossy(), "source": "startup"});
+                if let Some(t) = turn {
+                    input[id_field] = json!(t);
+                }
+                if event == "prompt" {
+                    input["prompt"] = json!(text);
+                }
+                if event == "stop" {
+                    input["hook_event_name"] = json!("Stop");
+                    input["last_assistant_message"] = json!(text);
+                }
+                let mut c = exe(&w.home);
+                c.args(["hook", host, event]).env("CLAUDE_PROJECT_DIR", repo);
+                let o = run(c, input.to_string().as_bytes(), Duration::from_secs(30));
+                if o.code != Some(0) {
+                    w.fail("hook refused", format!("{host} {event}: {:?} {}", o.code, o.stderr));
+                }
+                // the program says nothing of a Stop that reached no daemon
+                (o.stdout, false)
+            } else {
+                let mut body = hreq(host, event, &sid, repo);
+                body["transcript_path"] = json!(tp.to_string_lossy());
+                if host == "claude" {
+                    body["claude_project_dir"] = json!(repo.to_string_lossy());
+                }
+                if event == "session-start" {
+                    body["source"] = json!("startup");
+                }
+                if let Some(t) = turn {
+                    let host = if host == "claude" { membaton::scope::Host::Claude } else { membaton::scope::Host::Codex };
+                    body["rid"] = json!(turn_rid(host, t));
+                    body[if event == "prompt" { "prompt" } else { "answer" }] = json!(text);
+                }
+                let r = w.post_hook(event, &body);
+                let output = r.as_ref().and_then(|v| v["output"].as_str()).map(String::from).unwrap_or_default();
+                (output, r.is_some())
+            };
+            w.check_gone("a hook's output", sent, &output);
+            answered
+        };
+        hook("session-start", None, None);
+        for turn in 0..1 + rng.below(4) {
+            if w.stop.load(SeqCst) {
+                break;
+            }
+            let (id, pw, aw) = (format!("{sid}-{turn}"), new_word(), new_word());
+            let prompt = format!("please look at the orchard {pw}");
+            let answer = format!("done with {aw}");
+            record(match host {
+                "claude" => json!({"type": "user", "message": {"content": prompt}}),
+                _ => json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": prompt}]}}}),
+            });
+            hook("prompt", Some(&id), Some(&prompt));
+            // the daemon captures the prompt after its answer; the host works for a moment
+            rng.sleep(60, 250);
+            match host {
+                "claude" => {
+                    record(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}}));
+                    record(json!({"type": "system", "subtype": "turn_duration"}));
+                }
+                _ => {
+                    record(json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": answer}]}}}));
+                    record(json!({"type": "event_msg", "payload": {"type": "task_complete"}}));
+                }
+            }
+            if hook("stop", Some(&id), Some(&answer)) {
+                lock(&w.stopped).insert(pw.clone());
+            }
+            rng.sleep(200, 1000);
+        }
+    }
+}
+
+/// The (id, word) of each entry that an agent's tool wrote, in the document that a `handoff_edit` answered: a summary writes others,
+/// in a section of its own.
+fn entries_of(answer: &Value) -> Vec<(i64, String)> {
+    let document = answer["document"].as_str().unwrap_or_default();
+    document.lines().filter_map(|l| l.strip_prefix("- [")?.split_once("] (agent) ")).filter(|(_, t)| t.starts_with("next step ") || t.starts_with("orchard ")).filter_map(|(id, t)| Some((id.parse().ok()?, words(t).into_iter().next()?))).collect()
+}
+
+/// An agent's tools of one project: upsert, recall, handoff_edit and, in the second, forget.
+fn agent(w: &World, seed: u64, project: usize) {
+    let mut rng = Rng::new(seed);
+    let sid = format!("{}-agent", ["a", "b"][project]);
+    // the entries of this agent that the last answered document held, oldest first: (id, word); no one else writes the section
+    let mut mine: Vec<(i64, String)> = Vec::new();
+    while !w.stop.load(SeqCst) {
+        rng.sleep(60, 400);
+        let _busy = w.begin(&w.writes);
+        match rng.below(10) {
+            0..=3 => {
+                let word = new_word();
+                let args = json!({"topic_key": format!("t-{word}"), "title": format!("orchard {word}"), "body": format!("the orchard note {word}"), "words": ""});
+                let r = w.call("decision_upsert", args, &sid);
+                let mut l = lock(&w.ledger);
+                match r {
+                    Ok((false, text)) => {
+                        let id = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["id"].as_i64()).unwrap_or_else(|| panic!("{text}"));
+                        l.written.push(Written { id, word, project });
+                        l.answered += 1;
+                    }
+                    Ok((true, text)) => w.fail("write refused", text),
+                    Err(_) => l.unanswered += 1,
+                }
+            }
+            4 | 5 => {
+                let query = {
+                    let l = lock(&w.ledger);
+                    let of: Vec<&Written> = l.written.iter().filter(|x| x.project == project).collect();
+                    if of.is_empty() || rng.below(3) == 0 { "orchard".to_string() } else { of[rng.below(of.len() as u64) as usize].word.clone() }
+                };
+                let _ = w.call("memory_recall", json!({"query": query, "limit": 10}), &sid);
+            }
+            6..=8 => {
+                // an entry of its own words, or one equal to the title of an item, which records it
+                let item = if project == 1 && rng.below(2) == 0 {
+                    let mut l = lock(&w.ledger);
+                    let item = l.pick_item(&mut rng);
+                    if let Some((_, word)) = &item {
+                        l.recording.insert(word.clone());
+                    }
+                    item
+                } else {
+                    None
+                };
+                let word = item.as_ref().map_or_else(new_word, |(_, w)| w.clone());
+                let text = if item.is_some() { format!("orchard {word}") } else { format!("next step {word}") };
+                // two stay beside the new one: an edit whose answer did not come leaves an entry that the next answered document names
+                let remove: Vec<(i64, String)> = mine.drain(..mine.len().saturating_sub(2)).collect();
+                let sent = Instant::now();
+                lock(&w.ledger).entries.iter_mut().filter(|e| e.project == project && remove.iter().any(|r| r.1 == e.word)).for_each(|e| e.removed = true);
+                let args = json!({"add": {"next": [text]}, "remove": remove.iter().map(|x| x.0).collect::<Vec<_>>()});
+                let r = w.call("handoff_edit", args, &sid);
+                let mut l = lock(&w.ledger);
+                l.recording.remove(&word);
+                match r {
+                    Ok((false, answer)) => {
+                        let v: Value = serde_json::from_str(&answer).unwrap_or_default();
+                        // a text that an entry holds already is no edit, and the answer then names a revision that another made; a
+                        // word of its own always is one
+                        if item.is_none() {
+                            l.revisions.push((sid.clone(), v["revision"].as_i64().unwrap_or_else(|| panic!("{answer}"))));
+                        }
+                        let document = v["document"].as_str().unwrap_or_else(|| panic!("{answer}"));
+                        mine = entries_of(&v);
+                        if super::item_id(document, &text).is_some() {
+                            l.entries.push(Entry { word: word.clone(), sent, project, records: item.map(|_| word), removed: false });
+                        }
+                        l.answered += 1;
+                    }
+                    // a purge can have cleared the document since the ids were read
+                    Ok((true, text)) => {
+                        *l.refused.entry(text).or_default() += 1;
+                        drop(l);
+                        // an empty edit answers with the document, which names what stands
+                        mine = w.call("handoff_edit", json!({}), &sid).ok().filter(|r| !r.0).map(|r| entries_of(&serde_json::from_str(&r.1).unwrap_or_default())).unwrap_or_default();
+                    }
+                    Err(_) => l.unanswered += 1,
+                }
+            }
+            _ if project == 1 && rng.below(5) == 0 => {
+                let Some((id, word)) = ({
+                    let mut l = lock(&w.ledger);
+                    let item = l.pick_item(&mut rng);
+                    if let Some((_, word)) = &item {
+                        l.targeted.insert(word.clone());
+                    }
+                    item
+                }) else {
+                    continue;
+                };
+                let sent = Instant::now();
+                let r = w.call("memory_forget", json!({"id": id}), &sid);
+                let mut l = lock(&w.ledger);
+                let answered = match r {
+                    Ok((false, _)) => Some(Instant::now()),
+                    Ok((true, text)) => {
+                        w.fail("write refused", text);
+                        None
+                    }
+                    Err(_) => None,
+                };
+                if answered.is_some() {
+                    l.answered += 1;
+                } else {
+                    l.unanswered += 1;
+                }
+                l.taking.push(Taking { sent, ended: Instant::now(), answered, purge: false, words: vec![word] });
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Yes;
+
+impl setup::Ui for Yes {
+    fn say(&mut self, _: &str) {}
+    fn console(&self) -> bool {
+        true
+    }
+    fn read(&mut self, _: &str) -> Option<String> {
+        Some("y".into())
+    }
+}
+
+/// The user's command line in the second project: `forget` by the program, `forget --purge` by the program's own code with its question
+/// answered (the program asks a console only).
+fn command_line(w: &World, seed: u64) {
+    let mut rng = Rng::new(seed);
+    let cwd = w.repos[1].to_string_lossy().into_owned();
+    while !w.stop.load(SeqCst) {
+        rng.sleep(3000, 8000);
+        let _busy = w.begin(&w.writes);
+        let item = {
+            let mut l = lock(&w.ledger);
+            let item = l.pick_item(&mut rng);
+            if let Some((_, word)) = &item {
+                l.targeted.insert(word.clone());
+            }
+            item
+        };
+        let Some((id, word)) = item else { continue };
+        let purge = rng.below(4) == 0;
+        let sent = Instant::now();
+        let (mut sent_purge, mut refused) = (false, false);
+        let answered = if purge {
+            let mut call = |op: &str, body: Value| {
+                sent_purge |= op == "purge";
+                let r = memcli::admin(w.port, TOKEN, "test", op, &body);
+                refused |= r.as_ref().is_err_and(|e| e.contains("changed since the plan"));
+                r
+            };
+            let mut ui = Yes;
+            let r = memcli::purge(&mut call, &mut ui, memcli::target(&cwd, Some(id), None), &[]);
+            // an incomplete file cleanup is told after the rows were deleted
+            (matches!(r, Ok(true)) || r.as_ref().is_err_and(|e| e.contains("cleanup"))).then(Instant::now)
+        } else {
+            let mut c = exe(&w.home);
+            c.args(["forget", &id.to_string()]).current_dir(&w.repos[1]);
+            (run(c, b"", Duration::from_secs(30)).code == Some(0)).then(Instant::now)
+        };
+        let mut l = lock(&w.ledger);
+        if answered.is_some() {
+            l.answered += 1;
+        } else {
+            l.unanswered += 1;
+        }
+        if answered.is_none() && (refused || (purge && !sent_purge)) {
+            // nothing was deleted
+            l.targeted.remove(&word);
+        } else {
+            l.taking.push(Taking { sent, ended: Instant::now(), answered, purge, words: vec![word] });
+        }
+    }
+}
+
+// ---- the run ----
+
+/// The turn rows that stand: those that the rule wants gone, and the count of those that it leaves. The contract leaves one kind of row
+/// (summarizer-runs, capture): a prompt captured after its turn ended, so that nothing of the transcript lies past its anchor, whose Stop
+/// of its own was lost. Of a Stop through the hook program the client cannot tell that it was lost.
+fn waiting(w: &World, c: &Connection) -> rusqlite::Result<(Vec<String>, usize)> {
+    let mut st = c.prepare(
+        "SELECT session_id, turn, coalesce(prompt,''), closed_ms IS NOT NULL, stop_worktree IS NOT NULL, coalesce(anchor, -1), coalesce(anchor_path,''),
+           (SELECT fails FROM session s WHERE s.host=t.host AND s.session_id=t.session_id) FROM turn t",
+    )?;
+    let (mut bad, mut left) = (Vec::new(), 0);
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (sid, turn, prompt): (String, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let (closed, attributed, anchor, path, fails): (bool, bool, i64, String, i64) = (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
+        let length = std::fs::metadata(&path).map_or(-1, |m| m.len() as i64);
+        let stopped = words(&prompt).iter().any(|p| lock(&w.stopped).contains(p));
+        if !closed && !stopped && length >= 0 && anchor >= length {
+            left += 1;
+        } else {
+            bad.push(format!("{sid} {turn} closed={closed} attributed={attributed} fails={fails} anchor={anchor} of {length}, stop answered={stopped}"));
+        }
+    }
+    Ok((bad, left))
+}
+
+fn integrity(w: &World, c: &Connection, when: &str) {
+    let ic: Vec<String> = c.prepare("PRAGMA integrity_check").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    if ic != ["ok"] {
+        w.fail("integrity_check", format!("{when}: {:?}", &ic[..ic.len().min(3)]));
+    }
+    let fk = c.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count();
+    if fk != 0 {
+        w.fail("foreign_key_check", format!("{when}: {fk} rows"));
+    }
+}
+
+/// Waits until `ready` holds, at most `limit`.
+fn until(limit: Duration, ready: impl Fn() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while !ready() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// Ends the daemon where the plan says; the place that the kill is counted in, and whether it came before the commit of an answered call.
+fn kill_one(w: &World, want: Place, rng: &mut Rng, by_stub: &mpsc::Receiver<()>) -> (Place, Option<u32>) {
+    let pid = w.stub.pid.load(SeqCst);
+    let out = || w.stub.open.load(SeqCst) > 0;
+    match want {
+        Place::Out | Place::Apply => {
+            w.stub.armed.store(if want == Place::Out { 1 } else { 2 }, SeqCst);
+            if by_stub.recv_timeout(Duration::from_secs(15)).is_err() {
+                if w.stub.armed.swap(0, SeqCst) != 0 {
+                    end_process(pid);
+                } else {
+                    by_stub.recv_timeout(Duration::from_secs(15)).expect("the stub's kill");
+                }
+            }
+        }
+        Place::Hook | Place::Write => {
+            let count = if want == Place::Hook { &w.hooks } else { &w.writes };
+            until(Duration::from_secs(15), || count.load(SeqCst) > 0);
+            std::thread::sleep(Duration::from_millis(rng.below(25)));
+        }
+        Place::Idle => {
+            w.pause.store(true, SeqCst);
+            until(Duration::from_secs(20), || w.hooks.load(SeqCst) == 0 && w.writes.load(SeqCst) == 0 && !out());
+            std::thread::sleep(Duration::from_millis(100 + rng.below(400)));
+        }
+    }
+    let (hooks, writes, open) = (w.hooks.load(SeqCst), w.writes.load(SeqCst), out());
+    if !matches!(want, Place::Out | Place::Apply) {
+        end_process(pid);
+    }
+    let killed = Instant::now();
+    w.pause.store(false, SeqCst);
+    // the last call that the stub answered just before the kill
+    let answered = lock(&w.stub.calls).iter().enumerate().filter(|(_, c)| c.answered.is_some_and(|a| a <= killed && killed - a < Duration::from_millis(300))).map(|(i, _)| i as u32 + 1).next_back();
+    super::reap_and_wait_free(&mut w.env.write().unwrap_or_else(|e| e.into_inner()));
+    let c = w.query().expect("the database of a killed daemon");
+    integrity(w, &c, "after a kill");
+    let uncommitted = answered.filter(|n| super::common::harness::count(&c, &format!("SELECT count(*) FROM summary_log WHERE out_tokens={n}")) == 0);
+    let holds = |p: Place| match p {
+        Place::Apply => uncommitted.is_some(),
+        Place::Out => open,
+        Place::Write => writes > 0,
+        Place::Hook => hooks > 0,
+        Place::Idle => hooks == 0 && writes == 0 && !open,
+    };
+    let place = if holds(want) { want } else { [Place::Apply, Place::Out, Place::Write, Place::Hook, Place::Idle].into_iter().find(|&p| holds(p)).unwrap() };
+    (place, uncommitted)
+}
+
+#[test]
+#[ignore = "0091 load test, about 4 minutes in a debug build: cargo test --test concurrency a_killed_daemon -- --ignored --nocapture"]
+fn a_killed_daemon_loses_nothing_it_answered() {
+    let _g = super::serial();
+    let t0 = Instant::now();
+    let seed: u64 = std::env::var("MEMBATON_TEST_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(SEED);
+    let mut rng = Rng::new(seed);
+
+    let t = TempDir::new("killed");
+    let repos = [t.path().join("one"), t.path().join("two")];
+    repos.iter().for_each(|r| new_repo(r));
+    let transcripts = t.path().join("transcripts");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    let state = Arc::new(StubState::default());
+    let (done, by_stub) = mpsc::channel();
+    let url = stub(seed, state.clone(), done);
+    let settings = json!({"summarizer": {"backends": ["anthropic"], "idle_minutes": 1, "timeout_seconds": 10}, "limits": {"decisions_per_project": 100000}});
+    let env = Env::start_env(settings, &[("MEMBATON_TEST_SUMMARIZER_URL", std::ffi::OsStr::new(&url))]);
+    std::fs::write(env.dir.path().join(".env"), "ANTHROPIC_API_KEY=sk-ant-test-key\n").unwrap();
+    let home = env.dir.path().to_path_buf();
+    // a hook or a command that finds no daemon starts none while an update holds this lock: every daemon of the run is the test's own
+    let _no_start = upgrade::hold_lock(&Home { dir: home.clone(), test: true }, Duration::from_secs(5)).unwrap().expect("upgrade.lock");
+    state.pid.store(env.pid(), SeqCst);
+    let w = World {
+        port: env.port,
+        db: env.db_path(),
+        home,
+        env: RwLock::new(env),
+        repos,
+        transcripts,
+        stop: AtomicBool::new(false),
+        pause: AtomicBool::new(false),
+        hooks: AtomicUsize::new(0),
+        writes: AtomicUsize::new(0),
+        sessions: AtomicU64::new(0),
+        ledger: Mutex::default(),
+        stub: state,
+        rows: Mutex::default(),
+        stopped: Mutex::default(),
+        bad: Mutex::default(),
+    };
+    for (p, sid) in ["a-agent", "b-agent"].iter().enumerate() {
+        w.post_hook("session-start", &hreq("codex", "session-start", sid, &w.repos[p])).expect("the daemon");
+    }
+
+    // 24 kills, five of each place but four of the idle one, in an order of the seed
+    let mut plan: Vec<Place> = [Place::Hook, Place::Write, Place::Out, Place::Apply].into_iter().flat_map(|p| [p; 5]).chain([Place::Idle; 4]).collect();
+    for i in (1..plan.len()).rev() {
+        plan.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    let mut kills: BTreeMap<Place, usize> = BTreeMap::new();
+    let mut before_commit = 0;
+    std::thread::scope(|s| {
+        let _stop = super::SetOnDrop(&w.stop);
+        let w = &w;
+        let clients: [(usize, &str, bool); 6] = [(0, "claude", false), (0, "codex", true), (1, "claude", true), (1, "codex", false), (1, "codex", false), (0, "codex", false)];
+        for (i, (project, host, program)) in clients.into_iter().enumerate() {
+            s.spawn(move || turns(w, seed + 100 + i as u64, project, host, program));
+        }
+        s.spawn(move || agent(w, seed + 200, 0));
+        s.spawn(move || agent(w, seed + 201, 1));
+        s.spawn(move || command_line(w, seed + 300));
+        s.spawn(move || {
+            while !w.stop.load(SeqCst) {
+                // a read that meets a dead daemon's files can fail; the next one reads them
+                let _ = w.look();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        for &want in &plan {
+            rng.sleep(1000, 4000);
+            let (place, uncommitted) = kill_one(w, want, &mut rng, &by_stub);
+            *kills.entry(place).or_default() += 1;
+            before_commit += usize::from(uncommitted.is_some());
+            w.look().expect("the rows between two lives");
+            rng.sleep(0, 700);
+            let mut env = w.env.write().unwrap_or_else(|e| e.into_inner());
+            let up = env.restart().unwrap_or_else(|e| panic!("restart after a kill: {e}"));
+            w.stub.pid.store(env.pid(), SeqCst);
+            match daemon::read_lock(&w.home).unwrap() {
+                LockState::Running { pid, .. } => assert_eq!(pid, env.pid(), "another daemon holds the home"),
+                _ => panic!("the daemon holds no lock"),
+            }
+            eprintln!("0091 kill: planned {want:?}, counted {place:?}, {:?} in, restart {up:?}", t0.elapsed());
+        }
+        rng.sleep(1000, 2000);
+    });
+
+    // the drain: idle time has passed and the stub answers
+    w.stub.ok_only.store(true, SeqCst);
+    {
+        let mut env = w.env.write().unwrap_or_else(|e| e.into_inner());
+        let offset = (3 * 3_600_000).to_string();
+        env.set_vars(&[("MEMBATON_TEST_SUMMARIZER_URL", &url), ("MEMBATON_TEST_CLOCK_OFFSET_MS", &offset)]);
+        env.restart().unwrap_or_else(|e| panic!("the last start: {e}"));
+    }
+    let during = lock(&w.stub.calls).len();
+    let drain = Instant::now();
+    let mut wakes = 0;
+    let done = || w.query().and_then(|c| waiting(&w, &c)).is_ok_and(|(bad, _)| bad.is_empty());
+    while !done() && drain.elapsed() < DRAIN_LIMIT {
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = w.look();
+        if drain.elapsed() > Duration::from_secs(3 * wakes) {
+            wakes += 1;
+            // a hook wakes the summarizer's check
+            let sid = format!("z-{wakes}");
+            w.post_hook("session-start", &hreq("codex", "session-start", &sid, &w.repos[0]));
+        }
+    }
+    let drained = drain.elapsed();
+
+    // what recall, a start, the command line and the documents give after it all
+    let now = Instant::now();
+    let gone: Vec<String> = lock(&w.ledger).gone_before(now).into_iter().map(String::from).collect();
+    for word in &gone {
+        let (err, text) = w.call("memory_recall", json!({"query": word, "limit": 10}), "b-agent").expect("recall at the end");
+        assert!(!err, "{text}");
+        w.check_gone("recall", Instant::now(), &text);
+    }
+    for (p, sid) in ["a-last", "b-last"].iter().enumerate() {
+        let start = w.post_hook("session-start", &hreq("codex", "session-start", sid, &w.repos[p])).expect("a start at the end");
+        let text = start["output"].as_str().unwrap_or_default();
+        assert!(!words(text).is_empty(), "the start block of project {p} holds no item: {text}");
+        w.check_gone("a start block", Instant::now(), text);
+    }
+    let mut show = exe(&w.home);
+    show.args(["handoff", "show"]).current_dir(&w.repos[1]);
+    let shown = run(show, b"", Duration::from_secs(30));
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    w.check_gone("a document", Instant::now(), &shown.stdout);
+    w.look().expect("the last rows");
+    w.env.write().unwrap_or_else(|e| e.into_inner()).stop();
+
+    // the checks over the database, the ledger and the stub's record
+    let db = w.env.read().unwrap_or_else(|e| e.into_inner()).db();
+    integrity(&w, &db, "at the end");
+    if let Err(e) = db.execute("INSERT INTO memory_fts(memory_fts, rank) VALUES('integrity-check', 1)", []) {
+        w.fail("integrity_check", format!("the search index: {e}"));
+    }
+    let ledger = lock(&w.ledger);
+    let calls = lock(&w.stub.calls);
+    let rows = lock(&w.rows);
+
+    // each answered write is there unless a later forget took it
+    let sent: HashSet<&str> = ledger.taking.iter().flat_map(|t| t.words.iter().map(String::as_str)).collect();
+    let answered = ledger.gone_before(Instant::now());
+    for x in &ledger.written {
+        let row: Option<(String, String)> = db.query_row("SELECT state, title FROM memory WHERE id=?1", [x.id], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        let live = row.as_ref().is_some_and(|(state, title)| state == "active" && title.contains(&x.word));
+        if !live && !sent.contains(x.word.as_str()) {
+            w.fail("answered write missing", format!("item {} {}: {row:?}", x.id, x.word));
+        }
+        if live && answered.contains(x.word.as_str()) {
+            w.fail("answered forget undone", format!("item {} {}", x.id, x.word));
+        }
+    }
+    let mut entries = 0;
+    for e in &ledger.entries {
+        let cleared = e.project == 1 && ledger.taking.iter().any(|t| t.purge && t.answered.is_none_or(|a| a > e.sent));
+        if e.removed || cleared || e.records.as_ref().is_some_and(|r| sent.contains(r.as_str())) {
+            continue;
+        }
+        entries += 1;
+        if super::common::harness::count(&db, &format!("SELECT count(*) FROM handoff_item WHERE text LIKE '%{}%'", e.word)) == 0 {
+            w.fail("answered write missing", format!("handoff entry {}", e.word));
+        }
+    }
+
+    for (sid, revision) in &ledger.revisions {
+        let found: i64 = db.query_row("SELECT count(*) FROM handoff_rev WHERE actor='agent' AND session_id=?1 AND revision=?2", rusqlite::params![sid, revision], |r| r.get(0)).unwrap();
+        if found == 0 {
+            w.fail("answered write missing", format!("revision {revision} of {sid}"));
+        }
+    }
+
+    // no summary that was sent after an answered forget or purge held its words; what a turn itself says is the turn's
+    let mut held_before = 0;
+    for c in calls.iter() {
+        let turns = part(&c.input, "turns");
+        let rest = if turns.is_empty() { c.input.clone() } else { c.input.replace(turns, "") };
+        let found = words(&rest);
+        let before = c.at.checked_sub(SENDING).map(|at| ledger.gone_before(at)).unwrap_or_default();
+        for x in found.iter().filter(|x| before.contains(x.as_str())) {
+            w.fail("forgotten in a summary input", x.clone());
+        }
+        held_before += usize::from(found.iter().any(|x| answered.contains(x.as_str())));
+    }
+
+    // the turns: which calls were applied, and what became of every row that was seen
+    let mut log: Vec<(i64, String)> = Vec::new();
+    {
+        let mut st = db.prepare("SELECT coalesce(out_tokens, 0), outcome FROM summary_log").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().for_each(|r| log.push(r.unwrap()));
+    }
+    let mut outcomes: BTreeMap<&str, usize> = BTreeMap::new();
+    log.iter().for_each(|(_, o)| *outcomes.entry(o).or_default() += 1);
+    for bad in ["setup_error", "limited", "rejected", "dropped_old"] {
+        if outcomes.contains_key(bad) {
+            w.fail("an outcome that the run has no cause for", format!("{bad}: {}", outcomes[bad]));
+        }
+    }
+    let words_of = |n: i64| words(part(&calls[n as usize - 1].input, "turns"));
+    let mut applied: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut twice_malformed: HashSet<String> = HashSet::new();
+    for (n, outcome) in &log {
+        match outcome.as_str() {
+            "written" | "skip" => words_of(*n).into_iter().for_each(|x| applied.entry(x).or_default().push(*n)),
+            "skipped_malformed" => twice_malformed.extend(words_of(*n)),
+            _ => {}
+        }
+    }
+    for (word, n) in applied.iter().filter(|(_, n)| n.len() > 1) {
+        w.fail("a turn in two applied summaries", format!("{word}: calls {n:?}"));
+    }
+    let (mut by_summary, mut by_malformed, mut by_forget) = (0, 0, 0);
+    for (word, row) in rows.iter() {
+        if let Some(n) = applied.get(word) {
+            by_summary += 1;
+            if let Some(a) = row.answer.as_ref().filter(|a| !words_of(n[0]).contains(*a)) {
+                w.fail("a turn lost", format!("the answer {a} of {word} is not in the applied call {}", n[0]));
+            }
+        } else if twice_malformed.contains(word) {
+            by_malformed += 1;
+        } else if super::common::harness::count(&db, &format!("SELECT count(*) FROM turn WHERE prompt LIKE '%{word}%'")) > 0 {
+            // counted below, as a row that waits
+        } else if row.project == 1 && row.gone.is_some_and(|gone| ledger.taking.iter().any(|t| t.sent < gone && t.ended > row.last)) {
+            // a forget or purge can have committed between the last read that held the row and the first that did not
+            by_forget += 1;
+        } else {
+            w.fail("a turn lost", format!("{word} of project {}", row.project));
+        }
+    }
+    let (bad_rows, left_open) = waiting(&w, &db).unwrap();
+    if !bad_rows.is_empty() {
+        // whether the summaries had stopped or were still coming
+        let last = calls.last().map_or(drained, |c| c.at.saturating_duration_since(drain));
+        let log = std::fs::read_to_string(w.home.join("logs").join("hook.log")).unwrap_or_default();
+        let said: Vec<&str> = log.lines().filter(|l| !l.contains("an update is running") && !l.contains("/hook/")).rev().take(8).collect();
+        eprintln!("0091 killed: the daemon's log ends {said:#?}");
+        w.fail("a row left waiting", format!("{}, after {} calls in a drain of {drained:?}, the last {last:?} into it: {:?}", bad_rows.len(), calls.len() - during, &bad_rows[..bad_rows.len().min(5)]));
+    }
+
+    let mut how: BTreeMap<Answering, usize> = BTreeMap::new();
+    calls.iter().for_each(|c| *how.entry(c.how).or_default() += 1);
+    let total: usize = kills.values().sum();
+    let purges = ledger.taking.iter().filter(|t| t.purge && t.answered.is_some()).count();
+    eprintln!("0091 killed, seed {seed}: {total} kills {kills:?}, {before_commit} between an answer of the stub and its commit");
+    eprintln!("0091 killed: {} answered, {} unanswered; {} items, {entries} entries and {} revisions to be there; {} forgotten words, {purges} purges", ledger.answered, ledger.unanswered, ledger.written.len(), ledger.revisions.len(), gone.len());
+    eprintln!("0091 killed: refused {:?}", ledger.refused);
+    eprintln!("0091 killed: {during} calls before the drain");
+    eprintln!("0091 killed: calls {how:?}, outcomes {outcomes:?}; {held_before} inputs held a word forgotten later or before");
+    eprintln!("0091 killed: {} rows seen: {by_summary} summarized, {by_malformed} by two malformed answers, {by_forget} excused by a forget, {left_open} left open by the capture's limit; drain {drained:?}, {:?} in all", rows.len(), t0.elapsed());
+    let bad = lock(&w.bad);
+    assert!(bad.is_empty(), "0091 killed, seed {seed}:\n{}", bad.join("\n"));
+    // the run reached what its checks speak of
+    assert!(total >= 20, "{kills:?}");
+    for p in [Place::Idle, Place::Hook, Place::Write, Place::Out, Place::Apply] {
+        assert!(kills.contains_key(&p), "no kill counted as {p:?}: {kills:?}");
+    }
+    assert!(outcomes.get("written").is_some_and(|&n| n >= 10) && by_summary >= 10 && gone.len() >= 5 && purges >= 1 && held_before >= 1 && entries >= 1, "too little was reached");
+    assert!(t0.elapsed() < Duration::from_secs(600), "{:?}", t0.elapsed());
+}
