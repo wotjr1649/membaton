@@ -36,10 +36,11 @@ const SEED: u64 = 91;
 const SENDING: Duration = Duration::from_secs(2);
 /// The drain took up to 200 s beside a load, and under a minute without one: this limit is what finds a summarizer that stopped.
 const DRAIN_LIMIT: Duration = Duration::from_secs(300);
-/// After the last kill the clients go on for at most this long, until the reached list holds what needs no kill.
+/// The kills pause once, and the clients go on after the last one, for at most this long each, until the reached list holds what needs
+/// no kill.
 const WAIT_LIMIT: Duration = Duration::from_secs(90);
-/// The whole run: 24 kills of at most 20 s each, the wait, the drain, and half a minute for the start and the end checks.
-const RUN_LIMIT: Duration = Duration::from_secs(24 * 20 + WAIT_LIMIT.as_secs() + DRAIN_LIMIT.as_secs() + 30);
+/// The whole run: 24 kills of at most 20 s each, the two waits, the drain, and half a minute for the start and the end checks.
+const RUN_LIMIT: Duration = Duration::from_secs(24 * 20 + 2 * WAIT_LIMIT.as_secs() + DRAIN_LIMIT.as_secs() + 30);
 /// How far the daemon's clock is moved for the drain: past the idle interval and every wait of the kill phase, short of a clock jump.
 const AHEAD: i64 = 3 * 3_600_000;
 
@@ -125,6 +126,8 @@ struct StubState {
     pid: AtomicU32,
     ok_only: AtomicBool,
     closed: AtomicBool,
+    /// The database holds an applied summary.
+    written: AtomicBool,
     /// By project: the database holds a run of it that ended in the second malformed answer.
     second: [AtomicBool; 2],
     /// The last kill is placed.
@@ -485,6 +488,8 @@ impl World {
         drop(seen);
         let documents: String = c.query_row("SELECT coalesce((SELECT group_concat(text, ' ') FROM handoff_item), '') || ' ' || coalesce((SELECT group_concat(goal, ' ') FROM handoff), '')", [], |r| r.get(0))?;
         self.check_gone("a document", at, &documents);
+        let applied: i64 = c.query_row("SELECT count(*) FROM summary_log WHERE outcome IN ('written', 'skip')", [], |r| r.get(0))?;
+        self.stub.written.fetch_or(applied > 0, SeqCst);
         for (p, sid) in ["a", "b"].into_iter().enumerate() {
             let second: i64 = c.query_row("SELECT count(*) FROM summary_log WHERE outcome='skipped_malformed' AND session_id LIKE ?1 || '-%'", [sid], |r| r.get(0))?;
             self.stub.second[p].fetch_or(second > 0, SeqCst);
@@ -1110,7 +1115,13 @@ fn a_killed_daemon_loses_nothing_it_answered() {
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
-        for &want in &plan {
+        for (i, &want) in plan.iter().enumerate() {
+            // beside a load the calls are so few that each can meet an armed kill: halfway, with none armed, one is to be applied
+            if i == plan.len() / 2 {
+                let wait = Instant::now();
+                until(WAIT_LIMIT, || w.stub.written.load(SeqCst));
+                eprintln!("0091 killed: the wait for an applied summary halfway took {:?}", wait.elapsed());
+            }
             rng.sleep(1000, 4000);
             let (place, uncommitted) = kill_one(w, want, &mut rng, &by_stub);
             last_killed = Instant::now();
