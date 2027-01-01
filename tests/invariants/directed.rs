@@ -39,6 +39,9 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
             false,
             vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Backends(false), Later(2, 19), Prune, Later(2, 3), Prune, Later(1, 19), Later(1, 19), Backends(false), Later(2, 2), Prune, Later(1, 19), Later(1, 19), Backends(false), Tick],
         ),
+        // a prompt three days ahead of the clock, never accepted: the next prompt closes it at its own time, and a day after that its
+        // words are no recent turn (M3)
+        ("a turn closed after the clock went back", false, vec![Start(0, 0), Later(2, 2), Prompt(0, 0), Back(true, 1), Prompt(0, 0), Edge(3, 1), Start(1, 0)]),
         ("edge of a restore", false, vec![Start(0, 0), Upsert(0, 0, 0), Forget(0, 0), Edge(2, 0), Restore(0)]),
         ("clock inside a call", false, vec![Start(0, 0), Upsert(0, 0, 0), Inside(1), Recall(0, 0), Inside(2), Upsert(0, 0, 1), Inside(0), Edit(0, 0, 0)]),
         (

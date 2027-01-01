@@ -121,7 +121,8 @@ impl Ledger {
                 row.closed = true;
                 // at the latest now, and never before its capture: a close under a clock set back takes the capture's time. The
                 // session's recent texts are served from then at most a day
-                let at = m.clock.now.max(row.captured_at);
+                // a hook's close is at its time (paths and closure), also where that is before a capture under a clock that ran ahead
+                let at = if self.hook_close { m.clock.now } else { m.clock.now.max(row.captured_at) };
                 row.closed_at = Some(at);
                 row.stood_in = !self.hook_close;
                 for &mark in &row.marks {

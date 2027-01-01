@@ -708,7 +708,7 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)", params![host, sid], |x| x.get::<_, bool>(0))? {
         // the close generation is this capture's own: an answer captured late is no Stop to a message registered since it arrived (0091)
         tx.execute(
-            "UPDATE turn SET closed_ms=max(?3, captured_ms), close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL",
+            "UPDATE turn SET closed_ms=?3, close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL",
             params![host, sid, now, generation, end],
         )?;
         // the older turn is unsent work now; the session stays open for the new prompt (no Stop is made for it)
@@ -866,7 +866,7 @@ pub fn on_clear(core: &Core, ses: &Session, w: i64) -> rusqlite::Result<()> {
     }
     let (now, cg) = (policy::clock(&tx, w)?.now, policy::next_seq(&tx)?);
     let n = tx.execute(
-        "UPDATE turn SET closed_ms=max(?3, captured_ms), close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?6 AND closed_ms IS NULL",
+        "UPDATE turn SET closed_ms=?3, close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?6 AND closed_ms IS NULL",
         params![host, sid, now, cg, end, turn],
     )?;
     if n > 0 {

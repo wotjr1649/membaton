@@ -726,7 +726,7 @@ impl Run {
         for (k, r) in self.l.rows.iter() {
             if k.0 == s && !r.closed {
                 for &mark in &r.marks {
-                    close_mark(&mut self.m, mark, now.max(r.captured_at));
+                    close_mark(&mut self.m, mark, now);
                 }
             }
         }

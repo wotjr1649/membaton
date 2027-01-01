@@ -4847,6 +4847,36 @@ fn using_an_entry_of_the_stop_key_keeps_the_newer_one_of_its_identity() {
     assert_eq!(missed(&lab), 0, "the older entry went with the one used, the newer one when it was used");
 }
 
+/// A prompt and a start after `/clear` close the turn before them at their own time, also where that is before its capture: the clock ran
+/// three days ahead at the capture and has gone back (0091; summarizer-runs, paths and closure).
+#[test]
+fn a_prompt_and_a_clear_close_a_turn_at_their_own_time_though_it_was_captured_ahead() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    const DAY: i64 = 24 * 60 * MIN;
+    let proc = Proc::start();
+    let bound = |ev: &str, sid: &str| {
+        let mut r = lab.req(Host::Claude, ev, sid, &tp);
+        (r.host_pid, r.host_ctime) = (Some(proc.pid()), Some(proc.ctime()));
+        r
+    };
+    let prompt = |id: &str, w: i64| {
+        let mut r = bound("prompt", "A");
+        r.rid = rid(Host::Claude, id);
+        r.prompt = Some("MARK-M".into());
+        lab.core.hook_at(Host::Claude, &r, w);
+    };
+    lab.core.hook_at(Host::Claude, &bound("session-start", "A"), t);
+    prompt("p1", t + 3 * DAY);
+    prompt("p2", t + 1000);
+    assert_eq!(lab.n("SELECT closed_ms FROM turn ORDER BY turn LIMIT 1"), t + 1000, "closed by the next prompt");
+    prompt("p3", t + 3 * DAY);
+    let mut cleared = bound("session-start", "B");
+    cleared.source = Some("clear".into());
+    lab.core.hook_at(Host::Claude, &cleared, t + 2000);
+    assert_eq!(lab.n("SELECT closed_ms FROM turn ORDER BY turn DESC LIMIT 1"), t + 2000, "closed by the start after /clear");
+}
+
 /// A Stop that came before its turn's prompt registered says nothing of that prompt.
 #[test]
 fn a_stop_from_before_the_prompt_registered_closes_nothing() {
