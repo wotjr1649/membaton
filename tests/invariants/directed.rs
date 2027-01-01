@@ -130,6 +130,16 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         // and there a turn that is a day old even at the accepted time is not given
         ("an old turn and a step back accepted inside a handoff edit", false, vec![Start(0, 0), Prompt(1, 5), Stop(1, true), Later(2, 9), Back(true, 166), Inside(0), Edit(0, 0, 156)]),
         ("a work moved and pruned after its grace", false, vec![CliWrite(1, 86), Move(0), Edge(0, 1), Prune, Later(1, 79), Later(1, 79)]),
+        // one check holds two events of a kind: each takes its own turns, and none of the other's
+        ("memory off in two sessions during one call", false, vec![KillInHook(1), Prompt(0, 0), Prompt(3, 2), Stop(3, true), AnswerAfterStop(0), Summ(Say::NewWork, 0, vec![Off(0), Off(1)])]),
+        ("two purges during one call", false, vec![Start(2, 0), Upsert(2, 0, 23), Get(1, 30), CliWrite(0, 170), Summ(Say::Write, 3, vec![CliWrite(0, 137), ClearWork(3, 43)]), Back(false, 56), Prompt(0, 4), Stop(0, true), Inside(1), Summ(Say::Done, 4, vec![Purge(0, 231), Purge(2, 190)])]),
+        // the check dropped what was old when it looked, and the clock moved on while its call was out
+        ("the clock moves after a check has dropped a turn", false, vec![Start(1, 0), Edit(1, 0, 230), Move(0), Edge(0, 1), Later(1, 0), Prompt(1, 3), Stop(1, true), Edge(3, 0), Summ(Say::Done, 2, vec![Edge(4, 1), Off(1)])]),
+        // a turn closed after a purge or a clear in the same call stays
+        ("a turn closed after a purge in one call", false, vec![CliWrite(0, 1), Prompt(1, 0), Stop(1, true), Prompt(0, 0), Later(0, 10), Summ(Say::Write, 2, vec![Purge(0, 0), Stop(0, true)])]),
+        ("a turn closed after a clear of one work in one call", false, vec![Edit(0, 4, 0), Prompt(1, 0), Stop(1, true), Prompt(0, 0), Later(0, 10), Summ(Say::Write, 2, vec![ClearWork(0, 0), Stop(0, true)])]),
+        // a session that a line of another work told of an item has been given it
+        ("a forget of an item that a line of another work told", false, vec![Start(0, 0), CliWrite(0, 0), Edit(0, 1, 0), Edit(0, 4, 0), Start(1, 0), Prompt(1, 0), Stop(1, true), CliForget(0, 0)]),
         ("a clear of one work", false, vec![Start(0, 0), Start(1, 0), Edit(0, 4, 0), Edit(1, 4, 0), Prompt(0, 0), Stop(0, true), Prompt(1, 0), Stop(1, true), ClearWork(0, 0)]),
         // another project holds an item, and this session's user never typed its name
         ("a project whose name was never typed", false, vec![Start(3, 0), CliWrite(1, 89), ReadOther(3)]),

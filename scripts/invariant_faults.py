@@ -372,6 +372,36 @@ fault(54, "R4", "mcp.rs",
       r'crate::recent::start(&conn, &fresh, now)',
       r'crate::recent::start(&conn, &fresh, now - 2 * policy::DAY)')
 
+# 55 to 59: written after the test too, for review 11 (N3) and the seeds of the third long run
+fault(55, "R3", "scope.rs",
+      "A hook of a session whose host went on in a new process keeps the ended process on record.",
+      """host_pid=CASE WHEN ?9 THEN NULL ELSE coalesce(?7, host_pid) END,
+                   host_ctime=CASE WHEN ?9 THEN NULL ELSE coalesce(?8, host_ctime) END""",
+      """host_pid=CASE WHEN ?9 THEN NULL ELSE coalesce(host_pid, ?7) END,
+                   host_ctime=CASE WHEN ?9 THEN NULL ELSE coalesce(host_ctime, ?8) END""")
+
+fault(56, "R3", "summarizer/turn.rs",
+      "Memory switched off in one session takes the waiting turns of every session.",
+      r'conn.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2", params![host, session_id])?;',
+      r'conn.execute("DELETE FROM turn WHERE host=?1 AND (session_id=?2 OR closed_ms IS NOT NULL)", params![host, session_id])?;')
+
+fault(57, "R3", "policy.rs",
+      "A purge consumes the waiting turns of every project.",
+      r'consume_closed(&tx, &crate::handoff::Within::Project(project), ms(s.retention_checkpoint))?;',
+      r'consume_closed(&tx, &crate::handoff::Within::Everywhere, ms(s.retention_checkpoint))?;')
+
+fault(58, "R3", "summarizer/turn.rs",
+      "Retention takes a turn a day before its age.",
+      """let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
+    let mut conn""",
+      """let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4) - crate::policy::DAY;
+    let mut conn""")
+
+fault(59, "R1", "inject.rs",
+      "The items that a start's list of works quotes are not recorded as shown.",
+      r'shown.extend(a.list.iter().flat_map(|l| l.sources()));',
+      r'')
+
 
 def selected(only):
     if not only:
@@ -442,7 +472,7 @@ def writable(func, path, _):
     func(path)
 
 
-def run(faults, head, results, timeout):
+def run(faults, head, results, timeout, seeds=None):
     base = Path(os.environ["LOCALAPPDATA"]) / "membaton-test"
     base.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="faults-", dir=base))
@@ -457,6 +487,9 @@ def run(faults, head, results, timeout):
                    MEMBATON_TEST_HOME=str(work / "home"))
         env.pop("MEMBATON_TEST_SEEDS", None)
         env.pop("MEMBATON_TEST_LENGTH", None)
+        if seeds:
+            # only the directed sequences and the windows: shows what a change of the generator cannot take away
+            env["MEMBATON_TEST_SEEDS"] = seeds
         with results.open("a", encoding="utf-8") as log:
             def say(row):
                 log.write(json.dumps(row) + "\n")
@@ -495,6 +528,7 @@ def main():
     mode.add_argument("--list", action="store_true")
     mode.add_argument("--check", action="store_true")
     ap.add_argument("--results", type=Path, help="JSON lines are appended here")
+    ap.add_argument("--seeds", help="MEMBATON_TEST_SEEDS for the runs, e.g. 0..0 for none")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds for each cargo run")
     args = ap.parse_args()
     faults = selected(args.only)
@@ -509,7 +543,7 @@ def main():
         return 1 if check(faults, head) else 0
     if not args.results:
         ap.error("--results PATH is required to run")
-    return run(faults, head, args.results.resolve(), args.timeout)
+    return run(faults, head, args.results.resolve(), args.timeout, args.seeds)
 
 
 if __name__ == "__main__":

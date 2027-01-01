@@ -267,7 +267,9 @@ impl Run {
         // a session is given an item where the item itself stands, not where a document's entry or a turn says its words (storage,
         // forget: the sessions that wrote a row or have an `item_shown` row)
         // and where a document's entry records it (injection, what a session is given)
-        for line in text.split("\\n").flat_map(|l| l.split('\n')).filter(|l| ["] (agent) ", "] (user) ", "] (summary) "].iter().any(|t| l.contains(t)) && !l.contains(" in other words")) {
+        // and where a line of another work quotes such an entry (injection, works beside the document)
+        let work_line = |l: &str| l.strip_prefix("- ").and_then(|l| l.split_once(": ")).is_some_and(|(id, _)| id.parse::<i64>().is_ok());
+        for line in text.split("\\n").flat_map(|l| l.split('\n')).filter(|l| (work_line(l) || ["] (agent) ", "] (user) ", "] (summary) "].iter().any(|t| l.contains(t))) && !l.contains(" in other words")) {
             let recorded: Vec<usize> = marks(line).into_iter().flat_map(|m| self.m.holds[m].iter().filter(|h| h.kind == Kind::Entry && !h.gone).filter_map(|h| h.chain).collect::<Vec<_>>()).collect();
             for c in recorded {
                 self.m.chains[c].seen_by.insert(s);
@@ -338,7 +340,8 @@ impl Run {
         if self.l.rows.iter().any(|(k, r)| seen.contains(&k.0) && r.closed) {
             self.m.stats.add("state: a forget with waiting turns of a session that was shown the item");
         }
-        self.l.causes.forgot.extend(seen.iter().chain(&self.m.chains[c].maybe).copied());
+        let reach: std::collections::BTreeSet<usize> = seen.iter().chain(&self.m.chains[c].maybe).copied().collect();
+        self.l.causes.forgot.extend(self.l.rows.iter().filter(|(k, r)| reach.contains(&k.0) && r.closed).map(|(k, _)| *k));
         self.l.causes.must_consume.extend(self.l.rows.iter().filter(|(k, r)| seen.contains(&k.0) && r.closed).map(|(k, _)| *k));
     }
 
@@ -388,6 +391,8 @@ impl Run {
     pub fn run(&mut self, ev: &Ev) {
         self.read_clock();
         self.l.began_at = self.m.clock.now;
+        let look = crate::checks::Look { now: self.m.clock.now, hold_until: self.m.clock.hold_until, pending: self.m.clock.pending(), wall: self.w.w, last: std::array::from_fn(|i| self.w.ses[i].last.get()) };
+        self.l.looks.push(look);
         // the session whose hook this is, if a hook: its closes are at this time
         let hooked = match ev {
             Ev::Start(s, _) | Ev::Prompt(s, _) | Ev::More(s) | Ev::Answer(s) | Ev::Stop(s, _) | Ev::StopFirst(s) | Ev::Overtaken(s) | Ev::AnswerAfterStop(s) | Ev::Move(s) | Ev::Foreign(s) | Ev::LateAnswer(s) | Ev::Off(s) | Ev::KillInHook(s) | Ev::Host(s) | Ev::HostEnds(s) => Some(*s as usize),
@@ -408,6 +413,7 @@ impl Run {
         }
         if matches!(ev, Ev::Summ(..) | Ev::Kill(_)) {
             self.l.summarized.clear();
+            self.l.stood_early = None;
         }
         self.l.mover = match ev {
             Ev::Edit(s, ..) => Mover::Edit(*s as usize),
@@ -513,7 +519,6 @@ impl Run {
                     return self.no("write: no open turn");
                 }
                 self.w.working(s);
-                self.l.wrote[s] = self.w.w;
             }
             Ev::AnswerAfterStop(s) => {
                 let s = *s as usize;
@@ -687,7 +692,9 @@ impl Run {
             Ev::Clear(cwd) => {
                 let cwd = *cwd as usize % 4;
                 if self.admin("handoff-clear", cwd, json!({})).is_some() {
-                    self.l.causes.cleared = Some(self.w.worktree(cwd));
+                    let worktree = self.w.worktree(cwd);
+                    let waiting: Vec<(usize, i64)> = self.l.rows.iter().filter(|(_, r)| r.closed && self.w.worktree(r.cwd) == worktree).map(|(k, _)| *k).collect();
+                    self.l.causes.cleared.extend(waiting);
                 }
             }
             Ev::ClearWork(cwd, pick) => {
@@ -699,7 +706,9 @@ impl Run {
                 }
                 for id in ids {
                     if self.w.admin("handoff-work", cwd, json!({"action": "clear", "work": id})).is_ok() {
-                        self.l.causes.cleared_work = Some(id);
+                        let waiting: Vec<(usize, i64)> = self.l.rows.iter().filter(|(_, r)| r.closed && r.work_is(id)).map(|(k, _)| *k).collect();
+                        self.l.causes.cleared_work.extend(waiting);
+                        self.l.causes.cleared_one = true;
                         return;
                     }
                 }
@@ -916,7 +925,7 @@ impl Run {
 
     pub fn switched_off(&mut self, s: usize) {
         self.m.sessions[s].off = true;
-        self.l.causes.off = Some(s);
+        self.l.causes.off.insert(s);
         self.w.ses[s].turn = None;
         self.waiting[s] = (false, false);
         self.register(s);
@@ -1351,7 +1360,8 @@ impl Run {
         }
         self.forgot(c, id);
         self.m.chains[c].purged = true;
-        self.l.causes.purged = Some(p);
+        let waiting: Vec<(usize, i64)> = self.l.rows.iter().filter(|(k, r)| self.of(k.0) == p && r.closed).map(|(k, _)| *k).collect();
+        self.l.causes.purged.extend(waiting);
         // no document of the project is left, whatever words it held (storage, forget, purge, clear)
         for h in self.m.holds.iter_mut().flatten().filter(|h| h.project == p && matches!(h.kind, Kind::Entry | Kind::Copy)) {
             h.gone = true;
@@ -1423,15 +1433,11 @@ impl Run {
         }
         // the open turns of the session before, with their works
         let open = self.open_turns(s);
-        let had = self.w.works();
         // the answer holds the entry it just stored: held before it is judged
         self.m.hold(mark, p, if kind == Kind::Entry { Kind::Entry } else { Kind::Copy }, Some(now + R_CHECKPOINT), chain);
         let r = self.call_tool(s, "handoff_edit", None, Chan::Shown, move |c, ses, clock| mcp::handoff_edit_call(c, ses, serde_json::from_value(args).unwrap(), clock));
         match r {
             Some(Ok(_)) => {
-                for id in self.w.works().into_iter().filter(|id| !had.contains(id)) {
-                    self.l.begun.insert(id, s);
-                }
                 if let Some(c) = chain {
                     self.m.chains[c].seen_by.insert(s);
                 }
@@ -1526,6 +1532,9 @@ impl Run {
                 if p == "attempt" {
                     self.sent = Some(self.m.holds.clone());
                 }
+                if p == "snapshot" && self.l.stood_early.is_none() {
+                    self.l.stood_early = Some(self.closed_rows());
+                }
                 if p == target {
                     for e in std::mem::take(&mut pending) {
                         self.nested(&e);
@@ -1554,11 +1563,21 @@ impl Run {
     }
 
     /// An event inside a call: the model's clock and the ledger go on as between events.
+    /// The rows that are closed now, asked of the database.
+    fn closed_rows(&self) -> std::collections::BTreeSet<(usize, i64)> {
+        let conn = self.w.core.conn();
+        let mut st = conn.prepare("SELECT session_id, turn FROM turn WHERE closed_ms IS NOT NULL").unwrap();
+        let rows: Vec<(String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        rows.into_iter().filter_map(|(id, turn)| Some((self.w.ses.iter().position(|x| x.id == id)?, turn))).collect()
+    }
+
     fn nested(&mut self, e: &Ev) {
         // what the check did before this window is entered as its own
         self.l.note_rows(&self.w, &mut self.m);
         let (before, began) = (self.m.clock.now, self.l.began_at);
+        let wide = self.wide;
         self.run(e);
+        self.wide |= wide;
         let now = self.m.clock.now;
         if !self.out.is_empty() && self.m.holds.iter().flatten().any(|h| h.until.is_some_and(|u| before < u && u <= now)) {
             self.m.stats.add("state: an expiry during a call");
