@@ -40,7 +40,7 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
             vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Backends(false), Later(2, 19), Prune, Later(2, 3), Prune, Later(1, 19), Later(1, 19), Backends(false), Later(2, 2), Prune, Later(1, 19), Edge(4, -1), Tick, Edge(4, 0), Backends(false), Tick, Edge(4, 1), Backends(false), Tick],
         ),
         ("an answer after the stop", false, vec![Start(0, 0), Prompt(0, 0), AnswerAfterStop(0)]),
-        ("prune of an ended work", false, vec![Start(0, 0), Edit(0, 0, 0), Prompt(0, 0), Stop(0, true), Backends(false), Later(0, 10), HandoffEnd(0), Later(2, 7), Prune, Later(1, 19), Later(1, 19), Prune]),
+        ("prune of an ended work", false, vec![Start(0, 0), Start(2, 0), Edit(0, 0, 0), Prompt(0, 0), Stop(0, true), Prompt(2, 0), Stop(2, true), Backends(false), Later(0, 10), HandoffEnd(0), Later(2, 7), Prune, Later(1, 19), Later(1, 19), Prune]),
         // the words of a Codex session's transcript bind its quote
         ("retire", false, vec![Start(1, 0), Upsert(1, 0, 0), Retire(1, 0)]),
         ("purge while another program reads", false, vec![Start(0, 0), Upsert(0, 0, 0), PurgeBusy(0, 0)]),
@@ -52,13 +52,17 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("forgotten words in a later turn", false, vec![Start(0, 0), Upsert(0, 0, 0), CliForget(0, 0), Prompt(0, 3), Stop(0, true), Start(1, 0)]),
         // an entry written on day 80 that says an item's title still stands when the item is gone on day 90
         ("an expired item's words in a live entry", false, vec![Start(0, 0), Upsert(0, 0, 0), Later(3, 1), Later(2, 19), Edit(0, 2, 0), Later(2, 11), Start(1, 0)]),
+        // a check that stands in three days later closes the turn at its last activity, so that its words are no recent turn then
+        ("a stand-in close days later", false, vec![Start(0, 0), Prompt(0, 0), Later(2, 2), Summ(Say::Fail, 0, vec![]), Start(1, 0)]),
+        // a standing preference says its words nowhere after a forget
+        ("a standing preference forgotten", false, vec![Start(1, 0), Upsert(1, 3, 0), CliForget(0, 0), Start(1, 3)]),
         ("an ended work restored", false, vec![Start(0, 0), Edit(0, 0, 0), HandoffEnd(0), HandoffRestore(0)]),
         ("edges of the jump rule", false, vec![Start(0, 0), Edge(5, -1), Edge(5, 0), Edge(5, 1)]),
         // a skipped turn, and one that holds nothing a summary could take
         ("skip and nothing to take", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Skip, 0, vec![]), Prompt(0, 5), Stop(0, false), Later(0, 10), Summ(Say::Write, 0, vec![])]),
         ("a work that moves in a malformed call", false, [two_turns.clone(), vec![Summ(Say::Malformed, 2, vec![Edit(0, 0, 0)]), Summ(Say::Malformed, 0, vec![])]].concat()),
         // the item that the check call asks about is forgotten between the answer and that call
-        ("a forget before the check call", false, vec![Start(0, 0), Upsert(0, 0, 0), Prompt(0, 3), Stop(0, true), Later(0, 10), Summ(Say::Write, 3, vec![CliForget(0, 0)])]),
+        ("a forget before the check call", false, vec![Start(0, 0), Upsert(0, 0, 0), Prompt(0, 3), Stop(0, true), Later(0, 10), Summ(Say::Correct, 3, vec![CliForget(0, 0)])]),
         // turns that wait under the pause are kept up to their retention, to the millisecond
         // turns that wait under the pause are kept up to their retention: the clock goes there with each jump accepted and the
         // hold of deletions passed, so that the look of the summarizer does drop

@@ -24,6 +24,9 @@ pub enum Say {
     OtherWork,
     Limit,
     Setup,
+    /// Writes, and says of its item that it replaces the first Known item: the one way that a candidate of the check call is not
+    /// searched for anew. For the directed sequences, whose forget leaves the answer unapplied.
+    Correct,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1419,6 +1422,10 @@ impl Run {
         let turns = if check { input.lines().filter(|l| l.contains("User: ")).collect::<Vec<_>>().join("\n") } else { part("turns") };
         let project = marks(&turns).iter().find_map(|&m| self.m.holds[m].iter().find(|h| h.kind == Kind::Turn).map(|h| h.project)).unwrap_or(self.last_project);
         self.last_project = project;
+        // the check call sends the answer's own statements once more, which are not applied yet: only what the turns and the items gave it
+        // is judged of those
+        let own: Vec<usize> = if check { self.out.last().map(|o| o.1.clone()).unwrap_or_default() } else { Vec::new() };
+        let input = &own.iter().fold(input.to_string(), |text, &m| text.replace(&word(m), "the-answer's-own"));
         match self.sent.take() {
             Some(then) => {
                 let now = std::mem::replace(&mut self.m.holds, then);
@@ -1458,8 +1465,9 @@ impl Run {
                 // copies one text of the input, in other words: now and then a Known item's title, which the check call asks about
                 let known = marks(&part("known_items")).into_iter().next();
                 if let Some(w) = known.or_else(|| seen.iter().next_back().copied().filter(|_| entry % 2 == 0)) {
-                    let place = if known.is_some() { "title was said" } else { "was said" };
-                    agreed.push(json!({"quote": "", "step": "", "text": format!("{} {place} {entry_text}", word(w))}));
+                    // a Known item's own words are what the search for the candidates of the check call finds it by
+                    let text = if known.is_some() { format!("{0} title {0} body", word(w)) } else { format!("{} was said {entry_text}", word(w)) };
+                    agreed.push(json!({"quote": "", "step": "", "text": text}));
                     copied = Some(w);
                 }
                 let (mut work, mut goal) = (shown, String::new());
@@ -1494,7 +1502,8 @@ impl Run {
                     self.m.hold(item, project, Kind::Item, Some(self.m.clock.now + R_DECISION), None);
                     self.stored.push((item, self.m.holds[item].len() - 1, R_DECISION));
                 }
-                let items = json!([{"kind": "fact", "title": item_text.clone(), "body": item_text, "words": "", "replaces": 0, "quote": ""}]);
+                let replaces = if say == Say::Correct { part("known_items").split_once("- [").and_then(|x| x.1.split([']', ',']).next()?.parse::<i64>().ok()).unwrap_or(0) } else { 0 };
+                let items = json!([{"kind": "fact", "title": item_text.clone(), "body": item_text, "words": "", "replaces": replaces, "quote": ""}]);
                 Rep::Answer(Ok(json!({"work": work, "_rules": [{"quote": "", "state": "turn"}], "skip": false, "goal": goal, "goal_done": false, "add": {"changed": [entry_text], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": [], "conflicts": [], "items": items}).to_string()))
             }
         };
