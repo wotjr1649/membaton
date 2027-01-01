@@ -813,6 +813,9 @@ pub struct State {
     /// The wait of a start for its catch-up, in milliseconds (debug builds only: a test sets it).
     #[cfg(debug_assertions)]
     catch_up_wait: std::sync::atomic::AtomicU64,
+    /// The wait of a check after its stand-in closes, in milliseconds (debug builds only: a test sets it).
+    #[cfg(debug_assertions)]
+    after_stop: std::sync::atomic::AtomicU64,
     #[cfg(debug_assertions)]
     pass_limit: std::sync::atomic::AtomicUsize,
     #[cfg(debug_assertions)]
@@ -869,6 +872,8 @@ impl State {
             prompts: Mutex::default(),
             #[cfg(debug_assertions)]
             catch_up_wait: std::sync::atomic::AtomicU64::new(CATCH_UP_WAIT.as_millis() as u64),
+            #[cfg(debug_assertions)]
+            after_stop: std::sync::atomic::AtomicU64::new(crate::delivery::AFTER_STOP.as_millis() as u64),
             #[cfg(debug_assertions)]
             pass_limit: std::sync::atomic::AtomicUsize::new(RUNS_PER_CHECK),
             #[cfg(debug_assertions)]
@@ -962,6 +967,20 @@ impl State {
     #[cfg(debug_assertions)]
     pub fn set_catch_up_wait(&self, wait: std::time::Duration) {
         self.catch_up_wait.store(wait.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The wait of a check after its stand-in closes: [AFTER_STOP](crate::delivery::AFTER_STOP) (debug builds: unless a test set another).
+    fn after_stop(&self) -> std::time::Duration {
+        #[cfg(debug_assertions)]
+        return std::time::Duration::from_millis(self.after_stop.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(not(debug_assertions))]
+        crate::delivery::AFTER_STOP
+    }
+
+    /// Debug builds only: the wait of a check after its stand-in closes.
+    #[cfg(debug_assertions)]
+    pub fn set_after_stop_wait(&self, wait: std::time::Duration) {
+        self.after_stop.store(wait.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Runs per check: `RUNS_PER_CHECK` (debug builds: unless a test lowered it).
@@ -2100,7 +2119,7 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, now: &dyn Fn() -> i64) -> rusq
         stood.push((host, sid));
     }
     // the daemon's shutdown ends the wait; the rows stay pending for the next daemon
-    if !stood.is_empty() && !core.summarizer.sleep(crate::delivery::AFTER_STOP) {
+    if !stood.is_empty() && !core.summarizer.sleep(core.summarizer.after_stop()) {
         return Ok(());
     }
     for (host, sid) in stood {

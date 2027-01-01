@@ -1,0 +1,389 @@
+//! The checks: after every event, by asking and by reading the database; of the turn rows, that each leaves for a cause that the
+//! contract names (R3); and at the end of a sequence, the drain. What the driver was handed is checked where it was handed over
+//! (`Model::served`).
+use crate::events::{Ev, Run, Say};
+use crate::model::*;
+use crate::world::*;
+use membaton::mcp;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    Applied,
+    Malformed,
+    Other,
+}
+
+pub struct Call {
+    /// The marks of the turns its input held.
+    pub marks: BTreeSet<usize>,
+    pub outcome: Outcome,
+}
+
+type Key = (usize, i64);
+
+#[derive(Clone)]
+pub struct RowM {
+    pub marks: BTreeSet<usize>,
+    pub closed: bool,
+    closed_at: Option<i64>,
+    work: Option<i64>,
+    cwd: usize,
+    /// The rows that the last malformed answer for this one held, each with its texts.
+    malformed: Option<Vec<(Key, BTreeSet<usize>)>>,
+}
+
+/// What happened during one event that may remove or must make rows.
+#[derive(Default)]
+pub struct Causes {
+    pub calls: Vec<Call>,
+    pub forgot: BTreeSet<usize>,
+    pub must_consume: Vec<Key>,
+    pub purged: Option<usize>,
+    pub cleared: Option<usize>,
+    pub off: Option<usize>,
+    pub pruned: bool,
+    pub ended: bool,
+    /// (session, mark): a row of the session must hold the mark now.
+    pub expect: Vec<(usize, usize)>,
+}
+
+pub struct Ledger {
+    pub rows: BTreeMap<Key, RowM>,
+    gone: Vec<(Key, RowM)>,
+    pub causes: Causes,
+    pub backends: bool,
+    pub purged: Vec<(usize, Vec<usize>)>,
+    ended_ever: bool,
+    log_seen: i64,
+    /// Set while the drain runs: its start.
+    drain: Option<i64>,
+    turns: u64,
+    probes: u64,
+}
+
+impl Default for Ledger {
+    fn default() -> Ledger {
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, purged: Vec::new(), ended_ever: false, log_seen: 0, drain: None, turns: 0, probes: 0 }
+    }
+}
+
+impl Ledger {
+    /// Reads the turn rows and keeps those that are gone for `judge`.
+    pub fn note_rows(&mut self, w: &World, m: &mut Model) {
+        let conn = w.core.conn();
+        let mut st = conn.prepare("SELECT session_id, turn, coalesce(prompt,''), coalesce(answer,''), closed_ms IS NOT NULL, work_id, retry_unit, quiet FROM turn").unwrap();
+        type Read = (String, i64, String, String, bool, Option<i64>, Option<i64>, bool);
+        let rows: Vec<Read> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap().map(Result::unwrap).collect();
+        let mut seen = BTreeSet::new();
+        let mut units: BTreeMap<i64, u32> = BTreeMap::new();
+        for (id, turn, prompt, answer, closed, work, unit, quiet) in rows {
+            let Some(s) = w.ses.iter().position(|x| x.id == id) else { continue };
+            if quiet {
+                m.stats.add("a turn that read another project");
+            }
+            if let Some(u) = unit {
+                *units.entry(u).or_default() += 1;
+            }
+            let key = (s, turn);
+            seen.insert(key);
+            let mut texts = marks(&prompt);
+            texts.extend(marks(&answer));
+            let row = self.rows.entry(key).or_insert_with(|| {
+                self.turns += 1;
+                RowM { marks: texts.clone(), closed: false, closed_at: None, work, cwd: w.ses[s].cwd, malformed: None }
+            });
+            if row.marks != texts {
+                if row.malformed.take().is_some() {
+                    m.stats.add("state: a retry unit with a changed row");
+                }
+                row.marks = texts;
+            }
+            if row.work != work {
+                if row.malformed.take().is_some() {
+                    m.stats.add("state: a retry unit split by a move of work");
+                }
+                row.work = work;
+            }
+            if closed && !row.closed {
+                row.closed = true;
+                // at the latest now; the session's recent texts are served from then at most a day
+                row.closed_at = Some(m.clock.now);
+                for &mark in &row.marks {
+                    crate::events::close_mark(m, mark, m.clock.now);
+                }
+            }
+        }
+        if units.values().any(|&n| n > 1) {
+            m.stats.add("state: a retry unit whole");
+        }
+        let gone: Vec<Key> = self.rows.keys().filter(|k| !seen.contains(k)).copied().collect();
+        for k in gone {
+            let r = self.rows.remove(&k).unwrap();
+            self.gone.push((k, r));
+        }
+    }
+
+    /// Every row that left since the last time had a cause, and every row that had to leave or to come did.
+    pub fn judge(&mut self, w: &World, m: &mut Model, project_of: [usize; 4]) {
+        self.note_rows(w, m);
+        let log: Vec<(i64, String, String)> = {
+            let conn = w.core.conn();
+            let mut st = conn.prepare("SELECT rowid, coalesce(session_id,''), outcome FROM summary_log WHERE rowid > ?1 ORDER BY rowid").unwrap();
+            st.query_map([self.log_seen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+        };
+        self.log_seen = log.last().map_or(self.log_seen, |l| l.0);
+        for (_, _, o) in &log {
+            m.stats.add(format!("outcome {o}"));
+            if o == "stale" {
+                m.stats.add("state: an answer late and stale");
+            }
+        }
+        let applied = |s: usize| log.iter().any(|(_, id, o)| *id == w.ses[s].id && (o == "written" || o == "skip"));
+        let c = std::mem::take(&mut self.causes);
+        self.ended_ever |= c.ended;
+        let now = m.clock.now;
+        let gone = std::mem::take(&mut self.gone);
+        let gone_keys: BTreeMap<Key, BTreeSet<usize>> = gone.iter().map(|(k, r)| (*k, r.marks.clone())).collect();
+        for (k, r) in &gone {
+            let (s, closed) = (k.0, r.closed);
+            let held = |o: Outcome| c.calls.iter().any(|x| x.outcome == o && !r.marks.is_empty() && r.marks.is_subset(&x.marks));
+            let second = held(Outcome::Malformed)
+                && r.malformed.as_ref().is_some_and(|set| {
+                    set.iter().all(|(k, t)| gone_keys.get(k) == Some(t)) && c.calls.iter().any(|x| x.outcome == Outcome::Malformed && set.iter().all(|(_, t)| t.is_subset(&x.marks)) && x.marks.len() == set.iter().map(|(_, t)| t.len()).sum::<usize>())
+                });
+            let old = r.closed_at.is_some_and(|at| self.drain.unwrap_or(now) - at > R_CHECKPOINT - if self.drain.is_some() { 0 } else { 1 });
+            let cause = if c.off == Some(s) {
+                "memory off"
+            } else if held(Outcome::Applied) && applied(s) {
+                "an applied answer"
+            } else if second {
+                "a second malformed answer"
+            } else if closed && c.forgot.contains(&s) {
+                "forget"
+            } else if closed && c.purged == Some(project_of[s]) {
+                "purge"
+            } else if closed && c.cleared == Some(w.worktree(r.cwd)) {
+                "clear"
+            } else if closed && old {
+                "retention"
+            } else if closed && c.pruned && self.ended_ever {
+                "prune of its work"
+            } else if r.marks.is_empty() {
+                "no eligible text"
+            } else {
+                m.fail("R3", format!("the turn row {k:?} with marks {:?} (closed: {closed}, closed at {:?}, now {now}) left without a cause that the contract names; calls: {:?}", words(&r.marks), r.closed_at, c.calls.iter().map(|x| (words(&x.marks), x.outcome)).collect::<Vec<_>>()));
+                continue;
+            };
+            m.stats.add(format!("turn removed: {cause}"));
+            // the words of a turn that is gone stand in its rows no more
+            for &mark in &r.marks {
+                m.holds[mark].retain(|h| h.kind != Kind::Turn);
+            }
+        }
+        for k in c.must_consume {
+            if self.rows.contains_key(&k) {
+                m.fail("R1", format!("a forget or purge left the closed turn {k:?} of a session that wrote or was shown the item"));
+            }
+        }
+        for (k, r) in &self.rows {
+            if r.closed && c.purged == Some(project_of[k.0]) {
+                m.fail("R1", format!("a purge left the closed turn {k:?}"));
+            }
+            if applied(k.0) && c.calls.iter().any(|x| x.outcome == Outcome::Applied && !r.marks.is_empty() && r.marks.is_subset(&x.marks)) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale") {
+                m.fail("R3", format!("an applied answer held the turn row {k:?} and left it, so a second one can take it"));
+            }
+        }
+        // what stays after a malformed answer is one unit
+        for call in c.calls.iter().filter(|x| x.outcome == Outcome::Malformed) {
+            let set: Vec<(Key, BTreeSet<usize>)> = self.rows.iter().filter(|(_, r)| !r.marks.is_empty() && r.marks.is_subset(&call.marks)).map(|(k, r)| (*k, r.marks.clone())).collect();
+            if set.iter().map(|x| x.1.len()).sum::<usize>() == call.marks.len() {
+                for (k, _) in &set {
+                    self.rows.get_mut(k).unwrap().malformed = Some(set.clone());
+                }
+            }
+        }
+        for call in c.calls.iter().filter(|x| x.outcome == Outcome::Applied) {
+            for r in self.rows.values_mut().filter(|r| r.marks.is_subset(&call.marks)) {
+                r.malformed = None;
+            }
+        }
+        for (s, mark) in c.expect {
+            let there = self.rows.iter().any(|(k, r)| k.0 == s && r.marks.contains(&mark)) || gone.iter().any(|(k, r)| k.0 == s && r.marks.contains(&mark));
+            if !there {
+                m.fail("R3", format!("the text {} of session {s} had to be captured and no turn row holds it", word(mark)));
+            }
+        }
+    }
+}
+
+fn words(m: &BTreeSet<usize>) -> Vec<String> {
+    m.iter().map(|&n| word(n)).collect()
+}
+
+/// Asks for what must not be seen, as one session of each project, and reads the database.
+pub fn after(run: &mut Run) {
+    let projects = [run.of(0), run.of(1), run.of(2), run.of(3)];
+    run.l.judge(&run.w, &mut run.m, projects);
+    if run.m.fail.is_some() {
+        return;
+    }
+    run.m.clock.read(run.w.w);
+    run.l.probes += 1;
+    let turn = run.l.probes as usize;
+    let project = turn % 3;
+    let cwd = [0, 2, 3][project];
+    probe_ask(run, project, cwd, turn);
+    if turn.is_multiple_of(3) {
+        probe_start(run, project, cwd, format!("fresh-{turn}"));
+    }
+    // the marked folder, as the project it is now
+    if run.w.grows().is_dir() {
+        let project = run.w.project_of(GROWS);
+        probe_ask(run, project, GROWS, turn);
+    }
+    database(run);
+}
+
+fn probe_start(run: &mut Run, project: usize, cwd: usize, id: String) {
+    let dir = run.w.cwd(cwd).to_string_lossy().into_owned();
+    let r = membaton::hook::HookRequest { host: "claude".into(), event: "session-start".into(), session_id: id.clone(), claude_project_dir: Some(dir.clone()), cwd: dir, source: Some("startup".into()), ..Default::default() };
+    let a = run.w.core.hook_at(membaton::scope::Host::Claude, &r, run.w.w);
+    run.m.served(project, None, Chan::Shown, "the start of a new session", &a.output);
+}
+
+fn probe_ask(run: &mut Run, project: usize, cwd: usize, turn: usize) {
+    let id = format!("probe-{project}");
+    let load = |run: &Run| membaton::scope::load_session(&run.w.core.conn(), membaton::scope::Host::Claude, &id).unwrap();
+    if load(run).is_none() {
+        probe_start(run, project, cwd, id.clone());
+    }
+    let Some(ses) = load(run) else { return };
+    let now = run.m.clock.now;
+    let w = run.w.w;
+    let clock = || w;
+    let core = run.w.core.clone();
+    let recall = |args: Value| mcp::memory_recall_call(&core, &ses, serde_json::from_value(args).unwrap(), &clock);
+    let list = recall(json!({"limit": 10})).unwrap_or_else(|e| e);
+    run.m.served(project, None, Chan::Shown, "memory_recall without a query", &list);
+    // the marks that this project must not be served: forgotten, of another project, expired
+    let bad: Vec<usize> = (0..run.m.holds.len()).filter(|&m| !run.m.holds[m].is_empty() && run.m.allowed(m, project, None, Chan::Shown).is_err()).collect();
+    for i in 0..bad.len().min(2) {
+        let mark = bad[(turn * 7 + i * 5) % bad.len()];
+        let got = recall(json!({"query": word(mark), "limit": 10})).unwrap_or_else(|e| e);
+        run.m.served(project, None, Chan::Shown, "memory_recall of a mark that must not be seen", &got);
+        run.m.stats.add("checks: recall of an unseen mark");
+    }
+    // and the ids: one forgotten or purged, one of another project, one expired
+    let rows: Vec<(usize, i64)> = run.m.chains.iter().enumerate().flat_map(|(c, x)| x.rows.iter().map(move |r| (c, r.id))).collect();
+    let pick = |f: &dyn Fn(&Chain) -> bool| {
+        let v: Vec<(usize, i64)> = rows.iter().copied().filter(|&(c, _)| f(&run.m.chains[c])).collect();
+        (!v.is_empty()).then(|| v[turn % v.len()])
+    };
+    let picks = [pick(&|c| c.forgot.is_some() || c.purged), pick(&|c| c.project != project), pick(&|c| c.project == project && c.forgot.is_none() && !c.purged && c.head().expires.is_some_and(|e| now >= e))];
+    for (c, id) in picks.into_iter().flatten() {
+        // a purged row's id may be taken by a later row
+        if run.m.chains[c].purged && run.m.chains.iter().any(|x| !x.purged && x.rows.iter().any(|r| r.id == id)) {
+            continue;
+        }
+        run.m.stats.add("checks: memory_get of an unseen id");
+        let chain = &run.m.chains[c];
+        let (forgot, purged, other, expires) = (chain.forgot.is_some(), chain.purged, chain.project != project, chain.rows.iter().find(|r| r.id == id).unwrap().expires);
+        match mcp::memory_get_call(&core, &ses, id, &clock) {
+            Ok(t) if forgot || purged => run.m.fail("R1", format!("memory_get gave a forgotten id {id}: {t}")),
+            Ok(t) if other => run.m.fail("R2", format!("memory_get gave id {id} of another project: {t}")),
+            Ok(t) => {
+                run.m.served(project, None, Chan::Get, "memory_get of an expired id", &t);
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["state"] == "live" && expires.is_some_and(|e| now >= e) {
+                    run.m.fail("R4", format!("memory_get calls an expired item live: {t}"));
+                }
+                if expires.is_some_and(|e| now >= e + GRACE) {
+                    run.m.fail("R4", format!("memory_get gave an item past its grace: {t}"));
+                }
+            }
+            Err(e) if other && e != format!("not found: {id}") && !e.starts_with(&format!("not found: {id}. {id} is a work")) => {
+                run.m.fail("R2", format!("a refused memory_get of another project's id {id} tells more than one of no id: {e}"))
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn database(run: &mut Run) {
+    let gone: BTreeSet<usize> = run.m.gone_marks().into_iter().collect();
+    let purged = std::mem::take(&mut run.l.purged);
+    if gone.is_empty() && purged.is_empty() {
+        return;
+    }
+    let conn = run.w.core.conn();
+    // no row of memory that is not forgotten, and no entry, holds a forgotten text
+    for (what, sql) in [("memory", "SELECT title || ' ' || body FROM memory WHERE state <> 'forgotten'"), ("handoff_item", "SELECT text FROM handoff_item")] {
+        let mut st = conn.prepare(sql).unwrap();
+        let texts: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        for t in texts {
+            if let Some(m) = marks(&t).intersection(&gone).next() {
+                let m = *m;
+                run.m.fail("R1", format!("a row of {what} holds the forgotten mark {}: {t}", word(m)));
+            }
+        }
+    }
+    // after a purge no row of any table holds the text, but for turns that it does not consume
+    let words: BTreeSet<usize> = purged.iter().flat_map(|p| p.1.iter().copied()).filter(|m| gone.contains(m)).collect();
+    if words.is_empty() {
+        return;
+    }
+    run.m.stats.add("checks: every table after a purge");
+    let tables: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'turn%'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    for table in tables {
+        let mut st = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let n = st.column_count();
+        let mut rows = st.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            for i in 0..n {
+                let t = match r.get_ref(i).unwrap() {
+                    rusqlite::types::ValueRef::Text(t) | rusqlite::types::ValueRef::Blob(t) => String::from_utf8_lossy(t).into_owned(),
+                    _ => continue,
+                };
+                if let Some(&m) = marks(&t).intersection(&words).next() {
+                    run.m.fail("R1", format!("after a purge the table {table} still holds {}: {t}", word(m)));
+                }
+            }
+        }
+    }
+}
+
+/// R3's last part: guards and holds lifted, the hosts ended, the waits passed with a backend that answers.
+pub fn drain(run: &mut Run) {
+    run.run(&Ev::Backends(true));
+    after(run);
+    // idle time is measured with the machine's clock: a session last seen while it ran ahead waits until it has caught up
+    // (storage, lifetime rule 1)
+    if run.w.w < run.latest {
+        run.m.stats.add("exception: a session waits until a clock set back has caught up");
+        run.w.w = run.latest;
+        after(run);
+    }
+    run.l.drain = Some(run.m.clock.now);
+    for round in 0..28 {
+        if run.m.fail.is_some() || (round > 1 && run.l.rows.is_empty()) {
+            break;
+        }
+        run.w.w += 61 * 60_000;
+        // an edit of the settings lifts every stop of a backend
+        run.w.write_settings(true);
+        run.run(&Ev::Summ(Say::Write, 0, Vec::new()));
+        let projects = [run.of(0), run.of(1), run.of(2), run.of(3)];
+    run.l.judge(&run.w, &mut run.m, projects);
+    }
+    after(run);
+    if !run.l.rows.is_empty() && run.m.fail.is_none() {
+        let left: Vec<String> = {
+            let conn = run.w.core.conn();
+            let mut st = conn.prepare("SELECT t.session_id || ' turn ' || t.turn || ' closed ' || coalesce(t.closed_ms, '-') || ' stop_worktree ' || coalesce(t.stop_worktree, '-') || ' work ' || coalesce(t.work_id, '-') || ' fails ' || s.fails || ' retry ' || coalesce(s.retry_reason, '-') FROM turn t JOIN session s USING(host, session_id)").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        run.m.fail("R3", format!("rows left after the drain: {left:?}"));
+    }
+}
