@@ -174,8 +174,10 @@ fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> Stub {
             was_never = how == Answering::Never;
             let how = if state.ok_only.load(SeqCst) { Answering::AtOnce } else { how };
             let (late, after_request, after_answer) = (300 + rng.below(1200), rng.below(30), rng.below(25));
+            // for a call that sends the turns of an earlier malformed answer again: that answer a second time, in half of the cases
+            let again = rng.below(2) == 0;
             let (state, done) = (state.clone(), done.clone());
-            calls.push(std::thread::spawn(move || serve(s, how, late, (after_request, after_answer), &state, &done)));
+            calls.push(std::thread::spawn(move || serve(s, (how, again), late, (after_request, after_answer), &state, &done)));
         }
         calls.into_iter().for_each(|c| drop(c.join()));
     });
@@ -202,11 +204,16 @@ fn read_request(s: &mut TcpStream) -> Option<Value> {
     }
 }
 
-fn serve(mut s: TcpStream, how: Answering, late: u64, delays: (u64, u64), state: &StubState, done: &mpsc::Sender<()>) {
+fn serve(mut s: TcpStream, (mut how, again): (Answering, bool), late: u64, delays: (u64, u64), state: &StubState, done: &mpsc::Sender<()>) {
     let Some(body) = read_request(&mut s) else { return };
     let input = body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
     let n = {
         let mut calls = lock(&state.calls);
+        // so that two malformed answers to the same turns, which consume them, are met in every run
+        let turns = words(part(&input, "turns"));
+        if again && !turns.is_empty() && calls.iter().any(|c| c.how == Answering::Malformed && words(part(&c.input, "turns")) == turns) {
+            how = Answering::Malformed;
+        }
         calls.push(Got { at: Instant::now(), answered: None, how, input });
         calls.len()
     };
@@ -326,6 +333,8 @@ struct World {
     closing: Mutex<HashMap<String, Instant>>,
     /// The prompts whose Stop over HTTP was answered.
     stopped: Mutex<HashSet<String>>,
+    /// `doctor` at the end of the drain.
+    view: Mutex<String>,
     /// What broke a rule; the run goes on and fails at its end.
     bad: Mutex<Vec<String>>,
 }
@@ -497,6 +506,10 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
             hook("prompt", Some(&id), Some(&prompt));
             // the daemon captures the prompt after its answer; the host works for a moment
             rng.sleep(60, 250);
+            // some turns stay open long enough that a forget which takes an open one is seen to
+            if rng.below(4) == 0 {
+                rng.sleep(1000, 3000);
+            }
             match host {
                 "claude" => {
                     record(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}}));
@@ -737,6 +750,20 @@ fn integrity(w: &World, c: &Connection, when: &str) {
     }
 }
 
+/// What `membaton doctor` says in the test home: the daemon's own view, while it runs. The hosts' folders and `Path` are empty ones, so
+/// it finds no host and reads none of the user's.
+fn doctor(w: &World) -> String {
+    let none = w.transcripts.with_file_name("no-host");
+    let _ = std::fs::create_dir_all(&none);
+    let mut c = exe(&w.home);
+    c.arg("doctor");
+    for var in ["PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "LOCALAPPDATA"] {
+        c.env(var, &none);
+    }
+    let o = run(c, b"", Duration::from_secs(60));
+    format!("exit {:?}\n{}{}", o.code, o.stdout, o.stderr)
+}
+
 /// Dropped while the test fails, it copies what the run left, which goes with the temporary folders otherwise.
 struct Keep<'a> {
     w: &'a World,
@@ -751,6 +778,12 @@ impl Drop for Keep<'_> {
         }
         let to = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("killed-{}-{}", self.seed, membaton::auth::now_ms()));
         let _ = std::fs::create_dir_all(to.join("logs"));
+        // the view of the daemon that the failure left, and the one before the run's own stop; then no daemon writes under the copy
+        let _ = std::fs::write(to.join("doctor-at-failure.txt"), doctor(self.w));
+        let _ = std::fs::write(to.join("doctor-before-stop.txt"), lock(&self.w.view).as_str());
+        if let Ok(mut env) = self.w.env.try_write() {
+            env.stop();
+        }
         let logs = std::fs::read_dir(self.w.home.join("logs")).into_iter().flatten().flatten().map(|f| format!("logs/{}", f.file_name().to_string_lossy()));
         for f in ["membaton.db", "membaton.db-wal", "membaton.db-shm", "settings.json", "daemon.stderr"].map(String::from).into_iter().chain(logs) {
             let _ = std::fs::copy(self.w.home.join(&f), to.join(&f));
@@ -789,9 +822,10 @@ fn diagnose(w: &World, db: &Connection, calls: &[Got], during: usize, (drain, dr
     eprintln!("0091 killed: the daemon's stderr, {} lines: {:?}", stderr.lines().count(), stderr.lines().filter(|l| l.contains("panicked")).take(5).collect::<Vec<_>>());
     let meta = texts("SELECT k || '=' || v FROM meta WHERE k LIKE 'summary_breaker_%' OR k LIKE 'summary_stop_%' OR k LIKE 'summary_limit_until_%'");
     eprintln!("0091 killed: meta {meta:?}");
-    let now = membaton::auth::now_ms();
+    // the daemon's clock, which the drain moved on
+    let now = membaton::auth::now_ms() + ahead;
     let sessions = texts(&format!(
-        "SELECT DISTINCT printf('%s fails=%d retry=%s reason=%s', s.session_id, s.fails, coalesce((s.retry_ms - {now}) / 1000 || ' s from the wall clock', 'none'), coalesce(s.retry_reason, 'none'))
+        "SELECT DISTINCT printf('%s fails=%d retry=%s reason=%s', s.session_id, s.fails, coalesce((s.retry_ms - {now}) / 1000 || ' s from the daemon''s clock', 'none'), coalesce(s.retry_reason, 'none'))
          FROM turn t JOIN session s ON s.host = t.host AND s.session_id = t.session_id"
     ));
     eprintln!("0091 killed: {} sessions hold rows: {sessions:#?}", sessions.len());
@@ -900,6 +934,7 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         rids: Mutex::default(),
         closing: Mutex::default(),
         stopped: Mutex::default(),
+        view: Mutex::default(),
         bad: Mutex::default(),
     };
     let _keep = Keep { w: &w, t0, seed };
@@ -994,6 +1029,7 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     assert_eq!(shown.code, Some(0), "{}", shown.stderr);
     w.check_gone("a document", Instant::now(), &shown.stdout);
     w.look().expect("the last rows");
+    *lock(&w.view) = doctor(&w);
     w.env.write().unwrap_or_else(|e| e.into_inner()).stop();
 
     // the checks over the database, the ledger and the stub's record
@@ -1072,10 +1108,15 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     let words_of = |n: i64| words(part(&calls[n as usize - 1].input, "turns"));
     let mut applied: HashMap<String, Vec<i64>> = HashMap::new();
     let mut twice_malformed: HashSet<String> = HashSet::new();
+    // every call that consumed a word, of either kind: a consumed row is deleted, so no later call holds it
+    let mut consumed: HashMap<String, Vec<i64>> = HashMap::new();
     // what the daemon says of a call, judged by what the stub did
     let call = |n: i64| usize::try_from(n - 1).ok().and_then(|i| calls.get(i));
     let as_said = |n: i64, good: bool| call(n).is_some_and(|c| c.answered.is_some() && if good { matches!(c.how, Answering::AtOnce | Answering::Late) } else { c.how == Answering::Malformed });
     for (n, outcome) in &log {
+        if matches!(outcome.as_str(), "written" | "skip" | "skipped_malformed") && call(*n).is_some() {
+            words_of(*n).into_iter().for_each(|x| consumed.entry(x).or_default().push(*n));
+        }
         match outcome.as_str() {
             "written" | "skip" => {
                 if !as_said(*n, true) {
@@ -1104,8 +1145,8 @@ fn a_killed_daemon_loses_nothing_it_answered() {
             _ => {}
         }
     }
-    for (word, n) in applied.iter().filter(|(_, n)| n.len() > 1) {
-        w.fail("a turn in two applied summaries", format!("{word}: calls {n:?}"));
+    for (word, n) in consumed.iter().filter(|(_, n)| n.len() > 1) {
+        w.fail("a turn consumed twice", format!("{word}: calls {n:?}"));
     }
     // by project
     let (mut by_summary, mut by_malformed, mut by_forget) = ([0; 2], [0; 2], [0; 2]);
@@ -1140,6 +1181,10 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     // the rows that no read saw: consuming one leaves its mark, and in the first project only a summary or two malformed answers may
     let rids = lock(&w.rids);
     let marks: Vec<(String, String)> = db.prepare("SELECT session_id, rid FROM turn_mark WHERE session_id LIKE 'a-%'").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    // every turn of these sessions is the run's own: a mark of another identity would pass by the check below
+    for (sid, rid) in marks.iter().filter(|m| !rids.contains_key(*m)) {
+        w.fail("a mark of no turn of the run", format!("{sid} {rid}"));
+    }
     let marks: Vec<&String> = marks.iter().filter_map(|m| rids.get(m)).collect();
     for word in marks.iter().filter(|word| !applied.contains_key(**word) && !twice_malformed.contains(**word)) {
         w.fail("a turn consumed without a summary", format!("{word}, seen by a read: {}", rows.contains_key(*word)));
@@ -1163,6 +1208,8 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     eprintln!("0091 killed: {} rows seen: by project {by_summary:?} summarized, {by_malformed:?} by two malformed answers, {by_forget:?} excused by a forget, {left_open:?} left open by the capture's limit; {} marks of the first project; drain {drained:?}, {:?} in all", rows.len(), marks.len(), t0.elapsed());
     let bad = lock(&w.bad);
     if !bad.is_empty() {
+        // before what follows, which reads the database and could fail itself
+        eprintln!("0091 killed, seed {seed} failed:\n{}", bad.join("\n"));
         diagnose(&w, &db, &calls, during, (drain, drained), (began, AHEAD));
     }
     assert!(bad.is_empty(), "0091 killed, seed {seed}:\n{}", bad.join("\n"));
