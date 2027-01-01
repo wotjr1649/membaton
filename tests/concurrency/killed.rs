@@ -121,6 +121,8 @@ struct StubState {
     pid: AtomicU32,
     ok_only: AtomicBool,
     closed: AtomicBool,
+    /// By project: the database holds a run of it that ended in the second malformed answer.
+    second: [AtomicBool; 2],
 }
 
 /// The stub's listener; dropped, it takes no more calls and waits for those it took.
@@ -156,8 +158,6 @@ fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> Stub {
         let mut calls = Vec::new();
         let mut rng = Rng::new(seed ^ 0x51);
         let mut was_never = false;
-        // by project, the turns that this stub has answered malformed twice
-        let twice = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         for s in l.incoming() {
             if state.closed.load(SeqCst) {
                 break;
@@ -178,8 +178,8 @@ fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> Stub {
             let (late, after_request, after_answer) = (300 + rng.below(1200), rng.below(30), rng.below(25));
             // for a call that sends the turns of an earlier malformed answer again: that answer a second time, in half of the cases
             let again = rng.below(2) == 0;
-            let (state, done, twice) = (state.clone(), done.clone(), twice.clone());
-            calls.push(std::thread::spawn(move || serve(s, (how, again, &twice), late, (after_request, after_answer), &state, &done)));
+            let (state, done) = (state.clone(), done.clone());
+            calls.push(std::thread::spawn(move || serve(s, (how, again), late, (after_request, after_answer), &state, &done)));
         }
         calls.into_iter().for_each(|c| drop(c.join()));
     });
@@ -206,23 +206,21 @@ fn read_request(s: &mut TcpStream) -> Option<Value> {
     }
 }
 
-fn serve(mut s: TcpStream, (mut how, again, twice): (Answering, bool, &[AtomicUsize; 2]), late: u64, delays: (u64, u64), state: &StubState, done: &mpsc::Sender<()>) {
+fn serve(mut s: TcpStream, (mut how, again): (Answering, bool), late: u64, delays: (u64, u64), state: &StubState, done: &mpsc::Sender<()>) {
     let Some(body) = read_request(&mut s) else { return };
     let input = body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
     let n = {
         let mut calls = lock(&state.calls);
         // so that two malformed answers to the same turns, which consume them, are met in every run
         let turns = words(part(&input, "turns"));
-        // until each project has had two such units, every call with its turns is answered malformed: the second project's rows are
-        // mostly taken by a forget first. Not in the drain, which is to consume what waits by summaries.
+        // until a project has had a second malformed answer stored, every call with its turns is answered malformed: the second
+        // project's rows are mostly taken by a forget first, and a call can meet a kill. Not in the drain, which is to consume what
+        // waits by summaries.
         if !turns.is_empty() && !state.ok_only.load(SeqCst) {
             let project = usize::from(part(&input, "turns").contains("vineyard"));
             let sent_before = calls.iter().any(|c| c.how == Answering::Malformed && words(part(&c.input, "turns")) == turns);
-            if twice[project].load(SeqCst) < 2 || (again && sent_before) {
+            if !state.second[project].load(SeqCst) || (again && sent_before) {
                 how = Answering::Malformed;
-                if sent_before {
-                    twice[project].fetch_add(1, SeqCst);
-                }
             }
         }
         calls.push(Got { at: Instant::now(), answered: None, how, input });
@@ -471,6 +469,10 @@ impl World {
         drop(seen);
         let documents: String = c.query_row("SELECT coalesce((SELECT group_concat(text, ' ') FROM handoff_item), '') || ' ' || coalesce((SELECT group_concat(goal, ' ') FROM handoff), '')", [], |r| r.get(0))?;
         self.check_gone("a document", at, &documents);
+        for (p, sid) in ["a", "b"].into_iter().enumerate() {
+            let second: i64 = c.query_row("SELECT count(*) FROM summary_log WHERE outcome='skipped_malformed' AND session_id LIKE ?1 || '-%'", [sid], |r| r.get(0))?;
+            self.stub.second[p].fetch_or(second > 0, SeqCst);
+        }
         Ok(())
     }
 }
@@ -1070,6 +1072,9 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         }
         w.last_kill.store(true, SeqCst);
         rng.sleep(2000, 3000);
+        // with no further kill the clients go on until both projects reached it: every earlier call can have met a kill, and the drain
+        // answers none malformed. The reached list names what still lacks.
+        until(Duration::from_secs(90), || w.stub.second.iter().all(|s| s.load(SeqCst)));
     });
 
     // the drain: idle time has passed and the stub answers
