@@ -204,6 +204,9 @@ fn parse_call(r: &client::Response) -> (bool, String) {
     (v["result"]["isError"].as_bool().unwrap_or(false), text)
 }
 
+/// Set among a test's variables, the daemon's stderr goes to `daemon.stderr` in its home.
+pub const STDERR_VAR: &str = "MEMBATON_HARNESS_STDERR";
+
 fn spawn_daemon(home: &Path, vars: &[(String, std::ffi::OsString)]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_membaton"))
         .args(["daemon", "run"])
@@ -218,7 +221,11 @@ fn spawn_daemon(home: &Path, vars: &[(String, std::ffi::OsString)]) -> Child {
         .envs(vars.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        // a test that keeps a failed run's evidence asks for the daemon's panics: a file in its home
+        .stderr(match vars.iter().any(|(k, _)| k == STDERR_VAR) {
+            true => Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(home.join("daemon.stderr")).unwrap()),
+            false => Stdio::null(),
+        })
         .spawn()
         .unwrap()
 }

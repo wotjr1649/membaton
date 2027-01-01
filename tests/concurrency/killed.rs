@@ -6,9 +6,12 @@
 //! and the stub choose. It cannot fix times: threads, processes and the daemon decide what is in flight when a kill comes, so two runs
 //! of one seed are two different runs.
 //!
-//! The clients write in two projects. In the first nothing is forgotten, so every turn row must end in an applied summary or in two
-//! malformed answers. In the second forgets and purges run, which may consume waiting turns; there a row that is gone otherwise is
-//! excused by any forget or purge that was not answered before its prompt was sent.
+//! The clients write in two projects. In the first nothing is forgotten, so every turn row, seen by a read or known by the mark that
+//! consuming it leaves, must end in an applied summary or in two malformed answers, both as the stub answered. In the second forgets and
+//! purges run, which consume waiting closed turns; there a row that is gone otherwise is excused only when it was closed and a forget or
+//! purge that reaches its session can have committed while it went.
+//!
+//! A failed run keeps the home and the stub's record under the target folder and prints the path.
 #![cfg(debug_assertions)]
 
 use super::common::harness::*;
@@ -20,10 +23,11 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const SEED: u64 = 91;
@@ -32,6 +36,8 @@ const SEED: u64 = 91;
 const SENDING: Duration = Duration::from_secs(2);
 /// The drain takes one to two minutes; three times that is left for a slow machine, within the ten minutes of the run.
 const DRAIN_LIMIT: Duration = Duration::from_secs(300);
+/// How far the daemon's clock is moved for the drain: past the idle interval and every wait of the kill phase, short of a clock jump.
+const AHEAD: i64 = 3 * 3_600_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 enum Place {
@@ -114,6 +120,23 @@ struct StubState {
     armed: AtomicU32,
     pid: AtomicU32,
     ok_only: AtomicBool,
+    closed: AtomicBool,
+}
+
+/// The stub's listener; dropped, it takes no more calls and waits for those it took.
+struct Stub {
+    addr: SocketAddr,
+    state: Arc<StubState>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.state.closed.store(true, SeqCst);
+        // wakes the listener
+        let _ = TcpStream::connect(self.addr);
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
 }
 
 impl StubState {
@@ -126,14 +149,20 @@ impl StubState {
     }
 }
 
-fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> String {
+fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> Stub {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
-    std::thread::spawn(move || {
+    let (addr, kept) = (l.local_addr().unwrap(), state.clone());
+    let thread = std::thread::spawn(move || {
+        let mut calls = Vec::new();
         let mut rng = Rng::new(seed ^ 0x51);
         let mut was_never = false;
         for s in l.incoming() {
+            if state.closed.load(SeqCst) {
+                break;
+            }
             let Ok(s) = s else { continue };
+            // a connection that neither sends nor closes does not hold up the end of the run
+            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
             // never two in a row, so the circuit of the backend (three transient failures) stays closed
             let how = match rng.below(20) {
                 0..=10 => Answering::AtOnce,
@@ -146,10 +175,11 @@ fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> String {
             let how = if state.ok_only.load(SeqCst) { Answering::AtOnce } else { how };
             let (late, after_request, after_answer) = (300 + rng.below(1200), rng.below(30), rng.below(25));
             let (state, done) = (state.clone(), done.clone());
-            std::thread::spawn(move || serve(s, how, late, (after_request, after_answer), &state, &done));
+            calls.push(std::thread::spawn(move || serve(s, how, late, (after_request, after_answer), &state, &done)));
         }
+        calls.into_iter().for_each(|c| drop(c.join()));
     });
-    url
+    Stub { addr, state: kept, thread: Some(thread) }
 }
 
 fn read_request(s: &mut TcpStream) -> Option<Value> {
@@ -266,6 +296,9 @@ impl Ledger {
 /// A turn row that was seen committed: the last read that held it, and the first that no longer did.
 struct Seen {
     project: usize,
+    session: String,
+    /// At the last read that held it.
+    closed: bool,
     answer: Option<String>,
     last: Instant,
     gone: Option<Instant>,
@@ -287,6 +320,10 @@ struct World {
     stub: Arc<StubState>,
     /// Turn rows seen committed, by the word of their prompt.
     rows: Mutex<BTreeMap<String, Seen>>,
+    /// The word of each turn's prompt, by session and the digest of the turn's identity, which the mark of a consumed turn keeps.
+    rids: Mutex<HashMap<(String, String), String>>,
+    /// When the Stop of a prompt was first on its way: from then on its turn can be closed.
+    closing: Mutex<HashMap<String, Instant>>,
     /// The prompts whose Stop over HTTP was answered.
     stopped: Mutex<HashSet<String>>,
     /// What broke a rule; the run goes on and fails at its end.
@@ -366,12 +403,12 @@ impl World {
         let mut seen = lock(&self.rows);
         let at = Instant::now();
         let c = self.query()?;
-        let mut st = c.prepare("SELECT session_id, coalesce(prompt,''), coalesce(answer,'') FROM turn")?;
-        let rows: Vec<(String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
-        for (sid, prompt, answer) in rows {
+        let mut st = c.prepare("SELECT session_id, coalesce(prompt,''), coalesce(answer,''), closed_ms IS NOT NULL FROM turn")?;
+        let rows: Vec<(String, String, String, bool)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+        for (sid, prompt, answer, closed) in rows {
             let Some(p) = words(&prompt).into_iter().next() else { continue };
-            let row = seen.entry(p).or_insert(Seen { project: usize::from(sid.starts_with('b')), answer: None, last: at, gone: None });
-            (row.last, row.gone) = (at, None);
+            let row = seen.entry(p).or_insert(Seen { project: usize::from(sid.starts_with('b')), session: sid, closed, answer: None, last: at, gone: None });
+            (row.last, row.gone, row.closed) = (at, None, closed);
             row.answer = words(&answer).into_iter().next().or(row.answer.take());
         }
         let read = Instant::now();
@@ -455,6 +492,8 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
                 "claude" => json!({"type": "user", "message": {"content": prompt}}),
                 _ => json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": prompt}]}}}),
             });
+            let host_of = if host == "claude" { membaton::scope::Host::Claude } else { membaton::scope::Host::Codex };
+            lock(&w.rids).insert((sid.clone(), turn_rid(host_of, &id).expect("a digest")), pw.clone());
             hook("prompt", Some(&id), Some(&prompt));
             // the daemon captures the prompt after its answer; the host works for a moment
             rng.sleep(60, 250);
@@ -468,6 +507,7 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
                     record(json!({"type": "event_msg", "payload": {"type": "task_complete"}}));
                 }
             }
+            lock(&w.closing).insert(pw.clone(), Instant::now());
             if hook("stop", Some(&id), Some(&answer)) {
                 lock(&w.stopped).insert(pw.clone());
             }
@@ -662,15 +702,15 @@ fn command_line(w: &World, seed: u64) {
 
 // ---- the run ----
 
-/// The turn rows that stand: those that the rule wants gone, and the count of those that it leaves. The contract leaves one kind of row
+/// The turn rows that stand: those that the rule wants gone, and the count by project of those that it leaves. The contract leaves one kind of row
 /// (summarizer-runs, capture): a prompt captured after its turn ended, so that nothing of the transcript lies past its anchor, whose Stop
 /// of its own was lost. Of a Stop through the hook program the client cannot tell that it was lost.
-fn waiting(w: &World, c: &Connection) -> rusqlite::Result<(Vec<String>, usize)> {
+fn waiting(w: &World, c: &Connection) -> rusqlite::Result<(Vec<String>, [usize; 2])> {
     let mut st = c.prepare(
         "SELECT session_id, turn, coalesce(prompt,''), closed_ms IS NOT NULL, stop_worktree IS NOT NULL, coalesce(anchor, -1), coalesce(anchor_path,''),
            (SELECT fails FROM session s WHERE s.host=t.host AND s.session_id=t.session_id) FROM turn t",
     )?;
-    let (mut bad, mut left) = (Vec::new(), 0);
+    let (mut bad, mut left) = (Vec::new(), [0; 2]);
     let mut rows = st.query([])?;
     while let Some(r) = rows.next()? {
         let (sid, turn, prompt): (String, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
@@ -678,7 +718,7 @@ fn waiting(w: &World, c: &Connection) -> rusqlite::Result<(Vec<String>, usize)> 
         let length = std::fs::metadata(&path).map_or(-1, |m| m.len() as i64);
         let stopped = words(&prompt).iter().any(|p| lock(&w.stopped).contains(p));
         if !closed && !stopped && length >= 0 && anchor >= length {
-            left += 1;
+            left[usize::from(sid.starts_with('b'))] += 1;
         } else {
             bad.push(format!("{sid} {turn} closed={closed} attributed={attributed} fails={fails} anchor={anchor} of {length}, stop answered={stopped}"));
         }
@@ -695,6 +735,66 @@ fn integrity(w: &World, c: &Connection, when: &str) {
     if fk != 0 {
         w.fail("foreign_key_check", format!("{when}: {fk} rows"));
     }
+}
+
+/// Dropped while the test fails, it copies what the run left, which goes with the temporary folders otherwise.
+struct Keep<'a> {
+    w: &'a World,
+    t0: Instant,
+    seed: u64,
+}
+
+impl Drop for Keep<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let to = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("killed-{}-{}", self.seed, membaton::auth::now_ms()));
+        let _ = std::fs::create_dir_all(to.join("logs"));
+        let logs = std::fs::read_dir(self.w.home.join("logs")).into_iter().flatten().flatten().map(|f| format!("logs/{}", f.file_name().to_string_lossy()));
+        for f in ["membaton.db", "membaton.db-wal", "membaton.db-shm", "settings.json", "daemon.stderr"].map(String::from).into_iter().chain(logs) {
+            let _ = std::fs::copy(self.w.home.join(&f), to.join(&f));
+        }
+        let at = |i: Instant| i.saturating_duration_since(self.t0).as_secs_f32();
+        let calls: String = lock(&self.w.stub.calls).iter().enumerate().map(|(i, c)| format!("{} at {:.1} {:?} answered {:?} turns {:?}\n", i + 1, at(c.at), c.how, c.answered.map(at), words(part(&c.input, "turns")))).collect();
+        let _ = std::fs::write(to.join("calls.txt"), calls);
+        eprintln!("0091 killed: the evidence is kept in {}", to.display());
+    }
+}
+
+/// What tells a summarizer that stopped from a drain that was too short: `during` calls came before the drain, which began at
+/// `began` on the wall clock; the daemon's clock was `ahead` of it.
+fn diagnose(w: &World, db: &Connection, calls: &[Got], during: usize, (drain, drained): (Instant, Duration), (began, ahead): (i64, i64)) {
+    let texts = |sql: &str| -> Vec<String> { db.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+    let mut per = vec![0; drained.as_secs() as usize / 10 + 1];
+    calls[during..].iter().for_each(|c| {
+        let i = (c.at.saturating_duration_since(drain).as_secs() / 10) as usize;
+        per[i.min(drained.as_secs() as usize / 10)] += 1;
+    });
+    eprintln!("0091 killed: the drain's calls per 10 s {per:?}, {drained:?} long");
+    let of_drain = format!("SELECT printf('%.1f %s', (at_ms - {}) / 1000.0, outcome) FROM summary_log WHERE at_ms >= {} ORDER BY at_ms", began + ahead, began + ahead);
+    eprintln!("0091 killed: the drain's outcomes, seconds into it: {}", texts(&of_drain).join(", "));
+    for n in texts("SELECT CAST(coalesce(out_tokens, 0) AS TEXT) FROM summary_log WHERE outcome='failed'") {
+        let n: usize = n.parse().unwrap();
+        // an answered call whose run is `failed` is a result that could not be stored; no answer is a timeout
+        let call = n.checked_sub(1).and_then(|i| calls.get(i));
+        eprintln!("0091 killed: a failed run: call {n}, {}", call.map_or("no reply".to_string(), |c| format!("{:?}, answered by the stub: {}", c.how, c.answered.is_some())));
+    }
+    let log = std::fs::read_to_string(w.home.join("logs").join("hook.log")).unwrap_or_default();
+    for said in ["cannot store", "check failed", "database error"] {
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(said)).collect();
+        eprintln!("0091 killed: hook.log \"{said}\": {} lines, the first: {:?}", lines.len(), lines.first());
+    }
+    let stderr = std::fs::read_to_string(w.home.join("daemon.stderr")).unwrap_or_default();
+    eprintln!("0091 killed: the daemon's stderr, {} lines: {:?}", stderr.lines().count(), stderr.lines().filter(|l| l.contains("panicked")).take(5).collect::<Vec<_>>());
+    let meta = texts("SELECT k || '=' || v FROM meta WHERE k LIKE 'summary_breaker_%' OR k LIKE 'summary_stop_%' OR k LIKE 'summary_limit_until_%'");
+    eprintln!("0091 killed: meta {meta:?}");
+    let now = membaton::auth::now_ms();
+    let sessions = texts(&format!(
+        "SELECT DISTINCT printf('%s fails=%d retry=%s reason=%s', s.session_id, s.fails, coalesce((s.retry_ms - {now}) / 1000 || ' s from the wall clock', 'none'), coalesce(s.retry_reason, 'none'))
+         FROM turn t JOIN session s ON s.host = t.host AND s.session_id = t.session_id"
+    ));
+    eprintln!("0091 killed: {} sessions hold rows: {sessions:#?}", sessions.len());
 }
 
 /// Waits until `ready` holds, at most `limit`.
@@ -773,9 +873,10 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     std::fs::create_dir_all(&transcripts).unwrap();
     let state = Arc::new(StubState::default());
     let (done, by_stub) = mpsc::channel();
-    let url = stub(seed, state.clone(), done);
+    let stub = stub(seed, state.clone(), done);
+    let url = format!("http://{}", stub.addr);
     let settings = json!({"summarizer": {"backends": ["anthropic"], "idle_minutes": 1, "timeout_seconds": 10}, "limits": {"decisions_per_project": 100000}});
-    let env = Env::start_env(settings, &[("MEMBATON_TEST_SUMMARIZER_URL", std::ffi::OsStr::new(&url))]);
+    let env = Env::start_env(settings, &[("MEMBATON_TEST_SUMMARIZER_URL", std::ffi::OsStr::new(&url)), (STDERR_VAR, std::ffi::OsStr::new("1"))]);
     std::fs::write(env.dir.path().join(".env"), "ANTHROPIC_API_KEY=sk-ant-test-key\n").unwrap();
     let home = env.dir.path().to_path_buf();
     // a hook or a command that finds no daemon starts none while an update holds this lock: every daemon of the run is the test's own
@@ -796,9 +897,12 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         ledger: Mutex::default(),
         stub: state,
         rows: Mutex::default(),
+        rids: Mutex::default(),
+        closing: Mutex::default(),
         stopped: Mutex::default(),
         bad: Mutex::default(),
     };
+    let _keep = Keep { w: &w, t0, seed };
     for (p, sid) in ["a-agent", "b-agent"].iter().enumerate() {
         w.post_hook("session-start", &hreq("codex", "session-start", sid, &w.repos[p])).expect("the daemon");
     }
@@ -850,12 +954,12 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     w.stub.ok_only.store(true, SeqCst);
     {
         let mut env = w.env.write().unwrap_or_else(|e| e.into_inner());
-        let offset = (3 * 3_600_000).to_string();
-        env.set_vars(&[("MEMBATON_TEST_SUMMARIZER_URL", &url), ("MEMBATON_TEST_CLOCK_OFFSET_MS", &offset)]);
+        let offset = AHEAD.to_string();
+        env.set_vars(&[("MEMBATON_TEST_SUMMARIZER_URL", &url), ("MEMBATON_TEST_CLOCK_OFFSET_MS", &offset), (STDERR_VAR, "1")]);
         env.restart().unwrap_or_else(|e| panic!("the last start: {e}"));
     }
     let during = lock(&w.stub.calls).len();
-    let drain = Instant::now();
+    let (drain, began) = (Instant::now(), membaton::auth::now_ms());
     let mut wakes = 0;
     let done = || w.query().and_then(|c| waiting(&w, &c)).is_ok_and(|(bad, _)| bad.is_empty());
     while !done() && drain.elapsed() < DRAIN_LIMIT {
@@ -914,6 +1018,11 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         if live && answered.contains(x.word.as_str()) {
             w.fail("answered forget undone", format!("item {} {}", x.id, x.word));
         }
+        // a purge deletes its rows, not only marks them; by the text, as a later row may take the id
+        let purged = ledger.taking.iter().any(|t| t.purge && t.answered.is_some() && t.words.contains(&x.word));
+        if purged && super::common::harness::count(&db, &format!("SELECT count(*) FROM memory WHERE title LIKE '%{0}%' OR body LIKE '%{0}%'", x.word)) != 0 {
+            w.fail("an answered purge left its row", format!("item {} {}", x.id, x.word));
+        }
     }
     let mut entries = 0;
     for e in &ledger.entries {
@@ -963,41 +1072,82 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     let words_of = |n: i64| words(part(&calls[n as usize - 1].input, "turns"));
     let mut applied: HashMap<String, Vec<i64>> = HashMap::new();
     let mut twice_malformed: HashSet<String> = HashSet::new();
+    // what the daemon says of a call, judged by what the stub did
+    let call = |n: i64| usize::try_from(n - 1).ok().and_then(|i| calls.get(i));
+    let as_said = |n: i64, good: bool| call(n).is_some_and(|c| c.answered.is_some() && if good { matches!(c.how, Answering::AtOnce | Answering::Late) } else { c.how == Answering::Malformed });
     for (n, outcome) in &log {
         match outcome.as_str() {
-            "written" | "skip" => words_of(*n).into_iter().for_each(|x| applied.entry(x).or_default().push(*n)),
-            "skipped_malformed" => twice_malformed.extend(words_of(*n)),
+            "written" | "skip" => {
+                if !as_said(*n, true) {
+                    w.fail("applied without a usable answer", format!("call {n}: {:?}", call(*n).map(|c| (c.how, c.answered.is_some()))));
+                    continue;
+                }
+                let c = call(*n).unwrap();
+                // a forget that was answered before the stub answered this call committed before the result could
+                let turns = part(&c.input, "turns");
+                let rest = if turns.is_empty() { c.input.clone() } else { c.input.replace(turns, "") };
+                let gone = ledger.gone_before(c.answered.unwrap());
+                for x in words(&rest).iter().filter(|x| gone.contains(x.as_str())) {
+                    w.fail("applied after a forget", format!("call {n} held {x}"));
+                }
+                words_of(*n).into_iter().for_each(|x| applied.entry(x).or_default().push(*n));
+            }
+            "skipped_malformed" => {
+                // the second of two malformed answers to the same rows
+                let first = log.iter().any(|(m, o)| o == "malformed" && m < n && as_said(*m, false) && words_of(*m) == words_of(*n));
+                if !as_said(*n, false) || !first {
+                    w.fail("consumed without two malformed answers", format!("call {n}: {:?}, a first one: {first}", call(*n).map(|c| (c.how, c.answered.is_some()))));
+                    continue;
+                }
+                twice_malformed.extend(words_of(*n));
+            }
             _ => {}
         }
     }
     for (word, n) in applied.iter().filter(|(_, n)| n.len() > 1) {
         w.fail("a turn in two applied summaries", format!("{word}: calls {n:?}"));
     }
-    let (mut by_summary, mut by_malformed, mut by_forget) = (0, 0, 0);
+    // by project
+    let (mut by_summary, mut by_malformed, mut by_forget) = ([0; 2], [0; 2], [0; 2]);
+    let closing = lock(&w.closing);
+    // whether a forget of the item with `word` reaches the session: it was given the item (no session of turns writes one)
+    let given = |session: &str, word: &str| {
+        ledger.written.iter().filter(|x| x.word == word).any(|x| super::common::harness::count(&db, &format!("SELECT count(*) FROM item_shown WHERE session_id='{session}' AND memory_id={}", x.id)) > 0)
+    };
     for (word, row) in rows.iter() {
         if let Some(n) = applied.get(word) {
-            by_summary += 1;
+            by_summary[row.project] += 1;
             if let Some(a) = row.answer.as_ref().filter(|a| !words_of(n[0]).contains(*a)) {
                 w.fail("a turn lost", format!("the answer {a} of {word} is not in the applied call {}", n[0]));
             }
         } else if twice_malformed.contains(word) {
-            by_malformed += 1;
+            by_malformed[row.project] += 1;
         } else if super::common::harness::count(&db, &format!("SELECT count(*) FROM turn WHERE prompt LIKE '%{word}%'")) > 0 {
             // counted below, as a row that waits
-        } else if row.project == 1 && row.gone.is_some_and(|gone| ledger.taking.iter().any(|t| t.sent < gone && t.ended > row.last)) {
+        } else if row.project == 1
+            && row.gone.is_some_and(|gone| {
+                // open turns go on, through a forget and through a purge
+                (row.closed || closing.get(word).is_some_and(|&stop| stop < gone))
+                    && ledger.taking.iter().any(|t| t.sent < gone && t.ended > row.last && (t.purge || t.words.iter().any(|x| given(&row.session, x))))
+            })
+        {
             // a forget or purge can have committed between the last read that held the row and the first that did not
-            by_forget += 1;
+            by_forget[1] += 1;
         } else {
             w.fail("a turn lost", format!("{word} of project {}", row.project));
         }
+    }
+    // the rows that no read saw: consuming one leaves its mark, and in the first project only a summary or two malformed answers may
+    let rids = lock(&w.rids);
+    let marks: Vec<(String, String)> = db.prepare("SELECT session_id, rid FROM turn_mark WHERE session_id LIKE 'a-%'").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    let marks: Vec<&String> = marks.iter().filter_map(|m| rids.get(m)).collect();
+    for word in marks.iter().filter(|word| !applied.contains_key(**word) && !twice_malformed.contains(**word)) {
+        w.fail("a turn consumed without a summary", format!("{word}, seen by a read: {}", rows.contains_key(*word)));
     }
     let (bad_rows, left_open) = waiting(&w, &db).unwrap();
     if !bad_rows.is_empty() {
         // whether the summaries had stopped or were still coming
         let last = calls.last().map_or(drained, |c| c.at.saturating_duration_since(drain));
-        let log = std::fs::read_to_string(w.home.join("logs").join("hook.log")).unwrap_or_default();
-        let said: Vec<&str> = log.lines().filter(|l| !l.contains("an update is running") && !l.contains("/hook/")).rev().take(8).collect();
-        eprintln!("0091 killed: the daemon's log ends {said:#?}");
         w.fail("a row left waiting", format!("{}, after {} calls in a drain of {drained:?}, the last {last:?} into it: {:?}", bad_rows.len(), calls.len() - during, &bad_rows[..bad_rows.len().min(5)]));
     }
 
@@ -1010,14 +1160,17 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     eprintln!("0091 killed: refused {:?}", ledger.refused);
     eprintln!("0091 killed: {during} calls before the drain");
     eprintln!("0091 killed: calls {how:?}, outcomes {outcomes:?}; {held_before} inputs held a word forgotten later or before");
-    eprintln!("0091 killed: {} rows seen: {by_summary} summarized, {by_malformed} by two malformed answers, {by_forget} excused by a forget, {left_open} left open by the capture's limit; drain {drained:?}, {:?} in all", rows.len(), t0.elapsed());
+    eprintln!("0091 killed: {} rows seen: by project {by_summary:?} summarized, {by_malformed:?} by two malformed answers, {by_forget:?} excused by a forget, {left_open:?} left open by the capture's limit; {} marks of the first project; drain {drained:?}, {:?} in all", rows.len(), marks.len(), t0.elapsed());
     let bad = lock(&w.bad);
+    if !bad.is_empty() {
+        diagnose(&w, &db, &calls, during, (drain, drained), (began, AHEAD));
+    }
     assert!(bad.is_empty(), "0091 killed, seed {seed}:\n{}", bad.join("\n"));
     // the run reached what its checks speak of
     assert!(total >= 20, "{kills:?}");
     for p in [Place::Idle, Place::Hook, Place::Write, Place::Out, Place::Apply] {
         assert!(kills.contains_key(&p), "no kill counted as {p:?}: {kills:?}");
     }
-    assert!(outcomes.get("written").is_some_and(|&n| n >= 10) && by_summary >= 10 && gone.len() >= 5 && purges >= 1 && held_before >= 1 && entries >= 1, "too little was reached");
+    assert!(outcomes.get("written").is_some_and(|&n| n >= 10) && by_summary.iter().sum::<usize>() >= 10 && !marks.is_empty() && gone.len() >= 5 && purges >= 1 && held_before >= 1 && entries >= 1, "too little was reached");
     assert!(t0.elapsed() < Duration::from_secs(600), "{:?}", t0.elapsed());
 }
