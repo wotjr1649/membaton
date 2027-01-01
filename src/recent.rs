@@ -276,7 +276,7 @@ impl Read {
 /// The bounded read of items 3 to 5 for the worktree of `ses`: candidates are project-level (the worktree test is on the turn's own
 /// `worktree_id`, never in the probe), a source that is held or switched off, or whose own marker cannot be looked at, is left before any of
 /// its rows; the rows of a source without evidence are read, as scalar columns and lengths only, to tell why it is withheld.
-pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: i64) -> rusqlite::Result<Read> {
+pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: i64, w: i64) -> rusqlite::Result<Read> {
     let keep = i64::try_from(s.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     let mut out = Read::default();
     // which turns are the reader's (0051 spec 2.4): those of its work and, while no other work is live, those without one; unbound, the latter alone
@@ -298,7 +298,7 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
         if held {
             continue;
         }
-        match exclusion::state(conn, &ev.home, &host, &sid)? {
+        match exclusion::state(conn, &ev.home, &host, &sid, w)? {
             exclusion::State::Normal => {}
             exclusion::State::Off => continue,
             exclusion::State::Unsure => {
@@ -359,19 +359,21 @@ pub struct Fresh<'a> {
     ses: &'a Session,
     s: &'a Settings,
     read: OnceCell<Read>,
+    /// The wall clock of the answer, which a marker adopted by the read takes.
+    w: i64,
 }
 
 impl<'a> Fresh<'a> {
     /// `ev` None: the feature is off (a caller that holds no evidence, as most tests): no mark.
-    pub fn new(ev: Option<&'a Evidence>, ses: &'a Session, s: &'a Settings) -> Fresh<'a> {
-        Fresh { ev, ses, s, read: OnceCell::new() }
+    pub fn new(ev: Option<&'a Evidence>, ses: &'a Session, s: &'a Settings, w: i64) -> Fresh<'a> {
+        Fresh { ev, ses, s, read: OnceCell::new(), w }
     }
 
     /// The one bounded read of this answer (read once, on the first call); None when the feature is off.
     pub fn read(&self, conn: &Connection, now: i64) -> rusqlite::Result<Option<&Read>> {
         let Some(ev) = self.ev else { return Ok(None) };
         if self.read.get().is_none() {
-            let _ = self.read.set(read(conn, ev, self.ses, self.s, now)?);
+            let _ = self.read.set(read(conn, ev, self.ses, self.s, now, self.w)?);
         }
         Ok(self.read.get())
     }

@@ -1185,7 +1185,7 @@ fn marker_lands_in_the_author_read() -> (Lab, scope::Session) {
     }
     let call = |sid: &str, args: Value| {
         let ses = lab.core.bind(None, Some(sid)).unwrap();
-        membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(args).unwrap()).unwrap();
+        membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(args).unwrap(), &policy::wall_ms).unwrap();
         ses
     };
     let ses = call("S", json!({"goal": "goal of S", "add": {"open": ["open by S"]}}));
@@ -1229,7 +1229,7 @@ fn before_the_call(lab: &Lab) -> ((i64, i64, i64), (i64, i64)) {
 fn a_marker_adopted_by_the_author_read_after_the_gate_ends_a_read_only_handoff_call_with_the_fixed_answer() {
     let (lab, ses) = marker_lands_in_the_author_read();
     let (before, seen) = before_the_call(&lab);
-    let answer = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({})).unwrap());
+    let answer = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({})).unwrap(), &policy::wall_ms);
     assert_denied_after_the_adoption(&lab, answer, before, seen);
 }
 
@@ -1237,10 +1237,10 @@ fn a_marker_adopted_by_the_author_read_after_the_gate_ends_a_read_only_handoff_c
 fn a_marker_adopted_by_the_author_read_after_the_gate_ends_a_keyed_handoff_edit_with_the_fixed_answer_and_stores_nothing() {
     let (lab, ses) = marker_lands_in_the_author_read();
     let (before, seen) = before_the_call(&lab);
-    let answer = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({"goal": "new goal of S", "add": {"open": ["new by S"]}, "event_id": "ev-after-the-marker"})).unwrap());
+    let answer = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({"goal": "new goal of S", "add": {"open": ["new by S"]}, "event_id": "ev-after-the-marker"})).unwrap(), &policy::wall_ms);
     assert_denied_after_the_adoption(&lab, answer, before, seen);
     // the replay of the same event finds no stored event and is refused the same way
-    let again = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({"add": {"open": ["new by S"]}, "event_id": "ev-after-the-marker"})).unwrap());
+    let again = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({"add": {"open": ["new by S"]}, "event_id": "ev-after-the-marker"})).unwrap(), &policy::wall_ms);
     assert_eq!(again, Err(exclusion::DENIED.to_string()));
 }
 
@@ -1336,7 +1336,7 @@ fn adopting_a_marker_is_all_or_nothing_and_an_unreadable_marker_is_never_recorde
     // a database whose session table cannot be cancelled: the second statement of the adoption fails
     conn.execute_batch("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE session(host TEXT, session_id TEXT);").unwrap();
     put_marker(d.path(), Host::Codex, "S");
-    assert!(exclusion::state(&conn, d.path(), "codex", "S").is_err(), "the failure is reported, not turned into a confirmation");
+    assert!(exclusion::state(&conn, d.path(), "codex", "S", policy::wall_ms()).is_err(), "the failure is reported, not turned into a confirmation");
     assert!(conn.is_autocommit(), "no transaction is left open");
     assert_eq!(count(&conn, "SELECT count(*) FROM meta"), 0, "the first statement was rolled back with the second");
     // a lookup that fails for another reason than absence is not absence, and records nothing
@@ -1344,10 +1344,10 @@ fn adopting_a_marker_is_all_or_nothing_and_an_unreadable_marker_is_never_recorde
     assert_eq!(exclusion::local(&bad.join("state").join("x")), exclusion::Local::Unknown);
     let full = rusqlite::Connection::open_in_memory().unwrap();
     full.execute_batch("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);").unwrap();
-    assert_eq!(exclusion::state(&full, bad, "codex", "S").unwrap(), exclusion::State::Unsure);
-    assert!(exclusion::is_off(&full, bad, "codex", "S").unwrap(), "every gate holds back");
+    assert_eq!(exclusion::state(&full, bad, "codex", "S", policy::wall_ms()).unwrap(), exclusion::State::Unsure);
+    assert!(exclusion::is_off(&full, bad, "codex", "S", policy::wall_ms()).unwrap(), "every gate holds back");
     assert_eq!(count(&full, "SELECT count(*) FROM meta"), 0, "never recorded on a guess");
-    assert_eq!(exclusion::state(&full, d.path(), "codex", "other").unwrap(), exclusion::State::Normal);
+    assert_eq!(exclusion::state(&full, d.path(), "codex", "other", policy::wall_ms()).unwrap(), exclusion::State::Normal);
 }
 
 #[test]

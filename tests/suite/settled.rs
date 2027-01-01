@@ -119,7 +119,7 @@ fn a_document_that_changed_or_a_session_turned_off_before_the_question_ends_the_
                 exclusion::turn_off(core, "claude", "A").unwrap();
             }
             _ => {
-                handoff_edit_call(core, &other, serde_json::from_value(edit.clone()).unwrap()).unwrap();
+                handoff_edit_call(core, &other, serde_json::from_value(edit.clone()).unwrap(), &policy::wall_ms).unwrap();
             }
         });
         lab.fake.push(unruled("of the first"));
@@ -148,7 +148,7 @@ fn a_change_or_an_exclusion_while_the_question_is_out_does_what_it_does_beside_a
                     exclusion::turn_off(core, "claude", "A").unwrap();
                 }
                 _ => {
-                    handoff_edit_call(core, &other, serde_json::from_value(edit.clone()).unwrap()).unwrap();
+                    handoff_edit_call(core, &other, serde_json::from_value(edit.clone()).unwrap(), &policy::wall_ms).unwrap();
                 }
             });
             lab.fake.push(first);

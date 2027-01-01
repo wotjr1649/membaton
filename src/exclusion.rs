@@ -98,9 +98,9 @@ pub enum State {
 }
 
 /// The daemon's own record (one primary-key lookup), else the marker the hook left on disk (one `stat`), which the daemon adopts at
-/// once and atomically: it records the exclusion and cancels the session's work, so a request that failed after the marker was
+/// once and atomically, at the clock `w` of whoever looks: it records the exclusion and cancels the session's work, so a request that failed after the marker was
 /// written is honored by a running or restarted daemon before any next hook. Never a scan.
-pub fn state(conn: &Connection, home: &Path, host: &str, session_id: &str) -> rusqlite::Result<State> {
+pub fn state(conn: &Connection, home: &Path, host: &str, session_id: &str, w: i64) -> rusqlite::Result<State> {
     if is_marked(conn, host, session_id)? {
         return Ok(State::Off);
     }
@@ -110,7 +110,7 @@ pub fn state(conn: &Connection, home: &Path, host: &str, session_id: &str) -> ru
         Local::Present => {
             // a savepoint works on a plain connection (it opens and commits its own transaction) and inside one: both statements or neither
             conn.execute_batch("SAVEPOINT exclusion_adopt")?;
-            let done = mark(conn, host, session_id).and_then(|_| cancel(conn, host, session_id));
+            let done = mark(conn, host, session_id).and_then(|_| cancel(conn, host, session_id, w));
             match done {
                 Ok(()) => conn.execute_batch("RELEASE exclusion_adopt")?,
                 Err(e) => {
@@ -124,8 +124,8 @@ pub fn state(conn: &Connection, home: &Path, host: &str, session_id: &str) -> ru
 }
 
 /// Whether every gate must hold back: off, or not sure.
-pub fn is_off(conn: &Connection, home: &Path, host: &str, session_id: &str) -> rusqlite::Result<bool> {
-    Ok(state(conn, home, host, session_id)? != State::Normal)
+pub fn is_off(conn: &Connection, home: &Path, host: &str, session_id: &str, w: i64) -> rusqlite::Result<bool> {
+    Ok(state(conn, home, host, session_id, w)? != State::Normal)
 }
 
 /// The daemon's own record alone (inside the serving transactions, after `is_off` has looked at the disk).
@@ -173,10 +173,10 @@ fn marker_state(home: &Path, digest: &str) -> State {
 /// ids are compared with markers only, never stored, logged or queried elsewhere. `Unsure` when a marker cannot be looked at and none of the
 /// others is off: nothing is recorded. Each id costs one digest lookup under a short lock of its own and at most one `stat` outside it, so a very
 /// long list is bounded and the connection is never held across the file system.
-pub fn inherit(core: &Core, host: Host, session_id: &str, ids: &[String]) -> rusqlite::Result<State> {
+pub fn inherit(core: &Core, host: Host, session_id: &str, ids: &[String], w: i64) -> rusqlite::Result<State> {
     let state = inherit_state(core, host, ids)?;
     if state == State::Off {
-        turn_off(core, host.as_str(), session_id)?;
+        turn_off_bound(core, host.as_str(), session_id, None, w)?;
     }
     Ok(state)
 }
@@ -275,28 +275,28 @@ pub(crate) fn binding_holds(core: &Core, conn: &Connection, host: &'static str, 
 /// the stored, current path is one bounded read outside the lock, kept in this process only: read again after a restart, for another
 /// file at the path, or when a header that proved nothing could have grown; the binding is looked at again after the read.
 /// `Unsure`: the marker or the original's marker cannot be looked at, so nothing is served or sent now and nothing is recorded.
-pub fn attribute(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<State> {
-    Ok(judge(core, host, session_id)?.0)
+pub fn attribute(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::Result<State> {
+    Ok(judge(core, host, session_id, w)?.0)
 }
 
 /// `attribute`, and the binding it judged on (the path, and the registration it stood under): none when the session has no stored path and no
 /// source for one, or when the binding did not hold after the file was read. A caller that goes on to read the same file of a session with no
 /// stored path (the stand-in check of a turn, 0022) reads exactly this one, and asks `binding_holds` again where it writes.
-pub(crate) fn judge(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<(State, Option<Binding>)> {
-    judge_within(core, host, session_id, None)
+pub(crate) fn judge(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::Result<(State, Option<Binding>)> {
+    judge_within(core, host, session_id, None, w)
 }
 
 /// Whether a gate must hold back this session, when its first header may be read only within `left` bytes (the catch-up of a start):
 /// a header that does not fit decides nothing and holds the session back.
-pub(crate) fn gate_within(core: &Core, host: Host, session_id: &str, left: &mut u64) -> rusqlite::Result<bool> {
-    Ok(judge_within(core, host, session_id, Some(left))?.0 != State::Normal)
+pub(crate) fn gate_within(core: &Core, host: Host, session_id: &str, left: &mut u64, w: i64) -> rusqlite::Result<bool> {
+    Ok(judge_within(core, host, session_id, Some(left), w)?.0 != State::Normal)
 }
 
-fn judge_within(core: &Core, host: Host, session_id: &str, left: Option<&mut u64>) -> rusqlite::Result<(State, Option<Binding>)> {
+fn judge_within(core: &Core, host: Host, session_id: &str, left: Option<&mut u64>, w: i64) -> rusqlite::Result<(State, Option<Binding>)> {
     let (h, home) = (host.as_str(), &core.summarizer.home);
     let bound = {
         let conn = core.conn();
-        match state(&conn, home, h, session_id)? {
+        match state(&conn, home, h, session_id, w)? {
             State::Normal => {}
             s => return Ok((s, None)),
         }
@@ -351,7 +351,7 @@ fn judge_within(core: &Core, host: Host, session_id: &str, left: Option<&mut u64
                     crate::summarizer::mark_copy(core, host, session_id, &bound)?;
                     Ok((State::Unsure, None))
                 }
-                State::Off => Ok(if turn_off_bound(core, h, session_id, Some(&bound))? { (State::Off, None) } else { (State::Normal, None) }),
+                State::Off => Ok(if turn_off_bound(core, h, session_id, Some(&bound), w)? { (State::Off, None) } else { (State::Normal, None) }),
                 State::Normal => {
                     crate::summarizer::mark_copy(core, host, session_id, &bound)?;
                     heads().insert(memo, seen(true));
@@ -363,8 +363,8 @@ fn judge_within(core: &Core, host: Host, session_id: &str, left: Option<&mut u64
 }
 
 /// Whether a gate must hold back this session (off, or not sure).
-pub fn gate(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<bool> {
-    Ok(attribute(core, host, session_id)? != State::Normal)
+pub fn gate(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::Result<bool> {
+    Ok(attribute(core, host, session_id, w)? != State::Normal)
 }
 
 /// Whether new sessions of `host` in this worktree start excluded.
@@ -381,31 +381,31 @@ pub(crate) fn mark(conn: &Connection, host: &str, session_id: &str) -> rusqlite:
 /// session's unsummarized work, outstanding retries, open-turn state, receipts and unsent delivery rows are cancelled. Memory
 /// already written stays. A call already dispatched cannot be recalled; its result is dropped by `finish`.
 pub fn turn_off(core: &Core, host: &'static str, session_id: &str) -> rusqlite::Result<()> {
-    turn_off_bound(core, host, session_id, None).map(drop)
+    turn_off_bound(core, host, session_id, None, crate::policy::wall_ms()).map(drop)
 }
 
 /// `turn_off` by a hook that carries the switch. `process`, a Claude hook's, is taken from every other session that holds it in the
 /// same transaction, so that no tool call of the excluded session reaches an earlier session of its process (0046 spec 6); that
 /// session's next hook records it again.
-pub fn turn_off_by_hook(core: &Core, host: &'static str, session_id: &str, process: Option<(i64, i64)>) -> rusqlite::Result<()> {
+pub fn turn_off_by_hook(core: &Core, host: &'static str, session_id: &str, process: Option<(i64, i64)>, w: i64) -> rusqlite::Result<()> {
     turn_off_if(core, host, session_id, &|tx| {
         if let Some((pid, ctime)) = process {
             tx.execute("UPDATE session SET host_pid=NULL, host_ctime=NULL WHERE host=?1 AND host_pid=?2 AND host_ctime=?3 AND session_id<>?4", params![host, pid, ctime, session_id])?;
         }
         Ok(true)
-    })
+    }, w)
     .map(drop)
 }
 
 /// `turn_off` for a conclusion drawn from the file of `bound` (a copy's first header): nothing is recorded, here under the write lock,
 /// unless the session still stands bound to it. False when it does not.
-fn turn_off_bound(core: &Core, host: &'static str, session_id: &str, bound: Option<&Binding>) -> rusqlite::Result<bool> {
-    turn_off_if(core, host, session_id, &|tx| bound.map_or(Ok(true), |b| binding_holds(core, tx, host, session_id, b)))
+fn turn_off_bound(core: &Core, host: &'static str, session_id: &str, bound: Option<&Binding>, w: i64) -> rusqlite::Result<bool> {
+    turn_off_if(core, host, session_id, &|tx| bound.map_or(Ok(true), |b| binding_holds(core, tx, host, session_id, b)), w)
 }
 
 /// `turn_off` for a conclusion drawn from something that can have changed since it was read: nothing is recorded, here under the write lock,
 /// unless `holds` says, on the transaction, that it still stands. False when it does not.
-pub(crate) fn turn_off_if(core: &Core, host: &'static str, session_id: &str, holds: &dyn Fn(&Connection) -> rusqlite::Result<bool>) -> rusqlite::Result<bool> {
+pub(crate) fn turn_off_if(core: &Core, host: &'static str, session_id: &str, holds: &dyn Fn(&Connection) -> rusqlite::Result<bool>, w: i64) -> rusqlite::Result<bool> {
     {
         let mut conn = core.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -413,7 +413,7 @@ pub(crate) fn turn_off_if(core: &Core, host: &'static str, session_id: &str, hol
             return Ok(false);
         }
         mark(&tx, host, session_id)?;
-        cancel(&tx, host, session_id)?;
+        cancel(&tx, host, session_id, w)?;
         tx.commit()?;
     }
     core.summarizer.forget(host, session_id);
@@ -421,7 +421,7 @@ pub(crate) fn turn_off_if(core: &Core, host: &'static str, session_id: &str, hol
 }
 
 /// Clears what the summarizer and the ledger hold for the session; the row itself stays (the Claude binding needs it).
-fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()> {
+fn cancel(tx: &Connection, host: &str, session_id: &str, w: i64) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE session SET legacy=0, pending_ms=NULL, retry_ms=NULL, retry_reason=NULL, turn_open=0, handoff=0, fails=0,
            summary_item=0, hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL,
@@ -433,9 +433,9 @@ fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()>
     // the digest of its turns (0022) goes with the rest, in this transaction
     crate::summarizer::turn::forget(tx, host, session_id)?;
     // the goal and items it wrote leave every handoff document (0028 spec 1)
-    crate::handoff::exclude(tx, host, session_id)?;
+    crate::handoff::exclude(tx, host, session_id, w)?;
     // and the items its summaries stored (0041 spec 6)
-    crate::policy::leave_summaries(tx, host, session_id, crate::policy::wall_ms())?;
+    crate::policy::leave_summaries(tx, host, session_id, w)?;
     tx.execute("UPDATE delivery SET state='withdrawn' WHERE host=?1 AND session_id=?2 AND state IN ('pending', 'missed')", params![host, session_id])?;
     Ok(())
 }

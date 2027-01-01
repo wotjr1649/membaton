@@ -133,7 +133,7 @@ impl Fx {
     }
 
     fn read(&self, ses: &Session) -> recent::Read {
-        recent::read(&self.d.conn, &self.ev, ses, &self.s, NOW).unwrap()
+        recent::read(&self.d.conn, &self.ev, ses, &self.s, NOW, NOW).unwrap()
     }
 
     /// An edit of the worktree's document by agent session `by` of `host` (a session with no row: its memory state is normal) at `at`; the revision

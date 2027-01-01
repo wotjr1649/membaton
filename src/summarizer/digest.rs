@@ -229,7 +229,7 @@ fn look<'a>(core: &'a Core, s: &SummarizerSettings, w: i64, key: &Key, calls: bo
     core.summarizer.probe("examine");
     let (host, sid) = (Host::parse(key.0).unwrap_or(Host::Claude), key.1.as_str());
     // U120: the marker, then a Codex copy's own first header, before any row or file of the session is looked at
-    if exclusion::gate(core, host, sid)? {
+    if exclusion::gate(core, host, sid, w)? {
         return Ok(None);
     }
     // no call is dispatched for a flagged session before its completion (its path and position may be NULL)
@@ -255,7 +255,7 @@ fn look<'a>(core: &'a Core, s: &SummarizerSettings, w: i64, key: &Key, calls: bo
     }
     p.bind = bind_of(&core.conn(), host.as_str(), sid)?;
     let Some(mut call) = pick(core, s, &mut p, w)? else { return Ok(None) };
-    Ok(if scanned(core, &mut call)? { Some((Work::Call(Box::new(call)), mark)) } else { None })
+    Ok(if scanned(core, &mut call, w)? { Some((Work::Call(Box::new(call)), mark)) } else { None })
 }
 
 /// A closed turn as a look reads it: its identity and version, its group keys, its attribution and the lengths of its texts (never the texts).
@@ -366,14 +366,14 @@ pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64)
 /// Whether the session is still bound as the look read it: the same stored path, project and current worktree (`p.worktree`, the live value at
 /// selection), no pending state of before 0022, no rebase since the selection (the binding fact) and not switched off. A move of the worktree before the look is legitimate (the older group
 /// keeps its own `stop_worktree`); one between selection and an attempt or the finish invalidates the look. A hook that only appended (`hook_seq`) leaves it.
-fn bound_ok(core: &Core, conn: &Connection, p: &Pending) -> rusqlite::Result<bool> {
+fn bound_ok(core: &Core, conn: &Connection, p: &Pending, w: i64) -> rusqlite::Result<bool> {
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     let path = (!p.path.is_empty()).then_some(p.path.as_str());
     let same: bool = conn
         .query_row("SELECT transcript_path IS ?3 AND project_id=?4 AND worktree_id=?5 AND legacy=0 FROM session WHERE host=?1 AND session_id=?2", params![h, sid, path, p.project_id, p.worktree], |r| r.get(0))
         .optional()?
         .unwrap_or(false);
-    Ok(same && bind_of(conn, h, sid)? == p.bind && !exclusion::is_off(conn, &core.summarizer.home, h, sid)?)
+    Ok(same && bind_of(conn, h, sid)? == p.bind && !exclusion::is_off(conn, &core.summarizer.home, h, sid, w)?)
 }
 
 pub(super) fn forget_gen(conn: &Connection, project: &str) -> rusqlite::Result<i64> {
@@ -673,7 +673,8 @@ fn scan_of(core: &Core, key: &Key, b: &Basis, from: u64, file: FileAt, left: &mu
 /// chunks), each window of at most 8 MiB and the rest of an over-long line, which is left out, as a run does. A scan that has no more to spend
 /// keeps where it stands (what it located, how far it judged, whether it is inside an over-long line) and resumes there at the next look while the
 /// file is the same one; an unfinished line is never taken as judged, and neither the boundary nor a lineage record is passed over to save reads.
-pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from: u64, left: &mut Left, grow: Option<&Grow>) -> rusqlite::Result<Judged> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from: u64, left: &mut Left, grow: Option<&Grow>, w: i64) -> rusqlite::Result<Judged> {
     let (key, path): (Key, &str) = ((host.as_str(), sid.to_string()), &b.path);
     let scans = || core.summarizer.stale.lock().unwrap_or_else(|e| e.into_inner());
     let abandon = |r: Judged| {
@@ -682,7 +683,7 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
     };
     let p = Path::new(path);
     // the session's own gate comes first: while it cannot be looked at (or is shut) nothing of its file is read or concluded
-    let gate = || exclusion::state(&core.conn(), &core.summarizer.home, host.as_str(), sid).map(|s| s == exclusion::State::Normal);
+    let gate = || exclusion::state(&core.conn(), &core.summarizer.home, host.as_str(), sid, w).map(|s| s == exclusion::State::Normal);
     if !gate()? {
         return abandon(Judged::Wait);
     }
@@ -694,7 +695,7 @@ pub(super) fn judge_lineage(core: &Core, host: Host, sid: &str, b: &Basis, from:
     // any other change of identity, length or time makes what was judged no evidence, and the range is judged again from its start
     let Ok(mut c) = scan_of(core, &key, b, from, file, left, grow) else { return Ok(Judged::Wait) };
     // the exclusion is irreversible: it lands only over the binding and the file this judgment stands on
-    let exclude = |file: &FileAt| exclusion::turn_off_if(core, host.as_str(), sid, &|tx| judgment_stands(core, tx, host, sid, b, file));
+    let exclude = |file: &FileAt| exclusion::turn_off_if(core, host.as_str(), sid, &|tx| judgment_stands(core, tx, host, sid, b, file, w), w);
     // the sessions earlier records named are looked at before the judgment goes on, and again after its last read
     let named = |c: &StaleScan| match grow {
         Some(_) => exclusion::named_state(core, &c.named.digests),
@@ -839,7 +840,7 @@ pub(super) enum Src {
 /// Whether the session is still bound as a judgment read it (the path, hook generation, project, position and legacy state) and not switched
 /// off or uncertain: the one guard of every update a judgment makes (its conclusion, its position, taking its position back). Checked on the
 /// transaction that writes.
-fn binding_stands(core: &Core, tx: &Connection, host: Host, sid: &str, b: &Basis) -> rusqlite::Result<bool> {
+fn binding_stands(core: &Core, tx: &Connection, host: Host, sid: &str, b: &Basis, w: i64) -> rusqlite::Result<bool> {
     let same: bool = tx
         .query_row(
             "SELECT transcript_path=?3 AND hook_seq=?4 AND project_id=?5 AND summary_offset IS ?6 AND legacy=?7 FROM session WHERE host=?1 AND session_id=?2",
@@ -848,12 +849,12 @@ fn binding_stands(core: &Core, tx: &Connection, host: Host, sid: &str, b: &Basis
         )
         .optional()?
         .unwrap_or(false);
-    Ok(same && !exclusion::is_off(tx, &core.summarizer.home, host.as_str(), sid)?)
+    Ok(same && !exclusion::is_off(tx, &core.summarizer.home, host.as_str(), sid, w)?)
 }
 
 /// `binding_stands`, and its file is the one judged: checked on the transaction that records a conclusion that cannot be taken back.
-fn judgment_stands(core: &Core, tx: &Connection, host: Host, sid: &str, b: &Basis, file: &FileAt) -> rusqlite::Result<bool> {
-    Ok(binding_stands(core, tx, host, sid, b)? && matches!(file_at(Path::new(&b.path)), Ok(Some(f)) if f == *file))
+fn judgment_stands(core: &Core, tx: &Connection, host: Host, sid: &str, b: &Basis, file: &FileAt, w: i64) -> rusqlite::Result<bool> {
+    Ok(binding_stands(core, tx, host, sid, b, w)? && matches!(file_at(Path::new(&b.path)), Ok(Some(f)) if f == *file))
 }
 
 fn basis_of(p: &Pending) -> Basis {
@@ -863,20 +864,20 @@ fn basis_of(p: &Pending) -> Basis {
 /// The scan before a digest call (spec section 4): the range from the session's position (byte 0 while none is established) to the end of
 /// the last complete line seen at this look is judged, then the position moves there (guarded). None: the call waits. A stored path with no
 /// file at it (NotFound only) or no stored path is an empty scan; a source that is there and cannot be looked at waits, whatever the position.
-fn scan_source(core: &Core, host: Host, sid: &str, b: &Basis) -> rusqlite::Result<Option<Src>> {
+fn scan_source(core: &Core, host: Host, sid: &str, b: &Basis, w: i64) -> rusqlite::Result<Option<Src>> {
     // the check's own scan is this session's judgment for now (0026): the background one leaves it to the next check
     core.summarizer.examined.lock().unwrap_or_else(|e| e.into_inner()).insert((host.as_str(), sid.to_string()));
     if b.path.is_empty() {
         return Ok(Some(Src::Null));
     }
     match file_at(Path::new(&b.path)) {
-        Ok(None) => return absent(core, host, sid, b),
+        Ok(None) => return absent(core, host, sid, b, w),
         Err(_) => return Ok(None),
         Ok(Some(_)) => {}
     }
     let from = b.pos.map_or(0, |o| o.max(0) as u64);
     let mut left = Left::look();
-    let Judged::Done(scan) = judge_lineage(core, host, sid, b, from, &mut left, None)? else { return Ok(None) };
+    let Judged::Done(scan) = judge_lineage(core, host, sid, b, from, &mut left, None, w)? else { return Ok(None) };
     let StaleScan { end, file, noted, .. } = *scan;
     if end <= from && (b.pos.is_some() || end == 0) {
         return Ok(Some(Src::At { file, from: b.pos, to: b.pos }));
@@ -885,7 +886,7 @@ fn scan_source(core: &Core, host: Host, sid: &str, b: &Basis) -> rusqlite::Resul
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // the judgment moves the position only while the file is the one judged and the session is the one read
-    if !judgment_stands(core, &tx, host, sid, b, &file)? {
+    if !judgment_stands(core, &tx, host, sid, b, &file, w)? {
         return Ok(None);
     }
     let n = tx.execute(
@@ -908,7 +909,7 @@ fn scan_source(core: &Core, host: Host, sid: &str, b: &Basis) -> rusqlite::Resul
 /// the next look judges whatever returns from its start; a file that stays absent is an empty scan every time. A session first seen inside a
 /// conversation keeps its start (it never reads the history it inherited). Guarded by the binding that saw the absence, so it never moves
 /// the position of another one; a binding that changed gives no call at this look.
-fn absent(core: &Core, host: Host, sid: &str, b: &Basis) -> rusqlite::Result<Option<Src>> {
+fn absent(core: &Core, host: Host, sid: &str, b: &Basis, w: i64) -> rusqlite::Result<Option<Src>> {
     let at = b.pos.unwrap_or(0);
     core.summarizer.probe("scan-absent");
     if at <= 0 {
@@ -916,7 +917,7 @@ fn absent(core: &Core, host: Host, sid: &str, b: &Basis) -> rusqlite::Result<Opt
     }
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !binding_stands(core, &tx, host, sid, b)? {
+    if !binding_stands(core, &tx, host, sid, b, w)? {
         return Ok(None);
     }
     if exclusion::mid_kind(&tx, host.as_str(), sid)?.is_none() {
@@ -927,9 +928,9 @@ fn absent(core: &Core, host: Host, sid: &str, b: &Basis) -> rusqlite::Result<Opt
 }
 
 /// The look's scan for a call: false, the call waits.
-pub(super) fn scanned(core: &Core, c: &mut Call) -> rusqlite::Result<bool> {
+pub(super) fn scanned(core: &Core, c: &mut Call, w: i64) -> rusqlite::Result<bool> {
     let p = &c.p;
-    let Some(src) = scan_source(core, p.host, &p.session_id, &basis_of(p))? else { return Ok(false) };
+    let Some(src) = scan_source(core, p.host, &p.session_id, &basis_of(p), w)? else { return Ok(false) };
     if let Src::At { to: Some(to), .. } = &src {
         c.p.offset = *to as u64;
         c.p.pos_null = false;
@@ -944,7 +945,7 @@ pub(super) fn scanned(core: &Core, c: &mut Call) -> rusqlite::Result<bool> {
 /// file held before the old position is not proven by that position or by a longer file, and a position set over a file that was not there
 /// proves nothing of the one that came); one first seen inside a conversation stays where its scan began, never going into the history it
 /// inherited. False: the session is bound otherwise now and nothing moved.
-fn rewind(core: &Core, p: &Pending, src: &Src) -> rusqlite::Result<bool> {
+fn rewind(core: &Core, p: &Pending, src: &Src, w: i64) -> rusqlite::Result<bool> {
     // the position the judgment left (None: it moved nothing, whatever the position is now) and where a mid-conversation session goes back to
     let (left, from) = match src {
         Src::At { from, to, .. } => (*to, *from),
@@ -976,7 +977,7 @@ fn rewind(core: &Core, p: &Pending, src: &Src) -> rusqlite::Result<bool> {
     if (mid && left.is_none()) || target == b.pos || (b.pos.is_none() && target == Some(0)) {
         return Ok(true);
     }
-    if !binding_stands(core, &tx, host, sid, &b)? {
+    if !binding_stands(core, &tx, host, sid, &b, w)? {
         return Ok(false);
     }
     tx.execute("UPDATE session SET summary_offset=?3, summary_item=0 WHERE host=?1 AND session_id=?2", params![host.as_str(), sid, target])?;
@@ -987,7 +988,7 @@ fn rewind(core: &Core, p: &Pending, src: &Src) -> rusqlite::Result<bool> {
 /// Whether the source is as the scan left it, right before an attempt uses the judgment. When it changed (a rewrite, a replacement, a file
 /// that appeared or went, an append), the position the scan moved is taken back and the range is judged anew by the rules of a look, a few
 /// times at most; false (no attempt, nothing charged, the position where the next look judges it) when it does not settle or cannot be judged.
-pub(super) fn source_holds(core: &Core, c: &Call) -> rusqlite::Result<bool> {
+pub(super) fn source_holds(core: &Core, c: &Call, w: i64) -> rusqlite::Result<bool> {
     let p = &c.p;
     for round in 0..3 {
         let src = c.src.borrow().clone();
@@ -997,7 +998,7 @@ pub(super) fn source_holds(core: &Core, c: &Call) -> rusqlite::Result<bool> {
         // an excluded or abandoned session, or a snapshot that is gone, is never read again or has its position moved by an old judgment
         {
             let conn = core.conn();
-            if !bound_ok(core, &conn, p)? || !snapshot_ok(&conn, p.host.as_str(), &p.session_id, &c.rows)? {
+            if !bound_ok(core, &conn, p, w)? || !snapshot_ok(&conn, p.host.as_str(), &p.session_id, &c.rows)? {
                 return Ok(false);
             }
         }
@@ -1011,7 +1012,7 @@ pub(super) fn source_holds(core: &Core, c: &Call) -> rusqlite::Result<bool> {
         }
         // the evidence no longer holds (a rebase since the selection, which ends the look, was ruled out by `bound_ok` above): the position goes
         // back first (also when the file cannot be looked at now), then the range is judged again
-        if !rewind(core, p, &src)? {
+        if !rewind(core, p, &src, w)? {
             return Ok(false);
         }
         if round == 2 || now.is_err() {
@@ -1027,7 +1028,7 @@ pub(super) fn source_holds(core: &Core, c: &Call) -> rusqlite::Result<bool> {
             .optional()?
             .filter(|b| b.project == p.project_id);
         let Some(b) = live else { return Ok(false) };
-        match scan_source(core, p.host, &p.session_id, &b)? {
+        match scan_source(core, p.host, &p.session_id, &b, w)? {
             Some(s) => *c.src.borrow_mut() = s,
             None => return Ok(false),
         }
@@ -1046,14 +1047,14 @@ pub(super) fn source_holds(core: &Core, c: &Call) -> rusqlite::Result<bool> {
 /// included) is judged again from the boundary, never from where an earlier judgment ended, unless it only grew under the conditions of
 /// summarizer-runs.md (Source judgment): a cursor alone is no proof of the bytes before it. `left`
 /// is the windows the caller's look still may read; a judgment the budget cuts off resumes at the next look.
-pub(super) fn judge_recent(core: &Core, host: Host, sid: &str, left: &mut Left) -> rusqlite::Result<()> {
+pub(super) fn judge_recent(core: &Core, host: Host, sid: &str, left: &mut Left, w: i64) -> rusqlite::Result<()> {
     let _one = core.summarizer.judge.lock().unwrap_or_else(|e| e.into_inner());
-    judge_source(core, host, sid, left, false)
+    judge_source(core, host, sid, left, false, w)
 }
 
 /// `judge_recent` under the judge's lock, which the caller holds. `catch_up`: the catch-up of a start, which only continues a finished
 /// judgment of a file that only grew and on any failure drops no evidence, boundary or position.
-pub(super) fn judge_source(core: &Core, host: Host, sid: &str, left: &mut Left, catch_up: bool) -> rusqlite::Result<()> {
+pub(super) fn judge_source(core: &Core, host: Host, sid: &str, left: &mut Left, catch_up: bool, w: i64) -> rusqlite::Result<()> {
     let (h, ev) = (host.as_str(), &core.summarizer.judged);
     let forget = || {
         if !catch_up {
@@ -1087,7 +1088,7 @@ pub(super) fn judge_source(core: &Core, host: Host, sid: &str, left: &mut Left, 
         return Ok(());
     }
     // U120: the marker, then a Codex copy's own first header, before the file of the session is read for anything
-    if if catch_up { exclusion::gate_within(core, host, sid, &mut left.bytes)? } else { exclusion::gate(core, host, sid)? } {
+    if if catch_up { exclusion::gate_within(core, host, sid, &mut left.bytes, w)? } else { exclusion::gate(core, host, sid, w)? } {
         forget();
         return Ok(());
     }
@@ -1112,7 +1113,7 @@ pub(super) fn judge_source(core: &Core, host: Host, sid: &str, left: &mut Left, 
     }
     let grow = Grow { bind, base: last.filter(|j| j.from == boundary), catch_up };
     let b = Basis { path: path.clone(), hook_seq, project, pos: Some(pos), legacy: false };
-    let scan = match judge_lineage(core, host, sid, &b, boundary, left, Some(&grow))? {
+    let scan = match judge_lineage(core, host, sid, &b, boundary, left, Some(&grow), w)? {
         Judged::Done(scan) => scan,
         Judged::Off => {
             ev.forget(h, sid);
@@ -1130,7 +1131,7 @@ pub(super) fn judge_source(core: &Core, host: Host, sid: &str, left: &mut Left, 
     let landed = (|| -> rusqlite::Result<Option<Vec<String>>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // the judgment stands only while the file is the one judged, the session is the one read and the binding generation is the one it stood on
-    if !judgment_stands(core, &tx, host, sid, &b, &file)? || bind_of(&tx, h, sid)? != bind {
+    if !judgment_stands(core, &tx, host, sid, &b, &file, w)? || bind_of(&tx, h, sid)? != bind {
         return Ok(None);
     }
     if (pos as u64) < end {
@@ -1200,7 +1201,7 @@ pub(super) fn legacy(core: &Core, host: Host, sid: &str, w: i64) -> rusqlite::Re
                 let from = offset.map_or(0, |o| o.max(0) as u64);
                 let basis = Basis { path: p.to_string(), hook_seq, project: project.clone(), pos: offset, legacy: true };
                 (to, pinned) = if from < end {
-                    match judge_lineage(core, host, sid, &basis, from, &mut Left::look(), None)? {
+                    match judge_lineage(core, host, sid, &basis, from, &mut Left::look(), None, w)? {
                         Judged::Done(scan) => {
                             noted = scan.noted;
                             (Some(scan.end), Some(Some(scan.file)))
@@ -1217,7 +1218,7 @@ pub(super) fn legacy(core: &Core, host: Host, sid: &str, w: i64) -> rusqlite::Re
     core.summarizer.probe("legacy-commit");
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if exclusion::is_off(&tx, &core.summarizer.home, h, sid)? {
+    if exclusion::is_off(&tx, &core.summarizer.home, h, sid, w)? {
         return Ok(());
     }
     // the completion lands only over the file as it was judged, or still not there
@@ -1518,8 +1519,8 @@ fn unchanged(core: &Core, c: &Call) -> rusqlite::Result<bool> {
 
 /// How a run ended that a judgment stopped before its call: a source or a document counts as not to be judged also where the group itself
 /// or what its session is bound to changed.
-fn before_call(core: &Core, c: &Call) -> rusqlite::Result<Ran> {
-    let same = unchanged(core, c)? && bound_ok(core, &core.conn(), &c.p)?;
+fn before_call(core: &Core, c: &Call, w: i64) -> rusqlite::Result<Ran> {
+    let same = unchanged(core, c)? && bound_ok(core, &core.conn(), &c.p, w)?;
     Ok(if same { Ran::Held } else { Ran::Changed })
 }
 
@@ -1532,7 +1533,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
 fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now: &dyn Fn() -> i64, called: &std::cell::Cell<bool>) -> rusqlite::Result<Ran> {
     let (w, p) = (now(), &c.p);
     let host = p.host.as_str();
-    if exclusion::gate(core, p.host, &p.session_id)? {
+    if exclusion::gate(core, p.host, &p.session_id, w)? {
         return Ok(Ran::Held);
     }
     let first = states::route(&core.conn(), list, s.quota_hold_percent, w)?.backend().unwrap_or(&list[0]).to_string();
@@ -1544,17 +1545,17 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
     }
     // a group with no prompt and no answer to send: consumed with its marks, no call, edit or metrics
     if c.rows.iter().all(|r| r.prompt.unwrap_or(0) == 0 && r.answer.unwrap_or(0) == 0) {
-        if !source_holds(core, c)? {
-            return before_call(core, c);
+        if !source_holds(core, c, w)? {
+            return before_call(core, c, w);
         }
         return finish(core, s, &first, c, Fin { take: Take::Consume, ..Fin::new(vec![], Fails::Keep) }, w).map(Ran::without_call);
     }
-    let Some(turns) = read_turns(core, c)? else { return before_call(core, c) };
+    let Some(turns) = read_turns(core, c)? else { return before_call(core, c, w) };
     // the document the input shows (0028 spec 3), read under the author-state gate once; an author whose state cannot be read waits like an
     // unjudged source: no call, nothing charged, the next look reads it again
     // the newest sequence before anything the input shows is read: a work with a later `base_rev` began since (0051 spec 5.7)
     let since = policy::max_seq(&core.conn())?;
-    let Some((doc_text, first_shown)) = document_input(core, p, p.stop_work, w)? else { return before_call(core, c) };
+    let Some((doc_text, first_shown)) = document_input(core, p, p.stop_work, w)? else { return before_call(core, c, w) };
     let others = listed_works(core, p, p.stop_work, w)?;
     let (listed, listing) = standing_listing(core, p, w)?;
     core.summarizer.probe("listed");
@@ -1639,12 +1640,12 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
     // document are as they were. The connection is never held while a provider is called.
     let revalidate = |shown: &Shown, list: &[Other]| -> rusqlite::Result<Rev> {
         // the scan's judgment of the source is used only while it holds (judged anew when it changed); no file is read under the connection
-        if !source_holds(core, c)? {
+        if !source_holds(core, c, w)? {
             return Ok(Rev::Source);
         }
         let conn = core.conn();
         let w = now();
-        if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || forget_gen(&conn, &p.project_id)? != c.forget_gen || !bound_ok(core, &conn, p)? {
+        if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || forget_gen(&conn, &p.project_id)? != c.forget_gen || !bound_ok(core, &conn, p, w)? {
             return Ok(Rev::Snapshot);
         }
         // the document the input showed holds as for the result (an author whose state cannot be read, a created, deleted, expired or rebased
@@ -1654,7 +1655,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
             return Ok(Rev::Source);
         }
         // the read of the document's authors can adopt this session's own marker: judged once more after it, as the binding is
-        if exclusion::is_off(&conn, &core.summarizer.home, host, &p.session_id)? {
+        if exclusion::is_off(&conn, &core.summarizer.home, host, &p.session_id, w)? {
             return Ok(Rev::Snapshot);
         }
         Ok(Rev::Ok)
@@ -1668,7 +1669,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         let (mut shown, mut list, mut input) = (first_shown.clone(), others.lines.as_slice(), first_input.clone());
         let (mut head, mut asked) = (doc_text.clone(), first_asked.clone());
         if !matches!(revalidate(&shown, list)?, Rev::Ok) {
-            return before_call(core, c);
+            return before_call(core, c, w);
         }
         match recheck(core, s, b, p, now())? {
             Gate::Go => {}
@@ -2013,7 +2014,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
                     }
                 }
                 let group: Vec<(i64, i64)> = c.rows.iter().map(|r| (r.turn, r.closed_ms)).collect();
-                let items = items::prepare(core, p, &answer.items, &changes, &known, &listed, &group, &turns.sent, paths.as_ref());
+                let items = items::prepare(core, p, &answer.items, &changes, &known, &listed, &group, &turns.sent, paths.as_ref(), now());
                 // by the goal as the model wrote it: one that a correction or the checks emptied still begins another work
                 let begins = answer.work == 0 && !uncorrected.goal.is_empty();
                 let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), begins, since, left_out, lost, refs, rules, items, first };
@@ -2052,7 +2053,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         // row, nothing of it applied); a plain append is judged and the result applies. A judgment that cannot finish voids it too; the reached
         // call's accounting is recorded exactly once either way
         if !fin.void
-            && !source_holds(core, c).unwrap_or_else(|_| {
+            && !source_holds(core, c, w).unwrap_or_else(|_| {
                 log(core, host, RECHECK_FAILED);
                 false
             })
@@ -2096,7 +2097,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         }
         // no other backend is asked at once about a group whose result did not hold
         if !r? {
-            return if called.get() { Ok(Ran::Stale) } else { before_call(core, c) };
+            return if called.get() { Ok(Ran::Stale) } else { before_call(core, c, w) };
         }
         // a failure that leaves its backend held goes on like a limit, when another one can take it (U350)
         if failed && !next {
@@ -2211,7 +2212,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
     let p = &c.p;
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     core.summarizer.probe("apply");
-    let held = exclusion::gate(core, p.host, sid)?;
+    let held = exclusion::gate(core, p.host, sid, w)?;
     let others = match &f.write {
         Some(wr) if !held && !f.void => look_beside(core, c, wr, w)?,
         _ => turn::Others::default(),
@@ -2224,7 +2225,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         .query_row("SELECT transcript_path, fails, project_id, legacy, worktree_id FROM session WHERE host=?1 AND session_id=?2", params![h, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()?;
     let mut rows = f.rows;
-    let off = held || exclusion::is_off(&tx, &core.summarizer.home, h, sid)?;
+    let off = held || exclusion::is_off(&tx, &core.summarizer.home, h, sid, w)?;
     let rebased = bind_of(&tx, h, sid)? != p.bind;
     let cur = cur.filter(|(path_now, _, project_now, legacy, worktree_now)| {
         !off && !rebased && !legacy && path_now.as_deref() == (!p.path.is_empty()).then_some(p.path.as_str()) && *project_now == p.project_id && *worktree_now == p.worktree
@@ -2241,7 +2242,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                 })
                 && f.shown.as_ref().or(f.write.as_ref().map(|wr| &wr.shown)).map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))?
                 && f.before.as_ref().map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))?
-                && authors_normal(core, &tx, &f.listed)?
+                && authors_normal(core, &tx, &f.listed, w)?
                 // a work that the turns did not have must be live
                 && f.named.map_or(Ok(true), |id| -> rusqlite::Result<bool> {
                     let now = policy::clock(&tx, w)?.now;
@@ -2250,7 +2251,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                 // the input showed no document: nothing begins beside a work that began since it was built
                 && f.write.as_ref().map_or(Ok(false), |wr| begins_beside(core, &tx, p, wr, w)).map(|beside| !beside)?
                 // the read of the document's authors can adopt this session's own marker: judged once more after it
-                && !exclusion::is_off(&tx, &core.summarizer.home, h, sid)?
+                && !exclusion::is_off(&tx, &core.summarizer.home, h, sid, w)?
                 // and after it too: an adopted exclusion that deletes items moves it, as a forget does (0041 spec 6). The order is defensive: the
                 // adopted session authored the document the input showed, so `document_holds` drops that run already.
                 && forget_gen(&tx, &p.project_id)? == c.forget_gen =>
@@ -2467,9 +2468,9 @@ fn list_holds(core: &Core, conn: &Connection, drifted: &HashSet<i64>, list: &[Ot
     Ok(true)
 }
 
-fn authors_normal(core: &Core, conn: &Connection, authors: &[(String, String)]) -> rusqlite::Result<bool> {
+fn authors_normal(core: &Core, conn: &Connection, authors: &[(String, String)], w: i64) -> rusqlite::Result<bool> {
     for (host, session) in authors.iter().filter(|a| !a.1.is_empty()) {
-        if exclusion::state(conn, &core.summarizer.home, host, session)? != exclusion::State::Normal {
+        if exclusion::state(conn, &core.summarizer.home, host, session, w)? != exclusion::State::Normal {
             return Ok(false);
         }
     }

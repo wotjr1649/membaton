@@ -89,7 +89,7 @@ pub(super) fn known(core: &Core, p: &Pending, prompts: &[String], w: i64) -> rus
         // an item that a summary stored is listed only while its writer is known to be normal (0041 spec 3); asking adopts a marker the
         // daemon had not seen, which deletes the item
         if let Some((host, session)) = writer
-            && exclusion::state(&conn, &core.summarizer.home, &host, &session)? != exclusion::State::Normal
+            && exclusion::state(&conn, &core.summarizer.home, &host, &session, w)? != exclusion::State::Normal
         {
             continue;
         }
@@ -307,7 +307,7 @@ fn words_of(title: &str, body: &str) -> Vec<String> {
 /// Whether `quote` is typed user text of the session's transcript, by the check of the write path, in a record at or after the stored anchor of
 /// the group's first turn `first`: words typed before these turns and pasted now do not count. What cannot be read, and a turn without an
 /// anchor in this file, are no proof.
-fn typed_by_the_user(core: &Core, p: &Pending, first: i64, quote: &str) -> bool {
+fn typed_by_the_user(core: &Core, p: &Pending, first: i64, quote: &str, w: i64) -> bool {
     let mid = exclusion::mid_kind(&core.conn(), p.host.as_str(), &p.session_id);
     if p.path.is_empty() || !mid.is_ok_and(|m| !matches!(m.as_deref(), Some("fork" | "copy"))) {
         return false;
@@ -318,7 +318,7 @@ fn typed_by_the_user(core: &Core, p: &Pending, first: i64, quote: &str) -> bool 
         |r| r.get::<_, i64>(0),
     );
     let Ok(from) = anchor else { return false };
-    let judge = |ids: &[String]| exclusion::inherit(core, p.host, &p.session_id, ids).unwrap_or(exclusion::State::Unsure);
+    let judge = |ids: &[String]| exclusion::inherit(core, p.host, &p.session_id, ids, w).unwrap_or(exclusion::State::Unsure);
     let bound = evidence::Bound { host: p.host, session: p.session_id.clone(), project: p.project_id.clone(), worktree: p.worktree.clone(), pid: None, ctime: None, path: p.path.clone(), cand: None };
     let proof = evidence::verify_judged(bound, quote, core.settings.standing_quote_text_max as usize, from as u64, Some(&core.token), &judge);
     matches!(proof, evidence::Proof::Verified(v) if !v.chosen)
@@ -337,6 +337,7 @@ pub(super) fn prepare(
     turns: &[(i64, i64)],
     sent: &[SentLine],
     paths: Option<&PathCheck>,
+    w: i64,
 ) -> Option<Proposals> {
     let source = *turns.last().filter(|_| !items.is_empty() || !changes.is_empty())?;
     let first = turns[0].0;
@@ -363,7 +364,7 @@ pub(super) fn prepare(
             // with every added number held, one added number is itself what the quote gives of the new value
             user_value = sent.iter().filter_map(|l| l.holds(&quote)).any(held)
                 && (!added.is_empty() || search::bigram::words(&x.quote).iter().any(|w| has.contains(w) && !had.contains(w)))
-                && typed_by_the_user(core, p, first, &x.quote);
+                && typed_by_the_user(core, p, first, &x.quote, w);
         }
         Prepared { kind: x.kind.clone(), title, body, words: words.trim().to_string(), replaces: x.replaces, made_up_path, user_value }
     };

@@ -1181,7 +1181,7 @@ fn clear_claude(core: &Core, host: &str) -> Result<bool, &'static str> {
 pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
     let stop = r.event == "stop";
     // U120: a delayed hook of a session switched off changes no summary state
-    if exclusion::is_off(&core.conn(), &core.summarizer.home, ses.host.as_str(), &ses.session_id)? {
+    if exclusion::is_off(&core.conn(), &core.summarizer.home, ses.host.as_str(), &ses.session_id, w)? {
         return Ok(());
     }
     if stop {
@@ -1216,7 +1216,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     let end = need.then(|| path.and_then(|p| transcript::last_lf_end(Path::new(&p)).ok())).flatten().map(|e| e as i64);
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.query_row("SELECT hook_seq FROM session WHERE host=?1 AND session_id=?2", key, |x| x.get::<_, i64>(0))? != ses.hook_seq || exclusion::is_off(&tx, &core.summarizer.home, key.0, key.1)? {
+    if tx.query_row("SELECT hook_seq FROM session WHERE host=?1 AND session_id=?2", key, |x| x.get::<_, i64>(0))? != ses.hook_seq || exclusion::is_off(&tx, &core.summarizer.home, key.0, key.1, w)? {
         return Ok(());
     }
     if new && !fresh {
@@ -1301,10 +1301,10 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
 
 /// The mark of [`HANDOFF_MARK_SQL`] by a prompt or a start of `ses`, which has chosen its work by now: what a summary that is due from here on ends
 /// finds the session on it (0057 spec 4.3). As in [`on_hook`], a hook that a newer registration overtook marks nothing.
-pub(crate) fn hand_over(core: &Core, conn: &Connection, ses: &Session) -> rusqlite::Result<()> {
+pub(crate) fn hand_over(core: &Core, conn: &Connection, ses: &Session, w: i64) -> rusqlite::Result<()> {
     let key = (ses.host.as_str(), ses.session_id.as_str());
     let newest: bool = conn.query_row("SELECT hook_seq = ?3 FROM session WHERE host=?1 AND session_id=?2", params![key.0, key.1, ses.hook_seq], |r| r.get(0)).optional()?.unwrap_or(false);
-    if newest && !exclusion::is_off(conn, &core.summarizer.home, key.0, key.1)? {
+    if newest && !exclusion::is_off(conn, &core.summarizer.home, key.0, key.1, w)? {
         conn.execute(HANDOFF_MARK_SQL, params![key.0, key.1, ses.worktree_id])?;
     }
     Ok(())
@@ -1359,7 +1359,11 @@ pub fn path_forms(conn: &mut Connection) -> rusqlite::Result<()> {
 /// The branch and HEAD read after a Stop (or the stand-in Stop of an idle turn), without the connection
 /// held. It is stored only while `stop_seq` still equals the Stop's; then the scheduler checks again.
 pub fn stop_read(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<()> {
-    if exclusion::is_off(&core.conn(), &core.summarizer.home, host.as_str(), session_id)? {
+    stop_read_at(core, host, session_id, policy::wall_ms())
+}
+
+fn stop_read_at(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::Result<()> {
+    if exclusion::is_off(&core.conn(), &core.summarizer.home, host.as_str(), session_id, w)? {
         return Ok(());
     }
     let row: Option<(i64, String)> = core
@@ -1576,7 +1580,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     }
     // a pause reads no transcript and deletes nothing held, but a session asked to be off (a marker that only the disk knows) is still made durable
     if matches!(&s.backends, Ok(l) if l.is_empty()) {
-        gate_held(core)?;
+        gate_held(core, now())?;
     }
     // no list, an empty one, a list error and a leftover `daily_calls` stop make no call; the flagged work of before 0022 needs none and goes on in every case
     let list: &[String] = match &s.backends {
@@ -1589,7 +1593,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let mut round = std::mem::take(&mut *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()));
     let r = serve(core, &s, list, now, &mut round);
     // the sessions this check did not look at itself are judged for the recent turns now (the ones it did were scanned by its own look)
-    let judged = judge_pass(core, &s);
+    let judged = judge_pass(core, &s, now());
     // the round ends when no pending session is left that it has not examined, whatever ended the check (spec 3)
     if calls_open(core, &s, list, now()).and_then(|c| digest::next_key(core, |k| round.contains(k), c)).is_ok_and(|k| k.is_none()) {
         round.clear();
@@ -1606,7 +1610,7 @@ fn end_done(core: &Core, w: i64) -> rusqlite::Result<()> {
         if core.summarizer.stopping() {
             return Ok(());
         }
-        exclusion::gate(core, Host::parse(&h).unwrap_or(Host::Claude), &sid)?;
+        exclusion::gate(core, Host::parse(&h).unwrap_or(Host::Claude), &sid, w)?;
     }
     let mut asked = turn::Asked::default();
     {
@@ -1640,13 +1644,18 @@ const CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 /// and what ends later serves later starts.
 #[doc(hidden)]
 pub fn catch_up(core: &Core, host: Host, session: &str, project: &str) {
+    catch_up_at(core, host, session, project, policy::wall_ms())
+}
+
+/// `catch_up` at the wall clock `w` of the hook that waits for it.
+pub(crate) fn catch_up_at(core: &Core, host: Host, session: &str, project: &str, w: i64) {
     let Some(core) = core.shared_ref() else { return };
     let wait = core.summarizer.catch_up_wait();
     let (session, project) = (session.to_string(), project.to_string());
     let (done, ended) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new().spawn(move || {
         let _done = done;
-        if let Err(e) = grown_sources(&core, host, &session, &project) {
+        if let Err(e) = grown_sources(&core, host, &session, &project, w) {
             log(&core, host.as_str(), &format!("catch-up failed: database error: {e}"));
         }
     });
@@ -1656,7 +1665,7 @@ pub fn catch_up(core: &Core, host: Host, session: &str, project: &str) {
 }
 
 /// Continues the finished judgments of the other candidate sources of the project that only grew, newest activity first.
-fn grown_sources(core: &Core, own: Host, session: &str, project: &str) -> rusqlite::Result<()> {
+fn grown_sources(core: &Core, own: Host, session: &str, project: &str, w: i64) -> rusqlite::Result<()> {
     let st = &core.summarizer;
     if !listed(&st.settings()) {
         return Ok(());
@@ -1676,7 +1685,7 @@ fn grown_sources(core: &Core, own: Host, session: &str, project: &str) -> rusqli
         if h == own.as_str() && sid == session {
             continue;
         }
-        digest::judge_source(core, Host::parse(&h).unwrap_or(Host::Claude), &sid, &mut left, true)?;
+        digest::judge_source(core, Host::parse(&h).unwrap_or(Host::Claude), &sid, &mut left, true, w)?;
     }
     Ok(())
 }
@@ -1689,7 +1698,7 @@ const JUDGE_PER_CHECK: usize = 100;
 /// process's memory for the hook to recheck, and commits the cursor as the scan before a call does (forward only). A pause (an empty or absent list) and a list error read no transcript.
 /// The sources are taken in a fixed order, each check going on after the one the last visited (a check that has less than one window left stops before the next source to work on, which the following check begins with), so none is left behind by the others; a source whose
 /// evidence still holds and whose file is unchanged is passed over, and the check reads no more than \`JUDGE_BYTES\` (what four windows of a scan look hold) in all, the search of each file's end and the rest of an over-long line included; the judgments after the stand-in closes of the same check draw from the same bytes.
-pub(crate) fn judge_pass(core: &Core, s: &SummarizerSettings) -> rusqlite::Result<()> {
+pub(crate) fn judge_pass(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()> {
     if s.backends.as_ref().map_or(true, |l| l.is_empty()) {
         return Ok(());
     }
@@ -1729,7 +1738,7 @@ pub(crate) fn judge_pass(core: &Core, s: &SummarizerSettings) -> rusqlite::Resul
             }
             last = Some(key);
             worked += 1;
-            digest::judge_recent(core, host, sid, &mut left)?;
+            digest::judge_recent(core, host, sid, &mut left, w)?;
         }
         Ok(())
     })();
@@ -1746,12 +1755,12 @@ pub fn judge_session(core: &Core, host: Host, session_id: &str) -> rusqlite::Res
     if core.summarizer.settings().backends.map_or(true, |l| l.is_empty()) {
         return Ok(());
     }
-    digest::judge_recent(core, host, session_id, &mut digest::Left::background(JUDGE_BYTES))
+    digest::judge_recent(core, host, session_id, &mut digest::Left::background(JUDGE_BYTES), policy::wall_ms())
 }
 
 /// The judgment of a session whose open turn the check itself just closed (a stand-in): it draws from the bytes of the check, which the
 /// check's own judgment of the other sources then shares.
-fn judge_in_check(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<()> {
+fn judge_in_check(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::Result<()> {
     if core.summarizer.settings().backends.map_or(true, |l| l.is_empty()) {
         return Ok(());
     }
@@ -1761,7 +1770,7 @@ fn judge_in_check(core: &Core, host: Host, session_id: &str) -> rusqlite::Result
     if left.bytes < transcript::WINDOW {
         return Ok(());
     }
-    let r = digest::judge_recent(core, host, session_id, &mut left);
+    let r = digest::judge_recent(core, host, session_id, &mut left, w);
     st.judge_left.store(left.bytes, std::sync::atomic::Ordering::SeqCst);
     r
 }
@@ -1772,7 +1781,7 @@ pub(crate) fn bind_generation(conn: &Connection, host: &str, sid: &str) -> rusql
 }
 
 /// The exclusion gate of every session that holds summary state, so a pause still ends the state of a session that was asked to be off.
-fn gate_held(core: &Core) -> rusqlite::Result<()> {
+fn gate_held(core: &Core, w: i64) -> rusqlite::Result<()> {
     let rows: Vec<(String, String)> = {
         let conn = core.conn();
         let mut st = conn.prepare(
@@ -1781,7 +1790,7 @@ fn gate_held(core: &Core) -> rusqlite::Result<()> {
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
     for (h, sid) in rows {
-        exclusion::gate(core, Host::parse(&h).unwrap_or(Host::Claude), &sid)?;
+        exclusion::gate(core, Host::parse(&h).unwrap_or(Host::Claude), &sid, w)?;
     }
     Ok(())
 }
@@ -1824,7 +1833,7 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
         };
         if w - delivered >= CHECK_EVERY.as_millis() as i64 {
             crate::delivery::scheduler(core, w)?;
-            judge_pass(core, s)?;
+            judge_pass(core, s, now())?;
             delivered = w;
         }
         // a call needs an available backend; the flagged work of before 0022 does not (it is no call)
@@ -1932,7 +1941,7 @@ pub(crate) fn gone_in_turn(core: &Core, worktree: &str, w: i64) -> rusqlite::Res
     };
     let (quiet, mut out) = (quiet_ms(core), Vec::new());
     for (session, seen, path, pid, ct) in rows {
-        if gone_since(quiet, w, seen, path, pid, ct).is_some() || exclusion::is_off(&core.conn(), &core.summarizer.home, &session.0, &session.1)? {
+        if gone_since(quiet, w, seen, path, pid, ct).is_some() || exclusion::is_off(&core.conn(), &core.summarizer.home, &session.0, &session.1, w)? {
             out.push(session);
         }
     }
@@ -2005,13 +2014,13 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
     let mut stood = Vec::new();
     let closed = turn::stand_ins(core, s, w)?;
     if !closed.is_empty() {
-        turn::attribute(core)?;
+        turn::attribute_at(core, w)?;
         core.summarizer.wake();
     }
     // a close that ended the session's open turn is its Stop: the branch read and the delivery check follow as for the stand-in below
     for (host, sid, stopped) in closed {
         if stopped {
-            stop_read(core, host, &sid)?;
+            stop_read_at(core, host, &sid, w)?;
             stood.push((host, sid));
         }
     }
@@ -2027,7 +2036,7 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
     for (h, sid, path, offset, last_seen, pid, ctime, hook_seq) in rows {
         let host = Host::parse(&h).unwrap_or(Host::Claude);
         // U120: judged before the file is looked at (a marker only the disk has is adopted here, and its session is not read)
-        if exclusion::gate(core, host, &sid)? {
+        if exclusion::gate(core, host, &sid, w)? {
             continue;
         }
         let p = Path::new(&path);
@@ -2052,7 +2061,7 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
             let mut conn = core.conn();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // a file that changed or cannot be read again no longer shows the end that was judged: the next look judges it afresh
-            if exclusion::is_off(&tx, &core.summarizer.home, &h, &sid)? || scanned.is_none() || std::fs::metadata(p).ok().as_ref().and_then(file_state) != scanned {
+            if exclusion::is_off(&tx, &core.summarizer.home, &h, &sid, w)? || scanned.is_none() || std::fs::metadata(p).ok().as_ref().and_then(file_state) != scanned {
                 continue;
             }
             let seq = policy::next_seq(&tx)?;
@@ -2074,7 +2083,7 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
                 continue;
             }
         }
-        stop_read(core, host, &sid)?;
+        stop_read_at(core, host, &sid, w)?;
         stood.push((host, sid));
     }
     // the daemon's shutdown ends the wait; the rows stay pending for the next daemon
@@ -2083,7 +2092,7 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
     }
     for (host, sid) in stood {
         crate::delivery::check_session(core, host, &sid, w)?;
-        judge_in_check(core, host, &sid)?;
+        judge_in_check(core, host, &sid, w)?;
     }
     Ok(())
 }
@@ -2887,12 +2896,12 @@ fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, w: i64) ->
         return Ok(Gate::No);
     }
     // U120: the session's first header too (a file replaced since the run began), judged outside the lock before the last check under it
-    if exclusion::gate(core, p.host, &p.session_id)? {
+    if exclusion::gate(core, p.host, &p.session_id, w)? {
         return Ok(Gate::No);
     }
     let conn = core.conn();
     // U120: every attempt (the first call, a fallback, a correction) is judged again under the connection
-    if exclusion::is_off(&conn, &core.summarizer.home, p.host.as_str(), &p.session_id)? {
+    if exclusion::is_off(&conn, &core.summarizer.home, p.host.as_str(), &p.session_id, w)? {
         return Ok(Gate::No);
     }
     Ok(if states::holds(&conn, b, s.quota_hold_percent, w)?.passed_over() { Gate::No } else { Gate::Go })

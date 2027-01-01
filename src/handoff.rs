@@ -570,7 +570,7 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
         return Ok(false);
     }
     let on = bound(conn, host, sid)?.is_some();
-    if !on && exclusion::state(conn, home, host, sid)? != State::Normal {
+    if !on && exclusion::state(conn, home, host, sid, w)? != State::Normal {
         return Ok(false);
     }
     let new = match visit.map(|v| v.ask(conn, host, sid)).transpose()? {
@@ -590,7 +590,7 @@ pub(crate) fn bind_session(conn: &Connection, home: &Path, ses: &Session, after_
     if after_clear
         && let Some((other, Some(work))) = before_clear(conn, ses)?
         && live.iter().any(|w| w.id == work)
-        && exclusion::state(conn, home, host, &other)? == State::Normal
+        && exclusion::state(conn, home, host, &other, w)? == State::Normal
     {
         put(work)?;
         return Ok(true);
@@ -632,7 +632,8 @@ pub fn bind_older(conn: &mut Connection, home: &Path) -> rusqlite::Result<()> {
     if crate::db::meta_get(&tx, BOUND_KEY)?.is_some() {
         return Ok(());
     }
-    let now = policy::rule_now(&tx, policy::wall_ms())?;
+    let w = policy::wall_ms();
+    let now = policy::rule_now(&tx, w)?;
     type Row = (String, String, String, String, i64);
     let places: Vec<Row> = tx
         .prepare(
@@ -649,7 +650,7 @@ pub fn bind_older(conn: &mut Connection, home: &Path) -> rusqlite::Result<()> {
             params![work.id, seen, host, sid, work.revision],
             |r| r.get(0),
         )?;
-        if !theirs || exclusion::state(&tx, home, &host, &sid)? != State::Normal {
+        if !theirs || exclusion::state(&tx, home, &host, &sid, w)? != State::Normal {
             continue;
         }
         tx.execute("UPDATE session SET work_id=?4 WHERE host=?1 AND session_id=?2 AND worktree_id=?3", params![host, sid, worktree, work.id])?;
@@ -857,7 +858,7 @@ fn judged_read(conn: &Connection, home: &Path, w: i64, get: &dyn Fn(i64) -> rusq
         let Some(doc) = get(now)? else { return Ok(Read::Doc(None)) };
         let (mut off, mut unsure) = (Vec::new(), false);
         for (host, session) in doc.authors() {
-            match exclusion::state(conn, home, &host, &session)? {
+            match exclusion::state(conn, home, &host, &session, w)? {
                 State::Normal => {}
                 State::Off => off.push((host, session)),
                 State::Unsure => unsure = true,
@@ -915,7 +916,7 @@ pub(crate) fn headline(conn: &Connection, home: &Path, work: i64, drifted: Optio
         let Some((text, by)) = d.line() else { return Ok(None) };
         let source = by.and_then(|a| a.source);
         let Some((host, Some(session))) = by.map(|a| (a.host.clone(), a.session.clone())) else { return Ok(Some((text, Default::default(), source))) };
-        match exclusion::state(conn, home, &host, &session)? {
+        match exclusion::state(conn, home, &host, &session, w)? {
             State::Normal => return Ok(Some((text, (host, session), source))),
             State::Unsure => return Ok(None),
             State::Off => {
@@ -1074,7 +1075,7 @@ pub(crate) fn command_list(conn: &Connection, home: &Path, (project, worktree): 
         after();
         // an author found excluded or unreadable has no line in the next build, so this ends
         for (host, session) in &authors {
-            if exclusion::state(conn, home, host, session)? != State::Normal {
+            if exclusion::state(conn, home, host, session, w)? != State::Normal {
                 continue 'built;
             }
         }
@@ -1365,10 +1366,10 @@ pub(crate) fn revive(conn: &Connection, work: i64, who: &Who, now: i64) -> rusql
 /// A prompt of a session whose work a summary ended brings it back, when anything of it is unexpired, and owes the session its document (0057 spec
 /// 4.3): the user goes on with it, so the revision is the user's. What the summary said stands, and ends the work again when the turn adds nothing.
 /// True when it did. The caller's transaction.
-pub(crate) fn come_back(conn: &Connection, home: &Path, ses: &Session, now: i64) -> rusqlite::Result<bool> {
+pub(crate) fn come_back(conn: &Connection, home: &Path, ses: &Session, now: i64, w: i64) -> rusqlite::Result<bool> {
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
     let Some(h) = session_work(conn, host, sid)?.filter(|h| h.ended_by_summarizer() && h.worktree == ses.worktree_id && h.project == ses.project_id) else { return Ok(false) };
-    if !unexpired(conn, &h, now)? || exclusion::state(conn, home, host, sid)? != State::Normal {
+    if !unexpired(conn, &h, now)? || exclusion::state(conn, home, host, sid, w)? != State::Normal {
         return Ok(false);
     }
     revive(conn, h.id, &Who::USER, now)?;
@@ -2110,8 +2111,8 @@ pub(crate) fn recorded_retention(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 /// An excluded session's goal and items leave every document (0028 spec 1): called where the exclusion is recorded, in its transaction.
-pub fn exclude(conn: &Connection, host: &str, session: &str) -> rusqlite::Result<()> {
-    cut(conn, &Within::Everywhere, &Cut::Author(host, session), &Who::USER, recorded_retention(conn)?, policy::wall_ms())?;
+pub fn exclude(conn: &Connection, host: &str, session: &str, w: i64) -> rusqlite::Result<()> {
+    cut(conn, &Within::Everywhere, &Cut::Author(host, session), &Who::USER, recorded_retention(conn)?, w)?;
     Ok(())
 }
 

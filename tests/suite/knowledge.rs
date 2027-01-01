@@ -691,7 +691,7 @@ fn a_page_is_searched_once_and_read_again_by_id_after_its_anchors_are_checked() 
     core.conn().execute("UPDATE memory SET expires_ms = 1 WHERE id = ?1", [late]).unwrap();
     let recall = || {
         let args = serde_json::from_value(json!({"query": "tern"})).unwrap();
-        serde_json::from_str::<Value>(&memory_recall_call(&core, &ses, args).unwrap()).unwrap()
+        serde_json::from_str::<Value>(&memory_recall_call(&core, &ses, args, &policy::wall_ms).unwrap()).unwrap()
     };
     assert_eq!(ids(&recall()), [expired, replaced, kept]);
     // between the search and the answer: one row is superseded, one expires and one that the search did not find comes to life
@@ -738,7 +738,7 @@ fn a_handoff_answer_is_composed_from_the_document_as_it_stands_after_the_files_w
     };
     add("stays in the document", true);
     let gone = add("leaves the document", false);
-    let edit = |args: Value| membaton::mcp::handoff_edit_call(&core, &ses, serde_json::from_value(args).unwrap()).unwrap();
+    let edit = |args: Value| membaton::mcp::handoff_edit_call(&core, &ses, serde_json::from_value(args).unwrap(), &policy::wall_ms).unwrap();
     edit(json!({"add": {"open": ["stays in the document", "leaves the document"]}}));
     let (c, project, settings, path) = (core.clone(), ses.project_id.clone(), core.settings.clone(), transcript.clone());
     let forgot = Arc::new(AtomicBool::new(false));
@@ -762,7 +762,7 @@ fn a_handoff_answer_is_composed_from_the_document_as_it_stands_after_the_files_w
     core.summarizer.set_test_probe(Arc::new(|_| {}));
     core.hook_at(Host::Codex, &HookRequest { host: "codex".into(), event: "session-start".into(), session_id: "Q".into(), cwd: repo.to_string_lossy().into_owned(), source: Some("startup".into()), ..Default::default() }, policy::wall_ms());
     let other = core.bind(None, Some("Q")).unwrap();
-    membaton::mcp::handoff_edit_call(&core, &other, serde_json::from_value(json!({"add": {"next": ["by another session"]}})).unwrap()).unwrap();
+    membaton::mcp::handoff_edit_call(&core, &other, serde_json::from_value(json!({"add": {"next": ["by another session"]}})).unwrap(), &policy::wall_ms).unwrap();
     core.conn().execute("UPDATE session SET doc_owed = 1 WHERE session_id = 'S'", []).unwrap();
     let seen = || -> (i64, i64) { core.conn().query_row("SELECT doc_seen, doc_owed FROM session WHERE session_id = 'S'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
     let before = seen();
@@ -779,7 +779,7 @@ fn a_handoff_answer_is_composed_from_the_document_as_it_stands_after_the_files_w
             std::fs::write(&unreadable, b"x").unwrap();
         }
     }));
-    let call = |args: Value| membaton::mcp::handoff_edit_call(&core, &ses, serde_json::from_value(args).unwrap());
+    let call = |args: Value| membaton::mcp::handoff_edit_call(&core, &ses, serde_json::from_value(args).unwrap(), &policy::wall_ms);
     assert_eq!(call(json!({})), Err(handoff::WITHHELD.to_string()), "a call that only reads");
     assert_eq!(seen(), before);
     std::fs::remove_file(&marker).unwrap();

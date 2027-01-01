@@ -129,25 +129,25 @@ impl Refused {
 /// The project that `name` (as called) names, when the user typed it in the bound session (0064 spec 2, 3.1 and 3.3), with the connection under which
 /// everything but the transcript was judged: memory off, the binding the transcript was read for, closing and the name. The transcript is read
 /// without the database.
-pub fn reach<'a>(core: &'a Core, ses: &Session, name: &str) -> Result<Result<(MutexGuard<'a, Connection>, Other), Refused>, String> {
+pub fn reach<'a>(core: &'a Core, ses: &Session, name: &str, clock: &dyn Fn() -> i64) -> Result<Result<(MutexGuard<'a, Connection>, Other), Refused>, String> {
     let db = |e: rusqlite::Error| format!("database error: {e}");
     let name = evidence::normalize(name);
-    let source: Bound = match mcp::transcript_of(core, ses)? {
+    let source: Bound = match mcp::transcript_of(core, ses, clock())? {
         Ok(b) => b,
         Err(_) => return Ok(Err(Refused::Unread)),
     };
     let max = core.settings.standing_quote_text_max as usize;
-    match evidence::typed_name(&source, &|text| stands_at(text, &name).is_some(), max, Some(&core.token), &mcp::lineage_judge(core, ses)) {
+    match evidence::typed_name(&source, &|text| stands_at(text, &name).is_some(), max, Some(&core.token), &mcp::lineage_judge(core, ses, clock)) {
         Ok(true) => {}
         Ok(false) => return Ok(Err(Refused::NotTyped)),
         Err(_) => return Ok(Err(Refused::Unread)),
     }
     core.summarizer.probe("elsewhere");
-    let conn = mcp::live(core, ses)?;
+    let conn = mcp::live(core, ses, clock())?;
     if !policy::still_bound(&conn, &source).map_err(db)? {
         return Ok(Err(Refused::Unread));
     }
-    let now = policy::clock(&conn, policy::wall_ms()).map_err(db)?.now;
+    let now = policy::clock(&conn, clock()).map_err(db)?.now;
     Ok(match named(&conn, &ses.project_id, &name, now).map_err(db)? {
         Named::One(other) => Ok((conn, other)),
         Named::Own => Err(Refused::Own),

@@ -204,7 +204,7 @@ impl Bed {
         if self.elsewhere {
             args["project"] = json!(NAME);
         }
-        let answer = memory_recall_call(&self.core, &self.ses, serde_json::from_value(args).unwrap()).unwrap();
+        let answer = memory_recall_call(&self.core, &self.ses, serde_json::from_value(args).unwrap(), &policy::wall_ms).unwrap();
         let mut answer: Value = serde_json::from_str(&answer).unwrap();
         let entries = if self.elsewhere { answer["items"].take() } else { answer };
         serde_json::from_value(entries).unwrap()
@@ -221,7 +221,7 @@ impl Bed {
         let mut ms: Vec<f64> = (0..10)
             .map(|_| {
                 let t = Instant::now();
-                assert!(matches!(membaton::elsewhere::reach(&self.core, &self.ses, NAME), Ok(Ok(_))));
+                assert!(matches!(membaton::elsewhere::reach(&self.core, &self.ses, NAME, &membaton::policy::wall_ms), Ok(Ok(_))));
                 t.elapsed().as_secs_f64() * 1000.0
             })
             .collect();

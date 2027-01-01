@@ -419,7 +419,7 @@ pub fn drop_old(core: &Core, w: i64) -> rusqlite::Result<usize> {
         for (host, sid, turn, rid, closed, unit) in page {
             if at.as_ref().is_none_or(|a| a.0 != host || a.1 != sid) {
                 settle(&tx, at.take(), w)?;
-                let off = exclusion::is_off(&tx, &core.summarizer.home, &host, &sid)?;
+                let off = exclusion::is_off(&tx, &core.summarizer.home, &host, &sid, w)?;
                 at = Some((host.clone(), sid.clone(), off, 0));
             }
             let Some(cur) = at.as_mut().filter(|a| !a.2) else { continue };
@@ -644,7 +644,7 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     let host = host.as_str();
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if exclusion::is_off(&tx, &core.summarizer.home, host, sid)? {
+    if exclusion::is_off(&tx, &core.summarizer.home, host, sid, w)? {
         return Ok(true);
     }
     let (worktree, generation) = match of {
@@ -745,7 +745,7 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
     let end = transcript_end(core, ses.host, sid, r).map(|e| e.1);
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if exclusion::is_off(&tx, &core.summarizer.home, host, sid)? {
+    if exclusion::is_off(&tx, &core.summarizer.home, host, sid, w)? {
         return Ok(());
     }
     type Row = (i64, Option<i64>, bool, Option<String>, Option<String>);
@@ -830,7 +830,7 @@ pub fn on_clear(core: &Core, ses: &Session, w: i64) -> rusqlite::Result<()> {
     let replaced = read(&core.conn())?;
     let Some((sid, _, turn)) = replaced.clone() else { return Ok(()) };
     // judged before its file is looked at
-    if exclusion::gate(core, ses.host, &sid)? {
+    if exclusion::gate(core, ses.host, &sid, w)? {
         return Ok(());
     }
     let end = transcript_end(core, ses.host, &sid, &HookRequest::default()).map(|e| e.1);
@@ -838,7 +838,7 @@ pub fn on_clear(core: &Core, ses: &Session, w: i64) -> rusqlite::Result<()> {
     let host = ses.host.as_str();
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if exclusion::is_off(&tx, &core.summarizer.home, host, &sid)? || read(&tx)? != replaced {
+    if exclusion::is_off(&tx, &core.summarizer.home, host, &sid, w)? || read(&tx)? != replaced {
         return Ok(());
     }
     let (now, cg) = (policy::clock(&tx, w)?.now, policy::next_seq(&tx)?);
@@ -866,6 +866,11 @@ fn end_open(tx: &Connection, host: &str, sid: &str, cg: i64, w: i64) -> rusqlite
 /// without the connection held and stored only while the row and its close generation are as they were read; a failed read stores the
 /// unknown branch and no HEAD. A turn is read once, whatever closed after it; a later answer replacing its own keeps the first attribution.
 pub fn attribute(core: &Core) -> rusqlite::Result<()> {
+    attribute_at(core, policy::wall_ms())
+}
+
+/// `attribute` at the wall clock `w` of the look that calls it.
+pub(crate) fn attribute_at(core: &Core, w: i64) -> rusqlite::Result<()> {
     type Todo = (String, String, i64, String, Option<i64>);
     let rows: Vec<Todo> = {
         let conn = core.conn();
@@ -875,7 +880,7 @@ pub fn attribute(core: &Core) -> rusqlite::Result<()> {
     // one read per worktree in a pass
     let mut read = HashMap::new();
     for (host, sid, turn, worktree, cg) in rows {
-        if exclusion::is_off(&core.conn(), &core.summarizer.home, &host, &sid)? {
+        if exclusion::is_off(&core.conn(), &core.summarizer.home, &host, &sid, w)? {
             continue;
         }
         let g = match read.get(&worktree) {
@@ -939,12 +944,12 @@ pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Resul
         // judged before the file is looked at: a marker only the disk has is adopted here, and its session is not read. A session with no stored
         // path is read only on the binding the judgment itself stood on, and only when that is the row's own path: no binding, no read
         let bound = if stored.is_none() {
-            match exclusion::judge(core, host, &sid)? {
+            match exclusion::judge(core, host, &sid, w)? {
                 (exclusion::State::Normal, Some(b)) if b.path == path => Some(b),
                 _ => continue,
             }
         } else {
-            if exclusion::gate(core, host, &sid)? {
+            if exclusion::gate(core, host, &sid, w)? {
                 continue;
             }
             None
@@ -968,7 +973,7 @@ pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Resul
         let scanned = (meta.len(), meta.modified().ok());
         let mut conn = core.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if exclusion::is_off(&tx, &core.summarizer.home, &h, &sid)? || bound.as_ref().is_some_and(|b| !exclusion::binding_holds(core, &tx, host.as_str(), &sid, b).unwrap_or(false)) {
+        if exclusion::is_off(&tx, &core.summarizer.home, &h, &sid, w)? || bound.as_ref().is_some_and(|b| !exclusion::binding_holds(core, &tx, host.as_str(), &sid, b).unwrap_or(false)) {
             continue;
         }
         let cg = policy::next_seq(&tx)?;

@@ -516,12 +516,12 @@ pub struct Judged {
 fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, now: i64, with_recent: bool, branch: Option<&str>) -> rusqlite::Result<Option<Judged>> {
     let home = rec.home();
     for _ in 0..4 {
-        let fresh = crate::recent::Fresh::new(rec.recent, ses, s);
+        let fresh = crate::recent::Fresh::new(rec.recent, ses, s, w);
         let recent = if with_recent { crate::recent::start(conn, &fresh, now)? } else { crate::recent::Start::default() };
         let mark = fresh.mark(conn, now)?;
         let own = own_work(conn, ses)?;
         let mut doc = read_doc(conn, home, ses, own.as_ref(), w)?;
-        if exclusion::state(conn, home, ses.host.as_str(), &ses.session_id)? != State::Normal {
+        if exclusion::state(conn, home, ses.host.as_str(), &ses.session_id, w)? != State::Normal {
             return Ok(None);
         }
         let mut named = fresh.sources();
@@ -559,7 +559,7 @@ fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, n
         }
         let mut settled = true;
         for (h, sid) in named.into_iter().filter(|(_, sid)| !sid.is_empty()) {
-            settled &= exclusion::state(conn, home, &h, &sid)? == State::Normal;
+            settled &= exclusion::state(conn, home, &h, &sid, w)? == State::Normal;
         }
         if settled {
             return Ok(Some(Judged { recent, mark, doc, others, ended, list }));
@@ -1045,7 +1045,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     let now = policy::clock(&tx, w)?.now;
     delivery::prompt_arrived(&tx, ses, w)?;
     // one that a summary ended is live again for a prompt of a session on it
-    let back = handoff::come_back(&tx, cx.record.home(), ses, now)?;
+    let back = handoff::come_back(&tx, cx.record.home(), ses, now, w)?;
     // 0051 spec 3: what the session's work was before this answer, and an unbound session follows the one live work, whose document it is owed
     let here = |h: &&handoff::Work| h.worktree == ses.worktree_id && h.project == ses.project_id;
     let was = handoff::session_work(&tx, ses.host.as_str(), &ses.session_id)?;

@@ -401,26 +401,26 @@ fn origin<'a>(core: &'a Core, ses: &'a Session, git: &'a crate::scope::GitState)
 /// The check of `live` alone, for the tests: a bound call is judged again where it reads or writes.
 #[doc(hidden)]
 pub fn still_live(core: &Core, ses: &Session) -> Result<(), String> {
-    live(core, ses).map(drop)
+    live(core, ses, policy::wall_ms()).map(drop)
 }
 
 /// The connection, after a check under it that the bound session has not been switched off since the call was bound (U120): a
 /// call bound before the switch is refused at its read or write, with the same fixed words as at binding.
-pub(crate) fn live<'a>(core: &'a Core, ses: &Session) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
+pub(crate) fn live<'a>(core: &'a Core, ses: &Session, w: i64) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
     // a Codex copy's first header (a file replaced or completed since the call was bound), outside the lock, before the last check under it
-    if crate::exclusion::gate(core, ses.host, &ses.session_id).map_err(db_err)? {
+    if crate::exclusion::gate(core, ses.host, &ses.session_id, w).map_err(db_err)? {
         return Err(crate::exclusion::DENIED.into());
     }
     let conn = core.conn();
-    judge_under(core, &conn, ses)?;
+    judge_under(core, &conn, ses, w)?;
     Ok(conn)
 }
 
 /// The checks of `live` under the connection: the bound session is not switched off, and (Claude) is not shadowed by a switched-off later session of its process.
 /// Run again after a read that can adopt a marker.
-fn judge_under(core: &Core, conn: &rusqlite::Connection, ses: &Session) -> Result<(), String> {
+fn judge_under(core: &Core, conn: &rusqlite::Connection, ses: &Session, w: i64) -> Result<(), String> {
     let (home, host) = (&core.summarizer.home, ses.host.as_str());
-    if crate::exclusion::is_off(conn, home, host, &ses.session_id).map_err(db_err)? {
+    if crate::exclusion::is_off(conn, home, host, &ses.session_id, w).map_err(db_err)? {
         return Err(crate::exclusion::DENIED.into());
     }
     // Claude binds a call to the latest session of its process: a session that registered on the process since (a /clear) and is
@@ -439,7 +439,7 @@ fn judge_under(core: &Core, conn: &rusqlite::Connection, ses: &Session) -> Resul
             .optional()
             .map_err(db_err)?;
         if let Some(n) = newest.filter(|n| *n != ses.session_id)
-            && crate::exclusion::is_off(conn, home, host, &n).map_err(db_err)?
+            && crate::exclusion::is_off(conn, home, host, &n, w).map_err(db_err)?
         {
             return Err(crate::exclusion::DENIED.into());
         }
@@ -449,9 +449,9 @@ fn judge_under(core: &Core, conn: &rusqlite::Connection, ses: &Session) -> Resul
 
 /// `handoff_edit` of a bound call (a function of its own, so that a test can run it with the probe in the window of its author read).
 #[doc(hidden)]
-pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut {
-    let w = policy::wall_ms();
-    let mut conn = live(core, ses)?;
+pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs, clock: &dyn Fn() -> i64) -> ToolOut {
+    let w = clock();
+    let mut conn = live(core, ses, clock())?;
     core.summarizer.probe("handoff-read");
     let now = policy::clock(&conn, w).map_err(db_err)?.now;
     // the work this call would answer with: an author whose memory state cannot be read withholds its document, refused before anything is stored
@@ -469,7 +469,7 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
     }
     // the read looks at each author's state and can adopt a marker (the caller's own among them, or the newest session of its Claude process): the
     // caller is judged again under the same connection, before an edit or the document is returned (the adopted exclusion and its cleanup stay)
-    judge_under(core, &conn, ses)?;
+    judge_under(core, &conn, ses, clock())?;
     let add = a.add.unwrap_or_default();
     let sections: [(Section, &Vec<String>); 5] = [(Section::Changed, &add.changed), (Section::Agreed, &add.agreed), (Section::Tried, &add.tried), (Section::Open, &add.open), (Section::Next, &add.next)];
     let e = handoff::Edit {
@@ -515,11 +515,11 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
         let root = crate::scope::worktree_path(&conn, &ses.worktree_id).map_err(db_err)?;
         drop(conn);
         drifted = anchor::drifted(root.as_deref().map(Path::new), &cited);
-        conn = live(core, ses)?;
+        conn = live(core, ses, clock())?;
     }
     // a forget or a switch may have come while the files were read
-    judge_under(core, &conn, ses)?;
-    let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+    judge_under(core, &conn, ses, clock())?;
+    let now = policy::clock(&conn, clock()).map_err(db_err)?.now;
     // the branch of the session's last Stop: a list names any other
     let branch: Option<String> = conn
         .query_row("SELECT stop_branch FROM session WHERE host=?1 AND session_id=?2", rusqlite::params![ses.host.as_str(), ses.session_id], |r| r.get(0))
@@ -527,7 +527,7 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
     let branch = branch.as_deref().filter(|b| *b != crate::scope::UNKNOWN_BRANCH);
     let mut others = handoff::listing(&conn, &core.summarizer.home, &ses.project_id, &ses.worktree_id, work, branch, Some(&drifted), w).map_err(db_err)?;
     // on opening a work, the turns of it that no summary holds yet
-    let fresh = crate::recent::Fresh::new(Some(&core.summarizer.judged), ses, &core.settings);
+    let fresh = crate::recent::Fresh::new(Some(&core.summarizer.judged), ses, &core.settings, clock());
     let mut recent = if held.opened { crate::recent::start(&conn, &fresh, now).map_err(db_err)?.section } else { None };
     core.summarizer.probe("handoff-lists");
     // the answered work can be another than the one judged above, and these reads can adopt the marker of one who also wrote in it: the
@@ -537,14 +537,14 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
         handoff::label(&conn, d, now, &drifted).map_err(db_err)?;
     }
     // the second look (2.5): these reads can adopt a marker, or one came after them
-    judge_under(core, &conn, ses)?;
+    judge_under(core, &conn, ses, clock())?;
     // a read, and a repeated event, fail as they would have at a first read
     if withheld && (replayed || (a.goal.is_none() && e.add.is_empty() && e.remove.is_empty())) {
         return Err(handoff::WITHHELD.into());
     }
     let normal = |sessions: &[(String, String)]| -> Result<bool, String> {
         for (host, sid) in sessions {
-            if crate::exclusion::state(&conn, &core.summarizer.home, host, sid).map_err(db_err)? != crate::exclusion::State::Normal {
+            if crate::exclusion::state(&conn, &core.summarizer.home, host, sid, clock()).map_err(db_err)? != crate::exclusion::State::Normal {
                 return Ok(false);
             }
         }
@@ -598,7 +598,7 @@ const MAX_ALSO: usize = 3;
 
 /// `memory_recall` of a bound call (a function of its own, so that the search evaluation recalls through it).
 #[doc(hidden)]
-pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut {
+pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs, clock: &dyn Fn() -> i64) -> ToolOut {
     let limit = a.limit.unwrap_or(5);
     if !(1..=10).contains(&limit) {
         return Err("limit must be from 1 to 10".into());
@@ -621,12 +621,12 @@ pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut 
         KindArg::Checkpoint => "checkpoint",
     }).collect();
     if let Some(name) = &a.project {
-        return recall_elsewhere(core, ses, name, (a.query.as_deref(), &also), &kinds, since_ms, limit);
+        return recall_elsewhere(core, ses, name, (a.query.as_deref(), &also), &kinds, since_ms, limit, clock);
     }
     let f = Filter { kinds: &kinds, since_ms };
     let query = a.query.as_deref();
-    let mut conn = live(core, ses)?;
-    let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+    let mut conn = live(core, ses, clock())?;
+    let now = policy::clock(&conn, clock()).map_err(db_err)?.now;
     let mut p = Params { project_id: &ses.project_id, now_ms: now, limit };
     let (mut hits, more) = found(&conn, (query, &also), &p, &f)?;
     let mut meta = labels(&conn, &hits, now)?;
@@ -646,8 +646,8 @@ pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut 
         let all: Vec<_> = cited.iter().flat_map(|(_, a)| a.iter().cloned()).collect();
         let mut checked = anchor::check(root.as_deref().map(Path::new), &all).into_iter();
         holds = cited.iter().map(|(id, a)| (*id, checked.by_ref().take(a.len()).collect())).collect();
-        conn = live(core, ses)?;
-        p.now_ms = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+        conn = live(core, ses, clock())?;
+        p.now_ms = policy::clock(&conn, clock()).map_err(db_err)?.now;
         let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
         hits = search::reread(&conn, &ids, &p).map_err(db_err)?;
         meta = labels(&conn, &hits, p.now_ms)?;
@@ -659,15 +659,16 @@ pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut 
 
 /// The recall of another project (0064 spec 3): the search or the list of its items alone, given with its name. No cited file is read, since the
 /// files are another worktree's.
-fn recall_elsewhere(core: &Core, ses: &Session, name: &str, asked: (Option<&str>, &[String]), kinds: &[&str], since_ms: Option<i64>, limit: usize) -> ToolOut {
-    let (mut conn, other) = elsewhere::reach(core, ses, name)?.map_err(|r| r.text().to_string())?;
+#[allow(clippy::too_many_arguments)]
+fn recall_elsewhere(core: &Core, ses: &Session, name: &str, asked: (Option<&str>, &[String]), kinds: &[&str], since_ms: Option<i64>, limit: usize, clock: &dyn Fn() -> i64) -> ToolOut {
+    let (mut conn, other) = elsewhere::reach(core, ses, name, clock)?.map_err(|r| r.text().to_string())?;
     let all = ["decision", "fact", "lesson", "reference", "preference"];
     let wanted: Vec<&str> = all.into_iter().filter(|k| kinds.is_empty() || kinds.contains(k)).collect();
     // an empty list of kinds would be every kind
     let (hits, meta, more) = if wanted.is_empty() {
         Default::default()
     } else {
-        let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+        let now = policy::clock(&conn, clock()).map_err(db_err)?.now;
         let (hits, more) = found(&conn, asked, &Params { project_id: &other.id, now_ms: now, limit }, &Filter { kinds: &wanted, since_ms })?;
         let meta = labels(&conn, &hits, now)?;
         (hits, meta, more)
@@ -724,10 +725,10 @@ fn entries(hits: &[Hit], meta: Vec<policy::ItemMeta>, holds: &HashMap<i64, Vec<O
 
 /// Checks the user's quote against the bound session's own transcript, with no database held: the binding is read under a short
 /// lock, the file after it. A failure is logged as its fixed code only; a database error is an error, not a failed quote.
-fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String> {
+fn quote_proof(core: &Core, ses: &Session, quote: &str, clock: &dyn Fn() -> i64) -> Result<Proof, String> {
     let max = core.settings.standing_quote_text_max as usize;
-    let proof = match transcript_of(core, ses)? {
-        Ok(b) => evidence::verify_judged(b, quote, max, 0, Some(&core.token), &lineage_judge(core, ses)),
+    let proof = match transcript_of(core, ses, clock())? {
+        Ok(b) => evidence::verify_judged(b, quote, max, 0, Some(&core.token), &lineage_judge(core, ses, clock)),
         Err(code) => Proof::Failed(code),
     };
     if let Proof::Failed(code) = &proof {
@@ -738,15 +739,15 @@ fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String>
 
 /// U248: the judgment of the ids that the lineage records of the session's transcript give; an excluded one switches this session off, and a
 /// database error is as unsure as an unreadable marker.
-pub(crate) fn lineage_judge<'a>(core: &'a Core, ses: &'a Session) -> impl Fn(&[String]) -> crate::exclusion::State + 'a {
-    |ids| crate::exclusion::inherit(core, ses.host, &ses.session_id, ids).unwrap_or(crate::exclusion::State::Unsure)
+pub(crate) fn lineage_judge<'a>(core: &'a Core, ses: &'a Session, clock: &'a dyn Fn() -> i64) -> impl Fn(&[String]) -> crate::exclusion::State + 'a {
+    move |ids| crate::exclusion::inherit(core, ses.host, &ses.session_id, ids, clock()).unwrap_or(crate::exclusion::State::Unsure)
 }
 
 /// The transcript in which the bound session's user is looked for, as its binding is now, or the code why there is none. No file is opened.
-pub(crate) fn transcript_of(core: &Core, ses: &Session) -> Result<Result<Bound, &'static str>, String> {
+pub(crate) fn transcript_of(core: &Core, ses: &Session, w: i64) -> Result<Result<Bound, &'static str>, String> {
     use rusqlite::OptionalExtension;
     // U120: before any transcript or candidate path is looked at
-    drop(live(core, ses)?);
+    drop(live(core, ses, w)?);
     let row: Option<(Option<String>, i64)> = core
         .conn()
         .query_row("SELECT transcript_path, hook_seq FROM session WHERE host=?1 AND session_id=?2 AND project_id=?3", rusqlite::params![ses.host.as_str(), ses.session_id, ses.project_id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -785,8 +786,8 @@ fn quote_log(core: &Core, ses: &Session, code: &str) {
 }
 
 /// The refusal of a wrong revision or state of the chain named by `id` or `topic_key`, with the row that is current in it.
-fn stale(core: &Core, ses: &Session, conn: &rusqlite::Connection, id: Option<i64>, topic_key: Option<&str>, seen: (i64, &str)) -> Result<String, String> {
-    let now = policy::observed_item(conn, &ses.project_id, id, topic_key, policy::wall_ms(), &core.settings).map_err(db_err)?;
+fn stale(core: &Core, ses: &Session, conn: &rusqlite::Connection, id: Option<i64>, topic_key: Option<&str>, seen: (i64, &str), w: i64) -> Result<String, String> {
+    let now = policy::observed_item(conn, &ses.project_id, id, topic_key, w, &core.settings).map_err(db_err)?;
     let (revision, state, head) = now.map_or((seen.0, seen.1, None), |(revision, state, head)| (revision, state, head));
     Ok(policy::stale_refusal(revision, state, head))
 }
@@ -799,16 +800,15 @@ fn with_pair(words: &str, current_revision: i64, current_state: &str) -> String 
 /// A row as `memory_get` answers with it.
 type Detail = (policy::Row, policy::DecisionView, policy::ItemMeta);
 
-fn detail(core: &Core, conn: &rusqlite::Connection, project: &str, id: i64) -> Result<Option<Detail>, String> {
-    let w = policy::wall_ms();
+fn detail(core: &Core, conn: &rusqlite::Connection, project: &str, id: i64, w: i64) -> Result<Option<Detail>, String> {
     let Some((r, view)) = policy::get_view(conn, project, id, w, &core.settings).map_err(db_err)? else { return Ok(None) };
     let meta = policy::clock(conn, w).and_then(|now| policy::item_meta(conn, r.id, now.now)).map_err(db_err)?;
     Ok(Some((r, view, meta)))
 }
 
 /// What a `memory_get` of an id says that the session is not given.
-fn not_found(core: &Core, ses: &Session, conn: &rusqlite::Connection, id: i64) -> Result<String, String> {
-    let now = policy::rule_now(conn, policy::wall_ms()).map_err(db_err)?; // the lookup before has recorded the clock
+fn not_found(core: &Core, ses: &Session, conn: &rusqlite::Connection, id: i64, clock: &dyn Fn() -> i64) -> Result<String, String> {
+    let now = policy::rule_now(conn, clock()).map_err(db_err)?; // the lookup before has recorded the clock
     let work = handoff::names_work(conn, &core.summarizer.home, (&ses.project_id, &ses.worktree_id), id, now).map_err(db_err)?;
     let how = if work { format!(". {id} is a work, not a memory: open it with handoff_edit and only `work`: {id}") } else { String::new() };
     Ok(format!("not found: {id}{how}"))
@@ -816,16 +816,16 @@ fn not_found(core: &Core, ses: &Session, conn: &rusqlite::Connection, id: i64) -
 
 /// `memory_get` of a bound call (a function of its own, so that a test can run it with the probe between its transcript read and its item read).
 #[doc(hidden)]
-pub fn memory_get_call(core: &Core, ses: &Session, id: i64) -> ToolOut {
-    let mut conn = live(core, ses)?;
-    let Some(mut got) = detail(core, &conn, &ses.project_id, id)? else {
-        let missing = not_found(core, ses, &conn, id)?;
-        let now = policy::rule_now(&conn, policy::wall_ms()).map_err(db_err)?;
+pub fn memory_get_call(core: &Core, ses: &Session, id: i64, clock: &dyn Fn() -> i64) -> ToolOut {
+    let mut conn = live(core, ses, clock())?;
+    let Some(mut got) = detail(core, &conn, &ses.project_id, id, clock())? else {
+        let missing = not_found(core, ses, &conn, id, clock)?;
+        let now = policy::rule_now(&conn, clock()).map_err(db_err)?;
         let Some(name) = elsewhere::holder(&conn, &ses.project_id, id, now).map_err(db_err)? else { return Err(missing) };
         drop(conn);
-        let Ok((mut conn, other)) = elsewhere::reach(core, ses, &name)? else { return Err(missing) };
+        let Ok((mut conn, other)) = elsewhere::reach(core, ses, &name, clock)? else { return Err(missing) };
         // live as at the look before: of another project no expired or retired row is given
-        let got = detail(core, &conn, &other.id, id)?.filter(|(_, view, _)| view.state == "live");
+        let got = detail(core, &conn, &other.id, id, clock())?.filter(|(_, view, _)| view.state == "live");
         let Some(got) = got else { return Err(missing) };
         elsewhere::given(&mut conn, ses, &[id]).map_err(db_err)?;
         let mut v = detail_json(got, &[]);
@@ -838,10 +838,10 @@ pub fn memory_get_call(core: &Core, ses: &Session, id: i64) -> ToolOut {
         let root = crate::scope::worktree_path(&conn, &ses.worktree_id).map_err(db_err)?;
         drop(conn);
         holds = anchor::check(root.as_deref().map(Path::new), &got.2.anchors);
-        conn = live(core, ses)?;
-        got = match detail(core, &conn, &ses.project_id, id)? {
+        conn = live(core, ses, clock())?;
+        got = match detail(core, &conn, &ses.project_id, id, clock())? {
             Some(g) => g,
-            None => return Err(not_found(core, ses, &conn, id)?),
+            None => return Err(not_found(core, ses, &conn, id, clock)?),
         };
     }
     policy::record_shown(&conn, ses.host.as_str(), &ses.session_id, &[got.0.id]).map_err(db_err)?;
@@ -865,174 +865,180 @@ fn detail_json((r, w, m): Detail, holds: &[Option<bool>]) -> Value {
     v
 }
 
+/// `decision_upsert` of a bound call, reading today from `clock` (a function of its own, as the three above).
+#[doc(hidden)]
+pub fn decision_upsert_call(core: &Core, ses: &Session, a: UpsertArgs, clock: &dyn Fn() -> i64) -> ToolOut {
+    // the summarizer's event ids (0041 spec 5), as `handoff_edit` refuses them
+    // a key-shaped one gets the secret message of the write path first
+    if a.event_id.as_deref().is_some_and(|e| e.starts_with("sum-") && policy::event_id_problem(e, Some(&core.token)).is_none()) {
+        return Err("event_id may not begin with sum-; that prefix is the summarizer's".into());
+    }
+    if let Some(m) = policy::state_problem(a.expected_state.as_deref(), a.expected_revision) {
+        return Err(m.into());
+    }
+    let git = core.git_state(ses).map_err(db_err)?;
+    // the chain's pair before the transcript is read, and the quote check: neither holds the connection
+    let observed = match a.user_quote {
+        Some(_) => policy::observed_item(&core.conn(), &ses.project_id, a.id, a.topic_key.as_deref(), clock(), &core.settings).map_err(db_err)?,
+        None => None,
+    };
+    let proof = a.user_quote.as_deref().map(|q| quote_proof(core, ses, q, clock)).transpose()?;
+    // the cited lines are read from the bound worktree, with no database held
+    let cites: Vec<Cite> = a.anchors.iter().flatten().map(|c| Cite { path: c.path.clone(), line: c.line, lines: c.lines }).collect();
+    let anchors = if cites.is_empty() {
+        Vec::new()
+    } else {
+        let root = crate::scope::worktree_path(&*live(core, ses, clock())?, &ses.worktree_id).map_err(db_err)?.ok_or("an anchor needs a git worktree")?;
+        anchor::read(&core.scoper.git, Path::new(&root), &cites, Some(&core.token))?
+    };
+    // U120: judged again at the write, after git and the quote check
+    let mut conn = live(core, ses, clock())?;
+    let d = ItemInput {
+        kind: a.kind.as_deref(),
+        id: a.id,
+        topic_key: a.topic_key.as_deref(),
+        title: &a.title,
+        body: &a.body,
+        words: a.words.as_deref(),
+        cites: &cites,
+        anchors: &anchors,
+        evidence: a.evidence.as_ref(),
+        expected_revision: a.expected_revision,
+        event_id: a.event_id.as_deref(),
+    };
+    let intent = Intent { standing: a.standing, expected_state: a.expected_state.as_deref(), proof: proof.as_ref(), observed };
+    let answer = |conn: &rusqlite::Connection, id: i64, revision: i64, replayed: bool, unchanged: bool, reason: Option<String>| -> ToolOut {
+        let x = policy::decision_result(conn, &ses.project_id, id, clock(), &core.settings).map_err(db_err)?;
+        let mut v = json!({"id": id, "revision": revision, "replayed": replayed, "standing": x.standing, "expires_ms": x.expires_ms,
+                           "current_revision": x.current_revision, "current_state": x.current_state});
+        if unchanged {
+            v["unchanged"] = json!(true);
+        }
+        if let Some(o) = x.conflicts_with {
+            v["conflicts_with"] = json!(o);
+        }
+        if let Some(r) = reason.or(x.reason) {
+            // a fallback the transaction found (a weak source, a binding that changed) was not logged with the check
+            if matches!(proof, Some(Proof::Verified(_))) && evidence::CODES.contains(&r.as_str()) {
+                quote_log(core, ses, &r);
+            }
+            v["reason"] = json!(r);
+        }
+        Ok(v.to_string())
+    };
+    // the chain the write named, as it is now
+    let current = |conn: &rusqlite::Connection| policy::observed_item(conn, &ses.project_id, a.id, a.topic_key.as_deref(), clock(), &core.settings).map_err(db_err);
+    match policy::write_item(&mut conn, &origin(core, ses, &git), &d, &intent, &core.settings, clock()).map_err(db_err)? {
+        Outcome::Written { id, revision, replayed, .. } => answer(&conn, id, revision, replayed, false, None),
+        Outcome::Unchanged { id, revision, reason } => answer(&conn, id, revision, false, true, reason.map(String::from)),
+        Outcome::Stale { current_revision, current_state } => Err(stale(core, ses, &conn, a.id, a.topic_key.as_deref(), (current_revision, current_state), clock())?),
+        // the same event_id with other content: its old words, and the pair of the chain written to (none for an invalid topic)
+        Outcome::EventConflict => {
+            let words = "conflict: this event_id was already used with different content";
+            Err(match current(&conn)? {
+                Some((revision, state, _)) => with_pair(words, revision, state),
+                None => words.to_string(),
+            })
+        }
+        Outcome::Rejected(m) => {
+            if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
+                quote_log(core, ses, c);
+            }
+            Err(m)
+        }
+        other => outcome(other),
+    }
+}
+
+/// `memory_forget` of a bound call, as `decision_upsert_call`.
+#[doc(hidden)]
+pub fn memory_forget_call(core: &Core, ses: &Session, a: ForgetArgs, clock: &dyn Fn() -> i64) -> ToolOut {
+    if let Some(m) = policy::state_problem(a.expected_state.as_deref(), a.expected_revision) {
+        return Err(m.into());
+    }
+    let proof = a.user_quote.as_deref().map(|q| quote_proof(core, ses, q, clock)).transpose()?;
+    let guard = Guard { host: ses.host.as_str(), session: Some(&ses.session_id), revision: a.expected_revision, state: a.expected_state.as_deref(), proof: proof.as_ref() };
+    if a.retire == Some(true) {
+        let target = match (a.id, a.topic_key.as_deref()) {
+            // a decision needs the user's words and the pair
+            (Some(id), None) => Target::Id(id),
+            (None, Some(t)) => Target::Topic(t),
+            _ => return Err("give exactly one of id or topic_key".into()),
+        };
+        let mut conn = live(core, ses, clock())?;
+        return match policy::retire_decision(&mut conn, &ses.project_id, target, &guard, &core.settings, clock()).map_err(db_err)? {
+            DecisionRetire::Retired { id, .. } => Ok(json!({"retired": id}).to_string()),
+            DecisionRetire::NotFound => Err("not found".into()),
+            DecisionRetire::Refused(m) => {
+                if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
+                    quote_log(core, ses, c);
+                }
+                Err(m)
+            }
+            DecisionRetire::Stale { current_revision, current_state } => Err(stale(core, ses, &conn, a.id, a.topic_key.as_deref(), (current_revision, current_state), clock())?),
+        };
+    }
+    let target = match (a.id, a.topic_key.as_deref()) {
+        (Some(id), None) => Target::Id(id),
+        (None, Some(t)) => Target::Topic(t),
+        _ => return Err("give exactly one of id or topic_key".into()),
+    };
+    let mut conn = live(core, ses, clock())?;
+    let (o, reach) = policy::forget_reaching(&mut conn, &ses.project_id, target, Trust::Agent, &guard, &core.settings, clock()).map_err(db_err)?;
+    match o {
+        ForgetOutcome::Done { forgotten, .. } => {
+            let mut v = json!({"forgotten": forgotten, "entries_removed": reach.entries_removed, "turns_consumed": reach.turns_consumed});
+            // a document may hold a copy of what was forgotten (0028 spec 8): said whenever the bound project has one, without searching documents
+            if crate::handoff::has_documents(&conn, &ses.project_id, clock()).map_err(db_err)? {
+                v["documents_may_hold_copies"] = json!(true);
+                v["documents_note"] = json!(DOCUMENT_COPY_NOTE);
+            }
+            Ok(v.to_string())
+        }
+        ForgetOutcome::NotFound => Err("not found".into()),
+        ForgetOutcome::NotAllowed(m) => {
+            if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
+                quote_log(core, ses, c);
+            }
+            Err(m)
+        }
+        ForgetOutcome::Stale { current_revision, current_state } => Err(stale(core, ses, &conn, a.id, a.topic_key.as_deref(), (current_revision, current_state), clock())?),
+    }
+}
+
 #[tool_router]
 impl Mcp {
     #[tool(
         description = "Search or list newest. Exact ids/paths/numbers, short tech terms"
     )]
     async fn memory_recall(&self, Parameters(Strict(a)): Parameters<Strict<RecallArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run("memory_recall", ctx, move |core, ses| memory_recall_call(core, ses, a)).await
+        self.run("memory_recall", ctx, move |core, ses| memory_recall_call(core, ses, a, &policy::wall_ms)).await
     }
 
     #[tool(description = "Body, evidence")]
     async fn memory_get(&self, Parameters(a): Parameters<GetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run("memory_get", ctx, move |core, ses| memory_get_call(core, ses, a.id)).await
+        self.run("memory_get", ctx, move |core, ses| memory_get_call(core, ses, a.id, &policy::wall_ms)).await
     }
 
     #[tool(
         description = "Any item kind, one current per topic_key; id replaces one. Never copy repo content; cite path."
     )]
     async fn decision_upsert(&self, Parameters(Strict(a)): Parameters<Strict<UpsertArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run("decision_upsert", ctx, move |core, ses| {
-            // the summarizer's event ids (0041 spec 5), as `handoff_edit` refuses them
-            // a key-shaped one gets the secret message of the write path first
-            if a.event_id.as_deref().is_some_and(|e| e.starts_with("sum-") && policy::event_id_problem(e, Some(&core.token)).is_none()) {
-                return Err("event_id may not begin with sum-; that prefix is the summarizer's".into());
-            }
-            if let Some(m) = policy::state_problem(a.expected_state.as_deref(), a.expected_revision) {
-                return Err(m.into());
-            }
-            let git = core.git_state(ses).map_err(db_err)?;
-            // the chain's pair before the transcript is read, and the quote check: neither holds the connection
-            let observed = match a.user_quote {
-                Some(_) => policy::observed_item(&core.conn(), &ses.project_id, a.id, a.topic_key.as_deref(), policy::wall_ms(), &core.settings).map_err(db_err)?,
-                None => None,
-            };
-            let proof = a.user_quote.as_deref().map(|q| quote_proof(core, ses, q)).transpose()?;
-            // the cited lines are read from the bound worktree, with no database held
-            let cites: Vec<Cite> = a.anchors.iter().flatten().map(|c| Cite { path: c.path.clone(), line: c.line, lines: c.lines }).collect();
-            let anchors = if cites.is_empty() {
-                Vec::new()
-            } else {
-                let root = crate::scope::worktree_path(&*live(core, ses)?, &ses.worktree_id).map_err(db_err)?.ok_or("an anchor needs a git worktree")?;
-                anchor::read(&core.scoper.git, Path::new(&root), &cites, Some(&core.token))?
-            };
-            // U120: judged again at the write, after git and the quote check
-            let mut conn = live(core, ses)?;
-            let d = ItemInput {
-                kind: a.kind.as_deref(),
-                id: a.id,
-                topic_key: a.topic_key.as_deref(),
-                title: &a.title,
-                body: &a.body,
-                words: a.words.as_deref(),
-                cites: &cites,
-                anchors: &anchors,
-                evidence: a.evidence.as_ref(),
-                expected_revision: a.expected_revision,
-                event_id: a.event_id.as_deref(),
-            };
-            let intent = Intent { standing: a.standing, expected_state: a.expected_state.as_deref(), proof: proof.as_ref(), observed };
-            let answer = |conn: &rusqlite::Connection, id: i64, revision: i64, replayed: bool, unchanged: bool, reason: Option<String>| -> ToolOut {
-                let x = policy::decision_result(conn, &ses.project_id, id, policy::wall_ms(), &core.settings).map_err(db_err)?;
-                let mut v = json!({"id": id, "revision": revision, "replayed": replayed, "standing": x.standing, "expires_ms": x.expires_ms,
-                                   "current_revision": x.current_revision, "current_state": x.current_state});
-                if unchanged {
-                    v["unchanged"] = json!(true);
-                }
-                if let Some(o) = x.conflicts_with {
-                    v["conflicts_with"] = json!(o);
-                }
-                if let Some(r) = reason.or(x.reason) {
-                    // a fallback the transaction found (a weak source, a binding that changed) was not logged with the check
-                    if matches!(proof, Some(Proof::Verified(_))) && evidence::CODES.contains(&r.as_str()) {
-                        quote_log(core, ses, &r);
-                    }
-                    v["reason"] = json!(r);
-                }
-                Ok(v.to_string())
-            };
-            // the chain the write named, as it is now
-            let current = |conn: &rusqlite::Connection| policy::observed_item(conn, &ses.project_id, a.id, a.topic_key.as_deref(), policy::wall_ms(), &core.settings).map_err(db_err);
-            match policy::write_item(&mut conn, &origin(core, ses, &git), &d, &intent, &core.settings, policy::wall_ms()).map_err(db_err)? {
-                Outcome::Written { id, revision, replayed, .. } => answer(&conn, id, revision, replayed, false, None),
-                Outcome::Unchanged { id, revision, reason } => answer(&conn, id, revision, false, true, reason.map(String::from)),
-                Outcome::Stale { current_revision, current_state } => Err(stale(core, ses, &conn, a.id, a.topic_key.as_deref(), (current_revision, current_state))?),
-                // the same event_id with other content: its old words, and the pair of the chain written to (none for an invalid topic)
-                Outcome::EventConflict => {
-                    let words = "conflict: this event_id was already used with different content";
-                    Err(match current(&conn)? {
-                        Some((revision, state, _)) => with_pair(words, revision, state),
-                        None => words.to_string(),
-                    })
-                }
-                Outcome::Rejected(m) => {
-                    if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
-                        quote_log(core, ses, c);
-                    }
-                    Err(m)
-                }
-                other => outcome(other),
-            }
-        })
-        .await
+        self.run("decision_upsert", ctx, move |core, ses| decision_upsert_call(core, ses, a, &policy::wall_ms)).await
     }
 
     #[tool(
         description = "Handoff beyond repo; no args reads"
     )]
     async fn handoff_edit(&self, Parameters(Strict(a)): Parameters<Strict<HandoffArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run("handoff_edit", ctx, move |core, ses| handoff_edit_call(core, ses, a)).await
+        self.run("handoff_edit", ctx, move |core, ses| handoff_edit_call(core, ses, a, &policy::wall_ms)).await
     }
 
     #[tool(
         description = "Forget by id or topic_key, not both; its chain. No CLI decisions"
     )]
     async fn memory_forget(&self, Parameters(Strict(a)): Parameters<Strict<ForgetArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run("memory_forget", ctx, move |core, ses| {
-            if let Some(m) = policy::state_problem(a.expected_state.as_deref(), a.expected_revision) {
-                return Err(m.into());
-            }
-            let proof = a.user_quote.as_deref().map(|q| quote_proof(core, ses, q)).transpose()?;
-            let guard = Guard { host: ses.host.as_str(), session: Some(&ses.session_id), revision: a.expected_revision, state: a.expected_state.as_deref(), proof: proof.as_ref() };
-            if a.retire == Some(true) {
-                let target = match (a.id, a.topic_key.as_deref()) {
-                    // a decision needs the user's words and the pair
-                    (Some(id), None) => Target::Id(id),
-                    (None, Some(t)) => Target::Topic(t),
-                    _ => return Err("give exactly one of id or topic_key".into()),
-                };
-                let mut conn = live(core, ses)?;
-                return match policy::retire_decision(&mut conn, &ses.project_id, target, &guard, &core.settings, policy::wall_ms()).map_err(db_err)? {
-                    DecisionRetire::Retired { id, .. } => Ok(json!({"retired": id}).to_string()),
-                    DecisionRetire::NotFound => Err("not found".into()),
-                    DecisionRetire::Refused(m) => {
-                        if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
-                            quote_log(core, ses, c);
-                        }
-                        Err(m)
-                    }
-                    DecisionRetire::Stale { current_revision, current_state } => Err(stale(core, ses, &conn, a.id, a.topic_key.as_deref(), (current_revision, current_state))?),
-                };
-            }
-            let target = match (a.id, a.topic_key.as_deref()) {
-                (Some(id), None) => Target::Id(id),
-                (None, Some(t)) => Target::Topic(t),
-                _ => return Err("give exactly one of id or topic_key".into()),
-            };
-            let mut conn = live(core, ses)?;
-            let (o, reach) = policy::forget_reaching(&mut conn, &ses.project_id, target, Trust::Agent, &guard, &core.settings, policy::wall_ms()).map_err(db_err)?;
-            match o {
-                ForgetOutcome::Done { forgotten, .. } => {
-                    let mut v = json!({"forgotten": forgotten, "entries_removed": reach.entries_removed, "turns_consumed": reach.turns_consumed});
-                    // a document may hold a copy of what was forgotten (0028 spec 8): said whenever the bound project has one, without searching documents
-                    if crate::handoff::has_documents(&conn, &ses.project_id, policy::wall_ms()).map_err(db_err)? {
-                        v["documents_may_hold_copies"] = json!(true);
-                        v["documents_note"] = json!(DOCUMENT_COPY_NOTE);
-                    }
-                    Ok(v.to_string())
-                }
-                ForgetOutcome::NotFound => Err("not found".into()),
-                ForgetOutcome::NotAllowed(m) => {
-                    if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
-                        quote_log(core, ses, c);
-                    }
-                    Err(m)
-                }
-                ForgetOutcome::Stale { current_revision, current_state } => Err(stale(core, ses, &conn, a.id, a.topic_key.as_deref(), (current_revision, current_state))?),
-            }
-        })
-        .await
+        self.run("memory_forget", ctx, move |core, ses| memory_forget_call(core, ses, a, &policy::wall_ms)).await
     }
 }
 

@@ -163,7 +163,7 @@ impl Core {
         let began = Instant::now();
         if r.event == "ack" {
             // U120: an ack of a session switched off changes nothing
-            match exclusion::state(&self.conn(), &self.summarizer.home, host.as_str(), &r.session_id)? {
+            match exclusion::state(&self.conn(), &self.summarizer.home, host.as_str(), &r.session_id, w)? {
                 exclusion::State::Normal => {}
                 exclusion::State::Off => return Ok(HookResponse { excluded: true, ..Default::default() }),
                 exclusion::State::Unsure => return Ok(HookResponse::default()),
@@ -197,7 +197,7 @@ impl Core {
         let parent = r.host_pid.zip(r.host_ctime);
         // 0046 spec 6: the switch needs the host and the session id only, so it is recorded also where the session cannot be
         // registered, and a Claude hook that carries it takes its process from the other sessions
-        let switch_off = || exclusion::turn_off_by_hook(self, host.as_str(), &r.session_id, parent.filter(|_| host == Host::Claude));
+        let switch_off = || exclusion::turn_off_by_hook(self, host.as_str(), &r.session_id, parent.filter(|_| host == Host::Claude), w);
         if r.off && !known {
             // recorded before the lookup, which a git that does not answer can hold past the hook's wait; once it is recorded the
             // session is answered without one
@@ -251,7 +251,7 @@ impl Core {
         }
         summarizer::on_hook(self, ses, reg.new, r, w)?;
         // U120: a Codex copy of a session that is switched off is excluded by its own first header before anything is served
-        if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+        if let Some(held) = self.held_back(host, &r.session_id, &log, w)? {
             return Ok(held);
         }
         self.summarizer.probe("choose");
@@ -268,7 +268,7 @@ impl Core {
             handoff::bind_session(&tx, &self.summarizer.home, ses, after_clear, Some(&visit), w)?;
             // reading: compaction is not a trigger (U29), so a compaction session-start marks no handoff
             if r.event == "session-start" && r.source.as_deref() != Some("compact") {
-                summarizer::hand_over(self, &tx, ses)?;
+                summarizer::hand_over(self, &tx, ses, w)?;
             }
             tx.commit()?;
         }
@@ -290,7 +290,7 @@ impl Core {
                 let git = branch()?;
                 self.summarizer.probe("serve");
                 // the last look before notices are issued and memory is read: the marker may have come while git was read
-                if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+                if let Some(held) = self.held_back(host, &r.session_id, &log, w)? {
                     return Ok(held);
                 }
                 let cx = StartCtx { session: ses, git: &git, settings: &self.settings };
@@ -317,12 +317,12 @@ impl Core {
                 lost.extend(eligible.into_iter().flat_map(|x| x.tokens));
                 // 0048: a normal or late start continues the judgments of the sources that only grew, beside it and before its transaction
                 if r.source.as_deref() != Some("compact") {
-                    summarizer::catch_up(self, host, &ses.session_id, &ses.project_id);
+                    summarizer::catch_up_at(self, host, &ses.session_id, &ses.project_id, w);
                 }
                 // the cited files are read before the last exclusion look, as on the prompt path
                 let drifted = self.drifted(ses, true, w)?;
                 let here = if r.source.as_deref() == Some("compact") { None } else { self.head_here(ses, &git, began)? };
-                if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+                if let Some(held) = self.held_back(host, &r.session_id, &log, w)? {
                     return Ok(held);
                 }
                 let rec = Record { drifted: Some(&drifted), here: here.as_ref(), ..rec };
@@ -332,21 +332,21 @@ impl Core {
                 // from before its work is read to the end of this arm, where its turn is captured or none
                 let _under_way = self.summarizer.prompt_begins(host, &r.session_id);
                 self.summarizer.probe("serve");
-                if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+                if let Some(held) = self.held_back(host, &r.session_id, &log, w)? {
                     return Ok(held);
                 }
                 // no git in the prompt's 1.5 s: a new session's registration read, else injection.md's unknown-branch rule
                 let git = delivery::needs_start(&self.conn(), ses)?.then(|| reg.start_git.clone().unwrap_or_else(GitState::unknown));
                 // a late start too; a block sent again is none
                 if git.is_some() && !delivery::start_served(&self.conn(), ses)? {
-                    summarizer::catch_up(self, host, &ses.session_id, &ses.project_id);
+                    summarizer::catch_up_at(self, host, &ses.session_id, &ses.project_id, w);
                 }
                 let drifted = self.drifted(ses, git.is_some(), w)?;
                 let line = self.project_line(ses, r, w);
                 let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: Record { drifted: Some(&drifted), line: line.as_ref().map(|l| l.text.as_str()), ..rec } };
                 // room for the lost-row notice too, which the answer may carry besides
                 let wait = summarizer::wait::issue(self, ses, &crate::localtime::Zone::detect(), w, &|t| inject::host_fits(host, &inject::prompt_output(Some(&format!("{} {t}", delivery::LOST_NOTICE)), "")))?;
-                if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+                if let Some(held) = self.held_back(host, &r.session_id, &log, w)? {
                     return Ok(held);
                 }
                 let a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()));
@@ -354,13 +354,13 @@ impl Core {
                     self.lines.lock().unwrap_or_else(|e| e.into_inner()).insert((host.as_str(), r.session_id.clone(), l.project.clone()));
                 }
                 // an answer that was made has chosen the session's work
-                if a.is_ok() && let Err(e) = summarizer::hand_over(self, &self.conn(), ses) {
+                if a.is_ok() && let Err(e) = summarizer::hand_over(self, &self.conn(), ses, w) {
                     hooklog::append(&self.summarizer.home, host.as_str(), "prompt", &format!("the work that waits here not handed off: database error: {e}"));
                 }
                 // the turn digest (0022), judged again for the exclusion gate: a failure never costs the answer
                 self.summarizer.probe("capture");
                 if let Ok(inject::Answer { served: true, .. }) = &a
-                    && self.held_back(host, &r.session_id, &log)?.is_none()
+                    && self.held_back(host, &r.session_id, &log, w)?.is_none()
                 {
                     self.capture(host, "prompt", summarizer::turn::on_prompt(self, ses, r, w));
                 }
@@ -416,8 +416,8 @@ impl Core {
 
     /// U120: the answer of a hook whose session is switched off or not sure (judged now, marker first), else none. Off: the switch is
     /// durable (adopted from a marker only the disk has) and nothing is served, issued or recorded; the acknowledgement is the hook's.
-    fn held_back(&self, host: Host, session_id: &str, log: &Option<String>) -> rusqlite::Result<Option<HookResponse>> {
-        Ok(match exclusion::attribute(self, host, session_id)? {
+    fn held_back(&self, host: Host, session_id: &str, log: &Option<String>, w: i64) -> rusqlite::Result<Option<HookResponse>> {
+        Ok(match exclusion::attribute(self, host, session_id, w)? {
             exclusion::State::Normal => None,
             // the marker cannot be looked at: nothing is served or summarized, and nothing is confirmed or recorded
             exclusion::State::Unsure => Some(HookResponse { log: Some("memory off: the session's marker cannot be read; nothing is served".into()), ..Default::default() }),
@@ -476,7 +476,7 @@ impl Core {
             // U120: the latest session of the process (or the named one) is the one judged, its marker first and a Codex copy's first
             // header after it (outside the lock); an earlier binding is never used instead
             Ok(s) => {
-                if exclusion::gate(self, s.host, &s.session_id).map_err(|e| format!("database error: {e}"))? {
+                if exclusion::gate(self, s.host, &s.session_id, policy::wall_ms()).map_err(|e| format!("database error: {e}"))? {
                     return Err(exclusion::DENIED.into());
                 }
                 Ok(s)
@@ -490,7 +490,7 @@ impl Core {
             Err(BindError::SessionNotRegistered) => {
                 // a session switched off can have no row (pruned, or never made): it is told that memory is off, not to approve its hooks
                 if let Some(sid) = meta_session_id
-                    && exclusion::gate(self, Host::Codex, sid).map_err(|e| format!("database error: {e}"))?
+                    && exclusion::gate(self, Host::Codex, sid, policy::wall_ms()).map_err(|e| format!("database error: {e}"))?
                 {
                     return Err(exclusion::DENIED.into());
                 }

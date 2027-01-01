@@ -239,7 +239,7 @@ pub fn found(host: Host, path: &Path, offset: u64, nonce: &str) -> std::io::Resu
 // ---- the check (section 3) ----
 
 /// Checks the `pending` rows matching `cond`: the rows are read with the connection, the files without it.
-fn check(core: &Core, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<()> {
+fn check(core: &Core, cond: &str, args: &[&dyn ToSql], w: i64) -> rusqlite::Result<()> {
     type Due = (String, String, String, i64, Option<String>, i64);
     let rows: Vec<Due> = {
         let conn = core.conn();
@@ -256,7 +256,7 @@ fn check(core: &Core, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<()> {
         .map(|(h, sid, nonce, attempt, path, offset)| {
             // U120: a session switched off has its rows withdrawn and its transcript is never read for them; a session whose marker
             // cannot be looked at (or a failed lookup) keeps its row pending, unread, for a later check
-            match crate::exclusion::attribute(core, Host::parse(h).unwrap_or(Host::Claude), sid) {
+            match crate::exclusion::attribute(core, Host::parse(h).unwrap_or(Host::Claude), sid, w) {
                 Ok(crate::exclusion::State::Off) => return "withdrawn",
                 Ok(crate::exclusion::State::Unsure) | Err(_) => return "pending",
                 Ok(crate::exclusion::State::Normal) => {}
@@ -286,7 +286,7 @@ fn check(core: &Core, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<()> {
 
 /// After a Stop or stand-in Stop at `stop_ms` (and `AFTER_STOP`): the session's due rows served before it.
 pub fn check_session(core: &Core, host: Host, session_id: &str, stop_ms: i64) -> rusqlite::Result<()> {
-    check(core, "host=?1 AND session_id=?2 AND due_ms IS NOT NULL AND served_ms <= ?3", &[&host.as_str(), &session_id, &stop_ms])
+    check(core, "host=?1 AND session_id=?2 AND due_ms IS NOT NULL AND served_ms <= ?3", &[&host.as_str(), &session_id, &stop_ms], stop_ms)
 }
 
 /// The scheduler's part at wall clock `w`: start rows never due within 24 hours become `unchecked`, `missed` rows of a
@@ -303,5 +303,5 @@ pub fn scheduler(core: &Core, w: i64) -> rusqlite::Result<()> {
            AND NOT EXISTS(SELECT 1 FROM session s WHERE s.host=delivery.host AND s.session_id=delivery.session_id AND s.last_seen_ms > ?1)",
         [w - ABANDONED_AFTER],
     )?;
-    check(core, "due_ms <= ?1", &[&(w - SCHEDULER_LAG)])
+    check(core, "due_ms <= ?1", &[&(w - SCHEDULER_LAG)], w)
 }

@@ -84,11 +84,11 @@ impl Two {
     }
 
     fn recall(&self, host: Host, sid: &str, args: Value) -> Result<Value, String> {
-        mcp::memory_recall_call(&self.lab.core, &self.ses(host, sid), serde_json::from_value(args).unwrap()).map(|t| serde_json::from_str(&t).unwrap())
+        mcp::memory_recall_call(&self.lab.core, &self.ses(host, sid), serde_json::from_value(args).unwrap(), &policy::wall_ms).map(|t| serde_json::from_str(&t).unwrap())
     }
 
     fn get(&self, host: Host, sid: &str, id: i64) -> Result<Value, String> {
-        mcp::memory_get_call(&self.lab.core, &self.ses(host, sid), id).map(|t| serde_json::from_str(&t).unwrap())
+        mcp::memory_get_call(&self.lab.core, &self.ses(host, sid), id, &policy::wall_ms).map(|t| serde_json::from_str(&t).unwrap())
     }
 
     /// The names of the projects whose items a recall gave, none for a refusal.
@@ -340,7 +340,7 @@ fn closing_a_new_binding_and_memory_off_count_between_the_transcript_and_the_ite
                     };
                 }
             }));
-            let no = mcp::memory_recall_call(&core, &ses, serde_json::from_value(json!({"project": "quetzal-box"})).unwrap()).unwrap_err();
+            let no = mcp::memory_recall_call(&core, &ses, serde_json::from_value(json!({"project": "quetzal-box"})).unwrap(), &policy::wall_ms).unwrap_err();
             assert!(!armed.load(Ordering::SeqCst) && !no.contains(MARK), "{host:?} {how}: {no}");
             let words = match how {
                 "close" => "no other open project",
@@ -349,7 +349,7 @@ fn closing_a_new_binding_and_memory_off_count_between_the_transcript_and_the_ite
             };
             assert!(no.contains(words), "{host:?} {how}: {no}");
             // the call that was bound before is given nothing by id either
-            assert!(mcp::memory_get_call(&core, &ses, ids[0]).is_err(), "{host:?} {how}");
+            assert!(mcp::memory_get_call(&core, &ses, ids[0], &policy::wall_ms).is_err(), "{host:?} {how}");
             // the probe holds the core, and the core the probe
             core.summarizer.set_test_probe(Arc::new(|_| {}));
             if how == "close" {

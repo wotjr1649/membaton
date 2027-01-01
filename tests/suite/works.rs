@@ -7,8 +7,8 @@ use membaton::handoff;
 use membaton::language::Language;
 use membaton::hook::{HookRequest, HookResponse};
 use membaton::inject;
-use membaton::{exclusion, hookcli};
-use membaton::mcp::handoff_edit_call;
+use membaton::{exclusion, hookcli, policy};
+use membaton::mcp::{decision_upsert_call, handoff_edit_call, memory_forget_call, memory_get_call, memory_recall_call};
 use membaton::scope::{self, Host, Session};
 use membaton::summarizer;
 use membaton::handoff::Section;
@@ -33,7 +33,7 @@ pub(crate) fn ses(lab: &Lab, host: Host, sid: &str) -> Session {
 
 pub(crate) fn call(lab: &Lab, host: Host, sid: &str, args: Value) -> Result<Value, String> {
     let s = ses(lab, host, sid);
-    handoff_edit_call(&lab.core, &s, serde_json::from_value(args).unwrap()).map(|t| serde_json::from_str(&t).unwrap())
+    handoff_edit_call(&lab.core, &s, serde_json::from_value(args).unwrap(), &policy::wall_ms).map(|t| serde_json::from_str(&t).unwrap())
 }
 
 fn answer(goal: &str, agreed: &[&str], open: &[&str]) -> Step {
@@ -131,7 +131,7 @@ fn an_edit_of_b_leaves_as_result_valid() {
     let s = ses(&w.lab, Host::Codex, "B");
     let step_of_b: i64 = w.lab.n(&format!("SELECT id FROM handoff_item WHERE work_id={}", w.b));
     w.lab.tap(move || {
-        handoff_edit_call(&core, &s, serde_json::from_value(json!({"remove": [step_of_b]})).unwrap()).unwrap();
+        handoff_edit_call(&core, &s, serde_json::from_value(json!({"remove": [step_of_b]})).unwrap(), &policy::wall_ms).unwrap();
     });
     w.lab.check(t + 20 * MIN);
     assert!(texts(&w.lab, w.a).contains(&"from the summary".into()), "{:?}", texts(&w.lab, w.a));
@@ -1231,7 +1231,7 @@ fn a_deletion_does_not_lengthen_an_ended_work() {
     let project: String = lab.core.conn().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
     assert!(handoff::has_documents(&lab.core.conn(), &project, t + 2000).unwrap());
     assert_eq!(handoff::documents(&lab.core.conn(), &project).unwrap().len(), 2, "the purge plan names it");
-    handoff::exclude(&lab.core.conn(), "claude", "A").unwrap();
+    handoff::exclude(&lab.core.conn(), "claude", "A", policy::wall_ms()).unwrap();
     let row: (Option<String>, i64, Option<String>) = lab.core.conn().query_row("SELECT ended_by, expires_ms, branch FROM handoff WHERE id=?1", [a], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!(row, (Some("user".into()), t + DAY, None));
     assert!(cli(&lab, "restore", Some(a), t + 2000).unwrap_err().contains("unexpired"), "no text comes back");
@@ -2005,7 +2005,7 @@ fn the_work_the_agent_chose_during_the_run_stays() {
     let core = lab.core.clone();
     let s = ses(&lab, Host::Claude, "A");
     lab.tap(move || {
-        handoff_edit_call(&core, &s, serde_json::from_value(json!({"work": b})).unwrap()).unwrap();
+        handoff_edit_call(&core, &s, serde_json::from_value(json!({"work": b})).unwrap(), &policy::wall_ms).unwrap();
     });
     lab.check(t + 20 * MIN);
     assert_eq!(work_of(&lab, "A"), Some(b));
@@ -2586,7 +2586,7 @@ fn the_same_work_begun_at_once_or_again_is_one() {
             let (core, gate, edit) = (&core, &gate, edit.clone());
             s.spawn(move || {
                 gate.wait();
-                let out = handoff_edit_call(core, ses, serde_json::from_value(edit).unwrap()).unwrap();
+                let out = handoff_edit_call(core, ses, serde_json::from_value(edit).unwrap(), &policy::wall_ms).unwrap();
                 serde_json::from_str::<Value>(&out).unwrap()["work"].as_i64().unwrap()
             })
         });
@@ -2603,7 +2603,7 @@ fn the_same_work_begun_at_once_or_again_is_one() {
     lab.fake.push(reply(json!({"work": 0, "goal": "goal M", "add": {"next": ["of the summary"]}})));
     let (core, other) = (lab.core.clone(), ses(&lab, Host::Claude, "D"));
     lab.tap(move || {
-        handoff_edit_call(&core, &other, serde_json::from_value(json!({"work": 0, "goal": "goal M", "add": {"next": ["of the tool"]}})).unwrap()).unwrap();
+        handoff_edit_call(&core, &other, serde_json::from_value(json!({"work": 0, "goal": "goal M", "add": {"next": ["of the tool"]}})).unwrap(), &policy::wall_ms).unwrap();
     });
     lab.check(t + 20 * MIN);
     let m = work_of(&lab, "A").unwrap();
@@ -2754,7 +2754,7 @@ fn a_work_the_session_begins_during_a_run_that_showed_none_is_not_left() {
     turn(&lab, Host::Claude, "S", "p1", t + 1000);
     let (core, s) = (lab.core.clone(), ses(&lab, Host::Claude, "S"));
     lab.tap(move || {
-        handoff_edit_call(&core, &s, serde_json::from_value(json!({"goal": "goal W", "add": {"next": ["of the tool"]}})).unwrap()).unwrap();
+        handoff_edit_call(&core, &s, serde_json::from_value(json!({"goal": "goal W", "add": {"next": ["of the tool"]}})).unwrap(), &policy::wall_ms).unwrap();
     });
     lab.fake.push(reply(json!({"work": 0, "goal": "goal M", "add": {"next": ["of the summary"]}})));
     lab.check(t + 20 * MIN);
@@ -3046,7 +3046,7 @@ fn the_end_a_summary_made_has_its_position_until_the_work_is_live_or_ended_by_th
     lab.sql("UPDATE handoff SET ended_ms=NULL, ended_by=NULL, end_pos_ms=NULL, end_pos=NULL");
     call(&lab, Host::Claude, "A", json!({"goal": "goal A", "add": {"tried": ["anew"]}})).unwrap();
     let at = end("p4", t + 110 * MIN);
-    handoff::exclude(&lab.core.conn(), "claude", "A").unwrap();
+    handoff::exclude(&lab.core.conn(), "claude", "A", policy::wall_ms()).unwrap();
     assert_eq!((texts(&lab, a).len(), state_of(&lab, a).0.as_deref(), pos_of(&lab, a, "end_pos")), (0, Some("summarizer"), at));
     cli(&lab, "restore", Some(a), t + 140 * MIN).unwrap_err();
     // a work left that ends
@@ -3529,7 +3529,7 @@ fn the_later_groups_of_a_work_wait_with_one_whose_result_did_not_hold() {
         let (core, s, id) = (lab.core.clone(), ses(&lab, Host::Codex, "B"), entry(&lab, "open of goal A"));
         // another agent takes an entry out while the older group is being summarized
         lab.tap(move || {
-            handoff_edit_call(&core, &s, serde_json::from_value(json!({"work": a, "remove": [id], "add": {"open": ["in its place"]}})).unwrap()).unwrap();
+            handoff_edit_call(&core, &s, serde_json::from_value(json!({"work": a, "remove": [id], "add": {"open": ["in its place"]}})).unwrap(), &policy::wall_ms).unwrap();
             let sql = match meanwhile {
                 "in use" => "INSERT INTO turn(host, session_id, turn, captured_ms, worktree_id, work_id) SELECT host, session_id, turn+1000, captured_ms+1, worktree_id, work_id FROM turn WHERE session_id='A'",
                 "its next turn closes after C's" => {
@@ -3976,10 +3976,10 @@ fn a_goal_without_a_position_leaves_the_one_it_counted_by() {
         lab.sql(&format!("UPDATE handoff SET goal_ms=100, goal_pos_ms=NULL, goal_pos=NULL WHERE id={a}"));
         let want = (Some(100), Some(lab.n(&format!("SELECT revision FROM handoff WHERE id={a}"))));
         match case {
-            "exclusion" => handoff::exclude(&lab.core.conn(), "claude", "A").unwrap(),
+            "exclusion" => handoff::exclude(&lab.core.conn(), "claude", "A", policy::wall_ms()).unwrap(),
             "exclusion, expired" => {
                 lab.sql(&format!("UPDATE handoff SET expires_ms=1 WHERE id={a}"));
-                handoff::exclude(&lab.core.conn(), "claude", "A").unwrap();
+                handoff::exclude(&lab.core.conn(), "claude", "A", policy::wall_ms()).unwrap();
             }
             "prune" => {
                 lab.sql(&format!("UPDATE handoff SET goal_expires_ms=1 WHERE id={a}"));
@@ -5064,8 +5064,8 @@ fn the_mark_goes_when_the_work_goes_on() {
                 let project: String = lab.core.conn().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
                 handoff::cut(&lab.core.conn(), &handoff::Within::Project(&project), &handoff::Cut::All, &handoff::Who::USER, DAY, w).unwrap();
             }
-            "the exclusion of the session that said it" => handoff::exclude(&lab.core.conn(), "claude", "A").unwrap(),
-            "the exclusion of another" => handoff::exclude(&lab.core.conn(), "codex", "C").unwrap(),
+            "the exclusion of the session that said it" => handoff::exclude(&lab.core.conn(), "claude", "A", policy::wall_ms()).unwrap(),
+            "the exclusion of another" => handoff::exclude(&lab.core.conn(), "codex", "C", policy::wall_ms()).unwrap(),
             "an agreed entry" => drop(call(&lab, codex, "C", json!({"add": {"agreed": ["more"]}})).unwrap()),
             "the same words again" => drop(call(&lab, codex, "C", json!({"goal": "goal A", "add": {"changed": ["of C"]}})).unwrap()),
             "a removal" => drop(call(&lab, codex, "C", json!({"remove": [entry(&lab, "of C")]})).unwrap()),
@@ -5087,7 +5087,7 @@ fn an_ended_work_without_its_mark_comes_back_for_good() {
         call(&lab, Host::Codex, "C", json!({"add": {"agreed": ["of C"]}})).unwrap();
         let at = says_done(&lab, "a1", t + 1000, t + 20 * MIN);
         match case {
-            "excluded" => handoff::exclude(&lab.core.conn(), "claude", "A").unwrap(),
+            "excluded" => handoff::exclude(&lab.core.conn(), "claude", "A", policy::wall_ms()).unwrap(),
             "cleared" => drop(cli(&lab, "clear", Some(a), t + 21 * MIN).unwrap()),
             _ => {
                 to_schema_16(&lab.core.conn());
@@ -5172,7 +5172,7 @@ fn a_prune_takes_the_turns_up_to_the_position_of_the_end() {
             turn(&lab, Host::Codex, "C", id, t + 30 * MIN + n * 10_000);
         }
         if case == "excluded" {
-            handoff::exclude(&lab.core.conn(), "claude", "A").unwrap();
+            handoff::exclude(&lab.core.conn(), "claude", "A", policy::wall_ms()).unwrap();
         }
         // three turns of a session that was gone: they came before the end was written, two of them after its position
         let set = |id: &str, closed: i64| lab.sql(&format!("UPDATE turn SET captured_ms={0}, closed_ms={closed} WHERE prompt='words of {id}'", t + 100));
@@ -5458,7 +5458,7 @@ fn a_first_document_or_list_that_changes_keeps_the_summary_from_another_work() {
             _ => (json!({"work": c, "goal": "goal C, reworded"}), ses(&lab, Host::Codex, "S3")),
         };
         when(&lab, stage, nth, move |core| {
-            handoff_edit_call(core, &s, serde_json::from_value(edit.clone()).unwrap()).unwrap();
+            handoff_edit_call(core, &s, serde_json::from_value(edit.clone()).unwrap(), &policy::wall_ms).unwrap();
         });
         lab.fake.push(reply(json!({"work": b})));
         if stage == "cut" {
@@ -5731,4 +5731,32 @@ fn the_prune_of_a_work_ends_the_retry_unit_of_its_turns() {
     handoff::prune(&lab.core.conn(), t + 21 * MIN, 0, 30 * DAY).unwrap();
     assert_eq!(works_of(&lab, "A"), [None, None]);
     parted(&lab, "A", t + 40 * MIN);
+}
+
+/// 0091 section 2: the tools read today from the clock they are given, with no process-wide test variable.
+#[test]
+fn a_moved_clock_decides_recall_get_upsert_and_forget() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "A", t);
+    let s = ses(&lab, Host::Claude, "A");
+    let upsert = |at: i64, title: &str| -> Value {
+        let a = json!({"kind": "fact", "topic_key": "moved/clock", "title": title, "body": "MARK-MOVED body", "words": "MARK-MOVED"});
+        serde_json::from_str(&decision_upsert_call(&lab.core, &s, serde_json::from_value(a).unwrap(), &|| at).unwrap()).unwrap()
+    };
+    let recall = |at: i64| -> Value { serde_json::from_str(&memory_recall_call(&lab.core, &s, serde_json::from_value(json!({})).unwrap(), &|| at).unwrap()).unwrap() };
+    let first = upsert(t, "MARK-OLD");
+    let (id, expires) = (first["id"].as_i64().unwrap(), first["expires_ms"].as_i64().unwrap());
+    assert_eq!(recall(expires - 1).as_array().unwrap().len(), 1);
+    assert!(memory_get_call(&lab.core, &s, id, &|| expires - 1).unwrap().contains("\"state\":\"live\""));
+    assert_eq!(recall(expires), json!([]));
+    assert!(memory_get_call(&lab.core, &s, id, &|| expires).unwrap().contains("\"state\":\"expired\""));
+    assert!(memory_get_call(&lab.core, &s, id, &|| expires + 400 * DAY).unwrap_err().starts_with("not found"));
+    let far = expires + 400 * DAY;
+    let second = upsert(far, "MARK-NEW");
+    let id = second["id"].as_i64().unwrap();
+    assert!(second["expires_ms"].as_i64().unwrap() > far, "{second}");
+    assert_eq!(recall(far)[0]["id"].as_i64(), Some(id));
+    memory_forget_call(&lab.core, &s, serde_json::from_value(json!({"id": id})).unwrap(), &|| far).unwrap();
+    assert!(lab.n("SELECT min(until_ms) FROM tombstone") > far, "a tombstone lives from the clock of the forget");
 }

@@ -864,7 +864,7 @@ fn an_exclusion_on_an_expired_document_wipes_it_and_uses_the_retention_the_daemo
     let updated = rig.doc().updated_ms;
     rig.core.conn().execute("UPDATE handoff SET expires_ms = ?1 WHERE worktree_id = ?2", params![updated - 1, rig.worktree]).unwrap();
     rig.mark("S1");
-    assert_eq!(exclusion::state(&rig.core.conn(), &rig.home, "codex", "S1").unwrap(), exclusion::State::Off);
+    assert_eq!(exclusion::state(&rig.core.conn(), &rig.home, "codex", "S1", policy::wall_ms()).unwrap(), exclusion::State::Off);
     assert!(rig.doc().is_empty(), "adopting the marker restarts the expired document too");
 }
 
