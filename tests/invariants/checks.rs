@@ -223,9 +223,14 @@ fn words(m: &BTreeSet<usize>) -> Vec<String> {
 }
 
 /// Asks for what must not be seen, as one session of each project, and reads the database.
-pub fn after(run: &mut Run) {
+/// What the event did to the turns, held against its causes.
+pub fn judge(run: &mut Run) {
     let projects = [run.of(0), run.of(1), run.of(2), run.of(3)];
     run.l.judge(&run.w, &mut run.m, projects);
+}
+
+pub fn after(run: &mut Run) {
+    judge(run);
     if run.m.fail.is_some() {
         return;
     }
@@ -374,8 +379,7 @@ pub fn drain(run: &mut Run) {
         // an edit of the settings lifts every stop of a backend
         run.w.write_settings(true);
         run.run(&Ev::Summ(Say::Write, 0, Vec::new()));
-        let projects = [run.of(0), run.of(1), run.of(2), run.of(3)];
-    run.l.judge(&run.w, &mut run.m, projects);
+        judge(run);
     }
     after(run);
     if !run.l.rows.is_empty() && run.m.fail.is_none() {

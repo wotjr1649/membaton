@@ -11,10 +11,11 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("restore after the grace", false, vec![Start(0, 0), Upsert(0, 0, 0), Forget(0, 0), Later(2, 9), Restore(0)]),
         ("purge with a turn open", false, vec![Start(0, 0), Upsert(0, 0, 0), Prompt(0, 0), Purge(0, 0)]),
         // beta is typed in a session of alpha: first with one beta holding an item and closed, then with both holding one
+        // from a Codex session: Claude's is read for a typed name only with its host process recorded
         (
             "typed names",
             false,
-            vec![Start(0, 0), Start(2, 0), Start(3, 0), Upsert(0, 0, 0), Upsert(2, 0, 0), Prompt(0, 1), ReadOther(0), Close(2, true), ReadOther(0), Close(2, false), Upsert(3, 0, 0), ReadOther(0), Prompt(0, 2), ReadOther(0)],
+            vec![Start(1, 0), Start(2, 0), Start(3, 0), Upsert(1, 0, 0), Upsert(2, 0, 0), Prompt(1, 1), ReadOther(1), Close(2, true), ReadOther(1), Close(2, false), Upsert(3, 0, 0), ReadOther(1), Prompt(1, 2), ReadOther(1)],
         ),
         ("unit split by a move of work", false, [two_turns.clone(), vec![Summ(Say::Malformed, 0, vec![]), Prompt(0, 0), Edit(0, 4, 0), Summ(Say::Write, 0, vec![])]].concat()),
         ("unit split by a move of work in the call", false, [two_turns, vec![Edit(0, 0, 0), Summ(Say::Malformed, 2, vec![Edit(0, 4, 0)])]].concat()),
@@ -26,6 +27,8 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
             false,
             vec![Start(0, 0), Upsert(0, 0, 0), Later(2, 1), Upsert(0, 0, 0), Later(2, 1), Upsert(0, 0, 0), Edge(0, 0), Recall(0, 0), Edge(0, 1), Recall(0, 0), Edge(1, 0), Get(0, 0)],
         ),
+        // the provider's limit keeps the turns, and a lifted guard lets them go
+        ("a limit set and lifted", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Limit, 0, vec![]), Summ(Say::Write, 0, vec![]), Backends(true), Summ(Say::Write, 0, vec![])]),
         ("edge of a restore", false, vec![Start(0, 0), Upsert(0, 0, 0), Forget(0, 0), Edge(2, 0), Restore(0)]),
         ("clock inside a call", false, vec![Start(0, 0), Upsert(0, 0, 0), Inside(1), Recall(0, 0), Inside(2), Upsert(0, 0, 1), Inside(0), Edit(0, 0, 0)]),
         (

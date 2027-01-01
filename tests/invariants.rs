@@ -121,14 +121,18 @@ fn name(e: &Ev) -> String {
 }
 
 /// Runs a sequence to its end and through the drain. A panic of the product or of the driver is a failure too.
-fn run(events: &[Ev], git: bool) -> (Option<Fail>, Stats) {
+fn run(events: &[Ev], git: bool, unasked: usize) -> (Option<Fail>, Stats) {
     let mut stats = Stats::default();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut run = Run::new(git);
         let mut last = String::new();
-        for e in events {
+        for (i, e) in events.iter().enumerate() {
             run.run(e);
-            checks::after(&mut run);
+            if i < unasked {
+                checks::judge(&mut run);
+            } else {
+                checks::after(&mut run);
+            }
             let n = name(e);
             run.m.stats.add(format!("event {n}"));
             if !last.is_empty() {
@@ -167,7 +171,7 @@ fn shortest(mut events: Vec<Ev>, git: bool, fail: &Fail) -> (Vec<Ev>, Fail) {
             let mut less = events.clone();
             less.drain(i..(i + step).min(less.len()));
             budget -= 1;
-            match run(&less, git).0 {
+            match run(&less, git, 0).0 {
                 Some(f) if f.check == fail.check => {
                     events = less;
                     fail = f;
@@ -220,7 +224,7 @@ const STATES: &[&str] = &[
     "the clock moved inside a call",
 ];
 
-const CHECKS: &[&str] = &["checks asked", "checks: recall of an unseen mark", "checks: memory_get of an unseen id", "checks: every table after a purge", "calls of the summarizer"];
+const CHECKS: &[&str] = &["checks asked", "checks: recall of an unseen mark", "checks: memory_get of an unseen id", "checks: every table after a purge", "calls of the summarizer", "exception: memory_recall of another project", "outcome limited"];
 
 fn report(stats: &Stats, sequences: usize) {
     let count = |p: &str| stats.0.iter().filter(|(k, _)| k.starts_with(p)).count();
@@ -236,6 +240,9 @@ struct Case {
     events: Vec<Ev>,
     /// With git and two worktrees.
     git: bool,
+    /// So many of the first events are only entered in the ledger, with no questions asked after them: another case with the same
+    /// beginning asks them.
+    unasked: usize,
 }
 
 /// Runs every case on eight threads; the first failure is shortened and reported.
@@ -252,7 +259,7 @@ fn all(cases: Vec<Case>) -> Stats {
                     if !failed.lock().unwrap().is_empty() {
                         break;
                     }
-                    let (fail, stats) = run(&case.events, case.git);
+                    let (fail, stats) = run(&case.events, case.git, case.unasked);
                     total.lock().unwrap().merge(&stats);
                     if let Some(f) = fail {
                         failed.lock().unwrap().push((case, f));
@@ -261,9 +268,9 @@ fn all(cases: Vec<Case>) -> Stats {
             });
         }
     });
-    if let Some((Case { label, events, git }, fail)) = failed.into_inner().unwrap().into_iter().next() {
+    if let Some((Case { label, events, git, .. }, fail)) = failed.into_inner().unwrap().into_iter().next() {
         // played again from the start before it is shortened
-        match run(events, *git).0 {
+        match run(events, *git, 0).0 {
             Some(again) => {
                 let (short, f) = shortest(events.clone(), *git, &again);
                 panic!("{label} (git: {git}): check {} failed\n{}\nshortest sequence ({} events):\n{short:?}", f.check, f.what, short.len());
@@ -303,12 +310,15 @@ fn windows() -> Vec<Case> {
                     if unit {
                         s.push(Ev::Summ(Say::Malformed, 0, Vec::new()));
                     }
+                    // the beginning is the same in every window of its kind: one of them asks after its events
+                    let before = s.len();
+                    let unasked = if p == 0 && say == Say::Write && *e == events[0] { 0 } else { before };
                     s.push(match e {
                         // a process that ends inside the call
                         Ev::Restart => Ev::Kill(p as u8),
                         e => Ev::Summ(say, p as u8, vec![e.clone()]),
                     });
-                    out.push(Case { label: format!("window unit={unit} {} {e:?} {say:?}", POINTS[p]), events: s, git: false });
+                    out.push(Case { label: format!("window unit={unit} {} {e:?} {say:?}", POINTS[p]), events: s, git: false, unasked });
                 }
             }
         }
@@ -325,8 +335,8 @@ fn the_four_rules_hold_over_the_fixed_seeds_and_every_window() {
     });
     let fixed = seeds.is_none();
     // one sequence in eight runs with git
-    let mut cases: Vec<Case> = seeds.unwrap_or(0..24).map(|s| Case { label: format!("seed {s}"), events: sequence(s, length), git: s % 8 == 0 }).collect();
-    cases.extend(directed::all().into_iter().map(|(n, git, events)| Case { label: format!("directed: {n}"), events, git }));
+    let mut cases: Vec<Case> = seeds.unwrap_or(0..24).map(|s| Case { label: format!("seed {s}"), events: sequence(s, length), git: s % 8 == 0, unasked: 0 }).collect();
+    cases.extend(directed::all().into_iter().map(|(n, git, events)| Case { label: format!("directed: {n}"), events, git, unasked: 0 }));
     let started = std::time::Instant::now();
     let n = cases.len();
     let mut stats = all(cases);

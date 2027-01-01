@@ -263,6 +263,8 @@ impl Run {
                 let s = *s as usize;
                 let mut r = self.w.req(s, "session-start");
                 r.source = Some(["startup", "resume", "clear", "compact"][*source as usize % 4].into());
+                // the host has made its record by then, so that the path is stored
+                self.w.record(s, &[]);
                 let a = self.w.hook(s, &r);
                 // a driver whose sessions are refused would check nothing
                 if !a.excluded && !self.m.sessions[s].off && self.w.session(s).is_none() {
@@ -784,6 +786,9 @@ impl Run {
         }
         let other = named.iter().copied().find(|&q| self.may_read(s, q));
         let r = self.call_tool(s, "memory_recall of another project", other, Chan::Shown, move |c, ses, clock| mcp::memory_recall_call(c, ses, serde_json::from_value(json!({"project": name, "limit": 10})).unwrap(), clock));
+        if other.is_some() && matches!(r, Some(Ok(_))) {
+            self.m.stats.add("exception: memory_recall of another project");
+        }
         if let Some(Ok(t)) = r
             && other.is_none()
         {
