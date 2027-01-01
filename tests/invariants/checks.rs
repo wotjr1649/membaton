@@ -398,8 +398,10 @@ pub fn drain(run: &mut Run) {
         run.run(&Ev::Summ(Say::Write, 0, Vec::new()));
         judge(run);
         // the daemon's hourly work, which drops turns past their retention
-        run.run(&Ev::Tick);
-        judge(run);
+        if !run.l.rows.is_empty() {
+            run.run(&Ev::Tick);
+            judge(run);
+        }
     }
     after(run);
     if !run.l.rows.is_empty() && run.m.fail.is_none() {
