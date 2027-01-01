@@ -684,7 +684,7 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     }
     tx.execute("UPDATE session SET turn_gen=?3 WHERE host=?1 AND session_id=?2", params![host, sid, generation])?;
     // its turn's Stop can have come first (0091): it left the identity and its sequence where it matched no row, and else closed an earlier row
-    // of the identity. Read before the open predecessor is closed here, with a sequence above this generation
+    // of the identity. A row that a later message or answer closed holds that one's generation, which is below this one
     let (mut missed, mut stopped) = (false, false);
     if let Some(rid) = r.rid.as_deref() {
         let key: Option<String> = tx.query_row("SELECT v FROM meta WHERE k=?1", [exclusion::stop_key(host, sid)], |x| x.get(0)).optional()?;
@@ -695,10 +695,10 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     // the turn's times are compared with items' and expiries, which run on the clock rule's time (0046 spec 3)
     let now = policy::clock(&tx, w)?.now;
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)", params![host, sid], |x| x.get::<_, bool>(0))? {
-        let cg = policy::next_seq(&tx)?;
+        // the close generation is this capture's own: an answer captured late is no Stop to a message registered since it arrived (0091)
         tx.execute(
             "UPDATE turn SET closed_ms=max(?3, captured_ms), close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL",
-            params![host, sid, now, cg, end],
+            params![host, sid, now, generation, end],
         )?;
         // the older turn is unsent work now; the session stays open for the new prompt (no Stop is made for it)
         tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![host, sid, w])?;

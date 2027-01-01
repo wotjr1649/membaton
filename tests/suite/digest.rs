@@ -4763,3 +4763,39 @@ fn the_key_of_a_stop_without_a_row_goes_with_memory_off_and_with_the_sessions_pr
         assert_eq!(missed(&lab), 0, "{gone}");
     }
 }
+
+/// The answer arrived before the message and is captured after that message registered: its close of the row before it is no Stop.
+#[test]
+fn a_message_registered_before_a_late_answers_capture_stays_open_until_its_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc::channel;
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 1000);
+    let message = said_req(&lab, Host::Claude, "prompt", "A", &tp, "p1", "MARK-M2");
+    let ((parked_tx, parked_rx), (go_tx, go_rx)) = (channel::<()>(), channel::<()>());
+    let (parked_tx, parked_rx, go_rx) = (Mutex::new(parked_tx), Mutex::new(parked_rx), Mutex::new(go_rx));
+    let hook: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let (weak, slot, once) = (Arc::downgrade(&lab.core), hook.clone(), AtomicBool::new(false));
+    let wait = std::time::Duration::from_secs(20);
+    lab.core.summarizer.set_test_probe(Arc::new(move |at: &str| {
+        if at != "capture" {
+        } else if std::thread::current().name() == Some("message") {
+            parked_tx.lock().unwrap().send(()).unwrap();
+            go_rx.lock().unwrap().recv_timeout(wait).expect("released");
+        } else if !once.swap(true, SeqCst) {
+            let (core, message) = (weak.upgrade().unwrap(), message.clone());
+            let h = std::thread::Builder::new().name("message".into()).spawn(move || drop(core.hook_at(Host::Claude, &message, t + 3000))).unwrap();
+            *slot.lock().unwrap() = Some(h);
+            parked_rx.lock().unwrap().recv_timeout(wait).expect("the message reached its capture");
+        }
+    }));
+    lab.answer("A", &tp, "p1", json!([{"question": "MARK-Q", "answer": "MARK-CHOSEN", "options": []}]), t + 2000);
+    go_tx.send(()).unwrap();
+    hook.lock().unwrap().take().expect("the race was reached").join().unwrap();
+    let closed = |lab: &Lab| held_rows(lab).iter().map(|r| r.1).collect::<Vec<_>>();
+    assert_eq!(closed(&lab), [true, true, false], "{:?}", held_rows(&lab));
+    lab.stop(Host::Claude, "A", &tp, "p1", Some("MARK-A1"), t + 4000);
+    assert_eq!(closed(&lab), [true, true, true]);
+}
