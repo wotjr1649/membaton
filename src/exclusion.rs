@@ -139,6 +139,11 @@ pub fn mid_key(host: &str, session_id: &str) -> String {
     format!("summary_mid_{}", scope::sha256_hex(format!("membaton-session-mid-v1\0{host}\0{session_id}").as_bytes()))
 }
 
+/// The meta key of the session's last Stop that matched no row (0091): the identity's digest and the Stop's sequence, under a digest of its own.
+pub fn stop_key(host: &str, session_id: &str) -> String {
+    format!("stop_miss_{}", scope::sha256_hex(format!("membaton-stop-miss-v1\0{host}\0{session_id}").as_bytes()))
+}
+
 /// How the session was first seen inside a conversation: `Some("fork")` for a host-identified fork, `Some("mid")` for any other (resume,
 /// compaction, a late prompt), `None` for a conversation that began here (one primary-key lookup).
 pub fn mid_kind(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<Option<String>> {
@@ -424,7 +429,7 @@ fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()>
          WHERE host=?1 AND session_id=?2",
         params![host, session_id],
     )?;
-    tx.execute("DELETE FROM meta WHERE k=?1", [format!("summary_open_{host}_{session_id}")])?;
+    tx.execute("DELETE FROM meta WHERE k IN (?1, ?2)", [format!("summary_open_{host}_{session_id}"), stop_key(host, session_id)])?;
     // the digest of its turns (0022) goes with the rest, in this transaction
     crate::summarizer::turn::forget(tx, host, session_id)?;
     // the goal and items it wrote leave every handoff document (0028 spec 1)

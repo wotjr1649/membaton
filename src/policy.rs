@@ -2591,7 +2591,9 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
             };
             let n = tx.execute(&format!("DELETE FROM session WHERE last_seen_ms < ?1 AND {}", unsent("?2")), params![old, n.now])?;
             for (h, s) in rows {
-                tx.execute("DELETE FROM meta WHERE k=?1 AND NOT EXISTS (SELECT 1 FROM session WHERE host=?2 AND session_id=?3)", params![crate::exclusion::mid_key(&h, &s), h, s])?;
+                for k in [crate::exclusion::mid_key(&h, &s), crate::exclusion::stop_key(&h, &s)] {
+                    tx.execute("DELETE FROM meta WHERE k=?1 AND NOT EXISTS (SELECT 1 FROM session WHERE host=?2 AND session_id=?3)", params![k, h, s])?;
+                }
                 if !tx.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE host=?1 AND session_id=?2)", params![h, s], |r| r.get(0))? {
                     crate::summarizer::forget_labels(&tx, &h, &s)?;
                 }
@@ -2606,7 +2608,7 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
                     params![h, s, seq, offset, old, n.now],
                 )?;
                 if n > 0 {
-                    tx.execute("DELETE FROM meta WHERE k=?1", [crate::exclusion::mid_key(h, s)])?;
+                    tx.execute("DELETE FROM meta WHERE k IN (?1, ?2)", [crate::exclusion::mid_key(h, s), crate::exclusion::stop_key(h, s)])?;
                     crate::summarizer::forget_labels(&tx, h, s)?;
                 }
                 gone += n;

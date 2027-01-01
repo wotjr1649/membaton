@@ -683,6 +683,15 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
         return Ok(true);
     }
     tx.execute("UPDATE session SET turn_gen=?3 WHERE host=?1 AND session_id=?2", params![host, sid, generation])?;
+    // its turn's Stop can have come first (0091): it left the identity and its sequence where it matched no row, and else closed an earlier row
+    // of the identity. Read before the open predecessor is closed here, with a sequence above this generation
+    let (mut missed, mut stopped) = (false, false);
+    if let Some(rid) = r.rid.as_deref() {
+        let key: Option<String> = tx.query_row("SELECT v FROM meta WHERE k=?1", [exclusion::stop_key(host, sid)], |x| x.get(0)).optional()?;
+        missed = key.as_deref().and_then(|v| v.split_once(' ')).is_some_and(|(of, seq)| of == rid && seq.parse().is_ok_and(|s: i64| s > generation));
+        stopped = missed
+            || tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3 AND close_gen>?4)", params![host, sid, rid, generation], |x| x.get(0))?;
+    }
     // the turn's times are compared with items' and expiries, which run on the clock rule's time (0046 spec 3)
     let now = policy::clock(&tx, w)?.now;
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)", params![host, sid], |x| x.get::<_, bool>(0))? {
@@ -709,6 +718,14 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
              WHERE s.host = ?1 AND s.session_id = ?2 AND h.worktree_id = ?9 AND h.ended_by IS NOT 'user'))",
         params![host, sid, turn, r.rid, d.text, d.spans, quiet, now, worktree, anchor, anchor.and(path)],
     )?;
+    if stopped {
+        let cg = policy::next_seq(&tx)?;
+        tx.execute("UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, now, cg, end])?;
+        tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![host, sid, w])?;
+        if missed {
+            tx.execute("DELETE FROM meta WHERE k=?1", [exclusion::stop_key(host, sid)])?;
+        }
+    }
     tx.commit()?;
     Ok(true)
 }
@@ -716,7 +733,7 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
 /// A closing event (Stop, Claude StopFailure, Codex Interrupt; the hook process sends one as `stop`): it applies to the newest held row of its
 /// identity, closes it if it is open (once) and, for a Stop that carries an answer, sets the answer. Claude answers a message it took up after an
 /// answer under an identity no prompt announced: such a Stop applies to the newest row if that is a further message. Without an identity, or
-/// matching no row otherwise, it does nothing; it never creates a row.
+/// matching no row otherwise, it does nothing; it never creates a row. One that matches no row by its identity is remembered for its capture.
 pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
     if paused(core) {
@@ -736,6 +753,10 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
     let mut row = tx
         .query_row("SELECT turn, closed_ms, quiet, answer, answer_spans FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3 ORDER BY turn DESC LIMIT 1", params![host, sid, rid], read)
         .optional()?;
+    // its prompt or answer may be captured yet (0091): the capture closes its row by this
+    if row.is_none() {
+        tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)", params![exclusion::stop_key(host, sid), format!("{rid} {}", ses.hook_seq)])?;
+    }
     let late = row.is_none() && ses.host == Host::Claude && answer.is_some() && !marked(&tx, host, sid, rid)?;
     if late {
         row = tx
@@ -750,13 +771,13 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
             .optional()?;
     }
     let Some((turn, closed, quiet, had, had_spans)) = row else {
-        return Ok(());
+        return tx.commit();
     };
     let closing = closed.is_none();
     // a digest that differs in its text or in its preserved spans replaces both
     let setting = answer.as_ref().filter(|a| !quiet && (a.text != had || a.spans != had_spans));
     if !closing && setting.is_none() {
-        return Ok(());
+        return tx.commit();
     }
     if closing {
         let now = policy::clock(&tx, w)?.now;

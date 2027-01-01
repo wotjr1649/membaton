@@ -4637,3 +4637,129 @@ fn a_cut_answer_ends_the_count_of_failures_when_the_daemon_stops_after_it() {
     assert_eq!((lab.outcomes(), lab.fake.inputs().len()), (vec!["cut".to_string()], 1));
     assert!(p2f2_breaker(&lab).is_none(), "{:?}", p2f2_breaker(&lab));
 }
+
+// ---- 0091 5.2: a prompt or an answer captured after the Stop of its own turn ----
+
+fn said_req(lab: &Lab, host: Host, ev: &str, sid: &str, tp: &Path, id: &str, text: &str) -> HookRequest {
+    let mut r = lab.req(host, ev, sid, tp);
+    r.rid = rid(host, id);
+    match ev {
+        "stop" => r.answer = Some(text.into()),
+        _ => r.prompt = Some(text.into()),
+    }
+    r
+}
+
+/// Runs `hooks` where the next capture is about to begin, as requests that overtake it on the write lock.
+fn before_the_capture(lab: &Lab, host: Host, hooks: Vec<HookRequest>, w: i64) {
+    let core = Arc::downgrade(&lab.core);
+    let hooks = Mutex::new(Some(hooks));
+    lab.core.summarizer.set_test_probe(Arc::new(move |at: &str| {
+        if at == "capture" {
+            let now = hooks.lock().unwrap().take();
+            for r in now.into_iter().flatten() {
+                core.upgrade().unwrap().hook_at(host, &r, w);
+            }
+        }
+    }));
+}
+
+/// The rows by age: the text and whether it is closed.
+fn held_rows(lab: &Lab) -> Vec<(String, bool)> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT prompt, closed_ms IS NOT NULL FROM turn ORDER BY turn").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn missed(lab: &Lab) -> i64 {
+    lab.n("SELECT count(*) FROM meta WHERE k LIKE 'stop_miss_%'")
+}
+
+/// Every row is closed, waits, and is summarized.
+fn closed_waiting_summarized(lab: &Lab, w: i64, sent: &[&str]) {
+    summarizer::turn::attribute(&lab.core).unwrap();
+    assert!(held_rows(lab).iter().all(|r| r.1), "{:?}", held_rows(lab));
+    assert!(lab.col("A", "pending_ms").is_some(), "the session waits for a summary");
+    assert_eq!(missed(lab), 0, "the key goes when used");
+    lab.check(w);
+    let ins = lab.fake.inputs();
+    assert!(ins.len() == 1 && sent.iter().all(|s| ins[0].contains(s)), "{ins:?}");
+    assert_eq!(lab.n("SELECT count(*) FROM turn"), 0, "{:?}", lab.outcomes());
+}
+
+#[test]
+fn a_prompt_captured_after_its_stop_is_closed_and_summarized() {
+    for host in HOSTS {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(host, "A", &tp, t);
+        before_the_capture(&lab, host, vec![said_req(&lab, host, "stop", "A", &tp, "p1", "MARK-A1")], t + 2000);
+        lab.prompt(host, "A", &tp, "p1", "MARK-P1", t + 1000);
+        assert_eq!(held_rows(&lab), [("MARK-P1".to_string(), true)], "{host:?}");
+        closed_waiting_summarized(&lab, t + 20 * MIN, &["MARK-P1"]);
+    }
+}
+
+#[test]
+fn an_answer_of_the_question_tool_and_a_further_message_captured_after_the_stop_are_closed() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-P1", t + 1000);
+    before_the_capture(&lab, Host::Claude, vec![said_req(&lab, Host::Claude, "stop", "A", &tp, "p1", "MARK-A1")], t + 3000);
+    lab.answer("A", &tp, "p1", json!([{"question": "MARK-Q", "answer": "MARK-CHOSEN", "options": []}]), t + 2000);
+    assert_eq!(held_rows(&lab).len(), 2);
+    closed_waiting_summarized(&lab, t + 20 * MIN, &["MARK-P1", "MARK-CHOSEN"]);
+    for host in HOSTS {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(host, "A", &tp, t);
+        lab.prompt(host, "A", &tp, "p1", "MARK-M1", t + 1000);
+        before_the_capture(&lab, host, vec![said_req(&lab, host, "stop", "A", &tp, "p1", "MARK-A1")], t + 3000);
+        lab.prompt(host, "A", &tp, "p1", "MARK-M2", t + 2000);
+        assert_eq!(held_rows(&lab).len(), 2, "{host:?}");
+        closed_waiting_summarized(&lab, t + 20 * MIN, &["MARK-M1", "MARK-M2"]);
+    }
+}
+
+#[test]
+fn a_stop_of_another_turn_and_an_overtaken_prompt_close_nothing() {
+    for host in HOSTS {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(host, "A", &tp, t);
+        let mut other = said_req(&lab, host, "stop", "A", &tp, "other", "");
+        other.answer = None;
+        before_the_capture(&lab, host, vec![other], t + 2000);
+        lab.prompt(host, "A", &tp, "p1", "MARK-P1", t + 1000);
+        assert_eq!((held_rows(&lab), missed(&lab)), (vec![("MARK-P1".to_string(), false)], 1), "{host:?}");
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(host, "A", &tp, t);
+        let later = vec![said_req(&lab, host, "stop", "A", &tp, "p1", "MARK-A1"), said_req(&lab, host, "prompt", "A", &tp, "p2", "MARK-P2")];
+        before_the_capture(&lab, host, later, t + 2000);
+        lab.prompt(host, "A", &tp, "p1", "MARK-P1", t + 1000);
+        assert_eq!(held_rows(&lab), [("MARK-P2".to_string(), false)], "{host:?}");
+    }
+}
+
+#[test]
+fn the_key_of_a_stop_without_a_row_goes_with_memory_off_and_with_the_sessions_prune() {
+    for gone in ["memory off", "prune"] {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(Host::Claude, "A", &tp, t);
+        lab.stop(Host::Claude, "A", &tp, "p1", None, t + 1000);
+        lab.stop(Host::Claude, "A", &tp, "p2", None, t + 2000);
+        assert_eq!(missed(&lab), 1, "the next such Stop replaces it");
+        if gone == "prune" {
+            let loaded = settings::Loaded { settings: lab.core.settings.clone(), errors: vec![], warnings: vec![] };
+            lab.sql("UPDATE session SET last_seen_ms=1");
+            policy::prune_sessions(&mut lab.core.conn(), &loaded, t + 3000, false, None).unwrap();
+            assert_eq!(lab.n("SELECT count(*) FROM session"), 0);
+        } else {
+            exclusion::turn_off(&lab.core, "claude", "A").unwrap();
+        }
+        assert_eq!(missed(&lab), 0, "{gone}");
+    }
+}
