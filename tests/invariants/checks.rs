@@ -570,6 +570,8 @@ fn database(run: &mut Run) {
 pub fn drain(run: &mut Run) {
     // the hosts end, and the work that waited after their hooks is done
     for s in 0..4 {
+        // a recorded process that ends makes the session one that counts as ended: its open turn holds no end up
+        run.l.dead[s] |= run.w.ses[s].proc.is_some();
         run.w.ses[s].proc = None;
         run.work(s);
     }
