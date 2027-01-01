@@ -1,12 +1,13 @@
 //! The events: one enum, and one function that runs an event on the product and notes in the model what it did. Numbers in an
 //! event choose among what is there when it runs, so that a sequence with events taken out still runs.
-use crate::checks::{Call, Ledger, Outcome};
+use crate::checks::{Call, Ledger, Mover, Outcome};
 use crate::model::*;
 use crate::world::*;
 use membaton::hook::HookRequest;
 use membaton::summarizer::backend::Failure;
 use membaton::{delivery, mcp, summarizer};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// What the scripted summarizer does with a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +87,28 @@ pub enum Ev {
     Folder(u8, u8),
     /// The marked folder gets a repository.
     Grow,
+    /// From now on the work that the daemon does after the session's hooks waits.
+    Defer(u8),
+    /// That work now.
+    Work(u8),
+    /// The session's hook tells its host process, which is recorded.
+    Host(u8),
+    /// That process ends; one is recorded first where none was.
+    HostEnds(u8),
+    /// The command line lists and shows everything.
+    ListAll(u8),
+    /// A purge while another program reads the database.
+    PurgeBusy(u8, u8),
 }
+
+/// The fixed refusals of a recall of another project (mcp-tools, Another project), in the contract's order.
+const REFUSALS: [&str; 5] = [
+    "not read: what the user typed in this session cannot be checked now. Do not retry; tell the user.",
+    "not read: the user has not typed that project name in this session. Ask the user to type it if they want that project searched; a name in a paste, a tool result or a chosen option does not count.",
+    "that is this session's own project: leave `project` out",
+    "not read: several open projects with memory have that name. Ask the user which one; `membaton project close` in the folders of the others leaves one.",
+    "not read: no other open project of that name holds memory",
+];
 
 pub const POINTS: [&str; 5] = ["snapshot", "prepared", "attempt", "replied", "apply"];
 
@@ -112,11 +134,39 @@ pub struct Run {
     of_turn: [std::collections::BTreeSet<usize>; 4],
     /// The holds that the replies of a run under way added: (mark, place, lifetime).
     stored: Vec<(usize, usize, i64)>,
+    /// The sessions whose after-hook work waits, and what of it waits: the attribution, the Stop's work.
+    defer: [bool; 4],
+    waiting: [(bool, bool); 4],
+    /// The rows' works as the call under way took them.
+    snapshot: BTreeMap<(usize, i64), Option<i64>>,
+    /// The project of the last call.
+    last_project: usize,
+    /// The sessions that began a work by `handoff_edit`.
+    began: [bool; 4],
+    /// Another program reads the database.
+    reading: bool,
 }
 
 impl Run {
     pub fn new(git: bool) -> Run {
-        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new() }
+        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new(), defer: [false; 4], waiting: [(false, false); 4], snapshot: BTreeMap::new(), last_project: 0, began: [false; 4], reading: false }
+    }
+
+    /// An event that was refused or found nothing to do: counted, so that one which never takes effect is seen.
+    fn no(&mut self, why: impl std::fmt::Display) {
+        // numbers differ from sequence to sequence
+        let why: String = why.to_string().chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).take(70).collect();
+        self.m.stats.add(format!("nothing: {why}"));
+    }
+
+    fn admin(&mut self, op: &str, cwd: usize, body: Value) -> Option<Value> {
+        match self.w.admin(op, cwd, body) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.no(format!("{op} refused: {e}"));
+                None
+            }
+        }
     }
 
     fn project(&self, s: usize) -> usize {
@@ -147,7 +197,33 @@ impl Run {
             self.w.ses[s].block = Some(r.output.clone());
             self.w.ses[s].ack = Some((r.seq, r.doc));
         }
-        summarizer::turn::attribute_at(&self.w.core, self.w.w).unwrap();
+        if self.defer[s] {
+            self.waiting[s].0 = true;
+        } else {
+            summarizer::turn::attribute_at(&self.w.core, self.w.w).unwrap();
+        }
+    }
+
+    /// The work after the hooks of `s` that waited.
+    pub fn work(&mut self, s: usize) {
+        let (attribute, stop) = std::mem::take(&mut self.waiting[s]);
+        self.defer[s] = false;
+        if attribute {
+            summarizer::turn::attribute_at(&self.w.core, self.w.w).unwrap();
+        }
+        if stop {
+            self.stop_work(s);
+        }
+        if attribute || stop {
+            self.m.stats.add("state: work after a hook run later");
+        }
+    }
+
+    /// A Stop, which prints nothing.
+    fn check_silent(&mut self, output: &str) {
+        if !output.is_empty() {
+            self.m.fail("stop", format!("a Stop printed: {output}"));
+        }
     }
 
     /// Notes that a hook of `s` gave a lost block once more.
@@ -157,7 +233,7 @@ impl Run {
         if again == 0 {
             return;
         }
-        if self.forgets > *forgets {
+        if self.forgets > *forgets && block.iter().any(|&m| self.m.holds[m].iter().any(|h| h.kind == Kind::Item && h.gone)) {
             self.m.stats.add("state: a block sent again after a forget");
         }
         let now = self.m.clock.now;
@@ -170,6 +246,9 @@ impl Run {
     /// A text given to session `s`: checked, and the items in it are shown to it from now on.
     pub fn shown(&mut self, s: usize, project: usize, other: Option<usize>, chan: Chan, what: &str, text: &str) {
         self.m.served(project, other, chan, what, text);
+        if text.contains("\" is another project with stored memory") {
+            self.m.stats.add("exception: the line on another project");
+        }
         // a session is given an item where the item itself stands, not where a document's entry or a turn says its words (storage,
         // forget: the sessions that wrote a row or have an `item_shown` row)
         let given: std::collections::BTreeSet<usize> = text
@@ -216,9 +295,12 @@ impl Run {
         self.forgot_at[project] = self.forgets;
         let words: Vec<usize> = self.m.chains[c].rows.iter().map(|r| r.word).collect();
         // no result of a summary sent before the forget, with such text in its input, is applied (R1)
+        if !self.out.is_empty() {
+            self.m.stats.add("state: a forget during a call");
+        }
         for (input, answer) in self.out.clone() {
             if words.iter().any(|w| input.contains(w)) {
-                self.m.stats.add("state: a forget during a call");
+                self.m.stats.add("a forget of a text that a call holds");
                 for a in answer {
                     self.m.holds[a] = Vec::new();
                     self.m.hold(a, project, Kind::Barred, None, None);
@@ -258,6 +340,9 @@ impl Run {
         let text = match &r {
             Ok(t) | Err(t) => t.clone(),
         };
+        if let Err(e) = &r {
+            self.no(format!("{what} refused: {e}"));
+        }
         let p = self.of(s);
         // what the call gave is judged at the time it began with, and what comes after at the time it moved to
         self.shown(s, p, other, chan, what, &text);
@@ -273,7 +358,26 @@ impl Run {
 
     pub fn run(&mut self, ev: &Ev) {
         self.read_clock();
-        self.l.hook_close = matches!(ev, Ev::Start(..) | Ev::Prompt(..) | Ev::More(_) | Ev::Answer(_) | Ev::Stop(..) | Ev::StopFirst(_) | Ev::AnswerAfterStop(_) | Ev::Move(_) | Ev::Foreign(_) | Ev::LateAnswer(_));
+        // the session whose hook this is, if a hook: its closes are at this time
+        let hooked = match ev {
+            Ev::Start(s, _) | Ev::Prompt(s, _) | Ev::More(s) | Ev::Answer(s) | Ev::Stop(s, _) | Ev::StopFirst(s) | Ev::AnswerAfterStop(s) | Ev::Move(s) | Ev::Foreign(s) | Ev::LateAnswer(s) | Ev::Off(s) | Ev::KillInHook(s) | Ev::Host(s) | Ev::HostEnds(s) => Some(*s as usize),
+            _ => None,
+        };
+        if let Some(s) = hooked
+            && std::mem::take(&mut self.w.ses[s].ended)
+        {
+            // a session whose host ended goes on in a new process
+            self.w.start_host(s);
+        }
+        self.l.mover = match ev {
+            Ev::Edit(s, ..) => Mover::Edit(*s as usize),
+            Ev::Summ(..) | Ev::Kill(_) => Mover::Summary,
+            Ev::Tick | Ev::Prune => Mover::Prune,
+            _ if hooked.is_some() => Mover::Hook,
+            _ => Mover::Fixed,
+        };
+        self.l.hooked = hooked.filter(|_| !matches!(ev, Ev::Host(_) | Ev::HostEnds(_)));
+        let unbound: Option<usize> = hooked.filter(|&s| self.w.session(s).is_none_or(|x| self.w.work_of(x.host, &x.session_id).is_none()));
         match ev {
             Ev::Start(s, source) => {
                 let s = *s as usize;
@@ -333,7 +437,7 @@ impl Run {
             }
             Ev::More(s) => {
                 let s = *s as usize;
-                let Some(n) = self.w.ses[s].turn else { return };
+                let Some(n) = self.w.ses[s].turn else { return self.no("more: no open turn") };
                 let (mark, t) = self.text("further");
                 self.turn_mark(mark, self.of(s));
                 let mut r = self.w.req(s, "prompt");
@@ -350,9 +454,9 @@ impl Run {
             }
             Ev::Answer(s) => {
                 let s = *s as usize;
-                let Some(n) = self.w.ses[s].turn else { return };
+                let Some(n) = self.w.ses[s].turn else { return self.no("answer: no open turn") };
                 if self.w.ses[s].host != membaton::scope::Host::Claude {
-                    return;
+                    return self.no("answer: not Claude");
                 }
                 let (mark, r) = self.answer_req(s, n);
                 let a = self.w.hook(s, &r);
@@ -362,9 +466,9 @@ impl Run {
             }
             Ev::AnswerAfterStop(s) => {
                 let s = *s as usize;
-                let Some(n) = self.w.ses[s].turn else { return };
+                let Some(n) = self.w.ses[s].turn else { return self.no("answer after stop: no open turn") };
                 if self.w.ses[s].host != membaton::scope::Host::Claude || !self.registered(s) {
-                    return;
+                    return self.no("answer after stop: not Claude or not registered");
                 }
                 let (_, r) = self.answer_req(s, n);
                 let (stop, said) = self.stop_req(s, n, true);
@@ -375,14 +479,16 @@ impl Run {
                 let host = self.w.ses[s].host;
                 let at = self.w.w;
                 let mut done = false;
+                let mut printed = String::new();
                 let (core, port) = self.w.wires();
                 let out = stepped(core, port, move |c| c.hook_at(host, &r, at), |m| {
                     if matches!(&m, Msg::Probe(p) if p == "capture") && !done {
                         done = true;
-                        self.w.hook(s, &stop);
+                        printed = self.w.hook(s, &stop).output;
                     }
                     Rep::Go
                 });
+                self.check_silent(&printed);
                 if done {
                     self.m.stats.add("state: an answer captured after the Stop of its turn");
                     self.closes(s);
@@ -394,13 +500,14 @@ impl Run {
             }
             Ev::Stop(s, answer) => {
                 let s = *s as usize;
-                let Some(n) = self.w.ses[s].turn.take() else { return };
+                let Some(n) = self.w.ses[s].turn.take() else { return self.no("stop: no open turn") };
                 self.stopped[s] = Some(n);
                 let (r, said) = self.stop_req(s, n, *answer);
                 if let Some(a) = &said {
                     self.w.said(s, a);
                 }
                 let a = self.w.hook(s, &r);
+                self.check_silent(&a.output);
                 self.closes(s);
                 self.after_hook(s, a);
                 self.after_stop(s);
@@ -433,7 +540,7 @@ impl Run {
                     return;
                 }
                 let (p, now) = (self.of(s), self.m.clock.now);
-                let Some(c) = self.pick_chain(*pick, |c| c.project == p && !c.user && !c.standing && c.live(now)) else { return };
+                let Some(c) = self.pick_chain(*pick, |c| c.project == p && !c.user && !c.standing && c.live(now)) else { return self.no("forget: no live agent item") };
                 let id = self.m.chains[c].head().id;
                 let r = self.call_tool(s, "memory_forget", None, Chan::Shown, move |core, ses, clock| mcp::memory_forget_call(core, ses, serde_json::from_value(json!({"id": id})).unwrap(), clock));
                 if let Some(Ok(t)) = r {
@@ -457,7 +564,7 @@ impl Run {
                     body["topic"] = json!(self.m.chains[c].topic);
                     body["kind"] = json!(self.m.chains[c].kind);
                 }
-                if let Ok(v) = self.w.admin("item-add", cwd, body) {
+                if let Some(v) = self.admin("item-add", cwd, body) {
                     let id = v["id"].as_i64().unwrap();
                     let topic = v["topic"].as_str().map(str::to_string);
                     self.m.wrote(replace, p, id, mark, ["fact", "decision", "lesson"][*pick as usize % 3], topic, true, false, None);
@@ -466,15 +573,15 @@ impl Run {
             Ev::CliForget(cwd, pick) => {
                 let cwd = *cwd as usize % 4;
                 let p = self.w.project_of(cwd);
-                let Some(c) = self.pick_chain(*pick, |c| c.project == p && c.forgot.is_none() && !c.purged) else { return };
+                let Some(c) = self.pick_chain(*pick, |c| c.project == p && c.forgot.is_none() && !c.purged) else { return self.no("cli forget: no item") };
                 let id = self.m.chains[c].head().id;
-                if let Ok(v) = self.w.admin("forget", cwd, json!({"id": id})) {
+                if let Some(v) = self.admin("forget", cwd, json!({"id": id})) {
                     self.forget_consumes(c);
                     self.forgot(c, v["root_id"].as_i64().unwrap());
                 }
             }
             Ev::Restore(pick) => {
-                let Some(c) = self.pick_chain(*pick, |c| c.forgot.is_some() && !c.purged) else { return };
+                let Some(c) = self.pick_chain(*pick, |c| c.forgot.is_some() && !c.purged) else { return self.no("restore: nothing forgotten") };
                 let (p, root, end) = (self.m.chains[c].project, self.m.chains[c].root, self.m.chains[c].forgot.unwrap().1);
                 let cwd = [0, 2, 3][p];
                 let late = self.m.clock.now >= end;
@@ -486,33 +593,54 @@ impl Run {
                         self.m.restored(c);
                     }
                     Err(_) if late => self.m.stats.add("state: a restore after the grace"),
-                    Err(_) => {}
+                    Err(e) => self.no(format!("restore refused: {e}"))
                 }
             }
             Ev::Purge(cwd, pick) => self.purge(*cwd as usize % 4, *pick),
             Ev::Close(cwd, close) => {
                 let cwd = *cwd as usize % 4;
-                if self.w.admin("project-reads", cwd, json!({"action": if *close { "close" } else { "open" }})).is_ok() {
+                if self.admin("project-reads", cwd, json!({"action": if *close { "close" } else { "open" }})).is_some() {
                     self.m.closed[self.w.project_of(cwd)] = *close;
                 }
             }
             Ev::HandoffEnd(cwd) => {
-                if self.w.admin("handoff-work", *cwd as usize % 4, json!({"action": "end"})).is_ok() {
-                    self.m.stats.add("user ended a work");
-                    self.l.causes.ended = true;
+                let cwd = *cwd as usize % 4;
+                // the user ends a work that `handoff list` names in this folder: the first that the command takes
+                let ids = self.w.works();
+                for id in ids {
+                    if self.l.ended.iter().any(|e| e.0 == id) {
+                        continue;
+                    }
+                    if self.w.admin("handoff-work", cwd, json!({"action": "end", "work": id})).is_ok() {
+                        self.m.stats.add("user ended a work");
+                        self.l.ended.push((id, self.m.clock.now));
+                        return;
+                    }
                 }
+                self.no("handoff end: no work of this project");
             }
-            Ev::HandoffRestore(cwd) => drop(self.w.admin("handoff-work", *cwd as usize % 4, json!({"action": "restore"}))),
+            Ev::HandoffRestore(cwd) => {
+                let cwd = *cwd as usize % 4;
+                for i in 0..self.l.ended.len() {
+                    let id = self.l.ended[i].0;
+                    if self.w.admin("handoff-work", cwd, json!({"action": "restore", "work": id})).is_ok() {
+                        self.l.ended.remove(i);
+                        self.m.stats.add("a work restored");
+                        return;
+                    }
+                }
+                self.no("handoff restore: no ended work of this project");
+            }
             Ev::Clear(cwd) => {
                 let cwd = *cwd as usize % 4;
-                if self.w.admin("handoff-clear", cwd, json!({})).is_ok() {
+                if self.admin("handoff-clear", cwd, json!({})).is_some() {
                     self.l.causes.cleared = Some(self.w.worktree(cwd));
                 }
             }
             Ev::Edit(s, mode, pick) => self.edit(*s as usize, *mode % 6, *pick),
             Ev::Check(s, there) => {
                 let s = *s as usize;
-                let Some(block) = self.w.ses[s].block.clone() else { return };
+                let Some(block) = self.w.ses[s].block.clone() else { return self.no("check: no block") };
                 if *there {
                     self.w.delivered(s, &block);
                 } else {
@@ -522,12 +650,14 @@ impl Run {
             }
             Ev::Ack(s) => {
                 let s = *s as usize;
-                let Some((seq, doc)) = self.w.ses[s].ack.take() else { return };
-                if seq.is_some() || doc.is_some() {
-                    let mut r = self.w.req(s, "ack");
-                    (r.seq, r.doc) = (seq, doc);
-                    self.w.hook(s, &r);
+                let Some((seq, doc)) = self.w.ses[s].ack.take() else { return self.no("ack: nothing to acknowledge") };
+                if seq.is_none() && doc.is_none() {
+                    return self.no("ack: nothing to acknowledge");
                 }
+                let mut r = self.w.req(s, "ack");
+                (r.seq, r.doc) = (seq, doc);
+                let a = self.w.hook(s, &r);
+                self.shown(s, self.of(s), None, Chan::Shown, "the answer to an ack", &a.output);
             }
             Ev::Move(s) => {
                 let s = *s as usize;
@@ -536,6 +666,8 @@ impl Run {
                     self.w.ses[s].cwd = 1 - self.w.ses[s].cwd;
                     self.prompt(s, 0, None);
                     self.m.stats.add("state: a hook from another worktree");
+                } else {
+                    self.no("move: a project with one worktree");
                 }
             }
             Ev::Foreign(s) => {
@@ -557,7 +689,12 @@ impl Run {
                 r.off = true;
                 let a = self.w.hook(s, &r);
                 if a.excluded {
+                    if !self.out.is_empty() {
+                        self.m.stats.add("state: memory off during a call");
+                    }
                     self.switched_off(s);
+                } else {
+                    self.no("memory off: not confirmed");
                 }
                 self.after_hook(s, a);
             }
@@ -591,7 +728,7 @@ impl Run {
                 if self.m.clock.pending() {
                     self.m.clock.accept(self.w.w);
                 }
-                self.w.admin("prune", 0, json!({})).ok();
+                self.admin("prune", 0, json!({}));
             }
             Ev::Restart => self.w.restart(),
             Ev::Kill(point) => {
@@ -611,7 +748,9 @@ impl Run {
             Ev::Folder(s, cwd) => {
                 let s = *s as usize;
                 // before its first hook: a session's project is that of its registration
-                if self.m.sessions[s].project.is_none() {
+                if self.m.sessions[s].project.is_some() {
+                    self.no("folder: the session is registered");
+                } else {
                     let cwd = *cwd as usize % 5;
                     if cwd == GROWS {
                         std::fs::create_dir_all(self.w.grows()).unwrap();
@@ -624,16 +763,80 @@ impl Run {
                 if self.w.git && !self.w.grown && self.w.grows().is_dir() {
                     crate::common::new_repo(&self.w.grows());
                     self.w.grown = true;
+                } else {
+                    self.no("grow: no marked folder, or grown");
                 }
             }
             Ev::LateAnswer(s) => {
                 let s = *s as usize;
-                let Some(n) = self.stopped[s] else { return };
-                let (r, _) = self.stop_req(s, n, true);
+                let Some(n) = self.stopped[s] else { return self.no("late answer: no stopped turn") };
+                let (r, said) = self.stop_req(s, n, true);
                 let a = self.w.hook(s, &r);
+                self.check_silent(&a.output);
                 self.after_hook(s, a);
-                self.m.stats.add("state: an answer late");
+                // counted where the held row took it
+                let word = said.map(|t| word(*marks(&t).iter().next().unwrap())).unwrap_or_default();
+                let took: i64 = self.w.core.conn().query_row("SELECT count(*) FROM turn WHERE instr(coalesce(answer,''), ?1)", [&word], |r| r.get(0)).unwrap();
+                if took > 0 {
+                    self.m.stats.add("state: an answer late");
+                }
             }
+            Ev::Defer(s) => self.defer[*s as usize] = true,
+            Ev::Work(s) => self.work(*s as usize),
+            Ev::Host(s) => self.host(*s as usize),
+            Ev::HostEnds(s) => {
+                let s = *s as usize;
+                if self.w.ses[s].proc.is_none() {
+                    self.host(s);
+                }
+                self.w.ses[s].proc = None;
+                self.w.ses[s].ended = true;
+                self.w.ses[s].turn = None;
+                self.m.stats.add("a host process ended");
+            }
+            Ev::ListAll(cwd) => {
+                let cwd = *cwd as usize % 4;
+                let list = self.admin("list", cwd, json!({"all": true})).map(|v| v.to_string()).unwrap_or_default();
+                // user output, which the rules do not speak of
+                if self.m.gone_marks().iter().any(|&m| list.contains(&crate::model::word(m))) {
+                    self.m.stats.add("exception: list --all gives a forgotten text to the user");
+                }
+            }
+            Ev::PurgeBusy(cwd, pick) => {
+                let other = rusqlite::Connection::open(self.w.db()).unwrap();
+                other.execute_batch("BEGIN; SELECT count(*) FROM memory;").unwrap();
+                self.reading = true;
+                self.purge(*cwd as usize % 4, *pick);
+                self.reading = false;
+                other.execute_batch("COMMIT").unwrap();
+            }
+        }
+        if let Some(s) = unbound {
+            self.bound_by_a_hook(s);
+        }
+    }
+
+    fn host(&mut self, s: usize) {
+        self.w.start_host(s);
+        let mut r = self.w.req(s, "session-start");
+        r.source = Some("resume".into());
+        self.w.record(s, &[]);
+        let a = self.w.hook(s, &r);
+        self.register(s);
+        self.after_hook(s, a);
+    }
+
+    /// A hook that bound the session to the only work of its worktree gave its turns without a work that work (scope-session, which
+    /// work, 3).
+    fn bound_by_a_hook(&mut self, s: usize) {
+        let Some(ses) = self.w.session(s) else { return };
+        let Some(work) = self.w.work_of(ses.host, &ses.session_id) else { return };
+        let conn = self.w.core.conn();
+        let only: bool = conn.query_row("SELECT count(*)=1 AND max(id)=?2 AND max(coalesce(ended_ms, done_ms)) IS NULL FROM handoff WHERE worktree_id=?1", (&ses.worktree_id, work), |r| r.get(0)).unwrap();
+        let left: i64 = conn.query_row("SELECT count(*) FROM turn WHERE host=?1 AND session_id=?2 AND worktree_id=?3 AND work_id IS NULL", (ses.host.as_str(), &ses.session_id, &ses.worktree_id), |r| r.get(0)).unwrap();
+        drop(conn);
+        if only && left > 0 && !self.m.sessions[s].off {
+            self.m.fail("work", format!("s{s} was bound to the only work {work} of its worktree and {left} of its turns still have none"));
         }
     }
 
@@ -647,6 +850,7 @@ impl Run {
         self.m.sessions[s].off = true;
         self.l.causes.off = Some(s);
         self.w.ses[s].turn = None;
+        self.waiting[s] = (false, false);
         self.register(s);
     }
 
@@ -657,7 +861,11 @@ impl Run {
         self.of_turn[s] = [mark].into();
         let p = self.of(s);
         self.turn_mark(mark, p);
-        match flavor % 5 {
+        // an item's words that the prompt says: they stand in its row, where one is made
+        let mut said = None;
+        match flavor % 6 {
+            // nothing that a summary could take: the row that it makes has no eligible text
+            5 => text = "[Request interrupted by user]".into(),
             1 => {
                 text.push_str(" about beta today");
                 self.m.sessions[s].typed.insert("beta");
@@ -670,13 +878,13 @@ impl Run {
                 if let Some(c) = self.pick_chain(n as u8, |c| c.project == p) {
                     let w = self.m.chains[c].head().word;
                     text.push_str(&format!(" and {} title once more", word(w)));
-                    self.m.hold(w, p, Kind::Turn, None, None);
+                    said = Some(w);
                 }
             }
             4 => {
                 if let Some(&w) = self.m.sessions[s].read.iter().next() {
                     text.push_str(&format!(" and {} as read", word(w)));
-                    self.m.hold(w, p, Kind::Turn, None, None);
+                    said = Some(w);
                 }
             }
             _ => {}
@@ -689,11 +897,20 @@ impl Run {
         let a = match stop_at {
             None => {
                 let a = self.w.hook(s, &r);
-                self.expect_row(s, mark);
+                if flavor % 6 != 5 {
+                    self.expect_row(s, mark);
+                }
+                if let Some(w) = said
+                    && self.registered(s)
+                    && self.l.backends
+                {
+                    self.m.hold(w, p, Kind::Turn, None, None);
+                }
                 a
             }
             Some(point) => {
                 let (stop, _) = self.stop_req(s, n, true);
+                let mut printed = String::new();
                 let host = self.w.ses[s].host;
                 let at = self.w.w;
                 let mut done = false;
@@ -702,10 +919,11 @@ impl Run {
                 let a = stepped(core, port, move |c| c.hook_at(host, &r, at), |m| {
                     if matches!(&m, Msg::Probe(p) if *p == point) && !done {
                         done = true;
-                        self.w.hook(s, &stop);
+                        printed = self.w.hook(s, &stop).output;
                     }
                     Rep::Go
                 });
+                self.check_silent(&printed);
                 if done && self.registered(s) {
                     self.m.stats.add("state: a prompt captured after the Stop of its turn");
                     self.expect_row(s, mark);
@@ -758,6 +976,14 @@ impl Run {
     }
 
     fn after_stop(&mut self, s: usize) {
+        if self.defer[s] {
+            self.waiting[s].1 = true;
+        } else {
+            self.stop_work(s);
+        }
+    }
+
+    fn stop_work(&mut self, s: usize) {
         let (host, id) = (self.w.ses[s].host, self.w.ses[s].id.clone());
         summarizer::stop_read_at(&self.w.core, host, &id, self.w.w).unwrap();
         summarizer::judge_session_at(&self.w.core, host, &id, self.w.w).unwrap();
@@ -796,7 +1022,7 @@ impl Run {
 
     fn read_other(&mut self, s: usize) {
         if !self.registered(s) {
-            return;
+            return self.no("read other: not registered");
         }
         let p = self.of(s);
         let name = if NAMES[p] == "alpha" { "beta" } else { "alpha" };
@@ -813,17 +1039,19 @@ impl Run {
         if self.m.sessions[s].typed.contains(NAMES[p]) {
             self.m.stats.add("state: the session's own name typed");
             let own = NAMES[p];
-            self.call_tool(s, "memory_recall of the own name", None, Chan::Shown, move |c, ses, clock| mcp::memory_recall_call(c, ses, serde_json::from_value(json!({"project": own})).unwrap(), clock));
+            let r = self.call_tool(s, "memory_recall of the own name", None, Chan::Shown, move |c, ses, clock| mcp::memory_recall_call(c, ses, serde_json::from_value(json!({"project": own})).unwrap(), clock));
+            self.refused_in_fixed_words(r.as_ref());
         }
         let other = named.iter().copied().find(|&q| self.may_read(s, q));
         let r = self.call_tool(s, "memory_recall of another project", other, Chan::Shown, move |c, ses, clock| mcp::memory_recall_call(c, ses, serde_json::from_value(json!({"project": name, "limit": 10})).unwrap(), clock));
         if other.is_some() && matches!(r, Some(Ok(_))) {
             self.m.stats.add("exception: memory_recall of another project");
         }
-        if let Some(Ok(t)) = r
-            && other.is_none()
-        {
-            self.m.fail("R2", format!("a recall of project {name} was answered without its conditions: {t}"));
+        if other.is_none() {
+            if let Some(Ok(t)) = &r {
+                self.m.fail("R2", format!("a recall of project {name} was answered without its conditions: {t}"));
+            }
+            self.refused_in_fixed_words(r.as_ref());
         }
         // and one of its ids
         if let Some(q) = other
@@ -834,9 +1062,18 @@ impl Run {
         }
     }
 
+    /// A refused recall of another project is one of the fixed refusals (R2).
+    fn refused_in_fixed_words(&mut self, r: Option<&Result<String, String>>) {
+        if let Some(Err(e)) = r
+            && !REFUSALS.contains(&e.as_str())
+        {
+            self.m.fail("R2", format!("a recall of another project was refused in other words than the fixed ones: {e}"));
+        }
+    }
+
     fn upsert(&mut self, s: usize, mode: u8, pick: u8) {
         if !self.registered(s) {
-            return;
+            return self.no("upsert: not registered");
         }
         let (p, now) = (self.of(s), self.m.clock.now);
         let mut mark = self.m.new_mark();
@@ -846,7 +1083,7 @@ impl Run {
         let mut on = None;
         match mode {
             1 => {
-                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.live(now) && !c.standing) else { return };
+                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.live(now) && !c.standing) else { return self.no("upsert by id: no live item") };
                 args["id"] = json!(self.m.chains[c].head().id);
                 kind = self.m.chains[c].kind;
                 topic = self.m.chains[c].topic.clone();
@@ -854,13 +1091,13 @@ impl Run {
             }
             2 => {
                 // the words of a forgotten item once more
-                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.forgot.is_some()) else { return };
+                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.forgot.is_some()) else { return self.no("upsert the same words: nothing forgotten") };
                 mark = self.m.chains[c].head().word;
                 kind = self.m.chains[c].kind;
                 topic = self.m.chains[c].topic.clone();
             }
             4 => {
-                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.live(now) && c.topic.is_some() && !c.standing) else { return };
+                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.live(now) && c.topic.is_some() && !c.standing) else { return self.no("upsert by topic: no topic") };
                 kind = self.m.chains[c].kind;
                 topic = self.m.chains[c].topic.clone();
                 on = Some(c);
@@ -870,8 +1107,8 @@ impl Run {
         if mode == 3 {
             kind = "preference";
             topic = Some(format!("t-{mark}"));
+            // the words reach the product only as the quote of the call
             let quote = format!("{} always stays so", word(mark));
-            self.m.hold(mark, p, Kind::Turn, None, None);
             self.w.typed(s, &quote);
             args["standing"] = json!(true);
             args["user_quote"] = json!(quote);
@@ -904,9 +1141,18 @@ impl Run {
             self.m.stats.add("exception: the same words written anew after the tombstone's life");
         }
         if v["unchanged"] == true {
+            // only the same words by id or topic could leave an item as it was, and these are new
+            self.m.fail("driver", format!("a write of new words changed nothing: {t}"));
             return;
         }
-        let standing = v["standing"] == true;
+        // only the call that asks for it can store a standing preference, and that one only with its quote verified
+        if mode != 3 && v["standing"] == true {
+            self.m.fail("R4", format!("a write that did not ask for a standing preference stored one: {t}"));
+        }
+        let standing = mode == 3 && v["standing"] == true;
+        if mode == 3 {
+            self.m.stats.add(if standing { "a standing write" } else { "a standing write stored as ordinary" });
+        }
         let c = self.m.wrote(on, p, id, mark, kind, topic, false, standing, Some(s));
         // the answer's expiry may not outlast the contract's
         if let (Some(e), Some(mine), None) = (v["expires_ms"].as_i64(), self.m.chains[c].head().expires, v.get("conflicts_with"))
@@ -918,17 +1164,18 @@ impl Run {
 
     fn retire(&mut self, s: usize, pick: u8) {
         if !self.registered(s) {
-            return;
+            return self.no("retire: not registered");
         }
         let (p, now) = (self.of(s), self.m.clock.now);
-        let Some(c) = self.pick_chain(pick, |c| c.project == p && c.kind == "decision" && !c.user && !c.standing && c.live(now)) else { return };
+        let Some(c) = self.pick_chain(pick, |c| c.project == p && c.kind == "decision" && !c.user && !c.standing && c.live(now)) else { return self.no("retire: no live agent decision") };
         let (id, w) = (self.m.chains[c].head().id, self.m.chains[c].head().word);
         let quote = format!("{} retire it now", word(w));
         self.w.typed(s, &quote);
-        self.m.hold(w, p, Kind::Turn, None, None);
         // the pair is read by an id of the chain, as an agent does before it retires
         let head = self.w.session(s).and_then(|ses| mcp::memory_get_call(&self.w.core, &ses, id, &|| self.w.w).ok());
-        let Some(head) = head.and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+        let Some(text) = head else { return self.no("retire: the read was refused") };
+        self.shown(s, p, None, Chan::Get, "memory_get before a retire", &text);
+        let Ok(head) = serde_json::from_str::<Value>(&text) else { return self.no("retire: the read is no item") };
         let args = json!({"id": id, "retire": true, "user_quote": quote, "expected_revision": head["current_revision"], "expected_state": head["current_state"]});
         self.m.chains[c].seen_by.insert(s);
         if let Some(Ok(_)) = self.call_tool(s, "memory_forget retire", None, Chan::Shown, move |core, ses, clock| mcp::memory_forget_call(core, ses, serde_json::from_value(args).unwrap(), clock)) {
@@ -939,11 +1186,11 @@ impl Run {
 
     fn purge(&mut self, cwd: usize, pick: u8) {
         let p = self.w.project_of(cwd);
-        let Some(c) = self.pick_chain(pick, |c| c.project == p && !c.purged) else { return };
+        let Some(c) = self.pick_chain(pick, |c| c.project == p && !c.purged) else { return self.no("purge: no item") };
         let id = self.m.chains[c].head().id;
-        let Ok(plan) = self.w.admin("purge-plan", cwd, json!({"id": id})) else { return };
+        let Some(plan) = self.admin("purge-plan", cwd, json!({"id": id})) else { return };
         let planned: Vec<&Value> = plan["rows"].as_array().unwrap().iter().map(|r| &r["id"]).collect();
-        let Ok(v) = self.w.admin("purge", cwd, json!({"id": id, "planned": planned, "planned_documents": plan["documents"]})) else { return };
+        let Some(v) = self.admin("purge", cwd, json!({"id": id, "planned": planned, "planned_documents": plan["documents"]})) else { return };
         if self.l.rows.iter().any(|(k, r)| self.of(k.0) == p && !r.closed) {
             self.m.stats.add("state: a purge with a turn open");
         }
@@ -959,13 +1206,21 @@ impl Run {
         if v["complete"] == false {
             self.m.stats.add("exception: a purge whose cleanup is incomplete");
         }
+        let complete = v["complete"] != false;
+        // the rules except a cleanup that says it is incomplete, which only another program's read can make it: else every purge is checked
+        if !complete && !self.reading {
+            self.m.fail("R1", format!("a purge says that its cleanup is incomplete with no other reader: {v}"));
+        }
         let words: Vec<usize> = self.m.chains[c].rows.iter().map(|r| r.word).collect();
-        self.l.purged.push((p, words));
+        // the rules speak of a purge whose cleanup is done
+        if complete {
+            self.l.purged.push((p, words));
+        }
     }
 
     fn edit(&mut self, s: usize, mode: u8, pick: u8) {
         if !self.registered(s) {
-            return;
+            return self.no("edit: not registered");
         }
         let (p, now) = (self.of(s), self.m.clock.now);
         let section = ["changed", "agreed", "tried", "open", "next"][pick as usize % 5];
@@ -973,12 +1228,12 @@ impl Run {
         // (mark, kind, the chain it records)
         let (mark, kind, chain, text) = match mode {
             1 => {
-                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.live(now)) else { return };
+                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.live(now)) else { return self.no("edit naming an item: no live item") };
                 let (mark, t) = self.text("noted");
                 (mark, Kind::Entry, Some(c), format!("mem:{} {t}", self.m.chains[c].head().id))
             }
             2 => {
-                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.live(now)) else { return };
+                let Some(c) = self.pick_chain(pick, |c| c.project == p && c.live(now)) else { return self.no("edit with a title: no live item") };
                 let w = self.m.chains[c].head().word;
                 (w, Kind::Entry, Some(c), format!("{} title", word(w)))
             }
@@ -988,7 +1243,7 @@ impl Run {
                 let w = match (pick % 2, read) {
                     (0, Some(w)) => w,
                     _ => {
-                        let Some(c) = self.pick_chain(pick, |c| c.project == p) else { return };
+                        let Some(c) = self.pick_chain(pick, |c| c.project == p) else { return self.no("edit with other words: no item") };
                         self.m.chains[c].head().word
                     }
                 };
@@ -1006,11 +1261,15 @@ impl Run {
             args["goal"] = json!(t);
             self.m.hold(g, p, Kind::Copy, Some(now + R_CHECKPOINT), None);
         }
+        let mut named = None;
         if mode == 5 {
-            let id: Option<i64> = self.w.core.conn().query_row("SELECT id FROM handoff ORDER BY id LIMIT 1 OFFSET ?1", [pick as i64 % 3], |r| r.get(0)).ok();
-            let Some(id) = id else { return };
+            let ids = self.w.works();
+            let Some(&id) = ids.get(pick as usize % 3) else { return self.no("edit of another work: no such work") };
             args["work"] = json!(id);
+            named = Some(id);
         }
+        // the open turns of the session before, with their works
+        let open = self.open_turns(s);
         // the answer holds the entry it just stored: held before it is judged
         self.m.hold(mark, p, if kind == Kind::Entry { Kind::Entry } else { Kind::Copy }, Some(now + R_CHECKPOINT), chain);
         let r = self.call_tool(s, "handoff_edit", None, Chan::Shown, move |c, ses, clock| mcp::handoff_edit_call(c, ses, serde_json::from_value(args).unwrap(), clock));
@@ -1018,6 +1277,23 @@ impl Run {
             Some(Ok(_)) => {
                 if let Some(c) = chain {
                     self.m.chains[c].seen_by.insert(s);
+                }
+                // a binding moves the session's open turn (mcp-tools, Which work)
+                if mode == 4 {
+                    self.began[s] = true;
+                }
+                if mode == 4 || mode == 5 {
+                    let after = self.open_turns(s);
+                    for (turn, work) in after {
+                        let before = open.iter().find(|x| x.0 == turn).and_then(|x| x.1);
+                        let moved = match named {
+                            Some(id) => work == Some(id),
+                            None => work.is_some() && work != before,
+                        };
+                        if !moved && open.iter().any(|x| x.0 == turn) {
+                            self.m.fail("work", format!("handoff_edit of s{s} with work {named:?} left its open turn {turn} on work {work:?}, as before {before:?}"));
+                        }
+                    }
                 }
             }
             _ => {
@@ -1050,7 +1326,7 @@ impl Run {
             }
         }
         edges.push((self.w.w + DAY, "the day of the jump rule"));
-        edges.retain(|e| e.0 > now + 1);
+        edges.retain(|e| e.0 + delta as i64 > now);
         edges.sort();
         edges.dedup();
         let kinds = ["an expiry", "the end of a grace", "the deadline of a restore", "the 24 hours", "retention", "the day of the jump rule"];
@@ -1065,6 +1341,14 @@ impl Run {
         }]));
     }
 
+    /// The open turns of `s` in the worktree it is in: number and work.
+    fn open_turns(&self, s: usize) -> Vec<(i64, Option<i64>)> {
+        let Some(ses) = self.w.session(s) else { return Vec::new() };
+        let conn = self.w.core.conn();
+        let mut st = conn.prepare("SELECT turn, work_id FROM turn WHERE host=?1 AND session_id=?2 AND worktree_id=?3 AND closed_ms IS NULL").unwrap();
+        st.query_map((ses.host.as_str(), &ses.session_id, &ses.worktree_id), |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
     fn summarize(&mut self, say: Say, point: u8, during: &[Ev]) {
         let clock = std::sync::atomic::AtomicI64::new(self.w.w);
         let at = &clock;
@@ -1077,6 +1361,10 @@ impl Run {
         let (core, port) = self.w.wires();
         stepped(core, port, move |c| summarizer::check(c, &|| at.load(std::sync::atomic::Ordering::SeqCst)), |m| match m {
             Msg::Probe(p) => {
+                // the rows as the call under way takes them
+                if p == "snapshot" {
+                    self.snapshot = self.row_works();
+                }
                 // the last check before the dispatch is behind: what the call holds is judged as it stood now
                 if p == "attempt" {
                     self.sent = Some(self.m.holds.clone());
@@ -1101,33 +1389,36 @@ impl Run {
         self.out.clear();
     }
 
+    fn row_works(&self) -> BTreeMap<(usize, i64), Option<i64>> {
+        let conn = self.w.core.conn();
+        let mut st = conn.prepare("SELECT session_id, turn, work_id FROM turn").unwrap();
+        let rows: Vec<(String, i64, Option<i64>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+        rows.into_iter().filter_map(|(id, turn, work)| Some(((self.w.ses.iter().position(|x| x.id == id)?, turn), work))).collect()
+    }
+
     /// An event inside a call: the model's clock and the ledger go on as between events.
     fn nested(&mut self, e: &Ev) {
-        let name = match e {
-            Ev::Forget(..) | Ev::CliForget(..) => "a forget",
-            Ev::Off(_) => "memory off",
-            Ev::Later(..) | Ev::Edge(..) => "an expiry",
-            _ => "",
-        };
-        if !name.is_empty() && !self.out.is_empty() {
-            self.m.stats.add(format!("state: {name} during a call"));
-        }
         // what the check did before this window is entered as its own
         self.l.note_rows(&self.w, &mut self.m);
+        let before = self.m.clock.now;
         self.run(e);
+        let now = self.m.clock.now;
+        if !self.out.is_empty() && self.m.holds.iter().flatten().any(|h| h.until.is_some_and(|u| before < u && u <= now)) {
+            self.m.stats.add("state: an expiry during a call");
+        }
         self.l.note_rows(&self.w, &mut self.m);
-        self.l.hook_close = false;
+        self.l.hooked = None;
+        self.l.mover = Mover::Summary;
     }
 
     fn reply(&mut self, say: Say, input: &str, check: bool) -> Rep {
-        if check {
-            return Rep::Answer(Ok(json!({"changes": []}).to_string()));
-        }
         let part = |name: &str| crate::common::part(input, name).to_string();
         let seen = marks(input);
         // the input's session and project, from the turns it holds
-        let turns = part("turns");
-        let project = marks(&turns).iter().find_map(|&m| self.m.holds[m].iter().find(|h| h.kind == Kind::Turn).map(|h| h.project)).unwrap_or(0);
+        // the check call has no turns: its `User:` entries are theirs
+        let turns = if check { input.lines().filter(|l| l.contains("User: ")).collect::<Vec<_>>().join("\n") } else { part("turns") };
+        let project = marks(&turns).iter().find_map(|&m| self.m.holds[m].iter().find(|h| h.kind == Kind::Turn).map(|h| h.project)).unwrap_or(self.last_project);
+        self.last_project = project;
         match self.sent.take() {
             Some(then) => {
                 let now = std::mem::replace(&mut self.m.holds, then);
@@ -1138,9 +1429,14 @@ impl Run {
             None => self.m.served(project, None, Chan::Input, "a summary's input", input),
         }
         self.m.stats.add("calls of the summarizer");
+        if check {
+            self.m.stats.add("check calls judged");
+            return Rep::Answer(Ok(json!({"changes": []}).to_string()));
+        }
         let shown: i64 = part("document").strip_prefix("Handoff document of work ").and_then(|r| r.split(':').next()?.parse().ok()).unwrap_or(0);
         let mut outcome = Outcome::Other;
         let mut answer = Vec::new();
+        let mut after_forget = false;
         let rep = match say {
             Say::Fail => Rep::Answer(Err(Failure::Transient("scripted".into()))),
             Say::Limit => Rep::Answer(Err(Failure::Limit(Some(self.w.w + HOUR)))),
@@ -1159,11 +1455,11 @@ impl Run {
                 let (item, item_text) = self.text("learned");
                 let mut agreed = vec![];
                 let mut copied = None;
-                // copies one text of the input, in other words
-                if let Some(&w) = seen.iter().next_back()
-                    && entry % 2 == 0
-                {
-                    agreed.push(json!({"quote": "", "step": "", "text": format!("{} was said {entry_text}", word(w))}));
+                // copies one text of the input, in other words: now and then a Known item's title, which the check call asks about
+                let known = marks(&part("known_items")).into_iter().next();
+                if let Some(w) = known.or_else(|| seen.iter().next_back().copied().filter(|_| entry % 2 == 0)) {
+                    let place = if known.is_some() { "title was said" } else { "was said" };
+                    agreed.push(json!({"quote": "", "step": "", "text": format!("{} {place} {entry_text}", word(w))}));
                     copied = Some(w);
                 }
                 let (mut work, mut goal) = (shown, String::new());
@@ -1189,8 +1485,8 @@ impl Run {
                 }
                 // no item of a summary of a turn captured before a forget is stored (R1)
                 let before = marks(&turns).iter().any(|&t| self.captured.get(&t).is_some_and(|&c| c < self.forgot_at[project]));
+                after_forget = before;
                 if before {
-                    self.m.stats.add("state: a summary applied after a forget elsewhere");
                     self.m.holds[item] = Vec::new();
                     self.m.hold(item, project, Kind::Barred, None, None);
                 } else {
@@ -1211,13 +1507,7 @@ impl Run {
         }
         self.out.push((seen.clone(), answer));
         let held = marks(&turns);
-        let works = {
-            let conn = self.w.core.conn();
-            let mut st = conn.prepare("SELECT coalesce(prompt,'') || ' ' || coalesce(answer,''), work_id FROM turn ORDER BY turn").unwrap();
-            let rows: Vec<(String, Option<i64>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
-            rows.into_iter().filter(|r| !marks(&r.0).is_disjoint(&held)).map(|r| r.1).collect()
-        };
-        self.l.causes.calls.push(Call { marks: held, outcome, works });
+        self.l.causes.calls.push(Call { marks: held, outcome, snapshot: self.snapshot.clone(), after_forget, new_work: say == Say::NewWork && !self.began.iter().any(|&b| b) });
         rep
     }
 

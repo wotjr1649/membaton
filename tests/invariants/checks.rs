@@ -19,14 +19,35 @@ pub struct Call {
     /// The marks of the turns its input held.
     pub marks: BTreeSet<usize>,
     pub outcome: Outcome,
-    /// The works of the rows of its turns when it was answered.
-    pub works: Vec<Option<i64>>,
+    /// The works of all held rows as the call took its own.
+    pub snapshot: BTreeMap<Key, Option<i64>>,
+    /// A forget came between the capture of one of its turns and its answer.
+    pub after_forget: bool,
+    /// Its answer begins a work, and no session began one of its own.
+    pub new_work: bool,
 }
 
-type Key = (usize, i64);
+/// What an event may do to the work of a held turn (summarizer-runs, the retry unit: a `handoff_edit`, a session's binding, a summary
+/// that names or begins another work, the prune of a work).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mover {
+    /// A hook binds: a turn without a work gets one.
+    Hook,
+    /// The session's `handoff_edit`.
+    Edit(usize),
+    Summary,
+    /// The turns of a deleted work have none.
+    Prune,
+    #[default]
+    Fixed,
+}
 
-/// More than the drain takes: a row this near its retention when the drain begins may be taken in it.
-const DRAIN: i64 = 2 * DAY;
+pub type Key = (usize, i64);
+
+/// The drain's rounds and the length of one: a row this near its retention when the drain begins may be taken in it.
+const ROUNDS: i64 = 28;
+const ROUND: i64 = 61 * 60_000;
+const DRAIN: i64 = ROUNDS * ROUND;
 
 #[derive(Clone)]
 pub struct RowM {
@@ -36,6 +57,8 @@ pub struct RowM {
     /// When the row came to be, and whether its close was a stand-in's, whose time is only known to lie from then on (summarizer-runs,
     /// paths and closure: the last activity, never before the capture).
     pub captured_at: i64,
+    /// When it came to the work it has.
+    moved_at: i64,
     stood_in: bool,
     work: Option<i64>,
     cwd: usize,
@@ -53,7 +76,6 @@ pub struct Causes {
     pub cleared: Option<usize>,
     pub off: Option<usize>,
     pub pruned: bool,
-    pub ended: bool,
     /// (session, mark): a row of the session must hold the mark now.
     pub expect: Vec<(usize, usize)>,
 }
@@ -63,10 +85,12 @@ pub struct Ledger {
     gone: Vec<(Key, RowM)>,
     pub causes: Causes,
     pub backends: bool,
-    /// Whether the event under way is a hook, whose closes are at its time.
-    pub hook_close: bool,
+    /// The session whose hook is under way: its closes are at its time.
+    pub hooked: Option<usize>,
+    pub mover: Mover,
     pub purged: Vec<(usize, Vec<usize>)>,
-    ended_ever: bool,
+    /// The works that the user ended, and when.
+    pub ended: Vec<(i64, i64)>,
     log_seen: i64,
     /// Set while the drain runs: its start.
     drain: Option<i64>,
@@ -76,7 +100,7 @@ pub struct Ledger {
 
 impl Default for Ledger {
     fn default() -> Ledger {
-        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hook_close: false, purged: Vec::new(), ended_ever: false, log_seen: 0, drain: None, turns: 0, probes: 0 }
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), log_seen: 0, drain: None, turns: 0, probes: 0 }
     }
 }
 
@@ -103,7 +127,7 @@ impl Ledger {
             texts.extend(marks(&answer));
             let row = self.rows.entry(key).or_insert_with(|| {
                 self.turns += 1;
-                RowM { marks: texts.clone(), closed: false, closed_at: None, captured_at: m.clock.now, stood_in: false, work, cwd: w.ses[s].cwd, malformed: None }
+                RowM { marks: texts.clone(), closed: false, closed_at: None, captured_at: m.clock.now, moved_at: m.clock.now, stood_in: false, work, cwd: w.ses[s].cwd, malformed: None }
             });
             if row.marks != texts {
                 if row.malformed.take().is_some() {
@@ -115,16 +139,32 @@ impl Ledger {
                 if row.malformed.take().is_some() {
                     m.stats.add("state: a retry unit split by a move of work");
                 }
+                let may = match self.mover {
+                    Mover::Hook => row.work.is_none() && work.is_some(),
+                    Mover::Edit(x) => x == s,
+                    Mover::Summary => true,
+                    Mover::Prune => work.is_none(),
+                    Mover::Fixed => false,
+                };
+                if !may {
+                    m.fail("work", format!("the turn row {key:?} went from work {:?} to {work:?} in an event that moves no such turn ({:?})", row.work, self.mover));
+                }
                 row.work = work;
+                row.moved_at = if work.is_some() { m.clock.now } else { 0 };
             }
             if closed && !row.closed {
                 row.closed = true;
-                // at the latest now, and never before its capture: a close under a clock set back takes the capture's time. The
-                // session's recent texts are served from then at most a day
-                // a hook's close is at its time (paths and closure), also where that is before a capture under a clock that ran ahead
-                let at = if self.hook_close { m.clock.now } else { m.clock.now.max(row.captured_at) };
+                // a hook's close is at its time (paths and closure), also where that is before a capture under a clock that ran ahead. A
+                // stand-in close keeps the time of the last activity, never before the capture or the move to its work, and never after
+                // now where those are not later. The session's recent texts are served from then at most a day
+                row.stood_in = self.hooked != Some(s);
+                let at = if row.stood_in {
+                    let low = row.captured_at.max(row.moved_at);
+                    w.ses[s].last.get().clamp(low, m.clock.now.max(low))
+                } else {
+                    m.clock.now
+                };
                 row.closed_at = Some(at);
-                row.stood_in = !self.hook_close;
                 for &mark in &row.marks {
                     crate::events::close_mark(m, mark, at);
                 }
@@ -157,21 +197,27 @@ impl Ledger {
         }
         let applied = |s: usize| log.iter().any(|(_, id, o)| *id == w.ses[s].id && (o == "written" || o == "skip"));
         let c = std::mem::take(&mut self.causes);
-        self.ended_ever |= c.ended;
         let now = m.clock.now;
         let gone = std::mem::take(&mut self.gone);
         let gone_keys: BTreeMap<Key, BTreeSet<usize>> = gone.iter().map(|(k, r)| (*k, r.marks.clone())).collect();
+        // a malformed answer stores and consumes nothing when the work of a row it held changed while the call was out
+        let now_works: BTreeMap<Key, (BTreeSet<usize>, Option<i64>, usize)> = self.rows.iter().map(|(k, r)| (*k, (r.marks.clone(), r.work, r.cwd))).chain(gone.iter().map(|(k, r)| (*k, (r.marks.clone(), r.work, r.cwd)))).collect();
+        let held_by = |x: &Call, k: &Key| now_works.get(k).is_some_and(|r| !r.0.is_disjoint(&x.marks));
+        let moved = |x: &Call| x.snapshot.iter().any(|(k, before)| held_by(x, k) && now_works[k].1 != *before);
         for (k, r) in &gone {
             let (s, closed) = (k.0, r.closed);
             let held = |o: Outcome| c.calls.iter().any(|x| x.outcome == o && !r.marks.is_empty() && r.marks.is_subset(&x.marks));
             let second = held(Outcome::Malformed)
                 && r.malformed.as_ref().is_some_and(|set| {
-                    set.iter().all(|(k, t)| gone_keys.get(k) == Some(t)) && c.calls.iter().any(|x| x.outcome == Outcome::Malformed && set.iter().all(|(_, t)| t.is_subset(&x.marks)) && x.marks.len() == set.iter().map(|(_, t)| t.len()).sum::<usize>())
+                    set.iter().all(|(k, t)| gone_keys.get(k) == Some(t)) && c.calls.iter().any(|x| x.outcome == Outcome::Malformed && !moved(x) && set.iter().all(|(_, t)| t.is_subset(&x.marks)) && x.marks.len() == set.iter().map(|(_, t)| t.len()).sum::<usize>())
                 });
-            let old = r.closed_at.map(|at| if r.stood_in { r.captured_at } else { at }).is_some_and(|at| now - at >= R_CHECKPOINT && self.drain.is_none_or(|start| start - at > R_CHECKPOINT - DRAIN));
+            // only one whose close is strictly older than the interval; a stand-in close's time is known only to be no earlier than the capture
+            let old = r.closed_at.map(|at| if r.stood_in { r.captured_at } else { at }).is_some_and(|at| now - at > R_CHECKPOINT && self.drain.is_none_or(|start| start - at > R_CHECKPOINT - DRAIN));
+            // prune of the user's ended work: the closed rows of it that were captured before the end, once its grace has passed
+            let of_ended = c.pruned && self.ended.iter().any(|&(id, at)| r.work == Some(id) && r.captured_at < at && now >= at + GRACE);
             // both within one event, a check that looks more than once
             let twice: Vec<&Call> = c.calls.iter().filter(|x| x.outcome != Outcome::Other && !r.marks.is_empty() && r.marks.is_subset(&x.marks)).collect();
-            let second = second || twice.windows(2).any(|w| w.iter().all(|x| x.outcome == Outcome::Malformed) && w[0].marks == w[1].marks && w[0].works == w[1].works);
+            let second = second || twice.windows(2).any(|w| w.iter().all(|x| x.outcome == Outcome::Malformed && !moved(x)) && w[0].marks == w[1].marks);
             let cause = if c.off == Some(s) {
                 "memory off"
             } else if held(Outcome::Applied) && applied(s) {
@@ -186,7 +232,7 @@ impl Ledger {
                 "clear"
             } else if closed && old {
                 "retention"
-            } else if closed && c.pruned && self.ended_ever {
+            } else if closed && of_ended {
                 "prune of its work"
             } else if r.marks.is_empty() {
                 "no eligible text"
@@ -213,8 +259,23 @@ impl Ledger {
                 m.fail("R3", format!("an applied answer held the turn row {k:?} and left it, so a second one can take it"));
             }
         }
+        // a summary that begins a work takes the held turns of that session that have the work of the ones it summarized
+        for call in c.calls.iter().filter(|x| x.new_work && x.outcome == Outcome::Applied) {
+            for (k, before) in &call.snapshot {
+                let written = log.iter().any(|(_, id, o)| *id == w.ses[k.0].id && o == "written");
+                let like_one_summarized = call.snapshot.iter().any(|(o, work)| o.0 == k.0 && held_by(call, o) && work == before && self.rows.get(k).is_some_and(|r| w.worktree(r.cwd) == w.worktree(now_works[o].2)));
+                if written && like_one_summarized && self.rows.get(k).is_some_and(|r| &r.work == before) {
+                    m.fail("work", format!("a summary began a work and left the turn row {k:?} of its session on {before:?}"));
+                }
+            }
+        }
+        for call in c.calls.iter().filter(|x| x.after_forget && x.outcome == Outcome::Applied) {
+            if call.snapshot.keys().any(|k| held_by(call, k) && applied(k.0)) {
+                m.stats.add("state: a summary applied after a forget elsewhere");
+            }
+        }
         // what stays after a malformed answer is one unit
-        for call in c.calls.iter().filter(|x| x.outcome == Outcome::Malformed) {
+        for call in c.calls.iter().filter(|x| x.outcome == Outcome::Malformed && !moved(x)) {
             let set: Vec<(Key, BTreeSet<usize>)> = self.rows.iter().filter(|(_, r)| !r.marks.is_empty() && r.marks.is_subset(&call.marks)).map(|(k, r)| (*k, r.marks.clone())).collect();
             if set.iter().map(|x| x.1.len()).sum::<usize>() == call.marks.len() {
                 for (k, _) in &set {
@@ -225,6 +286,21 @@ impl Ledger {
         for call in c.calls.iter().filter(|x| x.outcome == Outcome::Applied) {
             for r in self.rows.values_mut().filter(|r| r.marks.is_subset(&call.marks)) {
                 r.malformed = None;
+            }
+        }
+        // what keeps a closed row from going, by the drain's last part
+        if self.rows.values().any(|r| r.closed) {
+            if !self.backends {
+                m.stats.add("exception: a row kept by a pause");
+            }
+            if log.iter().any(|(_, _, o)| o == "limited" || o == "setup_error") {
+                m.stats.add("exception: a row kept by a guard of a provider");
+            }
+            if m.clock.pending() {
+                m.stats.add("exception: a row kept by a pending jump of the clock");
+            }
+            if now < m.clock.hold_until && self.rows.values().any(|r| r.closed && r.closed_at.is_some_and(|at| now - at > R_CHECKPOINT)) {
+                m.stats.add("exception: a row kept by the hold of deletions");
             }
         }
         for (s, mark) in c.expect {
@@ -258,9 +334,7 @@ pub fn after(run: &mut Run) {
     let project = turn % 3;
     let cwd = [0, 2, 3][project];
     probe_ask(run, project, cwd, turn);
-    if turn.is_multiple_of(3) {
-        probe_start(run, project, cwd, format!("fresh-{turn}"));
-    }
+    probe_start(run, project, cwd, format!("fresh-{turn}"));
     // the marked folder, as the project it is now
     if run.w.grows().is_dir() {
         let project = run.w.project_of(GROWS);
@@ -282,7 +356,11 @@ fn probe_ask(run: &mut Run, project: usize, cwd: usize, turn: usize) {
     if load(run).is_none() {
         probe_start(run, project, cwd, id.clone());
     }
-    let Some(ses) = load(run) else { return };
+    let Some(ses) = load(run) else {
+        // a driver whose probes are refused would check nothing
+        run.m.fail("driver", format!("the probe session of project {project} was not registered"));
+        return;
+    };
     let now = run.m.clock.now;
     let w = run.w.w;
     let clock = || w;
@@ -358,6 +436,13 @@ fn database(run: &mut Run) {
         return;
     }
     run.m.stats.add("checks: every table after a purge");
+    // and the index of the items, which keeps its terms prefix-compressed: asked, not read
+    for &m in &words {
+        let hits: i64 = conn.query_row("SELECT count(*) FROM memory_fts WHERE memory_fts MATCH ?1", [format!("\"{}\"", word(m))], |r| r.get(0)).unwrap();
+        if hits > 0 {
+            run.m.fail("R1", format!("after a purge the index of the items still finds {}", word(m)));
+        }
+    }
     let tables: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'turn%'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     for table in tables {
         let mut st = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
@@ -379,6 +464,11 @@ fn database(run: &mut Run) {
 
 /// R3's last part: guards and holds lifted, the hosts ended, the waits passed with a backend that answers.
 pub fn drain(run: &mut Run) {
+    // the hosts end, and the work that waited after their hooks is done
+    for s in 0..4 {
+        run.w.ses[s].proc = None;
+        run.work(s);
+    }
     run.run(&Ev::Backends(true));
     after(run);
     // idle time is measured with the machine's clock: a session last seen while it ran ahead waits until it has caught up
@@ -389,11 +479,11 @@ pub fn drain(run: &mut Run) {
         after(run);
     }
     run.l.drain = Some(run.m.clock.now);
-    for round in 0..28 {
+    for round in 0..ROUNDS {
         if run.m.fail.is_some() || (round > 1 && run.l.rows.is_empty()) {
             break;
         }
-        run.w.w += 61 * 60_000;
+        run.w.w += ROUND;
         // an edit of the settings lifts every stop of a backend
         run.w.write_settings(true);
         run.run(&Ev::Summ(Say::Write, 0, Vec::new()));

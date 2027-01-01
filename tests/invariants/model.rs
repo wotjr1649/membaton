@@ -125,6 +125,8 @@ pub struct Clock {
     jump: Option<(i64, i64)>,
     pub hold_until: i64,
     pub now: i64,
+    /// The high-water mark that an accepted step back of the clock left behind.
+    pub stepped_from: i64,
 }
 
 impl Clock {
@@ -149,6 +151,11 @@ impl Clock {
         self.now
     }
     pub fn accept(&mut self, w: i64) {
+        if let Some(hw) = self.hw
+            && w < hw
+        {
+            self.stepped_from = self.stepped_from.max(hw);
+        }
         self.hw = Some(w);
         self.hold_until = w + DAY;
         self.jump = None;
@@ -240,9 +247,14 @@ impl Model {
             });
         }
         // what only an exception of a rule lets through is counted under its name
+        if chan != Chan::Input && ok.iter().all(|h| h.until.is_some_and(|u| u <= self.clock.stepped_from)) {
+            return Ok(Some("exception: what an accepted step back makes live again"));
+        }
         if ok.iter().all(|h| h.kind != Kind::Item) && hs.iter().any(|h| h.kind == Kind::Item) {
             let item = hs.iter().find(|h| h.kind == Kind::Item).unwrap();
-            let name = if item.gone {
+            let name = if item.gone && ok.iter().all(|h| h.kind == Kind::Turn) {
+                "exception: forgotten words in a turn that the forget did not consume"
+            } else if item.gone {
                 "exception: forgotten words in a text that records nothing"
             } else if item.project != project {
                 "exception: said or written after an allowed read"

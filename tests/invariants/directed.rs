@@ -18,19 +18,47 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
             vec![Start(1, 0), Start(2, 0), Start(3, 0), Upsert(1, 0, 0), Upsert(2, 0, 0), Prompt(1, 1), ReadOther(1), Close(2, true), ReadOther(1), Close(2, false), Upsert(3, 0, 0), ReadOther(1), Prompt(1, 2), ReadOther(1)],
         ),
         ("unit split by a move of work", false, [two_turns.clone(), vec![Summ(Say::Malformed, 0, vec![]), Prompt(0, 0), Edit(0, 4, 0), Summ(Say::Write, 0, vec![])]].concat()),
-        ("unit split by a move of work in the call", false, [two_turns, vec![Edit(0, 0, 0), Summ(Say::Malformed, 2, vec![Edit(0, 4, 0)])]].concat()),
+        ("unit split by a move of work in the call", false, [two_turns.clone(), vec![Edit(0, 0, 0), Summ(Say::Malformed, 2, vec![Edit(0, 4, 0)])]].concat()),
         // a start's block that its host did not get is sent again at the next prompt
         ("block after a forget", false, vec![Start(1, 0), Upsert(1, 0, 0), Upsert(1, 0, 0), Start(0, 0), Prompt(0, 0), Check(0, false), Stop(0, true), Forget(1, 0), Prompt(0, 0)]),
         ("block after an expiry", false, vec![Start(1, 0), Upsert(1, 0, 0), Later(3, 1), Upsert(1, 0, 0), Start(0, 0), Prompt(0, 0), Check(0, false), Stop(0, true), Later(3, 0), Prompt(0, 0)]),
         (
             "edges of items",
             false,
-            vec![Start(0, 0), Upsert(0, 0, 0), Later(2, 1), Upsert(0, 0, 0), Later(2, 1), Upsert(0, 0, 0), Edge(0, 0), Recall(0, 0), Edge(0, 1), Recall(0, 0), Edge(1, 0), Get(0, 0)],
+            vec![Start(0, 0), Upsert(0, 0, 0), Later(2, 1), Upsert(0, 0, 0), Later(2, 1), Upsert(0, 0, 0), Edge(0, -1), Recall(0, 0), Edge(0, 0), Recall(0, 0), Edge(0, 1), Recall(0, 0), Edge(1, 0), Get(0, 0)],
         ),
         // the provider's limit keeps the turns, and a lifted guard lets them go
         ("a limit set and lifted", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Limit, 0, vec![]), Summ(Say::Write, 0, vec![]), Backends(true), Summ(Say::Write, 0, vec![])]),
         // a session of the same worktree starts 1 ms after the 24 hours of another's turn
-        ("edge of the recent turns", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Edge(3, 1), Start(1, 0)]),
+        ("edge of the recent turns", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Edge(3, -1), Start(1, 0), Edge(3, 0), Start(1, 3), Edge(3, 1), Start(1, 3)]),
+        // to the millisecond on both sides of the other edges
+        ("edges of a restore", false, vec![Start(0, 0), Upsert(0, 0, 0), Forget(0, 0), Edge(2, -1), Edge(2, 0), Edge(2, 1), Restore(0)]),
+        ("edges of a grace", false, vec![Start(0, 0), Upsert(0, 0, 0), Edge(1, -1), Get(0, 0), Edge(1, 0), Get(0, 0), Edge(1, 1), Get(0, 0)]),
+        (
+            "edges of retention",
+            false,
+            vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Backends(false), Later(2, 19), Prune, Later(2, 3), Prune, Later(1, 19), Later(1, 19), Backends(false), Later(2, 2), Prune, Later(1, 19), Edge(4, -1), Tick, Edge(4, 0), Backends(false), Tick, Edge(4, 1), Backends(false), Tick],
+        ),
+        ("an answer after the stop", false, vec![Start(0, 0), Prompt(0, 0), AnswerAfterStop(0)]),
+        ("prune of an ended work", false, vec![Start(0, 0), Edit(0, 0, 0), Prompt(0, 0), Stop(0, true), Backends(false), Later(0, 10), HandoffEnd(0), Later(2, 7), Prune, Later(1, 19), Later(1, 19), Prune]),
+        // the words of a Codex session's transcript bind its quote
+        ("retire", false, vec![Start(1, 0), Upsert(1, 0, 0), Retire(1, 0)]),
+        ("purge while another program reads", false, vec![Start(0, 0), Upsert(0, 0, 0), PurgeBusy(0, 0)]),
+        ("the same words after the tombstone", false, vec![Start(1, 0), Upsert(1, 0, 0), Forget(1, 0), Upsert(1, 2, 0), Later(2, 7), Later(1, 0), Upsert(1, 2, 0)]),
+        ("live again after a step back", false, vec![Start(0, 0), Upsert(0, 0, 0), Edge(0, 1), Later(1, 0), Back(true, 0), Later(1, 0), Recall(0, 0)]),
+        ("a host that ends", false, vec![Start(0, 0), Host(0), Prompt(0, 0), HostEnds(0), Later(0, 10), Summ(Say::Write, 0, vec![]), Prompt(0, 0)]),
+        ("a typed name in a Claude session", false, vec![Start(0, 0), Host(0), Start(2, 0), Upsert(2, 0, 0), Prompt(0, 1), ReadOther(0)]),
+        ("forgotten words in an entry that records nothing", false, vec![Start(0, 0), Upsert(0, 0, 0), Edit(0, 3, 0), Forget(0, 0), Start(1, 0), ListAll(0)]),
+        ("forgotten words in a later turn", false, vec![Start(0, 0), Upsert(0, 0, 0), CliForget(0, 0), Prompt(0, 3), Stop(0, true), Start(1, 0)]),
+        // an entry written on day 80 that says an item's title still stands when the item is gone on day 90
+        ("an expired item's words in a live entry", false, vec![Start(0, 0), Upsert(0, 0, 0), Later(3, 1), Later(2, 19), Edit(0, 2, 0), Later(2, 11), Start(1, 0)]),
+        ("an ended work restored", false, vec![Start(0, 0), Edit(0, 0, 0), HandoffEnd(0), HandoffRestore(0)]),
+        ("edges of the jump rule", false, vec![Start(0, 0), Edge(5, -1), Edge(5, 0), Edge(5, 1)]),
+        // a skipped turn, and one that holds nothing a summary could take
+        ("skip and nothing to take", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Skip, 0, vec![]), Prompt(0, 5), Stop(0, false), Later(0, 10), Summ(Say::Write, 0, vec![])]),
+        ("a work that moves in a malformed call", false, [two_turns.clone(), vec![Summ(Say::Malformed, 2, vec![Edit(0, 0, 0)]), Summ(Say::Malformed, 0, vec![])]].concat()),
+        // the item that the check call asks about is forgotten between the answer and that call
+        ("a forget before the check call", false, vec![Start(0, 0), Upsert(0, 0, 0), Prompt(0, 3), Stop(0, true), Later(0, 10), Summ(Say::Write, 3, vec![CliForget(0, 0)])]),
         // turns that wait under the pause are kept up to their retention, to the millisecond
         // turns that wait under the pause are kept up to their retention: the clock goes there with each jump accepted and the
         // hold of deletions passed, so that the look of the summarizer does drop

@@ -175,6 +175,11 @@ pub struct Ses {
     /// The last hook answers, for the delivery check and the ack.
     pub block: Option<String>,
     pub ack: Option<(Option<i64>, Option<i64>)>,
+    /// The host process that its hooks tell, with its creation time, and whether one ended.
+    pub proc: Option<(common::harness::Fake, i64)>,
+    pub ended: bool,
+    /// The time of its last hook or transcript record: its last activity.
+    pub last: std::cell::Cell<i64>,
 }
 
 pub struct World {
@@ -251,7 +256,7 @@ impl World {
             .enumerate()
             .map(|(i, &(host, cwd))| {
                 let transcript = dir.path().join(format!("s{i}.jsonl"));
-                Ses { host, id: format!("s{i}"), cwd, transcript, turn: None, prompts: 0, block: None, ack: None }
+                Ses { host, id: format!("s{i}"), cwd, transcript, turn: None, prompts: 0, block: None, ack: None, proc: None, ended: false, last: std::cell::Cell::new(EPOCH) }
             })
             .collect();
         World { home, _dir: dir, core, port, ses, w: EPOCH, git, grown: false, edits: 0 }
@@ -273,7 +278,7 @@ impl World {
     pub fn req(&self, s: usize, event: &str) -> HookRequest {
         let x = &self.ses[s];
         let cwd = self.cwd(x.cwd).to_string_lossy().into_owned();
-        HookRequest {
+        let mut r = HookRequest {
             host: x.host.as_str().into(),
             event: event.into(),
             session_id: x.id.clone(),
@@ -282,11 +287,42 @@ impl World {
             transcript_path: Some(x.transcript.to_string_lossy().into_owned()),
             source: (event == "session-start").then(|| "startup".into()),
             ..Default::default()
+        };
+        if let Some((p, ctime)) = &x.proc {
+            (r.host_pid, r.host_ctime) = (Some(p.pid()), Some(*ctime));
         }
+        r
     }
 
     pub fn hook(&self, s: usize, r: &HookRequest) -> HookResponse {
+        self.touch(s);
         self.core.hook_at(self.ses[s].host, r, self.w)
+    }
+
+    pub fn touch(&self, s: usize) {
+        self.ses[s].last.set(self.w);
+    }
+
+    /// A child process that stands for the session's host.
+    pub fn start_host(&mut self, s: usize) {
+        let p = common::harness::Fake::start();
+        let ctime = p.ctime();
+        self.ses[s].proc = Some((p, ctime));
+    }
+
+    pub fn db(&self) -> PathBuf {
+        self.home.join("membaton.db")
+    }
+
+    /// The numbers of every work.
+    pub fn works(&self) -> Vec<i64> {
+        let conn = self.core.conn();
+        let mut st = conn.prepare("SELECT id FROM handoff ORDER BY id").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    pub fn work_of(&self, host: Host, sid: &str) -> Option<i64> {
+        self.core.conn().query_row("SELECT work_id FROM session WHERE host=?1 AND session_id=?2", (host.as_str(), sid), |r| r.get(0)).ok().flatten()
     }
 
     pub fn rid(&self, s: usize, n: u32) -> Option<String> {
@@ -312,6 +348,7 @@ impl World {
             writeln!(f, "{r}").unwrap();
         }
         f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(self.w as u64)).unwrap();
+        self.touch(s);
     }
 
     pub fn typed(&self, s: usize, text: &str) {

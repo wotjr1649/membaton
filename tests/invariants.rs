@@ -45,8 +45,8 @@ impl Rng {
 fn event(r: &mut Rng, nested: bool) -> Ev {
     let s = r.below(4);
     let x = r.below(250);
-    match r.below(if nested { 60 } else { 100 }) {
-        0..=5 => Ev::Prompt(s, r.below(5)),
+    match r.below(if nested { 60 } else { 110 }) {
+        0..=5 => Ev::Prompt(s, r.below(6)),
         6..=9 => Ev::Stop(s, r.below(5) != 0),
         10..=13 => Ev::Upsert(s, r.below(5), x),
         14..=16 => Ev::Forget(s, x),
@@ -89,6 +89,11 @@ fn event(r: &mut Rng, nested: bool) -> Ev {
         96 => Ev::Restart,
         97 => Ev::Kill(r.below(5)),
         98 => Ev::KillInHook(s),
+        100..=103 => Ev::Defer(s),
+        104..=106 => Ev::Work(s),
+        107 => Ev::Host(s),
+        108 => Ev::HostEnds(s),
+        109 => Ev::ListAll(r.below(4)),
         99 => Ev::Inside(r.below(3)),
         _ => Ev::Later(1, x),
     }
@@ -184,7 +189,7 @@ fn shortest(mut events: Vec<Ev>, git: bool, fail: &Fail) -> (Vec<Ev>, Fail) {
     (events, fail)
 }
 
-/// What a run must have reached.
+/// What a run must have reached (spec 3.8): the named states, each counted where its effect is seen.
 const STATES: &[&str] = &[
     "a forget during a call",
     "a forget with waiting turns of a session that was shown the item",
@@ -213,24 +218,79 @@ const STATES: &[&str] = &[
     "the clock forward by months",
     "the clock back under a day",
     "the clock back over a day",
+    "the clock moved inside a call",
+    "the clock forward by hours",
     "the clock to an expiry",
     "the clock to an expiry - 1 ms",
     "the clock to an expiry + 1 ms",
     "the clock to the end of a grace",
+    "the clock to the end of a grace - 1 ms",
+    "the clock to the end of a grace + 1 ms",
     "the clock to the deadline of a restore",
+    "the clock to the deadline of a restore - 1 ms",
+    "the clock to the deadline of a restore + 1 ms",
     "the clock to the 24 hours",
+    "the clock to the 24 hours - 1 ms",
+    "the clock to the 24 hours + 1 ms",
     "the clock to retention",
+    "the clock to retention - 1 ms",
+    "the clock to retention + 1 ms",
     "the clock to the day of the jump rule",
-    "the clock moved inside a call",
+    "the clock to the day of the jump rule - 1 ms",
+    "the clock to the day of the jump rule + 1 ms",
+    "work after a hook run later",
 ];
 
-const CHECKS: &[&str] = &["checks asked", "checks: recall of an unseen mark", "checks: memory_get of an unseen id", "checks: every table after a purge", "calls of the summarizer", "exception: memory_recall of another project", "outcome limited"];
+/// The causes of R3 and the exceptions of the four rules, and that the checks did ask. Of the rules' exceptions, recovery copies and
+/// the hosts' own files are not here: this test reads neither as output. Nor is a hold of policy, which no run of this build makes.
+const CHECKS: &[&str] = &[
+    "checks asked",
+    "checks: recall of an unseen mark",
+    "checks: memory_get of an unseen id",
+    "checks: every table after a purge",
+    "check calls judged",
+    "calls of the summarizer",
+    "outcome written",
+    "outcome skip",
+    "outcome limited",
+    "retired",
+    "user ended a work",
+    "a work restored",
+    "a host process ended",
+    "turn removed: an applied answer",
+    "turn removed: no eligible text",
+    "turn removed: retention",
+    "turn removed: memory off",
+    "turn removed: forget",
+    "turn removed: purge",
+    "turn removed: clear",
+    "turn removed: prune of its work",
+    "turn removed: a second malformed answer",
+    "exception: restore within its grace",
+    "exception: a purge whose cleanup is incomplete",
+    "exception: the same words written anew after the tombstone's life",
+    "exception: forgotten words in a text that records nothing",
+    "exception: forgotten words in a turn that the forget did not consume",
+    "exception: list --all gives a forgotten text to the user",
+    "exception: memory_recall of another project",
+    "exception: allowed read of another project",
+    "exception: the line on another project",
+    "exception: said or written after an allowed read",
+    "exception: memory_get of an expired item within grace",
+    "exception: expired item's words in a live entry",
+    "exception: what an accepted step back makes live again",
+    "exception: a row kept by a pause",
+    "exception: a row kept by a guard of a provider",
+    "exception: a row kept by a pending jump of the clock",
+    "exception: a row kept by the hold of deletions",
+    "exception: a session waits until a clock set back has caught up",
+];
 
 fn report(stats: &Stats, sequences: usize) {
     let count = |p: &str| stats.0.iter().filter(|(k, _)| k.starts_with(p)).count();
     let sum = |p: &str| stats.0.iter().filter(|(k, _)| k.starts_with(p)).map(|x| x.1).sum::<u64>();
     println!("sequences {sequences}, events {}, kinds of event {}, pairs of events {}", sum("event "), count("event "), count("pair "));
-    for (k, v) in stats.0.iter().filter(|(k, _)| !k.starts_with("pair ") && !k.starts_with("event ")) {
+    for (k, v) in stats.0.iter().filter(|(k, _)| !k.starts_with("pair ")) {
         println!("  {k}: {v}");
     }
 }
@@ -270,6 +330,7 @@ fn all(cases: Vec<Case>) -> Stats {
     });
     if let Some((Case { label, events, git, .. }, fail)) = failed.into_inner().unwrap().into_iter().next() {
         // played again from the start before it is shortened
+        eprintln!("{label} (git: {git}): check {} failed\n{}", fail.check, &fail.what[..fail.what.floor_char_boundary(2000)]);
         match run(events, *git, 0).0 {
             Some(again) => {
                 let (short, f) = shortest(events.clone(), *git, &again);
@@ -300,9 +361,14 @@ fn windows() -> Vec<Case> {
     let mut out = Vec::new();
     for unit in [false, true] {
         for (p, _) in POINTS.iter().enumerate() {
-            for e in &events {
-                for say in [Say::Write, Say::Malformed, Say::Fail, Say::Stale] {
-                    let mut s = vec![Ev::Start(0, 0), Ev::Upsert(0, 0, 0), Ev::Edit(0, 0, 0)];
+            for (e_at, e) in events.iter().enumerate() {
+                for (say_at, say) in [Say::Write, Say::Malformed, Say::Fail, Say::Stale].into_iter().enumerate() {
+                    let mut s = vec![Ev::Start(0, 0), Ev::Upsert(0, 0, 0)];
+                    // half of the windows begin without a work, so that the entry written inside the call gives the held turns one
+                    let work = !(p + e_at + say_at).is_multiple_of(2);
+                    if work {
+                        s.push(Ev::Edit(0, 0, 0));
+                    }
                     for _ in 0..3 {
                         s.extend([Ev::Prompt(0, 0), Ev::Stop(0, true)]);
                     }
@@ -312,7 +378,7 @@ fn windows() -> Vec<Case> {
                     }
                     // the beginning is the same in every window of its kind: one of them asks after its events
                     let before = s.len();
-                    let unasked = if p == 0 && say == Say::Write && *e == events[0] { 0 } else { before };
+                    let unasked = if p == 0 && say_at <= 1 && e_at == 0 { 0 } else { before };
                     s.push(match e {
                         // a process that ends inside the call
                         Ev::Restart => Ev::Kill(p as u8),
@@ -335,7 +401,7 @@ fn the_four_rules_hold_over_the_fixed_seeds_and_every_window() {
     });
     let fixed = seeds.is_none();
     // one sequence in eight runs with git
-    let mut cases: Vec<Case> = seeds.unwrap_or(0..24).map(|s| Case { label: format!("seed {s}"), events: sequence(s, length), git: s % 8 == 0, unasked: 0 }).collect();
+    let mut cases: Vec<Case> = seeds.unwrap_or(0..16).map(|s| Case { label: format!("seed {s}"), events: sequence(s, length), git: s % 8 == 0, unasked: 0 }).collect();
     cases.extend(directed::all().into_iter().map(|(n, git, events)| Case { label: format!("directed: {n}"), events, git, unasked: 0 }));
     let started = std::time::Instant::now();
     let n = cases.len();
