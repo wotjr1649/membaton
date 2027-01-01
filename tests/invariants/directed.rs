@@ -29,6 +29,16 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ),
         // the provider's limit keeps the turns, and a lifted guard lets them go
         ("a limit set and lifted", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Limit, 0, vec![]), Summ(Say::Write, 0, vec![]), Backends(true), Summ(Say::Write, 0, vec![])]),
+        // a session of the same worktree starts 1 ms after the 24 hours of another's turn
+        ("edge of the recent turns", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Edge(3, 1), Start(1, 0)]),
+        // turns that wait under the pause are kept up to their retention, to the millisecond
+        // turns that wait under the pause are kept up to their retention: the clock goes there with each jump accepted and the
+        // hold of deletions passed, so that the look of the summarizer does drop
+        (
+            "a waiting turn short of its retention",
+            false,
+            vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Backends(false), Later(2, 19), Prune, Later(2, 3), Prune, Later(1, 19), Later(1, 19), Backends(false), Later(2, 2), Prune, Later(1, 19), Later(1, 19), Backends(false), Tick],
+        ),
         ("edge of a restore", false, vec![Start(0, 0), Upsert(0, 0, 0), Forget(0, 0), Edge(2, 0), Restore(0)]),
         ("clock inside a call", false, vec![Start(0, 0), Upsert(0, 0, 0), Inside(1), Recall(0, 0), Inside(2), Upsert(0, 0, 1), Inside(0), Edit(0, 0, 0)]),
         (
