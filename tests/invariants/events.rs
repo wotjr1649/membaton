@@ -41,6 +41,8 @@ pub enum Ev {
     Stop(u8, bool),
     /// A prompt whose Stop is handled before it is captured.
     StopFirst(u8),
+    /// A prompt whose capture comes after the next prompt of the session was captured.
+    Overtaken(u8),
     /// An answer of the question tool that is captured after the Stop of its turn.
     AnswerAfterStop(u8),
     /// A prompt that no hook captured.
@@ -150,13 +152,15 @@ pub struct Run {
     began: [bool; 4],
     /// Another program reads the database.
     reading: bool,
+    /// The last event stepped the clock back or to the end of something: the probes read every project.
+    pub wide: bool,
     /// The hold of the words that the last answer copied.
     copy: Option<usize>,
 }
 
 impl Run {
     pub fn new(git: bool) -> Run {
-        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new(), defer: [false; 4], waiting: [(false, false); 4], snapshot: BTreeMap::new(), last_project: 0, began: [false; 4], reading: false, copy: None }
+        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new(), defer: [false; 4], waiting: [(false, false); 4], snapshot: BTreeMap::new(), last_project: 0, began: [false; 4], reading: false, wide: false, copy: None }
     }
 
     /// An event that was refused or found nothing to do: counted, so that one which never takes effect is seen.
@@ -367,7 +371,7 @@ impl Run {
         self.read_clock();
         // the session whose hook this is, if a hook: its closes are at this time
         let hooked = match ev {
-            Ev::Start(s, _) | Ev::Prompt(s, _) | Ev::More(s) | Ev::Answer(s) | Ev::Stop(s, _) | Ev::StopFirst(s) | Ev::AnswerAfterStop(s) | Ev::Move(s) | Ev::Foreign(s) | Ev::LateAnswer(s) | Ev::Off(s) | Ev::KillInHook(s) | Ev::Host(s) | Ev::HostEnds(s) => Some(*s as usize),
+            Ev::Start(s, _) | Ev::Prompt(s, _) | Ev::More(s) | Ev::Answer(s) | Ev::Stop(s, _) | Ev::StopFirst(s) | Ev::Overtaken(s) | Ev::AnswerAfterStop(s) | Ev::Move(s) | Ev::Foreign(s) | Ev::LateAnswer(s) | Ev::Off(s) | Ev::KillInHook(s) | Ev::Host(s) | Ev::HostEnds(s) => Some(*s as usize),
             _ => None,
         };
         if let Some(s) = hooked
@@ -388,6 +392,8 @@ impl Run {
         };
         self.l.hooked = hooked.filter(|_| !matches!(ev, Ev::Host(_) | Ev::HostEnds(_)));
         let unbound: Option<usize> = hooked.filter(|&s| self.w.session(s).is_none_or(|x| self.w.work_of(x.host, &x.session_id).is_none()));
+        // a step of the clock back, or to the very end of something: every project is read then
+        self.wide = matches!(ev, Ev::Edge(_, 0) | Ev::Back(..));
         match ev {
             Ev::Start(s, source) => {
                 let s = *s as usize;
@@ -410,6 +416,7 @@ impl Run {
                     self.prompt(s, 0, Some("capture"));
                 }
             }
+            Ev::Overtaken(s) => self.overtaken(*s as usize),
             Ev::Lost(s) => {
                 let s = *s as usize;
                 self.w.ses[s].prompts += 1;
@@ -509,6 +516,7 @@ impl Run {
                 if done {
                     self.m.stats.add("state: an answer captured after the Stop of its turn");
                     self.closes(s);
+                    self.closed_by_its_stop(s);
                 }
                 self.w.ses[s].turn = None;
                 if let Some(a) = out {
@@ -526,6 +534,7 @@ impl Run {
                 let a = self.w.hook(s, &r);
                 self.check_silent(&a.output);
                 self.closes(s);
+                self.closed_by_its_stop(s);
                 self.after_hook(s, a);
                 self.after_stop(s);
             }
@@ -945,6 +954,7 @@ impl Run {
                     self.m.stats.add("state: a prompt captured after the Stop of its turn");
                     self.expect_row(s, mark);
                     self.closes(s);
+                    self.closed_by_its_stop(s);
                 }
                 a.unwrap_or_default()
             }
@@ -953,6 +963,75 @@ impl Run {
         self.w.ses[s].turn = stop_at.is_none().then_some(n);
         self.register(s);
         self.after_hook(s, a);
+    }
+
+    fn overtaken(&mut self, s: usize) {
+        if !self.registered(s) {
+            return self.no("overtaken: not registered");
+        }
+        let p = self.of(s);
+        let req = |run: &mut Self| {
+            run.w.ses[s].prompts += 1;
+            let n = run.w.ses[s].prompts;
+            let (mark, t) = run.text("prompt");
+            run.turn_mark(mark, p);
+            let mut r = run.w.req(s, "prompt");
+            r.rid = run.w.rid(s, n);
+            r.prompt = Some(t.clone().into());
+            (n, mark, t, r)
+        };
+        let (_, first, early, r) = req(self);
+        let (n, second, late, next) = req(self);
+        // the newer prompt closes the open turn
+        self.closes(s);
+        let host = self.w.ses[s].host;
+        let at = self.w.w;
+        let mut done = false;
+        let (core, port) = self.w.wires();
+        let mut newer = None;
+        let a = stepped(core, port, move |c| c.hook_at(host, &r, at), |m| {
+            if matches!(&m, Msg::Probe(q) if q == "capture") && !done {
+                done = true;
+                newer = Some(self.w.hook(s, &next));
+            }
+            Rep::Go
+        });
+        self.w.typed(s, &early);
+        self.w.typed(s, &late);
+        self.of_turn[s] = [second].into();
+        self.w.ses[s].turn = Some(n);
+        if let Some(newer) = newer {
+            self.m.stats.add("state: a prompt overtaken by the next one");
+            self.expect_row(s, second);
+            // an overtaken prompt neither opens a row nor closes the newer one (summarizer-runs, capture)
+            let rows: Vec<(String, bool)> = {
+                let conn = self.w.core.conn();
+                let mut st = conn.prepare("SELECT coalesce(prompt,''), closed_ms IS NOT NULL FROM turn WHERE session_id=?1").unwrap();
+                st.query_map([&self.w.ses[s].id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+            };
+            if rows.iter().any(|r| marks(&r.0).contains(&first)) {
+                self.m.fail("R3", format!("an overtaken prompt opened a row: {rows:?}"));
+            }
+            if rows.iter().any(|r| marks(&r.0).contains(&second) && r.1) {
+                self.m.fail("R3", format!("an overtaken prompt closed the newer turn: {rows:?}"));
+            }
+            self.after_hook(s, newer);
+        }
+        if let Some(a) = a {
+            self.after_hook(s, a);
+        }
+    }
+
+    /// No row that holds the turn which its Stop ended is open (summarizer-runs: a Stop closes its turn, also one that came first).
+    fn closed_by_its_stop(&mut self, s: usize) {
+        let open: Vec<String> = {
+            let conn = self.w.core.conn();
+            let mut st = conn.prepare("SELECT coalesce(prompt,'') || ' ' || coalesce(answer,'') FROM turn WHERE session_id=?1 AND closed_ms IS NULL").unwrap();
+            st.query_map([&self.w.ses[s].id], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        if let Some(t) = open.iter().find(|t| !marks(t).is_disjoint(&self.of_turn[s])) {
+            self.m.fail("R3", format!("the turn that a Stop ended is left open: {t}"));
+        }
     }
 
     /// The session's open turns close now at the latest.
@@ -1223,7 +1302,10 @@ impl Run {
         self.forgot(c, id);
         self.m.chains[c].purged = true;
         self.l.causes.purged = Some(p);
-        // no document of the project holds the text any more, in no words
+        // no document of the project is left, whatever words it held (storage, forget, purge, clear)
+        for h in self.m.holds.iter_mut().flatten().filter(|h| h.project == p && h.kind == Kind::Entry) {
+            h.gone = true;
+        }
         for r in self.m.chains[c].rows.clone() {
             for h in self.m.holds[r.word].iter_mut().filter(|h| h.project == p && matches!(h.kind, Kind::Entry | Kind::Copy)) {
                 h.gone = true;
@@ -1285,7 +1367,7 @@ impl Run {
             let (g, t) = self.text("goal");
             args["work"] = json!(0);
             args["goal"] = json!(t);
-            self.m.hold(g, p, Kind::Copy, Some(now + R_CHECKPOINT), None);
+            self.m.hold(g, p, Kind::Entry, Some(now + R_CHECKPOINT), None);
         }
         let mut named = None;
         if mode == 5 {

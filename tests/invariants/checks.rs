@@ -340,10 +340,12 @@ pub fn after(run: &mut Run) {
     run.m.clock.read(run.w.w);
     run.l.probes += 1;
     let turn = run.l.probes as usize;
-    let project = turn % 3;
-    let cwd = [0, 2, 3][project];
-    probe_ask(run, project, cwd, turn);
-    probe_start(run, project, cwd, format!("fresh-{turn}"));
+    let projects = if run.wide { vec![0, 1, 2] } else { vec![turn % 3] };
+    for project in projects {
+        let cwd = [0, 2, 3][project];
+        probe_ask(run, project, cwd, turn);
+        probe_start(run, project, cwd, format!("fresh-{turn}-{project}"));
+    }
     // the marked folder, as the project it is now
     if run.w.grows().is_dir() {
         let project = run.w.project_of(GROWS);
@@ -379,7 +381,7 @@ fn probe_ask(run: &mut Run, project: usize, cwd: usize, turn: usize) {
     run.m.served(project, None, Chan::Shown, "memory_recall without a query", &list);
     // the marks that this project must not be served: forgotten, of another project, expired
     let bad: Vec<usize> = (0..run.m.holds.len()).filter(|&m| !run.m.holds[m].is_empty() && run.m.allowed(m, project, None, Chan::Shown).is_err()).collect();
-    for i in 0..bad.len().min(2) {
+    for i in 0..bad.len().min(if run.wide { 12 } else { 2 }) {
         let mark = bad[(turn * 7 + i * 5) % bad.len()];
         let got = recall(json!({"query": word(mark), "limit": 10})).unwrap_or_else(|e| e);
         run.m.served(project, None, Chan::Shown, "memory_recall of a mark that must not be seen", &got);

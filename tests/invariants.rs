@@ -67,7 +67,8 @@ fn event(r: &mut Rng, nested: bool) -> Ev {
         54 => Ev::Answer(s),
         55..=56 => Ev::LateAnswer(s),
         57..=59 => Ev::Start(s, r.below(4)),
-        60..=61 => Ev::StopFirst(s),
+        60 => Ev::StopFirst(s),
+        61 => Ev::Overtaken(s),
         62 => Ev::AnswerAfterStop(s),
         63 => Ev::Lost(s),
         64..=65 => Ev::ReadOther(s),
@@ -104,6 +105,10 @@ fn sequence(seed: u64, length: usize) -> Vec<Ev> {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut out: Vec<Ev> = (0..4).map(|s| Ev::Start(s, 0)).collect();
     while out.len() < length {
+        // memory expires, the host's clock is taken as it stands an hour later, and then steps back: random events alone rarely do that
+        if r.below(100) == 0 {
+            out.extend([Ev::Edge(0, 1), Ev::Later(1, 0), Ev::Back(r.below(2) == 0, r.below(250))]);
+        }
         let e = event(&mut r, false);
         // a turn is often finished and summarized soon
         if let Ev::Prompt(s, _) = e {
@@ -245,6 +250,7 @@ const STATES: &[&str] = &[
 /// The causes of R3 and the exceptions of the four rules, and that the checks did ask. Of the rules' exceptions, recovery copies and
 /// the hosts' own files are not here: this test reads neither as output. Nor is a hold of policy, which no run of this build makes.
 const CHECKS: &[&str] = &[
+    "state: a prompt overtaken by the next one",
     "checks asked",
     "checks: recall of an unseen mark",
     "checks: memory_get of an unseen id",

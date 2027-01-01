@@ -336,9 +336,12 @@ impl Model {
         chain.forgot = Some((now, end));
         chain.root = root;
         let rows: Vec<usize> = chain.rows.iter().map(|r| r.word).collect();
+        // the entries that record it are deleted, whatever words they stand in, and no restore brings them back
+        for h in self.holds.iter_mut().flatten().filter(|h| h.kind == Kind::Entry && h.chain == Some(c)) {
+            h.gone = true;
+        }
         for w in rows {
-            // entries that record it are deleted; the row itself is hidden until a restore
-            self.holds[w].retain(|h| !(h.kind == Kind::Entry && h.chain == Some(c)));
+            // the row itself is hidden until a restore
             for h in self.holds[w].iter_mut().filter(|h| h.kind == Kind::Item && h.chain == Some(c)) {
                 h.gone = true;
             }

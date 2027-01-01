@@ -68,6 +68,36 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
             false,
             vec![Start(2, 0), Upsert(2, 0, 0), Later(2, 19), Later(2, 19), Upsert(2, 0, 0), Edge(0, 1), Start(0, 0), Host(0), Prompt(0, 1), ReadOther(0)],
         ),
+        // what the seeds rarely reach: a forgotten text once more, and in what records or copies it
+        ("the same words without a topic", false, vec![Start(0, 0), Upsert(0, 0, 1), Forget(0, 0), Upsert(0, 2, 0), Recall(0, 0)]),
+        ("an entry that records a forgotten item", false, vec![Start(1, 0), Upsert(1, 0, 1), Edit(1, 1, 1), Forget(1, 0), Start(0, 0)]),
+        ("a purge clears entries of other words", false, vec![Start(0, 0), Upsert(0, 0, 0), Edit(0, 0, 0), Edit(0, 1, 1), Purge(0, 0), Start(1, 0)]),
+        ("a document that copies a purged item", false, vec![Start(0, 0), Upsert(0, 0, 0), Edit(0, 3, 1), Purge(0, 0), Start(1, 0)]),
+        ("a Stop handled before its prompt is captured", false, vec![Start(0, 0), StopFirst(0)]),
+        ("a forgotten item restored at once and listed", false, vec![Start(0, 0), Upsert(0, 0, 0), Forget(0, 0), ListAll(0), Restore(0), Recall(0, 0)]),
+        ("words of another project in an entry", false, vec![Start(0, 0), Host(0), Start(2, 0), Upsert(2, 0, 0), Prompt(0, 1), ReadOther(0), Edit(0, 3, 0)]),
+        ("a prompt overtaken", false, vec![Start(0, 0), Prompt(0, 0), Overtaken(0), Stop(0, true)]),
+        ("a retry unit and a newer turn", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![]), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![])]),
+        ("a retry unit whose answer changes", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![]), LateAnswer(0), Later(0, 10), Summ(Say::Malformed, 0, vec![])]),
+        // to the very millisecond of each expiry, with everything that reads it. Every kind of item, written at one time
+        (
+            "the expiry of items",
+            false,
+            vec![Start(0, 0), Start(1, 0), Upsert(1, 0, 0), Upsert(1, 0, 1), Upsert(1, 0, 2), Upsert(1, 0, 3), Edge(0, 0), Prompt(0, 0), Recall(0, 0), Recall(0, 1), Get(0, 0), Get(0, 1), Get(0, 2), Get(0, 3), Start(1, 0)],
+        ),
+        ("the expiry of an entry", false, vec![Start(0, 0), Edit(0, 0, 0), Later(2, 9), Edit(0, 0, 1), Edge(0, 0), Start(1, 0), Edit(0, 0, 2), Prompt(0, 0)]),
+        ("the expiry of a goal", false, vec![Start(0, 0), Edit(0, 4, 0), Later(2, 9), Edit(0, 0, 1), Edge(0, 0), Start(1, 0), Edit(0, 0, 2), Prompt(0, 0)]),
+        ("the expiry of a document", false, vec![Start(0, 0), Edit(0, 4, 0), Edge(0, 0), Start(1, 0), Prompt(0, 0), Edit(0, 0, 1)]),
+        // the line on a work that is not the session's own, whose goal is gone and whose newer entry is not
+        ("the expiry of another work's goal", false, vec![Start(0, 0), Edit(0, 4, 0), Later(2, 9), Edit(0, 0, 1), Start(1, 0), Edit(1, 4, 0), Edge(0, 0), Start(1, 1), Start(3, 0), Prompt(1, 0)]),
+        (
+            "the expiry of another project's item",
+            false,
+            vec![Start(2, 0), Upsert(2, 0, 0), Later(2, 9), Upsert(2, 0, 1), Start(0, 0), Host(0), Prompt(0, 1), Edge(0, 0), ReadOther(0), Start(0, 0)],
+        ),
+        // the high-water mark has passed the expiry, and the host's clock steps back a few hours, or days
+        ("a small step back after an expiry", false, vec![Start(0, 0), Upsert(0, 0, 0), Edge(0, -1), Later(1, 0), Recall(0, 0), Back(false, 2), Recall(0, 0), Start(1, 0)]),
+        ("a large step back after an expiry", false, vec![Start(0, 0), Upsert(0, 0, 0), Edge(0, 1), Later(1, 0), Recall(0, 0), Back(true, 0), Recall(0, 0), Start(1, 0)]),
         ("an expired goal", false, vec![Start(0, 0), Edit(0, 4, 0), Later(2, 19), Prune, Edit(0, 0, 0), Later(2, 8), Prune, Later(1, 11), Edge(0, 1), Start(0, 1)]),
         // a standing preference, whose words no turn holds, says them nowhere after a purge
         ("a standing preference purged", false, vec![Start(1, 0), Upsert(1, 3, 0), Purge(0, 0), Start(1, 3)]),
