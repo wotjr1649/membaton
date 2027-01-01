@@ -541,7 +541,7 @@ pub(crate) fn set_work(conn: &Connection, host: &str, session: &str, work: Optio
 /// too (0057).
 fn give_turns(conn: &Connection, ses: &Session, work: i64, now: i64) -> rusqlite::Result<()> {
     let cond = "host=?1 AND session_id=?2 AND worktree_id=?3 AND work_id IS NULL";
-    crate::summarizer::turn::set_work(conn, Some(work), Some(now), cond, params![ses.host.as_str(), ses.session_id, ses.worktree_id])
+    crate::summarizer::turn::set_work(conn, Some(work), Some(Some(now)), cond, params![ses.host.as_str(), ses.session_id, ses.worktree_id])
 }
 
 /// The session that a Claude start after `/clear` follows, with its work: the newest other one of its process and worktree alone, so where it
@@ -654,7 +654,6 @@ pub fn bind_older(conn: &mut Connection, home: &Path) -> rusqlite::Result<()> {
             continue;
         }
         tx.execute("UPDATE session SET work_id=?4 WHERE host=?1 AND session_id=?2 AND worktree_id=?3", params![host, sid, worktree, work.id])?;
-        // a row without a work has no time of one
         crate::summarizer::turn::set_work(&tx, Some(work.id), None, "host=?1 AND session_id=?2 AND worktree_id=?3 AND work_id IS NULL", params![host, sid, worktree])?;
     }
     tx.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [BOUND_KEY])?;
@@ -1947,12 +1946,12 @@ fn record_given(conn: &Connection, ses: &Session, doc: Option<&Document>) -> rus
 fn move_turns(conn: &Connection, ses: &Session, left: Option<i64>, work: i64, now: i64) -> rusqlite::Result<()> {
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
     let open = "host=?1 AND session_id=?2 AND worktree_id=?3 AND closed_ms IS NULL AND work_id IS NOT ?4";
-    crate::summarizer::turn::set_work(conn, Some(work), Some(now), open, params![host, sid, ses.worktree_id, work])?;
+    crate::summarizer::turn::set_work(conn, Some(work), Some(Some(now)), open, params![host, sid, ses.worktree_id, work])?;
     if let Some(left) = left {
         let before = "host=?1 AND session_id=?2 AND work_id=?3 AND closed_ms IS NOT NULL
                AND turn < (SELECT h.base_rev FROM handoff h JOIN handoff_rev r ON r.work_id = h.id AND r.revision = h.base_rev
                              WHERE h.id = ?3 AND r.actor IN ('agent', 'summarizer') AND (r.host <> ?1 OR r.session_id <> ?2))";
-        crate::summarizer::turn::set_work(conn, None, None, before, params![host, sid, left])?;
+        crate::summarizer::turn::set_work(conn, None, Some(None), before, params![host, sid, left])?;
     }
     Ok(())
 }
@@ -2188,7 +2187,7 @@ pub fn prune(conn: &Connection, now: i64, grace: i64, keep: i64) -> rusqlite::Re
            AND CASE h.ended_by WHEN 'summarizer' THEN (turn.closed_ms, turn.turn) <= (coalesce(h.end_pos_ms, h.ended_ms), coalesce(h.end_pos, h.revision)) ELSE turn.captured_ms < h.ended_ms END)"
     );
     crate::summarizer::turn::consume_where(conn, &before_end, keep)?;
-    crate::summarizer::turn::set_work(conn, None, None, &format!("work_id IN ({gone})"), params![grace, now])?;
+    crate::summarizer::turn::set_work(conn, None, Some(None), &format!("work_id IN ({gone})"), params![grace, now])?;
     // a number without a row, as a build of 0050 leaves it
     crate::summarizer::turn::consume_where(conn, "work_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM handoff h WHERE h.id = turn.work_id)", keep)?;
     // the row's work goes with it (ON DELETE SET NULL); what the session has seen of it goes here (0051 spec 1.5)

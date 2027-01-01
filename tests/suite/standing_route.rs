@@ -147,14 +147,14 @@ fn a_missed_start_is_sent_again_with_the_standing_group_once_under_a_new_nonce_t
     assert_eq!((start.matches(HEADING).count(), start.matches("Resent rule").count()), (1, 1), "{start}");
     // a first prompt makes the start due; the host's record never shows it
     assert_eq!(rig.hook(h, "prompt", "S", t + 2000, true).output, "");
-    delivery::check_session(&rig.core, h, "S", t + 4000).unwrap();
+    delivery::check_session(&rig.core, h, "S", t + 4000, t + 4000).unwrap();
     let again = rig.hook(h, "prompt", "S", t + 5000, true);
     assert_eq!((again.output.matches(HEADING).count(), lines_with(&again.output, "Resent rule")), (1, 1), "{}", again.output);
     assert_ne!(nonces(&again.output), nonces(&start), "a new nonce");
     assert_eq!(again.seq, None, "a resend has no ack");
     assert_eq!(rig.rows("S").iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["resent", "pending"]);
     append(&rig.tp("S"), &[record(h, &again.output)]);
-    delivery::check_session(&rig.core, h, "S", t + 6000).unwrap();
+    delivery::check_session(&rig.core, h, "S", t + 6000, t + 6000).unwrap();
     assert_eq!(rig.state(&nonces(&again.output)[0]), "delivered");
     assert_eq!(rig.hook(h, "prompt", "S", t + 7000, true).output, "", "once it is delivered nothing comes again");
 }
@@ -168,11 +168,11 @@ fn a_standing_delta_line_is_marked_once_resent_with_the_marker_and_never_repeate
     let p1 = rig.hook(h, "prompt", "S", t + 3000, true);
     let marker = "- [standing decision · codex] Delta rule";
     assert_eq!((p1.output.matches(marker).count(), lines_with(&p1.output, "Delta rule")), (1, 1), "{}", p1.output);
-    delivery::check_session(&rig.core, h, "S", t + 4000).unwrap();
+    delivery::check_session(&rig.core, h, "S", t + 4000, t + 4000).unwrap();
     let p2 = rig.hook(h, "prompt", "S", t + 5000, true);
     assert_eq!((p2.output.matches(marker).count(), lines_with(&p2.output, "Delta rule")), (1, 1), "the resend keeps the marker: {}", p2.output);
     append(&rig.tp("S"), &[record(h, &p2.output)]);
-    delivery::check_session(&rig.core, h, "S", t + 6000).unwrap();
+    delivery::check_session(&rig.core, h, "S", t + 6000, t + 6000).unwrap();
     assert_eq!(rig.hook(h, "prompt", "S", t + 7000, true).output, "");
 }
 

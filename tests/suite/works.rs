@@ -5753,6 +5753,76 @@ fn a_work_moved_while_the_call_is_out_makes_no_retry_unit() {
     parted(&lab, "C", t + 40 * MIN);
 }
 
+/// The unit stands when its call goes out, and the move ends it under the call.
+#[test]
+fn a_work_moved_while_a_units_call_is_out_consumes_no_turn() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Codex, "C", t);
+    turn(&lab, Host::Codex, "C", "c0", t + 1000);
+    start(&lab, Host::Claude, "A", t + 2000);
+    let a = begin(&lab, Host::Claude, "A", "goal A");
+    turn(&lab, Host::Codex, "C", "c1", t + 3000);
+    start(&lab, Host::Codex, "B", t + 4000);
+    let b = begin(&lab, Host::Codex, "B", "goal B");
+    lab.fake.push(Step::BadSchema);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.n("SELECT count(*) FROM turn WHERE malformed=1 AND retry_unit IS NOT NULL"), 2);
+    let (core, s) = (lab.core.clone(), ses(&lab, Host::Codex, "C"));
+    lab.tap(move || drop(handoff_edit_call(&core, &s, serde_json::from_value(json!({"work": b})).unwrap(), &policy::wall_ms).unwrap()));
+    lab.fake.push(Step::BadSchema);
+    lab.check(t + 40 * MIN);
+    assert_eq!((works_of(&lab, "C"), lab.outcomes()), (vec![None, Some(a)], vec!["malformed".to_string(); 2]), "moved during the call");
+    parted(&lab, "C", t + 60 * MIN);
+}
+
+#[test]
+fn the_binding_of_older_sessions_leaves_a_turns_time_on_its_work() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Claude, "A", t);
+    let a = begin(&lab, Host::Claude, "A", "goal A");
+    turn(&lab, Host::Claude, "A", "a1", t + 1000);
+    // as a work that was removed leaves a row, in a database that never ran the one-time binding
+    lab.sql(&format!("UPDATE turn SET work_id=NULL, work_ms=5; DELETE FROM meta WHERE k='{}'", handoff::BOUND_KEY));
+    handoff::bind_older(&mut lab.core.conn(), &lab.home()).unwrap();
+    assert_eq!((works_of(&lab, "A"), lab.n("SELECT work_ms FROM turn")), (vec![Some(a)], 5));
+}
+
+/// 0091 review M2: what the daemon runs after a hook can be run at a given time, and memory off adopted there takes it.
+#[test]
+fn the_background_work_records_memory_off_at_the_time_it_is_given() {
+    type Run = fn(&membaton::core::Core, i64);
+    let runs: [(&str, Run); 5] = [
+        ("turn_off_at", |c, w| exclusion::turn_off_at(c, "claude", "A", w).unwrap()),
+        ("attribute_at", |c, w| summarizer::turn::attribute_at(c, w).unwrap()),
+        ("stop_read_at", |c, w| summarizer::stop_read_at(c, Host::Claude, "A", w).unwrap()),
+        ("restart_reads_at", |c, w| summarizer::restart_reads_at(c, w).unwrap()),
+        ("check_session", |c, w| {
+            membaton::delivery::check_session(c, Host::Claude, "A", w, w).unwrap();
+        }),
+    ];
+    for (name, run) in runs {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        start(&lab, Host::Claude, "A", t);
+        let work = begin(&lab, Host::Claude, "A", "goal A");
+        start(&lab, Host::Claude, "B", t);
+        call(&lab, Host::Claude, "B", json!({"work": work, "add": {"next": ["step of B"]}})).unwrap();
+        turn(&lab, Host::Claude, "A", "a1", t + 1000);
+        // a closed turn without its branch, a pending session without one, and a delivery that is due
+        lab.sql("UPDATE turn SET stop_worktree=NULL; UPDATE session SET stop_worktree=NULL, pending_ms=1 WHERE session_id='A'");
+        lab.sql(&format!("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, due_ms, state, from_offset) VALUES ('claude', 'A', 'n', 'start', 1, {t}, {t}, 'pending', 0)"));
+        if name != "turn_off_at" {
+            let marker = exclusion::marker_path(&lab.home(), Host::Claude, "A");
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(marker, "").unwrap();
+        }
+        run(&lab.core, t + 3 * DAY);
+        assert_eq!(lab.n(&format!("SELECT updated_ms FROM handoff WHERE id={work}")) - t, 3 * DAY, "{name}");
+    }
+}
+
 /// 0091 section 2: the tools read today from the clock they are given, with no process-wide test variable.
 #[test]
 fn a_moved_clock_decides_recall_get_upsert_and_forget() {

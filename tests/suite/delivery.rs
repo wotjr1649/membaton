@@ -190,7 +190,7 @@ impl Rig {
     }
 
     fn check(&self, host: Host, sid: &str, w: i64) {
-        delivery::check_session(&self.core, host, sid, w).unwrap();
+        delivery::check_session(&self.core, host, sid, w, w).unwrap();
     }
 
     fn session_value(&self, sid: &str, col: &str) -> i64 {

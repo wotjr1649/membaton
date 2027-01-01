@@ -405,6 +405,17 @@ fn works_hold(conn: &Connection, host: &str, sid: &str, rows: &[Row]) -> rusqlit
     Ok(true)
 }
 
+/// Whether every row of the call is still in the retry unit it had in the snapshot.
+fn unit_stands(conn: &Connection, host: &str, sid: &str, rows: &[Row]) -> rusqlite::Result<bool> {
+    let mut st = conn.prepare_cached("SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND retry_unit IS ?4")?;
+    for r in rows {
+        if !st.exists(params![host, sid, r.turn, r.unit])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // ---- the policy hold of a digest call ----
 
 /// Whether the session waits at a policy hold. The hold names the rows of the refused snapshot (turn number and capture time, so a number used
@@ -1654,11 +1665,12 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
     // document are as they were. The connection is never held while a provider is called.
     let revalidate = |shown: &Shown, list: &[Other]| -> rusqlite::Result<Rev> {
         // the scan's judgment of the source is used only while it holds (judged anew when it changed); no file is read under the connection
+        // what the read of memory off adopts here, and below, takes the time of this check (0091)
+        let w = now();
         if !source_holds(core, c, w)? {
             return Ok(Rev::Source);
         }
         let conn = core.conn();
-        let w = now();
         if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || forget_gen(&conn, &p.project_id)? != c.forget_gen || !bound_ok(core, &conn, p, w)? {
             return Ok(Rev::Snapshot);
         }
@@ -1683,7 +1695,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         let (mut shown, mut list, mut input) = (first_shown.clone(), others.lines.as_slice(), first_input.clone());
         let (mut head, mut asked) = (doc_text.clone(), first_asked.clone());
         if !matches!(revalidate(&shown, list)?, Rev::Ok) {
-            return before_call(core, c, w);
+            return before_call(core, c, now());
         }
         match recheck(core, s, b, p, now())? {
             Gate::Go => {}
@@ -2067,7 +2079,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         // row, nothing of it applied); a plain append is judged and the result applies. A judgment that cannot finish voids it too; the reached
         // call's accounting is recorded exactly once either way
         if !fin.void
-            && !source_holds(core, c, w).unwrap_or_else(|_| {
+            && !source_holds(core, c, now()).unwrap_or_else(|_| {
                 log(core, host, RECHECK_FAILED);
                 false
             })
@@ -2111,7 +2123,7 @@ fn run_group(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call, now
         }
         // no other backend is asked at once about a group whose result did not hold
         if !r? {
-            return if called.get() { Ok(Ran::Stale) } else { before_call(core, c, w) };
+            return if called.get() { Ok(Ran::Stale) } else { before_call(core, c, now()) };
         }
         // a failure that leaves its backend held goes on like a limit, when another one can take it (U350)
         if failed && !next {
@@ -2301,7 +2313,12 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
             rows[f.fin_row].items = Some(items::apply(core, &tx, p, all, &wr.event_id, w)?).filter(|n| *n != [0; 4]);
         }
         let take = if refused { Take::Keep } else { f.take.clone() };
-        let progress = matches!(take, Take::Consume) || matches!(take, Take::Malformed) && c.unit;
+        // a unit that a move of work ended while its call was out consumes nothing (0091)
+        let second = matches!(take, Take::Malformed) && c.unit && unit_stands(&tx, h, sid, &c.rows)?;
+        if matches!(take, Take::Malformed) && c.unit && !second {
+            rows[f.fin_row].outcome = "malformed";
+        }
+        let progress = matches!(take, Take::Consume) || second;
         match if refused { Fails::Bump } else { f.fails } {
             Fails::Reset => {
                 tx.execute("UPDATE session SET fails=0, retry_ms=NULL, retry_reason=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
@@ -3036,7 +3053,7 @@ fn apply_edit(core: &Core, tx: &Connection, c: &Call, wr: &Write, others: &turn:
             }
             // only this outcome puts them there: they come to that work now, a waiting one too (0057 spec 1.2)
             let theirs = "host=?1 AND session_id=?2 AND coalesce(stop_worktree, worktree_id)=?3 AND work_id IS ?4";
-            turn::set_work(tx, Some(target), Some(now), theirs, params![h, sid, p.stop_worktree, had])?;
+            turn::set_work(tx, Some(target), Some(Some(now)), theirs, params![h, sid, p.stop_worktree, had])?;
         }
     }
     let live = |id: i64| -> rusqlite::Result<bool> { Ok(!policy::live_standing_titles(tx, &p.project_id, now, &[id])?.is_empty()) };

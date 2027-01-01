@@ -353,15 +353,20 @@ pub(crate) fn dissolve(conn: &Connection, host: &str, session_id: &str, turn: i6
 }
 
 /// Every change of the work of held turns, of the rows that `cond` gives (its parameters are `args`, from `?1`): a retry unit that holds one of
-/// them ends, and they get `work`, to which they come at `at`. Their versions stay.
-pub(crate) fn set_work(conn: &Connection, work: Option<i64>, at: Option<i64>, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<()> {
+/// them ends, and they get `work`, to which they come at `at` (`None`: their time stays). Their versions stay.
+pub(crate) fn set_work(conn: &Connection, work: Option<i64>, at: Option<Option<i64>>, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<()> {
     conn.execute(
         &format!("UPDATE turn SET malformed=0, retry_unit=NULL WHERE (host, session_id, retry_unit) IN (SELECT host, session_id, retry_unit FROM turn WHERE {cond})"),
         args,
     )?;
     let n = args.len();
-    let all: Vec<&dyn ToSql> = args.iter().copied().chain([&work as &dyn ToSql, &at]).collect();
-    conn.execute(&format!("UPDATE turn SET work_id=?{}, work_ms=?{} WHERE {cond}", n + 1, n + 2), all.as_slice())?;
+    let mut all: Vec<&dyn ToSql> = args.iter().copied().chain([&work as &dyn ToSql]).collect();
+    let mut time = String::new();
+    if let Some(at) = &at {
+        all.push(at);
+        time = format!(", work_ms=?{}", n + 2);
+    }
+    conn.execute(&format!("UPDATE turn SET work_id=?{}{time} WHERE {cond}", n + 1), all.as_slice())?;
     Ok(())
 }
 
@@ -685,12 +690,17 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     tx.execute("UPDATE session SET turn_gen=?3 WHERE host=?1 AND session_id=?2", params![host, sid, generation])?;
     // its turn's Stop can have come first (0091): it left the identity and its sequence where it matched no row, and else closed an earlier row
     // of the identity. A row that a later message or answer closed holds that one's generation, which is below this one
-    let (mut missed, mut stopped) = (false, false);
+    // `stopped` is that Stop's sequence, which the close takes; `left`, the key without the entry when it is the one that says so
+    let (mut stopped, mut left) = (None, None);
     if let Some(rid) = r.rid.as_deref() {
-        let key: Option<String> = tx.query_row("SELECT v FROM meta WHERE k=?1", [exclusion::stop_key(host, sid)], |x| x.get(0)).optional()?;
-        missed = key.as_deref().and_then(|v| v.split_once(' ')).is_some_and(|(of, seq)| of == rid && seq.parse().is_ok_and(|s: i64| s > generation));
-        stopped = missed
-            || tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3 AND close_gen>?4)", params![host, sid, rid, generation], |x| x.get(0))?;
+        let key = stop_misses(&tx, host, sid)?;
+        let of = |e: &str| e.split_once(' ').filter(|x| x.0 == rid).and_then(|x| x.1.parse::<i64>().ok());
+        stopped = key.lines().filter_map(of).find(|s| *s > generation);
+        if stopped.is_some() {
+            left = Some(key.lines().filter(|e| of(e).is_none()).collect::<Vec<_>>().join("\n"));
+        } else {
+            stopped = tx.query_row("SELECT max(close_gen) FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3 AND close_gen>?4", params![host, sid, rid, generation], |x| x.get(0))?;
+        }
     }
     // the turn's times are compared with items' and expiries, which run on the clock rule's time (0046 spec 3)
     let now = policy::clock(&tx, w)?.now;
@@ -718,16 +728,25 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
              WHERE s.host = ?1 AND s.session_id = ?2 AND h.worktree_id = ?9 AND h.ended_by IS NOT 'user'))",
         params![host, sid, turn, r.rid, d.text, d.spans, quiet, now, worktree, anchor, anchor.and(path)],
     )?;
-    if stopped {
-        let cg = policy::next_seq(&tx)?;
+    if let Some(cg) = stopped {
         tx.execute("UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, now, cg, end])?;
         tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![host, sid, w])?;
-        if missed {
-            tx.execute("DELETE FROM meta WHERE k=?1", [exclusion::stop_key(host, sid)])?;
+        match left.as_deref() {
+            Some("") => drop(tx.execute("DELETE FROM meta WHERE k=?1", [exclusion::stop_key(host, sid)])?),
+            Some(v) => drop(tx.execute("UPDATE meta SET v=?2 WHERE k=?1", params![exclusion::stop_key(host, sid), v])?),
+            None => {}
         }
     }
     tx.commit()?;
     Ok(true)
+}
+
+/// The Stops that matched no row which a session keeps (0091).
+const STOP_MISSES: usize = 8;
+
+/// Them, the oldest first, each `identity sequence` on a line.
+fn stop_misses(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<String> {
+    Ok(conn.query_row("SELECT v FROM meta WHERE k=?1", [exclusion::stop_key(host, sid)], |x| x.get(0)).optional()?.unwrap_or_default())
 }
 
 /// A closing event (Stop, Claude StopFailure, Codex Interrupt; the hook process sends one as `stop`): it applies to the newest held row of its
@@ -755,7 +774,10 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
         .optional()?;
     // its prompt or answer may be captured yet (0091): the capture closes its row by this
     if row.is_none() {
-        tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)", params![exclusion::stop_key(host, sid), format!("{rid} {}", ses.hook_seq)])?;
+        let (key, new) = (stop_misses(&tx, host, sid)?, format!("{rid} {}", ses.hook_seq));
+        let mut held: Vec<&str> = key.lines().chain([new.as_str()]).collect();
+        held.drain(..held.len().saturating_sub(STOP_MISSES));
+        tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)", params![exclusion::stop_key(host, sid), held.join("\n")])?;
     }
     let late = row.is_none() && ses.host == Host::Claude && answer.is_some() && !marked(&tx, host, sid, rid)?;
     if late {
@@ -870,7 +892,8 @@ pub fn attribute(core: &Core) -> rusqlite::Result<()> {
 }
 
 /// `attribute` at the wall clock `w` of the look that calls it.
-pub(crate) fn attribute_at(core: &Core, w: i64) -> rusqlite::Result<()> {
+#[doc(hidden)]
+pub fn attribute_at(core: &Core, w: i64) -> rusqlite::Result<()> {
     type Todo = (String, String, i64, String, Option<i64>);
     let rows: Vec<Todo> = {
         let conn = core.conn();

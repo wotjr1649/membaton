@@ -381,7 +381,12 @@ pub(crate) fn mark(conn: &Connection, host: &str, session_id: &str) -> rusqlite:
 /// session's unsummarized work, outstanding retries, open-turn state, receipts and unsent delivery rows are cancelled. Memory
 /// already written stays. A call already dispatched cannot be recalled; its result is dropped by `finish`.
 pub fn turn_off(core: &Core, host: &'static str, session_id: &str) -> rusqlite::Result<()> {
-    turn_off_bound(core, host, session_id, None, crate::policy::wall_ms()).map(drop)
+    turn_off_at(core, host, session_id, crate::policy::wall_ms())
+}
+
+#[doc(hidden)]
+pub fn turn_off_at(core: &Core, host: &'static str, session_id: &str, w: i64) -> rusqlite::Result<()> {
+    turn_off_bound(core, host, session_id, None, w).map(drop)
 }
 
 /// `turn_off` by a hook that carries the switch. `process`, a Claude hook's, is taken from every other session that holds it in the

@@ -2036,7 +2036,7 @@ fn a_header_completed_after_a_delivery_row_was_served_is_judged_before_the_ledge
     lab.core.conn().execute("UPDATE delivery SET due_ms=served_ms WHERE session_id='DL'", []).unwrap();
     // the header completes, naming the excluded original, and no hook comes
     std::fs::write(&tp, format!("{}\n{}\n", header("DL", Some("ORIG-D")), xu("x"))).unwrap();
-    membaton::delivery::check_session(&lab.core, Host::Codex, "DL", t + 20 * MIN).unwrap();
+    membaton::delivery::check_session(&lab.core, Host::Codex, "DL", t + 20 * MIN, t + 20 * MIN).unwrap();
     let rows = |state: &str| count(&lab.core.conn(), &format!("SELECT count(*) FROM delivery WHERE session_id='DL' AND state='{state}'"));
     assert_eq!((rows("withdrawn"), rows("delivered") + rows("missed") + rows("lost") + rows("unverifiable")), (1, 0), "the row was settled by reading a file of an excluded copy");
     assert!(excluded(&lab, "DL"));

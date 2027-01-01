@@ -284,9 +284,10 @@ fn check(core: &Core, cond: &str, args: &[&dyn ToSql], w: i64) -> rusqlite::Resu
     tx.commit()
 }
 
-/// After a Stop or stand-in Stop at `stop_ms` (and `AFTER_STOP`): the session's due rows served before it.
-pub fn check_session(core: &Core, host: Host, session_id: &str, stop_ms: i64) -> rusqlite::Result<()> {
-    check(core, "host=?1 AND session_id=?2 AND due_ms IS NOT NULL AND served_ms <= ?3", &[&host.as_str(), &session_id, &stop_ms], stop_ms)
+/// After a Stop or stand-in Stop at `stop_ms` (and `AFTER_STOP`): the session's due rows served before it. `w`: the wall clock now, after
+/// that wait, which memory off adopted here takes (0091).
+pub fn check_session(core: &Core, host: Host, session_id: &str, stop_ms: i64, w: i64) -> rusqlite::Result<()> {
+    check(core, "host=?1 AND session_id=?2 AND due_ms IS NOT NULL AND served_ms <= ?3", &[&host.as_str(), &session_id, &stop_ms], w)
 }
 
 /// The scheduler's part at wall clock `w`: start rows never due within 24 hours become `unchecked`, `missed` rows of a

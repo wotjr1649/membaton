@@ -4764,20 +4764,15 @@ fn the_key_of_a_stop_without_a_row_goes_with_memory_off_and_with_the_sessions_pr
     }
 }
 
-/// The answer arrived before the message and is captured after that message registered: its close of the row before it is no Stop.
-#[test]
-fn a_message_registered_before_a_late_answers_capture_stays_open_until_its_stop() {
+/// Runs `before` where the first capture is about to begin, then lets `message` register and holds it at its own capture until the returned
+/// closure is called, which is after the first capture.
+fn parked_message(lab: &Lab, host: Host, before: Vec<HookRequest>, message: HookRequest, w: i64) -> impl FnOnce() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::mpsc::channel;
-    let lab = Lab::new(json!({}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    lab.start(Host::Claude, "A", &tp, t);
-    lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 1000);
-    let message = said_req(&lab, Host::Claude, "prompt", "A", &tp, "p1", "MARK-M2");
     let ((parked_tx, parked_rx), (go_tx, go_rx)) = (channel::<()>(), channel::<()>());
     let (parked_tx, parked_rx, go_rx) = (Mutex::new(parked_tx), Mutex::new(parked_rx), Mutex::new(go_rx));
     let hook: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
-    let (weak, slot, once) = (Arc::downgrade(&lab.core), hook.clone(), AtomicBool::new(false));
+    let (core, slot, once) = (Arc::downgrade(&lab.core), hook.clone(), AtomicBool::new(false));
     let wait = std::time::Duration::from_secs(20);
     lab.core.summarizer.set_test_probe(Arc::new(move |at: &str| {
         if at != "capture" {
@@ -4785,17 +4780,104 @@ fn a_message_registered_before_a_late_answers_capture_stays_open_until_its_stop(
             parked_tx.lock().unwrap().send(()).unwrap();
             go_rx.lock().unwrap().recv_timeout(wait).expect("released");
         } else if !once.swap(true, SeqCst) {
-            let (core, message) = (weak.upgrade().unwrap(), message.clone());
-            let h = std::thread::Builder::new().name("message".into()).spawn(move || drop(core.hook_at(Host::Claude, &message, t + 3000))).unwrap();
+            for r in &before {
+                core.upgrade().unwrap().hook_at(host, r, w);
+            }
+            let (core, message) = (core.upgrade().unwrap(), message.clone());
+            let h = std::thread::Builder::new().name("message".into()).spawn(move || drop(core.hook_at(host, &message, w))).unwrap();
             *slot.lock().unwrap() = Some(h);
             parked_rx.lock().unwrap().recv_timeout(wait).expect("the message reached its capture");
         }
     }));
+    move || {
+        go_tx.send(()).unwrap();
+        hook.lock().unwrap().take().expect("the race was reached").join().unwrap();
+    }
+}
+
+fn closed_of(lab: &Lab) -> Vec<bool> {
+    held_rows(lab).iter().map(|r| r.1).collect()
+}
+
+/// The answer arrived before the message and is captured after that message registered: its close of the row before it is no Stop.
+#[test]
+fn a_message_registered_before_a_late_answers_capture_stays_open_until_its_stop() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 1000);
+    let message = said_req(&lab, Host::Claude, "prompt", "A", &tp, "p1", "MARK-M2");
+    let release = parked_message(&lab, Host::Claude, vec![], message, t + 3000);
     lab.answer("A", &tp, "p1", json!([{"question": "MARK-Q", "answer": "MARK-CHOSEN", "options": []}]), t + 2000);
-    go_tx.send(()).unwrap();
-    hook.lock().unwrap().take().expect("the race was reached").join().unwrap();
-    let closed = |lab: &Lab| held_rows(lab).iter().map(|r| r.1).collect::<Vec<_>>();
-    assert_eq!(closed(&lab), [true, true, false], "{:?}", held_rows(&lab));
+    release();
+    assert_eq!(closed_of(&lab), [true, true, false], "{:?}", held_rows(&lab));
     lab.stop(Host::Claude, "A", &tp, "p1", Some("MARK-A1"), t + 4000);
-    assert_eq!(closed(&lab), [true, true, true]);
+    assert_eq!(closed_of(&lab), [true, true, true]);
+}
+
+/// The close of a capture that its Stop overtook is that Stop's, so a message registered since is not closed by it.
+#[test]
+fn a_message_registered_after_the_stop_stays_open_when_an_overtaken_capture_closes() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    let stop = said_req(&lab, Host::Claude, "stop", "A", &tp, "p1", "MARK-A1");
+    let message = said_req(&lab, Host::Claude, "prompt", "A", &tp, "p1", "MARK-M2");
+    let release = parked_message(&lab, Host::Claude, vec![stop], message, t + 2000);
+    lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 1000);
+    release();
+    assert_eq!(closed_of(&lab), [true, false], "{:?}", held_rows(&lab));
+}
+
+/// A Stop that came before its turn's prompt registered says nothing of that prompt.
+#[test]
+fn a_stop_from_before_the_prompt_registered_closes_nothing() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.stop(Host::Claude, "A", &tp, "p1", Some("MARK-A0"), t + 1000);
+    lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 2000);
+    assert_eq!(closed_of(&lab), [false], "{:?}", held_rows(&lab));
+}
+
+/// The key holds the last eight Stops that matched no row: a later one does not take a turn's own away.
+#[test]
+fn the_key_holds_the_last_eight_stops_that_matched_no_row() {
+    for (others, closed) in [(1, true), (7, true), (8, false)] {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(Host::Claude, "A", &tp, t);
+        let ids = std::iter::once("p1".to_string()).chain((0..others).map(|i| format!("q{i}")));
+        let stops = ids.map(|id| said_req(&lab, Host::Claude, "stop", "A", &tp, &id, "MARK-A")).collect();
+        before_the_capture(&lab, Host::Claude, stops, t + 2000);
+        lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 1000);
+        assert_eq!(closed_of(&lab), [closed], "{others} later Stops");
+        assert_eq!(missed(&lab), 1, "the key stays for the Stops not used");
+    }
+}
+
+/// A marker that appears while the call is out is recorded at the time the reply is checked, not at the time the run began.
+#[test]
+fn memory_off_adopted_after_a_reply_takes_the_time_of_that_check() {
+    use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    for sid in ["A", "B"] {
+        lab.start(Host::Claude, sid, &tp.with_file_name(format!("{sid}.jsonl")), t);
+    }
+    let first = crate::works::begin(&lab, Host::Claude, "A", "MARK-GOAL");
+    crate::works::call(&lab, Host::Claude, "B", json!({"work": first, "add": {"next": ["MARK-NEXT"]}})).unwrap();
+    lab.turn(Host::Claude, "A", &lab.transcript("A"), "p1", "MARK-P1", "MARK-A1", t + 1000);
+    let clock = Arc::new(AtomicI64::new(t + 20 * MIN));
+    let (moved, home) = (clock.clone(), lab.home());
+    lab.tap(move || {
+        let marker = membaton::exclusion::marker_path(&home, Host::Claude, "A");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, "").unwrap();
+        moved.store(t + 23 * MIN, SeqCst);
+    });
+    lab.fake.push(Step::BadSchema);
+    summarizer::check(&lab.core, &|| clock.load(SeqCst));
+    assert_eq!(lab.n("SELECT count(*) FROM handoff_item WHERE text='MARK-NEXT'"), 1);
+    assert_eq!(lab.n(&format!("SELECT updated_ms FROM handoff WHERE id={first}")) - t, 23 * MIN, "{:?}", lab.outcomes());
 }

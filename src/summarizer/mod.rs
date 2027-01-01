@@ -1362,7 +1362,8 @@ pub fn stop_read(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<
     stop_read_at(core, host, session_id, policy::wall_ms())
 }
 
-fn stop_read_at(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::Result<()> {
+#[doc(hidden)]
+pub fn stop_read_at(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::Result<()> {
     if exclusion::is_off(&core.conn(), &core.summarizer.home, host.as_str(), session_id, w)? {
         return Ok(());
     }
@@ -1398,6 +1399,11 @@ fn stop_read_at(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::
 /// At daemon start, and after a start that replaced a session: the branch read again for pending sessions that have none stored; a database error is logged per
 /// session and the others go on.
 pub fn restart_reads(core: &Core) -> rusqlite::Result<()> {
+    restart_reads_at(core, policy::wall_ms())
+}
+
+#[doc(hidden)]
+pub fn restart_reads_at(core: &Core, w: i64) -> rusqlite::Result<()> {
     let rows: Vec<(String, String)> = {
         let conn = core.conn();
         let mut st = conn.prepare("SELECT host, session_id FROM session WHERE pending_ms IS NOT NULL AND stop_worktree IS NULL")?;
@@ -1405,12 +1411,12 @@ pub fn restart_reads(core: &Core) -> rusqlite::Result<()> {
     };
     for (h, s) in rows {
         let host = Host::parse(&h).unwrap_or(Host::Claude);
-        if let Err(e) = stop_read(core, host, &s) {
+        if let Err(e) = stop_read_at(core, host, &s, w) {
             log(core, host.as_str(), &format!("branch read at start failed: database error: {e}"));
         }
     }
     // the closed turns that have no attribution yet (0022)
-    turn::attribute(core)
+    turn::attribute_at(core, w)
 }
 
 // ---- notices ----
@@ -1568,7 +1574,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     core.conn().execute("UPDATE session SET retry_ms=NULL, retry_reason=NULL WHERE legacy=0 AND retry_reason='hourly' AND retry_ms > ?1", [now()])?;
     // a wait that ended since the last hook ends its episode, so a later one is told anew
     wait::sweep(core, &Zone::detect(), now())?;
-    stand_ins(core, &s, now())?;
+    stand_ins(core, &s, now)?;
     end_done(core, now())?;
     crate::delivery::scheduler(core, now())?;
     core.summarizer.examined.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1648,7 +1654,8 @@ pub fn catch_up(core: &Core, host: Host, session: &str, project: &str) {
 }
 
 /// `catch_up` at the wall clock `w` of the hook that waits for it.
-pub(crate) fn catch_up_at(core: &Core, host: Host, session: &str, project: &str, w: i64) {
+#[doc(hidden)]
+pub fn catch_up_at(core: &Core, host: Host, session: &str, project: &str, w: i64) {
     let Some(core) = core.shared_ref() else { return };
     let wait = core.summarizer.catch_up_wait();
     let (session, project) = (session.to_string(), project.to_string());
@@ -1752,10 +1759,15 @@ pub(crate) fn judge_pass(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlit
 /// The judgment of one session two seconds after its Stop, run by the daemon on its own (the host appends records after it): one source, with
 /// the bytes of its own, `JUDGE_BYTES`, apart from the check's.
 pub fn judge_session(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<()> {
+    judge_session_at(core, host, session_id, policy::wall_ms())
+}
+
+#[doc(hidden)]
+pub fn judge_session_at(core: &Core, host: Host, session_id: &str, w: i64) -> rusqlite::Result<()> {
     if core.summarizer.settings().backends.map_or(true, |l| l.is_empty()) {
         return Ok(());
     }
-    digest::judge_recent(core, host, session_id, &mut digest::Left::background(JUDGE_BYTES), policy::wall_ms())
+    digest::judge_recent(core, host, session_id, &mut digest::Left::background(JUDGE_BYTES), w)
 }
 
 /// The judgment of a session whose open turn the check itself just closed (a stand-in): it draws from the bytes of the check, which the
@@ -2008,7 +2020,8 @@ pub fn idle_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<policy::Idle>>
 /// last turn record ends the turn or whose host process has ended, is handled as if a Stop had arrived. A session
 /// with no recorded host process (Codex's shared app-server) counts as ended after 12 times the idle time (0004
 /// section 5). The delivery check follows 2 s later.
-fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()> {
+fn stand_ins(core: &Core, s: &SummarizerSettings, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
+    let w = now();
     // the open turn rows (0022) are closed by their own check, whatever the session's state says; a close that no hook followed is read for its
     // branch and HEAD here, and the scheduler looks again with it
     let mut stood = Vec::new();
@@ -2091,8 +2104,9 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
         return Ok(());
     }
     for (host, sid) in stood {
-        crate::delivery::check_session(core, host, &sid, w)?;
-        judge_in_check(core, host, &sid, w)?;
+        let after = now();
+        crate::delivery::check_session(core, host, &sid, w, after)?;
+        judge_in_check(core, host, &sid, after)?;
     }
     Ok(())
 }
