@@ -148,11 +148,13 @@ pub struct Run {
     began: [bool; 4],
     /// Another program reads the database.
     reading: bool,
+    /// The hold of the words that the last answer copied.
+    copy: Option<usize>,
 }
 
 impl Run {
     pub fn new(git: bool) -> Run {
-        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new(), defer: [false; 4], waiting: [(false, false); 4], snapshot: BTreeMap::new(), last_project: 0, began: [false; 4], reading: false }
+        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new(), defer: [false; 4], waiting: [(false, false); 4], snapshot: BTreeMap::new(), last_project: 0, began: [false; 4], reading: false, copy: None }
     }
 
     /// An event that was refused or found nothing to do: counted, so that one which never takes effect is seen.
@@ -1427,7 +1429,13 @@ impl Run {
         let own: Vec<usize> = if check { self.out.last().map(|o| o.1.clone()).unwrap_or_default() } else { Vec::new() };
         let input = &own.iter().fold(input.to_string(), |text, &m| text.replace(&word(m), "the-answer's-own"));
         match self.sent.take() {
-            Some(then) => {
+            Some(mut then) => {
+                // the answer's copy is no entry yet: it lets nothing through here
+                if let (true, Some(w)) = (check, self.copy)
+                    && let Some(i) = then.get(w).and_then(|h| h.iter().rposition(|h| h.kind == Kind::Copy))
+                {
+                    then[w].remove(i);
+                }
                 let now = std::mem::replace(&mut self.m.holds, then);
                 // marks made since (the events of this window) are in no input
                 self.m.served(project, None, Chan::Input, "a summary's input", input);
@@ -1487,7 +1495,9 @@ impl Run {
                     self.m.hold(a, project, Kind::Entry, until, None);
                     self.stored.push((a, self.m.holds[a].len() - 1, R_CHECKPOINT));
                 }
+                self.copy = None;
                 if let Some(w) = copied {
+                    self.copy = Some(w);
                     self.m.hold(w, project, Kind::Copy, until, None);
                     self.stored.push((w, self.m.holds[w].len() - 1, R_CHECKPOINT));
                 }

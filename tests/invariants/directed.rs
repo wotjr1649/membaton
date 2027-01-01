@@ -18,6 +18,7 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
             vec![Start(1, 0), Start(2, 0), Start(3, 0), Upsert(1, 0, 0), Upsert(2, 0, 0), Prompt(1, 1), ReadOther(1), Close(2, true), ReadOther(1), Close(2, false), Upsert(3, 0, 0), ReadOther(1), Prompt(1, 2), ReadOther(1)],
         ),
         ("unit split by a move of work", false, [two_turns.clone(), vec![Summ(Say::Malformed, 0, vec![]), Prompt(0, 0), Edit(0, 4, 0), Summ(Say::Write, 0, vec![])]].concat()),
+        ("a move to a new work with the turn open", false, vec![Start(0, 0), Edit(0, 0, 0), Prompt(0, 0), Edit(0, 4, 0), Stop(0, true)]),
         ("unit split by a move of work in the call", false, [two_turns.clone(), vec![Edit(0, 0, 0), Summ(Say::Malformed, 2, vec![Edit(0, 4, 0)])]].concat()),
         // a start's block that its host did not get is sent again at the next prompt
         ("block after a forget", false, vec![Start(1, 0), Upsert(1, 0, 0), Upsert(1, 0, 0), Start(0, 0), Prompt(0, 0), Check(0, false), Stop(0, true), Forget(1, 0), Prompt(0, 0)]),
@@ -54,8 +55,8 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("an expired item's words in a live entry", false, vec![Start(0, 0), Upsert(0, 0, 0), Later(3, 1), Later(2, 19), Edit(0, 2, 0), Later(2, 11), Start(1, 0)]),
         // a check that stands in three days later closes the turn at its last activity, so that its words are no recent turn then
         ("a stand-in close days later", false, vec![Start(0, 0), Prompt(0, 0), Later(2, 2), Summ(Say::Fail, 0, vec![]), Start(1, 0)]),
-        // a standing preference says its words nowhere after a forget
-        ("a standing preference forgotten", false, vec![Start(1, 0), Upsert(1, 3, 0), CliForget(0, 0), Start(1, 3)]),
+        // a standing preference, whose words no turn holds, says them nowhere after a purge
+        ("a standing preference purged", false, vec![Start(1, 0), Upsert(1, 3, 0), Purge(0, 0), Start(1, 3)]),
         ("an ended work restored", false, vec![Start(0, 0), Edit(0, 0, 0), HandoffEnd(0), HandoffRestore(0)]),
         ("edges of the jump rule", false, vec![Start(0, 0), Edge(5, -1), Edge(5, 0), Edge(5, 1)]),
         // a skipped turn, and one that holds nothing a summary could take
