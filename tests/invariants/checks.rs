@@ -176,6 +176,10 @@ impl Ledger {
         let gone: Vec<Key> = self.rows.keys().filter(|k| !seen.contains(k)).copied().collect();
         for k in gone {
             let r = self.rows.remove(&k).unwrap();
+            // its words stand in its row no more, also for what is sent later in the same event
+            for &mark in &r.marks {
+                m.holds[mark].retain(|h| h.kind != Kind::Turn);
+            }
             self.gone.push((k, r));
         }
     }
