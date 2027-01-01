@@ -97,6 +97,7 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("a clear of one work", false, vec![Start(0, 0), Start(1, 0), Edit(0, 4, 0), Edit(1, 4, 0), Prompt(0, 0), Stop(0, true), Prompt(1, 0), Stop(1, true), ClearWork(0, 0)]),
         // another project holds an item, and this session's user never typed its name
         ("a project whose name was never typed", false, vec![Start(3, 0), CliWrite(1, 89), ReadOther(3)]),
+        ("a Stop under the pause", false, vec![Start(0, 0), Prompt(0, 0), Backends(false), Stop(0, true)]),
         ("a prompt overtaken", false, vec![Start(0, 0), Prompt(0, 0), Overtaken(0), Stop(0, true)]),
         ("a retry unit and a newer turn", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![]), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![])]),
         ("a retry unit whose answer changes", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![]), LateAnswer(0), Later(0, 10), Summ(Say::Malformed, 0, vec![])]),

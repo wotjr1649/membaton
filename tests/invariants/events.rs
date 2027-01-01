@@ -1049,6 +1049,10 @@ impl Run {
 
     /// No row that holds the turn which its Stop ended is open (summarizer-runs: a Stop closes its turn, also one that came first).
     fn closed_by_its_stop(&mut self, s: usize) {
+        // under a pause a Stop captures nothing and touches no row: a held open turn closes by the idle check (summarizer-runs, capture)
+        if !self.l.backends {
+            return;
+        }
         let open: Vec<String> = {
             let conn = self.w.core.conn();
             let mut st = conn.prepare("SELECT coalesce(prompt,'') || ' ' || coalesce(answer,'') FROM turn WHERE session_id=?1 AND closed_ms IS NULL").unwrap();
