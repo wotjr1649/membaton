@@ -5662,12 +5662,12 @@ fn an_ended_work_that_a_summary_empties_keeps_its_time() {
 
 /// 0091 5.1: a move of work that parts the rows of a retry unit ends the unit: one more malformed answer consumes no turn.
 fn parted(lab: &Lab, sid: &str, w: i64) {
-    assert_eq!(lab.n("SELECT count(*) FROM turn WHERE malformed<>0 OR retry_unit IS NOT NULL"), 0, "the unit ends with the move");
-    let rows = lab.rows(sid);
+    let (rows, held) = (lab.rows(sid), lab.n("SELECT count(*) FROM turn WHERE malformed<>0 OR retry_unit IS NOT NULL"));
     lab.fake.push(Step::BadSchema);
     lab.check(w);
-    assert_eq!(lab.rows(sid), rows, "{:?}", lab.outcomes());
+    assert_eq!(lab.rows(sid), rows, "one malformed answer consumes nothing: {:?}", lab.outcomes());
     assert!(!lab.outcomes().iter().any(|o| o == "skipped_malformed"), "{:?}", lab.outcomes());
+    assert_eq!(held, 0, "the unit ended with the move");
 }
 
 fn works_of(lab: &Lab, sid: &str) -> Vec<Option<i64>> {
@@ -5731,6 +5731,26 @@ fn the_prune_of_a_work_ends_the_retry_unit_of_its_turns() {
     handoff::prune(&lab.core.conn(), t + 21 * MIN, 0, 30 * DAY).unwrap();
     assert_eq!(works_of(&lab, "A"), [None, None]);
     parted(&lab, "A", t + 40 * MIN);
+}
+
+#[test]
+fn a_work_moved_while_the_call_is_out_makes_no_retry_unit() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    start(&lab, Host::Codex, "C", t);
+    turn(&lab, Host::Codex, "C", "c0", t + 1000);
+    start(&lab, Host::Claude, "A", t + 2000);
+    let a = begin(&lab, Host::Claude, "A", "goal A");
+    turn(&lab, Host::Codex, "C", "c1", t + 3000);
+    start(&lab, Host::Codex, "B", t + 4000);
+    let b = begin(&lab, Host::Codex, "B", "goal B");
+    assert_eq!(works_of(&lab, "C"), [Some(a), Some(a)]);
+    let (core, s) = (lab.core.clone(), ses(&lab, Host::Codex, "C"));
+    lab.tap(move || drop(handoff_edit_call(&core, &s, serde_json::from_value(json!({"work": b})).unwrap(), &policy::wall_ms).unwrap()));
+    lab.fake.push(Step::BadSchema);
+    lab.check(t + 20 * MIN);
+    assert_eq!((works_of(&lab, "C"), lab.outcomes()), (vec![None, Some(a)], vec!["malformed".to_string()]), "moved during the call");
+    parted(&lab, "C", t + 40 * MIN);
 }
 
 /// 0091 section 2: the tools read today from the clock they are given, with no process-wide test variable.

@@ -267,6 +267,8 @@ struct Row {
     worktree: String,
     /// The turn's work, of the worktree of its Stop only (0051 spec 5.1).
     work: Option<i64>,
+    /// The work as the row holds it, of whatever worktree.
+    held: Option<i64>,
     stop: Option<(String, String, Option<String>)>,
     unit: Option<i64>,
     prompt: Option<usize>,
@@ -291,7 +293,7 @@ fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec
                   + 2 * (prompt_spans IS NULL AND prompt <> '') * (1 + length(prompt) - length(replace(prompt, char(10), ''))),
                 length(answer) + 2 * (length(answer) - length(replace(answer, char(10), ''))),
                 (SELECT h.id FROM handoff h WHERE h.id = turn.work_id AND h.worktree_id = coalesce(turn.stop_worktree, turn.worktree_id)),
-                prompt_spans IS NULL OR instr(prompt, 'pasted_content') > 0
+                prompt_spans IS NULL OR instr(prompt, 'pasted_content') > 0, work_id
            FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL
              AND (work_id IS NULL OR EXISTS(SELECT 1 FROM handoff h WHERE h.id = turn.work_id)) ORDER BY turn",
     )?;
@@ -303,6 +305,7 @@ fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec
             closed_ms: r.get(2)?,
             worktree: r.get(3)?,
             work: r.get(10)?,
+            held: r.get(12)?,
             stop: stop.map(|w| Ok::<_, rusqlite::Error>((w, r.get::<_, Option<String>>(5)?.unwrap_or_else(|| UNKNOWN_BRANCH.into()), r.get(6)?))).transpose()?,
             unit: r.get(7)?,
             prompt: r.get::<_, Option<i64>>(8)?.map(|n| n as usize),
@@ -385,6 +388,17 @@ fn snapshot_ok(conn: &Connection, host: &str, sid: &str, rows: &[Row]) -> rusqli
     let mut st = conn.prepare_cached("SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4 AND closed_ms IS NOT NULL")?;
     for r in rows {
         if !st.exists(params![host, sid, r.turn, r.version])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether every row of the call still holds the work it had in the snapshot.
+fn works_hold(conn: &Connection, host: &str, sid: &str, rows: &[Row]) -> rusqlite::Result<bool> {
+    let mut st = conn.prepare_cached("SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND work_id IS ?4")?;
+    for r in rows {
+        if !st.exists(params![host, sid, r.turn, r.held])? {
             return Ok(false);
         }
     }
@@ -2303,13 +2317,15 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         match &take {
             Take::Consume => {}
             Take::Malformed if c.unit => {}
-            Take::Malformed => {
+            // a row that got another work while the call was out parts the snapshot: no unit (0091)
+            Take::Malformed if works_hold(&tx, h, sid, &c.rows)? => {
                 // the snapshot becomes a retry unit: its next call is exactly these rows
                 let unit = policy::next_seq(&tx)?;
                 for r in &c.rows {
                     tx.execute("UPDATE turn SET malformed=1, retry_unit=?5 WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4", params![h, sid, r.turn, r.version, unit])?;
                 }
             }
+            Take::Malformed => {}
             Take::Keep => {}
         }
         if progress {
