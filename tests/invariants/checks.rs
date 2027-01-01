@@ -217,7 +217,7 @@ impl Ledger {
                 && r.malformed.as_ref().is_some_and(|set| {
                     set.iter().all(|(k, t)| gone_keys.get(k) == Some(t)) && c.calls.iter().any(|x| x.outcome == Outcome::Malformed && !moved(x) && set.iter().all(|(_, t)| t.is_subset(&x.marks)) && x.marks.len() == set.iter().map(|(_, t)| t.len()).sum::<usize>())
                 });
-            // only one whose close is strictly older than the interval; a stand-in close's time is known only to be no earlier than the capture
+            // only one whose close is strictly older than the interval
             // no turn goes by retention while a jump of the clock is pending or inside the hold after an accepted one
             let old = r.closed_at.is_some_and(|at| now - at > R_CHECKPOINT && self.drain.is_none_or(|start| start - at > R_CHECKPOINT - DRAIN))
                 && now >= m.clock.hold_until
@@ -264,7 +264,7 @@ impl Ledger {
             if r.closed && c.purged == Some(project_of[k.0]) {
                 m.fail("R1", format!("a purge left the closed turn {k:?}"));
             }
-            if applied(k.0) && c.calls.iter().any(|x| x.outcome == Outcome::Applied && !r.marks.is_empty() && r.marks.is_subset(&x.marks)) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale") {
+            if applied(k.0) && c.calls.iter().any(|x| x.outcome == Outcome::Applied && !r.marks.is_disjoint(&x.marks)) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale") {
                 m.fail("R3", format!("an applied answer held the turn row {k:?} and left it, so a second one can take it"));
             }
         }

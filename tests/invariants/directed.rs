@@ -76,6 +76,8 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("a Stop handled before its prompt is captured", false, vec![Start(0, 0), StopFirst(0)]),
         ("a forgotten item restored at once and listed", false, vec![Start(0, 0), Upsert(0, 0, 0), Forget(0, 0), ListAll(0), Restore(0), Recall(0, 0)]),
         ("words of another project in an entry", false, vec![Start(0, 0), Host(0), Start(2, 0), Upsert(2, 0, 0), Prompt(0, 1), ReadOther(0), Edit(0, 3, 0)]),
+        // the Stop of the turn comes again with another answer while the summary of the first one is out
+        ("an answer that changes in the call", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Write, 3, vec![LateAnswer(0)]), Later(0, 10), Summ(Say::Write, 0, vec![])]),
         ("a prompt overtaken", false, vec![Start(0, 0), Prompt(0, 0), Overtaken(0), Stop(0, true)]),
         ("a retry unit and a newer turn", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![]), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![])]),
         ("a retry unit whose answer changes", false, vec![Start(0, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Malformed, 0, vec![]), LateAnswer(0), Later(0, 10), Summ(Say::Malformed, 0, vec![])]),
