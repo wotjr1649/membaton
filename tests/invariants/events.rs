@@ -383,6 +383,7 @@ impl Run {
         {
             // a session whose host ended goes on in a new process
             self.w.start_host(s);
+            self.l.dead[s] = false;
         }
         if let Ev::Prompt(s, _) = ev {
             self.l.causes.prompted = Some(*s as usize);
@@ -497,6 +498,7 @@ impl Run {
                     return self.no("write: no open turn");
                 }
                 self.w.working(s);
+                self.l.wrote[s] = self.w.w;
             }
             Ev::AnswerAfterStop(s) => {
                 let s = *s as usize;

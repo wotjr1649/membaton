@@ -315,6 +315,31 @@ fault(45, "R3", "handoff.rs",
       "if turn::held_up(core, conn, work, None, others)? {",
       "if turn::held_up(core, conn, work, None, others)? && now < 0 {")
 
+# 46 to 49 were written after the test too, for review 9 (M1, L1) and the long run's seed 11054.
+# 46: a turn of a session whose host ended waits for its summary while another says the work is done
+fault(46, "R3", "summarizer/turn.rs",
+      "A waiting turn of a session that counts as ended holds no end up.",
+      "WHERE t.work_id = ?1 AND (t.closed_ms IS NOT NULL OR NOT EXISTS (SELECT 1 FROM json_each(?2) g",
+      "WHERE t.work_id = ?1 AND (NOT EXISTS (SELECT 1 FROM json_each(?2) g")
+
+# 47: a recorded host that lives is silent for hours with its turn open while another says the work is done
+fault(47, "R3", "summarizer/mod.rs",
+      "A session whose recorded host lives counts as ended once it is silent long enough.",
+      "Some((pid, ct)) => proc::has_ended(pid, ct).then(seen),",
+      "Some((pid, ct)) => Some(seen()).filter(|seen| proc::has_ended(pid, ct) || w - seen >= quiet),")
+
+# 48: a turn closed after the position of the summary that ended the work; prune
+fault(48, "R3", "handoff.rs",
+      "A prune of a work that its summary ended takes the turns closed up to the end, not up to the summary's position.",
+      "(coalesce(h.end_pos_ms, h.ended_ms), coalesce(h.end_pos, h.revision)) ELSE",
+      "(h.ended_ms, h.revision) ELSE")
+
+# 49: an open turn captured long ago, whose host lives, while retention drops another session's old turn
+fault(49, "R3", "summarizer/turn.rs",
+      "Retention counts an open turn from its capture and drops it.",
+      "AND closed_ms IS NOT NULL AND closed_ms < ?4 ORDER BY",
+      "AND coalesce(closed_ms, captured_ms) < ?4 ORDER BY")
+
 
 ROOT = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=Path(__file__).resolve().parent,
                            check=True, capture_output=True, text=True).stdout.strip())

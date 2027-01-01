@@ -219,6 +219,7 @@ const STATES: &[&str] = &[
     "a typed name that two projects have",
     "one worktree id under two projects",
     "the session's own name typed",
+    "an open turn closed and dropped in one look",
     "a work ended by its summary",
     "a work ended at a later look",
     "an end held up by a turn",
