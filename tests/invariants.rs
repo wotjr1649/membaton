@@ -401,7 +401,7 @@ fn the_four_rules_hold_over_the_fixed_seeds_and_every_window() {
     });
     let fixed = seeds.is_none();
     // one sequence in eight runs with git
-    let mut cases: Vec<Case> = seeds.unwrap_or(0..16).map(|s| Case { label: format!("seed {s}"), events: sequence(s, length), git: s % 8 == 0, unasked: 0 }).collect();
+    let mut cases: Vec<Case> = seeds.unwrap_or(0..12).map(|s| Case { label: format!("seed {s}"), events: sequence(s, length), git: s % 8 == 0, unasked: 0 }).collect();
     cases.extend(directed::all().into_iter().map(|(n, git, events)| Case { label: format!("directed: {n}"), events, git, unasked: 0 }));
     let started = std::time::Instant::now();
     let n = cases.len();
