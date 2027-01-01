@@ -253,6 +253,9 @@ impl Ledger {
                 m.stats.add("state: a prompt brought an ended work back");
             }
         }
+        if !pruned_summed.is_empty() {
+            m.stats.add("state: a work its summary ended pruned after its grace");
+        }
         for (&id, x) in works.iter().filter(|(id, x)| by_summary(x) && !self.summed.contains_key(id)) {
             m.stats.add("state: a work ended by its summary");
             if self.marked.contains(&id) {

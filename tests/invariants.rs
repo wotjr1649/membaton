@@ -223,6 +223,7 @@ const STATES: &[&str] = &[
     "a work ended at a later look",
     "an end held up by a turn",
     "a prompt brought an ended work back",
+    "a work its summary ended pruned after its grace",
     "a turn closed after the end of its work at a prune",
     "another work's turn waiting at a clear of one work",
     "a retry unit whole",
