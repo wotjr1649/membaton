@@ -338,8 +338,7 @@ pub fn after(run: &mut Run) {
     let project = turn % 3;
     let cwd = [0, 2, 3][project];
     probe_ask(run, project, cwd, turn);
-    probe_start(run, project, cwd, format!("fresh-{turn}"));
-    // the marked folder, as the project it is now
+    probe_start(run, project, cwd, format!("fresh-{turn}"));    // the marked folder, as the project it is now
     if run.w.grows().is_dir() {
         let project = run.w.project_of(GROWS);
         probe_ask(run, project, GROWS, turn);
@@ -484,7 +483,7 @@ pub fn drain(run: &mut Run) {
     }
     run.l.drain = Some(run.m.clock.now);
     for round in 0..ROUNDS {
-        if run.m.fail.is_some() || (round > 1 && run.l.rows.is_empty()) {
+        if run.m.fail.is_some() || (round > 0 && run.l.rows.is_empty()) {
             break;
         }
         run.w.w += ROUND;

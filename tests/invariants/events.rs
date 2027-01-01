@@ -1027,7 +1027,6 @@ impl Run {
     /// The conditions of knowledge, Another project.
     fn may_read(&self, s: usize, q: usize) -> bool {
         let p = self.of(s);
-        let now = self.m.clock.now;
         let name = NAMES[q];
         let holds = |x: usize| self.holds_an_item(x);
         let open: Vec<usize> = (0..3).filter(|&x| NAMES[x] == name && !self.m.closed[x] && holds(x)).collect();
@@ -1041,7 +1040,6 @@ impl Run {
         let p = self.of(s);
         let name = if NAMES[p] == "alpha" { "beta" } else { "alpha" };
         let typed = self.m.sessions[s].typed.contains(name);
-        let now = self.m.clock.now;
         let named: Vec<usize> = (0..3).filter(|&x| NAMES[x] == name).collect();
         let holding: Vec<usize> = named.iter().copied().filter(|&x| self.holds_an_item(x)).collect();
         if typed && holding.iter().any(|&x| self.m.closed[x]) {
