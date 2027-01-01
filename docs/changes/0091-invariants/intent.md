@@ -1,0 +1,5 @@
+# 0091 Four rules, shown: Intent
+
+- **Why.** The owner wants claims about MemBaton that are true within a stated scope, with evidence, before it is compared with other products ([U357](../../specs/decisions.md#u357)). Four rules matter most to a user: what was forgotten does not come back, memory of one project does not reach another, no turn is lost or taken twice, and nothing expired is put into a session. Each is held today by examples that were written by hand, none by random orders of events.
+- **What.** Each rule as one exact sentence with its exceptions. A test that plays random and systematic orders of events against the real code, in process and without a paid call, and checks the sentences after every event. A list of faults put into the product on purpose, which this test must find. The defects that come to light are corrected.
+- **Not in it.** A new dependency, a model check in another language, true concurrency beyond one test with a killed process, a claim that there is no defect, and the words in which the results are published, which the owner is asked for at T5.
