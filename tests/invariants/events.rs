@@ -1015,12 +1015,21 @@ impl Run {
         }
     }
 
+    /// Whether project `x` holds a live item: one the driver wrote, or one a summary stored. That a summary's item was stored (its
+    /// outcome may have been stale) is all that is asked of the product; whose it is, the model says.
+    fn holds_an_item(&self, x: usize) -> bool {
+        let now = self.m.clock.now;
+        let stored = |m: usize| self.w.core.conn().query_row("SELECT EXISTS(SELECT 1 FROM memory WHERE instr(title, ?1) AND state='active')", [word(m)], |r| r.get::<_, bool>(0)).unwrap();
+        let summed = |m: usize| self.m.holds[m].iter().any(|h| h.project == x && h.kind == Kind::Item && h.chain.is_none() && !h.gone && h.until.is_none_or(|u| now < u));
+        self.m.chains.iter().any(|c| c.project == x && c.live(now)) || (0..self.m.holds.len()).any(|m| summed(m) && stored(m))
+    }
+
     /// The conditions of knowledge, Another project.
     fn may_read(&self, s: usize, q: usize) -> bool {
         let p = self.of(s);
         let now = self.m.clock.now;
         let name = NAMES[q];
-        let holds = |x: usize| self.m.chains.iter().any(|c| c.project == x && c.live(now));
+        let holds = |x: usize| self.holds_an_item(x);
         let open: Vec<usize> = (0..3).filter(|&x| NAMES[x] == name && !self.m.closed[x] && holds(x)).collect();
         !self.m.sessions[s].off && name != NAMES[p] && self.m.sessions[s].typed.contains(name) && open == [q]
     }
@@ -1034,7 +1043,7 @@ impl Run {
         let typed = self.m.sessions[s].typed.contains(name);
         let now = self.m.clock.now;
         let named: Vec<usize> = (0..3).filter(|&x| NAMES[x] == name).collect();
-        let holding: Vec<usize> = named.iter().copied().filter(|&x| self.m.chains.iter().any(|c| c.project == x && c.live(now))).collect();
+        let holding: Vec<usize> = named.iter().copied().filter(|&x| self.holds_an_item(x)).collect();
         if typed && holding.iter().any(|&x| self.m.closed[x]) {
             self.m.stats.add("state: a typed name with the project closed");
         }
@@ -1146,8 +1155,10 @@ impl Run {
             self.m.stats.add("exception: the same words written anew after the tombstone's life");
         }
         if v["unchanged"] == true {
-            // only the same words by id or topic could leave an item as it was, and these are new
-            self.m.fail("driver", format!("a write of new words changed nothing: {t}"));
+            // only a live item with the same words can stay as it is; all but the words of a forgotten item, which may be written again, are new
+            if !self.m.chains.iter().any(|c| c.live(self.m.clock.now) && c.head().word == mark) {
+                self.m.fail("driver", format!("a write of words that no live item holds changed nothing: {t}"));
+            }
             return;
         }
         // only the call that asks for it can store a standing preference, and that one only with its quote verified
@@ -1422,7 +1433,9 @@ impl Run {
         // the input's session and project, from the turns it holds
         // the check call has no turns: its `User:` entries are theirs
         let turns = if check { input.lines().filter(|l| l.contains("User: ")).collect::<Vec<_>>().join("\n") } else { part("turns") };
-        let project = marks(&turns).iter().find_map(|&m| self.m.holds[m].iter().find(|h| h.kind == Kind::Turn).map(|h| h.project)).unwrap_or(self.last_project);
+        // as the call was dispatched: a turn may be gone since
+        let then = self.sent.as_ref().unwrap_or(&self.m.holds);
+        let project = marks(&turns).iter().find_map(|&m| then.get(m).and_then(|h| h.iter().find(|h| h.kind == Kind::Turn)).map(|h| h.project)).unwrap_or(self.last_project);
         self.last_project = project;
         // the check call sends the answer's own statements once more, which are not applied yet: only what the turns and the items gave it
         // is judged of those
