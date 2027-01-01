@@ -111,6 +111,25 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("an open turn that a stand-in closes past retention", false, vec![Start(2, 0), Prompt(0, 4), Inside(1), Later(3, 27), Edit(2, 0, 42), Edge(5, 0)]),
         // an open turn captured long ago whose host lives: no check stands in for it, and retention does not count from the capture
         ("an open turn captured long ago stays", false, vec![Start(0, 0), Start(1, 0), Host(0), Prompt(0, 0), Prompt(1, 0), Stop(1, true), Backends(false), Later(2, 19), Prune, Later(2, 19), Prune, Later(1, 19), Recall(1, 0), Later(1, 19), Recall(1, 0), Summ(Say::Fail, 0, vec![])]),
+        // the turn's work came to it after its capture, and a check that sees both at once closes it no earlier than that
+        ("a turn moved long after its capture and dropped", false, vec![Move(1), Inside(2), Edit(1, 4, 132)]),
+        // a turn that got its work after its capture is closed no earlier than that, and its age counts from there
+        ("a turn whose work came later ages from then", false, vec![Prompt(0, 0), Later(1, 19), Edit(0, 0, 0), Summ(Say::Fail, 0, vec![]), Later(2, 19), Prune, Later(2, 7), Prune, Later(1, 19), Later(1, 19), Tick]),
+        ("a summary that gives old turns a work and drops them", false, vec![Start(1, 0), Prompt(3, 2), CliWrite(2, 6), Edge(1, -1), Summ(Say::Malformed, 1, vec![]), Prune, Inside(2), Overtaken(3), Edit(1, 0, 0), Summ(Say::Done, 0, vec![])]),
+        // a session that got a document entry recording an item has been given that item, and a forget of it takes its waiting turns
+        ("a forget of an item that a document entry recorded", false, vec![Start(0, 0), Start(1, 0), Start(2, 0), Start(3, 0), Kill(0), Upsert(0, 0, 227), Stop(3, true), Edit(2, 0, 0), Prompt(2, 0), Stop(2, true), Summ(Say::Done, 2, vec![Edit(0, 1, 136), CliForget(3, 163)]), Prompt(1, 0), Stop(1, true), Later(0, 10), Summ(Say::Malformed, 1, vec![CliForget(1, 45), HandoffEnd(1)])]),
+        // the session's agent began the work of its turns after the last one summarized: they stay where they are
+        ("a new work beside one the session began itself", false, vec![Prompt(3, 0), Stop(3, true), Edit(3, 0, 168), Prompt(3, 3), Summ(Say::NewWork, 4, vec![Recall(3, 103)])]),
+        // the same answer beside a work that the session did not begin after those turns takes its open turn along
+        ("a new work takes the open turn along", false, vec![Prompt(3, 0), Stop(3, true), Edit(3, 0, 168), Prompt(3, 3), Stop(3, true), Prompt(3, 3), Summ(Say::NewWork, 4, vec![])]),
+        // under the pause a Stop closes nothing, so the turn's age counts from the Stop that closes it later
+        ("a turn that a paused Stop leaves open", false, vec![Start(0, 0), Start(1, 0), Prompt(0, 0), Backends(false), Stop(0, false), Backends(true), Later(1, 19), Prompt(0, 0), Later(1, 4), Summ(Say::Fail, 0, vec![]), Start(2, 0), Later(1, 19), Start(3, 0)]),
+        // a step back of the clock that the rule accepts inside a call: what the call gives is judged at the time it was accepted
+        ("a step back accepted inside a handoff edit", false, vec![Start(0, 0), Inside(0), Prompt(1, 5), Stop(1, true), Edge(0, 1), Later(1, 0), Back(true, 166), Edit(0, 0, 156)]),
+        ("a step back accepted inside an edit after a summary", true, vec![Prompt(3, 0), Stop(3, true), Inside(0), Summ(Say::NewWork, 0, vec![Off(1)]), Edge(0, 1), Later(1, 0), Back(true, 229), Edit(3, 4, 135)]),
+        // and there a turn that is a day old even at the accepted time is not given
+        ("an old turn and a step back accepted inside a handoff edit", false, vec![Start(0, 0), Prompt(1, 5), Stop(1, true), Later(2, 9), Back(true, 166), Inside(0), Edit(0, 0, 156)]),
+        ("a work moved and pruned after its grace", false, vec![CliWrite(1, 86), Move(0), Edge(0, 1), Prune, Later(1, 79), Later(1, 79)]),
         ("a clear of one work", false, vec![Start(0, 0), Start(1, 0), Edit(0, 4, 0), Edit(1, 4, 0), Prompt(0, 0), Stop(0, true), Prompt(1, 0), Stop(1, true), ClearWork(0, 0)]),
         // another project holds an item, and this session's user never typed its name
         ("a project whose name was never typed", false, vec![Start(3, 0), CliWrite(1, 89), ReadOther(3)]),

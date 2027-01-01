@@ -111,6 +111,10 @@ pub struct Ledger {
     before: BTreeMap<Key, (bool, Option<i64>)>,
     /// The sessions whose host process ended: their open turns may hold no end up.
     pub dead: [bool; 4],
+    /// The works that a session's own agent began, and which session.
+    pub begun: BTreeMap<i64, usize>,
+    /// The time at which the event under way began.
+    pub began_at: i64,
     /// When the host of each session last wrote a record that no hook told.
     pub wrote: [i64; 4],
     /// The sessions that a call of the current summary event summarized.
@@ -124,7 +128,7 @@ pub struct Ledger {
 
 impl Default for Ledger {
     fn default() -> Ledger {
-        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), mark_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], wrote: [0; 4], log_seen: 0, drain: None, turns: 0, probes: 0 }
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), mark_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], begun: BTreeMap::new(), began_at: 0, wrote: [0; 4], log_seen: 0, drain: None, turns: 0, probes: 0 }
     }
 }
 
@@ -132,12 +136,13 @@ impl Ledger {
     /// Reads the turn rows and keeps those that are gone for `judge`.
     pub fn note_rows(&mut self, w: &World, m: &mut Model) {
         let conn = w.core.conn();
-        let mut st = conn.prepare("SELECT session_id, turn, coalesce(prompt,''), coalesce(answer,''), closed_ms, work_id, retry_unit, quiet FROM turn").unwrap();
-        type Read = (String, i64, String, String, Option<i64>, Option<i64>, Option<i64>, bool);
-        let rows: Vec<Read> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap().map(Result::unwrap).collect();
+        let mut st = conn.prepare("SELECT session_id, turn, coalesce(prompt,''), coalesce(answer,''), closed_ms, work_id, retry_unit, quiet, work_ms FROM turn").unwrap();
+        type Read = (String, i64, String, String, Option<i64>, Option<i64>, Option<i64>, bool, Option<i64>);
+        let rows: Vec<Read> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))).unwrap().map(Result::unwrap).collect();
         let mut seen = BTreeSet::new();
         let mut units: BTreeMap<i64, u32> = BTreeMap::new();
-        for (id, turn, prompt, answer, stamp, work, unit, quiet) in rows {
+        for (id, turn, prompt, answer, stamp, work, unit, quiet, work_ms) in rows {
+            let mut moved_now = false;
             let closed = stamp.is_some();
             let Some(s) = w.ses.iter().position(|x| x.id == id) else { continue };
             if quiet {
@@ -175,7 +180,9 @@ impl Ledger {
                     m.fail("work", format!("the turn row {key:?} went from work {:?} to {work:?} in an event that moves no such turn ({:?})", row.work, self.mover));
                 }
                 row.work = work;
-                row.moved_at = if work.is_some() { m.clock.now } else { 0 };
+                moved_now = true;
+                // it came to the work within this event: at the time the row holds where the clock moved while the event ran
+                row.moved_at = if work.is_some() { work_ms.filter(|at| (self.began_at..=m.clock.now).contains(at)).unwrap_or(m.clock.now) } else { 0 };
             }
             if let Some(at) = stamp {
                 row.stamp = at;
@@ -187,7 +194,9 @@ impl Ledger {
                 // now where those are not later. The session's recent texts are served from then at most a day
                 row.stood_in = self.hooked != Some(s);
                 let at = if row.stood_in {
-                    let low = row.captured_at.max(row.moved_at);
+                    // a check stands in before its calls are applied: a close that is older than a move which the same check made came first
+                    let moved_after = moved_now && self.mover == Mover::Summary && row.stamp < row.moved_at;
+                    let low = if moved_after { row.captured_at } else { row.captured_at.max(row.moved_at) };
                     w.ses[s].last.get().clamp(low, m.clock.now.max(low))
                 } else {
                     m.clock.now
@@ -390,7 +399,12 @@ impl Ledger {
         for call in c.calls.iter().filter(|x| x.new_work && x.outcome == Outcome::Applied) {
             for (k, before) in &call.snapshot {
                 let written = log.iter().any(|(_, id, o)| *id == w.ses[k.0].id && o == "written");
-                let like_one_summarized = call.snapshot.iter().any(|(o, work)| o.0 == k.0 && held_by(call, o) && work == before && self.rows.get(k).is_some_and(|r| w.worktree(r.cwd) == w.worktree(now_works[o].2)));
+                // nothing moves when this session's agent began the work of the turns after the group's last turn (summarizer-runs)
+                let last = call.snapshot.keys().filter(|o| o.0 == k.0 && held_by(call, o)).map(|o| o.1).max();
+                let chosen_since = before.is_some_and(|id| {
+                    self.begun.get(&id) == Some(&k.0) && last.is_some_and(|last| w.core.conn().query_row("SELECT base_rev > ?2 FROM handoff WHERE id=?1", [id, last], |r| r.get::<_, bool>(0)).unwrap_or(false))
+                });
+                let like_one_summarized = !chosen_since && call.snapshot.iter().any(|(o, work)| o.0 == k.0 && held_by(call, o) && work == before && self.rows.get(k).is_some_and(|r| w.worktree(r.cwd) == w.worktree(now_works[o].2)));
                 if written && like_one_summarized && self.rows.get(k).is_some_and(|r| &r.work == before) {
                     m.fail("work", format!("a summary began a work and left the turn row {k:?} of its session on {before:?}"));
                 }

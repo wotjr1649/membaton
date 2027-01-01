@@ -157,6 +157,8 @@ impl Clock {
             self.stepped_from = self.stepped_from.max(hw);
         }
         self.hw = Some(w);
+        // the call that accepts reads and writes at the accepted time
+        self.now = w;
         self.hold_until = w + DAY;
         self.jump = None;
     }

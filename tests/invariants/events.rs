@@ -266,6 +266,13 @@ impl Run {
         }
         // a session is given an item where the item itself stands, not where a document's entry or a turn says its words (storage,
         // forget: the sessions that wrote a row or have an `item_shown` row)
+        // and where a document's entry records it (injection, what a session is given)
+        for line in text.split("\\n").flat_map(|l| l.split('\n')).filter(|l| ["] (agent) ", "] (user) ", "] (summary) "].iter().any(|t| l.contains(t)) && !l.contains(" in other words")) {
+            let recorded: Vec<usize> = marks(line).into_iter().flat_map(|m| self.m.holds[m].iter().filter(|h| h.kind == Kind::Entry && !h.gone).filter_map(|h| h.chain).collect::<Vec<_>>()).collect();
+            for c in recorded {
+                self.m.chains[c].seen_by.insert(s);
+            }
+        }
         let given: std::collections::BTreeSet<usize> = text
             .split("\\n")
             .flat_map(|l| l.split('\n'))
@@ -359,20 +366,28 @@ impl Run {
             self.no(format!("{what} refused: {e}"));
         }
         let p = self.of(s);
-        // what the call gave is judged at the time it began with, and what comes after at the time it moved to
-        self.shown(s, p, other, chan, what, &text);
-        if let Some(j) = jump
-            && clock.load(std::sync::atomic::Ordering::SeqCst) == j
-        {
+        let moved = jump.filter(|&j| clock.load(std::sync::atomic::Ordering::SeqCst) == j);
+        // a step back of the clock that is accepted while the call runs sets `:now` back for what the call still reads (storage, lifetime
+        // rule 7): what it gave is then judged there, else at the time it began with
+        let back = moved.is_some_and(|j| self.m.clock.clone().read(j) < self.m.clock.now);
+        if !back {
+            self.shown(s, p, other, chan, what, &text);
+        }
+        if let Some(j) = moved {
             self.w.w = j;
             self.read_clock();
             self.m.stats.add("state: the clock moved inside a call");
+        }
+        if back {
+            self.shown(s, p, other, chan, what, &text);
+            self.m.stats.add("state: a step back accepted inside a call");
         }
         Some(r)
     }
 
     pub fn run(&mut self, ev: &Ev) {
         self.read_clock();
+        self.l.began_at = self.m.clock.now;
         // the session whose hook this is, if a hook: its closes are at this time
         let hooked = match ev {
             Ev::Start(s, _) | Ev::Prompt(s, _) | Ev::More(s) | Ev::Answer(s) | Ev::Stop(s, _) | Ev::StopFirst(s) | Ev::Overtaken(s) | Ev::AnswerAfterStop(s) | Ev::Move(s) | Ev::Foreign(s) | Ev::LateAnswer(s) | Ev::Off(s) | Ev::KillInHook(s) | Ev::Host(s) | Ev::HostEnds(s) => Some(*s as usize),
@@ -1067,6 +1082,10 @@ impl Run {
 
     /// The session's open turns close now at the latest.
     fn closes(&mut self, s: usize) {
+        // under a pause no hook touches a row
+        if !self.l.backends {
+            return;
+        }
         let now = self.m.clock.now;
         for (k, r) in self.l.rows.iter() {
             if k.0 == s && !r.closed {
@@ -1404,11 +1423,15 @@ impl Run {
         }
         // the open turns of the session before, with their works
         let open = self.open_turns(s);
+        let had = self.w.works();
         // the answer holds the entry it just stored: held before it is judged
         self.m.hold(mark, p, if kind == Kind::Entry { Kind::Entry } else { Kind::Copy }, Some(now + R_CHECKPOINT), chain);
         let r = self.call_tool(s, "handoff_edit", None, Chan::Shown, move |c, ses, clock| mcp::handoff_edit_call(c, ses, serde_json::from_value(args).unwrap(), clock));
         match r {
             Some(Ok(_)) => {
+                for id in self.w.works().into_iter().filter(|id| !had.contains(id)) {
+                    self.l.begun.insert(id, s);
+                }
                 if let Some(c) = chain {
                     self.m.chains[c].seen_by.insert(s);
                 }
@@ -1534,7 +1557,7 @@ impl Run {
     fn nested(&mut self, e: &Ev) {
         // what the check did before this window is entered as its own
         self.l.note_rows(&self.w, &mut self.m);
-        let before = self.m.clock.now;
+        let (before, began) = (self.m.clock.now, self.l.began_at);
         self.run(e);
         let now = self.m.clock.now;
         if !self.out.is_empty() && self.m.holds.iter().flatten().any(|h| h.until.is_some_and(|u| before < u && u <= now)) {
@@ -1543,6 +1566,7 @@ impl Run {
         self.l.note_rows(&self.w, &mut self.m);
         self.l.hooked = None;
         self.l.mover = Mover::Summary;
+        self.l.began_at = began;
     }
 
     fn reply(&mut self, say: Say, input: &str, check: bool) -> Rep {

@@ -346,6 +346,32 @@ fault(49, "R3", "summarizer/turn.rs",
 ROOT = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=Path(__file__).resolve().parent,
                            check=True, capture_output=True, text=True).stdout.strip())
 
+# 50 to 54: written after the test too, for the seeds of the second long run
+fault(50, "R3", "summarizer/turn.rs",
+      "A stand-in close is dated at the last activity even where the turn got its work later, and retention takes it early.",
+      r'closed_ms=max(?4, coalesce(work_ms, 0))',
+      r'closed_ms=?4')
+
+fault(51, "R3", "summarizer/turn.rs",
+      "A forget also takes the waiting turns of sessions that were never given the item.",
+      r'UNION SELECT host, session_id FROM item_shown WHERE memory_id IN ({ids})',
+      r'UNION SELECT host, session_id FROM session')
+
+fault(52, "work", "summarizer/digest.rs",
+      "A summary that begins another work leaves the session's open turns on the old one.",
+      r'if had != Some(target) && !chosen_since {',
+      r'if had != Some(target) && !chosen_since && had.is_none() {')
+
+fault(53, "R4", "recent.rs",
+      "A start shows the turns of other sessions for two days.",
+      r't.closed_ms >= now - RECENT_TURNS_WINDOW).collect();',
+      r't.closed_ms >= now - 2 * RECENT_TURNS_WINDOW).collect();')
+
+fault(54, "R4", "mcp.rs",
+      "An edit that opens a work shows the turns of other sessions of the last three days.",
+      r'crate::recent::start(&conn, &fresh, now)',
+      r'crate::recent::start(&conn, &fresh, now - 2 * policy::DAY)')
+
 
 def selected(only):
     if not only:
