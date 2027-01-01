@@ -156,6 +156,8 @@ fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> Stub {
         let mut calls = Vec::new();
         let mut rng = Rng::new(seed ^ 0x51);
         let mut was_never = false;
+        // by project, the turns that this stub has answered malformed twice
+        let twice = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         for s in l.incoming() {
             if state.closed.load(SeqCst) {
                 break;
@@ -176,8 +178,8 @@ fn stub(seed: u64, state: Arc<StubState>, done: mpsc::Sender<()>) -> Stub {
             let (late, after_request, after_answer) = (300 + rng.below(1200), rng.below(30), rng.below(25));
             // for a call that sends the turns of an earlier malformed answer again: that answer a second time, in half of the cases
             let again = rng.below(2) == 0;
-            let (state, done) = (state.clone(), done.clone());
-            calls.push(std::thread::spawn(move || serve(s, (how, again), late, (after_request, after_answer), &state, &done)));
+            let (state, done, twice) = (state.clone(), done.clone(), twice.clone());
+            calls.push(std::thread::spawn(move || serve(s, (how, again, &twice), late, (after_request, after_answer), &state, &done)));
         }
         calls.into_iter().for_each(|c| drop(c.join()));
     });
@@ -204,15 +206,24 @@ fn read_request(s: &mut TcpStream) -> Option<Value> {
     }
 }
 
-fn serve(mut s: TcpStream, (mut how, again): (Answering, bool), late: u64, delays: (u64, u64), state: &StubState, done: &mpsc::Sender<()>) {
+fn serve(mut s: TcpStream, (mut how, again, twice): (Answering, bool, &[AtomicUsize; 2]), late: u64, delays: (u64, u64), state: &StubState, done: &mpsc::Sender<()>) {
     let Some(body) = read_request(&mut s) else { return };
     let input = body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
     let n = {
         let mut calls = lock(&state.calls);
         // so that two malformed answers to the same turns, which consume them, are met in every run
         let turns = words(part(&input, "turns"));
-        if again && !turns.is_empty() && calls.iter().any(|c| c.how == Answering::Malformed && words(part(&c.input, "turns")) == turns) {
-            how = Answering::Malformed;
+        // until each project has had two such units, every call with its turns is answered malformed: the second project's rows are
+        // mostly taken by a forget first. Not in the drain, which is to consume what waits by summaries.
+        if !turns.is_empty() && !state.ok_only.load(SeqCst) {
+            let project = usize::from(part(&input, "turns").contains("vineyard"));
+            let sent_before = calls.iter().any(|c| c.how == Answering::Malformed && words(part(&c.input, "turns")) == turns);
+            if twice[project].load(SeqCst) < 2 || (again && sent_before) {
+                how = Answering::Malformed;
+                if sent_before {
+                    twice[project].fetch_add(1, SeqCst);
+                }
+            }
         }
         calls.push(Got { at: Instant::now(), answered: None, how, input });
         calls.len()
@@ -337,6 +348,10 @@ struct World {
     view: Mutex<String>,
     /// What broke a rule; the run goes on and fails at its end.
     bad: Mutex<Vec<String>>,
+    /// By project and kind of call: answered, refused, no answer, and of the answered those that had an effect.
+    tally: Mutex<BTreeMap<(usize, String), [usize; 4]>>,
+    /// The last kill is placed: no further purge, so that the second project keeps entries to be checked.
+    last_kill: AtomicBool,
 }
 
 struct Busy<'a>(&'a AtomicUsize);
@@ -393,11 +408,42 @@ impl World {
 
     fn call(&self, tool: &str, args: Value, sid: &str) -> Result<(bool, String), String> {
         let sent = Instant::now();
+        let args_of = args.clone();
         let r = self.env.read().unwrap_or_else(|e| e.into_inner()).try_call(Duration::from_secs(15), Era::Init, tool, args, sid);
         if let Ok((_, text)) = &r {
             self.check_gone("a tool answer", sent, text);
         }
+        let kind = match tool {
+            "handoff_edit" if args_of.get("work").is_some() => "handoff_edit work 0",
+            "handoff_edit" if args_of.get("add").is_some() => "handoff_edit add",
+            "handoff_edit" => "handoff_edit read",
+            other => other,
+        };
+        let (column, effect) = match &r {
+            Ok((false, text)) => {
+                let v: Value = serde_json::from_str(text).unwrap_or_default();
+                let effect = match kind {
+                    "memory_recall" => !words(text).is_empty(),
+                    // an entry or a turn taken with the item
+                    "memory_forget" => v["entries_removed"].as_u64().unwrap_or(0) + v["turns_consumed"].as_u64().unwrap_or(0) > 0,
+                    "handoff_edit read" => v["document"].as_str().is_some_and(|d| d != "(empty)"),
+                    "handoff_edit add" | "handoff_edit work 0" => v["applied"] == true,
+                    _ => true,
+                };
+                (0, effect)
+            }
+            Ok((true, _)) => (1, false),
+            Err(_) => (2, false),
+        };
+        self.count(usize::from(sid.starts_with('b')), kind, column, effect);
         r
+    }
+
+    fn count(&self, project: usize, kind: &str, column: usize, effect: bool) {
+        let mut tally = lock(&self.tally);
+        let row = tally.entry((project, kind.to_string())).or_default();
+        row[column] += 1;
+        row[3] += usize::from(effect);
     }
 
     fn query(&self) -> rusqlite::Result<Connection> {
@@ -448,7 +494,7 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
         let hook = |event: &str, turn: Option<&str>, text: Option<&str>| {
             let _busy = w.begin(&w.hooks);
             let sent = Instant::now();
-            let (output, answered) = if program {
+            let (output, answered, column) = if program {
                 let mut input = json!({"session_id": sid, "cwd": repo.to_string_lossy(), "transcript_path": tp.to_string_lossy(), "source": "startup"});
                 if let Some(t) = turn {
                     input[id_field] = json!(t);
@@ -466,8 +512,8 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
                 if o.code != Some(0) {
                     w.fail("hook refused", format!("{host} {event}: {:?} {}", o.code, o.stderr));
                 }
-                // the program says nothing of a Stop that reached no daemon
-                (o.stdout, false)
+                // the program says nothing of a Stop that reached no daemon: only its exit is counted
+                (o.stdout, false, usize::from(o.code != Some(0)))
             } else {
                 let mut body = hreq(host, event, &sid, repo);
                 body["transcript_path"] = json!(tp.to_string_lossy());
@@ -484,8 +530,9 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
                 }
                 let r = w.post_hook(event, &body);
                 let output = r.as_ref().and_then(|v| v["output"].as_str()).map(String::from).unwrap_or_default();
-                (output, r.is_some())
+                (output, r.is_some(), if r.is_some() { 0 } else { 2 })
             };
+            w.count(project, &format!("hook {event}{}", if program { " by the program" } else { "" }), column, !output.is_empty());
             w.check_gone("a hook's output", sent, &output);
             answered
         };
@@ -495,7 +542,8 @@ fn turns(w: &World, seed: u64, project: usize, host: &str, program: bool) {
                 break;
             }
             let (id, pw, aw) = (format!("{sid}-{turn}"), new_word(), new_word());
-            let prompt = format!("please look at the orchard {pw}");
+            // the word before tells the stub the project of the turns it is sent
+            let prompt = format!("please look at the {} {pw}", ["orchard", "vineyard"][project]);
             let answer = format!("done with {aw}");
             record(match host {
                 "claude" => json!({"type": "user", "message": {"content": prompt}}),
@@ -585,14 +633,34 @@ fn agent(w: &World, seed: u64, project: usize) {
                 let text = if item.is_some() { format!("orchard {word}") } else { format!("next step {word}") };
                 // two stay beside the new one: an edit whose answer did not come leaves an entry that the next answered document names
                 let remove: Vec<(i64, String)> = mine.drain(..mine.len().saturating_sub(2)).collect();
-                let sent = Instant::now();
-                lock(&w.ledger).entries.iter_mut().filter(|e| e.project == project && remove.iter().any(|r| r.1 == e.word)).for_each(|e| e.removed = true);
+                // the entries that this edit takes out, by place in the ledger: a refused edit takes none
+                let taken: Vec<usize> = {
+                    let mut l = lock(&w.ledger);
+                    let named = l.entries.iter_mut().enumerate().filter(|(_, e)| !e.removed && e.project == project && remove.iter().any(|r| r.1 == e.word));
+                    named.map(|(i, e)| (e.removed = true, i).1).collect()
+                };
+                let mut sent = Instant::now();
                 let args = json!({"add": {"next": [text]}, "remove": remove.iter().map(|x| x.0).collect::<Vec<_>>()});
-                let r = w.call("handoff_edit", args, &sid);
-                let mut l = lock(&w.ledger);
-                l.recording.remove(&word);
+                let mut r = w.call("handoff_edit", args, &sid);
+                // the refusal's first line; the list of works follows it
+                let refuse = |said: &str| {
+                    let mut l = lock(&w.ledger);
+                    *l.refused.entry(said.lines().next().unwrap_or_default().to_string()).or_default() += 1;
+                    taken.iter().for_each(|&i| l.entries[i].removed = false);
+                };
+                if let Ok((true, said)) = &r
+                    && said.starts_with("this session is on no work and works are live here")
+                {
+                    refuse(said);
+                    // the agent's task is its own, and its user names no work (mcp-tools, Which work): `work: 0` begins one, needs a
+                    // goal, and takes a live work with that goal instead
+                    sent = Instant::now();
+                    r = w.call("handoff_edit", json!({"add": {"next": [text]}, "goal": format!("orchard work of {sid}"), "work": 0}), &sid);
+                }
                 match r {
                     Ok((false, answer)) => {
+                        let mut l = lock(&w.ledger);
+                        l.recording.remove(&word);
                         let v: Value = serde_json::from_str(&answer).unwrap_or_default();
                         // a text that an entry holds already is no edit, and the answer then names a revision that another made; a
                         // word of its own always is one
@@ -601,19 +669,24 @@ fn agent(w: &World, seed: u64, project: usize) {
                         }
                         let document = v["document"].as_str().unwrap_or_else(|| panic!("{answer}"));
                         mine = entries_of(&v);
-                        if super::item_id(document, &text).is_some() {
+                        // a word of its own was stored by this edit whatever the answered document holds
+                        if item.is_none() || super::item_id(document, &text).is_some() {
                             l.entries.push(Entry { word: word.clone(), sent, project, records: item.map(|_| word), removed: false });
                         }
                         l.answered += 1;
                     }
                     // a purge can have cleared the document since the ids were read
-                    Ok((true, text)) => {
-                        *l.refused.entry(text).or_default() += 1;
-                        drop(l);
+                    Ok((true, said)) => {
+                        refuse(&said);
+                        lock(&w.ledger).recording.remove(&word);
                         // an empty edit answers with the document, which names what stands
                         mine = w.call("handoff_edit", json!({}), &sid).ok().filter(|r| !r.0).map(|r| entries_of(&serde_json::from_str(&r.1).unwrap_or_default())).unwrap_or_default();
                     }
-                    Err(_) => l.unanswered += 1,
+                    Err(_) => {
+                        let mut l = lock(&w.ledger);
+                        l.recording.remove(&word);
+                        l.unanswered += 1;
+                    }
                 }
             }
             _ if project == 1 && rng.below(5) == 0 => {
@@ -679,7 +752,7 @@ fn command_line(w: &World, seed: u64) {
             item
         };
         let Some((id, word)) = item else { continue };
-        let purge = rng.below(4) == 0;
+        let purge = rng.below(4) == 0 && !w.last_kill.load(SeqCst);
         let sent = Instant::now();
         let (mut sent_purge, mut refused) = (false, false);
         let answered = if purge {
@@ -696,8 +769,18 @@ fn command_line(w: &World, seed: u64) {
         } else {
             let mut c = exe(&w.home);
             c.args(["forget", &id.to_string()]).current_dir(&w.repos[1]);
-            (run(c, b"", Duration::from_secs(30)).code == Some(0)).then(Instant::now)
+            let o = run(c, b"", Duration::from_secs(30));
+            if o.code != Some(0) {
+                *lock(&w.ledger).refused.entry(format!("forget by the program: {}", o.stderr.lines().next().unwrap_or_default())).or_default() += 1;
+            }
+            (o.code == Some(0)).then(Instant::now)
         };
+        let column = match answered {
+            Some(_) => 0,
+            None if refused || !purge => 1,
+            None => 2,
+        };
+        w.count(1, if purge { "purge by the command line" } else { "forget by the command line" }, column, answered.is_some());
         let mut l = lock(&w.ledger);
         if answered.is_some() {
             l.answered += 1;
@@ -781,8 +864,9 @@ impl Drop for Keep<'_> {
         // the view of the daemon that the failure left, and the one before the run's own stop; then no daemon writes under the copy
         let _ = std::fs::write(to.join("doctor-at-failure.txt"), doctor(self.w));
         let _ = std::fs::write(to.join("doctor-before-stop.txt"), lock(&self.w.view).as_str());
-        if let Ok(mut env) = self.w.env.try_write() {
-            env.stop();
+        match self.w.env.try_write() {
+            Ok(mut env) => env.stop(),
+            Err(_) => eprintln!("0091 killed: the daemon was not stopped before the copy, its lock being held or poisoned"),
         }
         let logs = std::fs::read_dir(self.w.home.join("logs")).into_iter().flatten().flatten().map(|f| format!("logs/{}", f.file_name().to_string_lossy()));
         for f in ["membaton.db", "membaton.db-wal", "membaton.db-shm", "settings.json", "daemon.stderr"].map(String::from).into_iter().chain(logs) {
@@ -936,6 +1020,8 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         stopped: Mutex::default(),
         view: Mutex::default(),
         bad: Mutex::default(),
+        tally: Mutex::default(),
+        last_kill: AtomicBool::new(false),
     };
     let _keep = Keep { w: &w, t0, seed };
     for (p, sid) in ["a-agent", "b-agent"].iter().enumerate() {
@@ -982,7 +1068,8 @@ fn a_killed_daemon_loses_nothing_it_answered() {
             }
             eprintln!("0091 kill: planned {want:?}, counted {place:?}, {:?} in, restart {up:?}", t0.elapsed());
         }
-        rng.sleep(1000, 2000);
+        w.last_kill.store(true, SeqCst);
+        rng.sleep(2000, 3000);
     });
 
     // the drain: idle time has passed and the stub answers
@@ -1060,13 +1147,13 @@ fn a_killed_daemon_loses_nothing_it_answered() {
             w.fail("an answered purge left its row", format!("item {} {}", x.id, x.word));
         }
     }
-    let mut entries = 0;
+    let mut entries = [0; 2];
     for e in &ledger.entries {
-        let cleared = e.project == 1 && ledger.taking.iter().any(|t| t.purge && t.answered.is_none_or(|a| a > e.sent));
+        let cleared = e.project == 1 && ledger.taking.iter().any(|t| t.purge && t.answered.unwrap_or(t.ended) > e.sent);
         if e.removed || cleared || e.records.as_ref().is_some_and(|r| sent.contains(r.as_str())) {
             continue;
         }
-        entries += 1;
+        entries[e.project] += 1;
         if super::common::harness::count(&db, &format!("SELECT count(*) FROM handoff_item WHERE text LIKE '%{}%'", e.word)) == 0 {
             w.fail("answered write missing", format!("handoff entry {}", e.word));
         }
@@ -1098,6 +1185,8 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         let mut st = db.prepare("SELECT coalesce(out_tokens, 0), outcome FROM summary_log").unwrap();
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().for_each(|r| log.push(r.unwrap()));
     }
+    // by project, the runs that ended in a first and in a second malformed answer
+    let malformed = |outcome: &str, project: &str| super::common::harness::count(&db, &format!("SELECT count(*) FROM summary_log WHERE outcome='{outcome}' AND session_id LIKE '{project}-%'"));
     let mut outcomes: BTreeMap<&str, usize> = BTreeMap::new();
     log.iter().for_each(|(_, o)| *outcomes.entry(o).or_default() += 1);
     for bad in ["setup_error", "limited", "rejected", "dropped_old"] {
@@ -1201,8 +1290,13 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     let total: usize = kills.values().sum();
     let purges = ledger.taking.iter().filter(|t| t.purge && t.answered.is_some()).count();
     eprintln!("0091 killed, seed {seed}: {total} kills {kills:?}, {before_commit} between an answer of the stub and its commit");
-    eprintln!("0091 killed: {} answered, {} unanswered; {} items, {entries} entries and {} revisions to be there; {} forgotten words, {purges} purges", ledger.answered, ledger.unanswered, ledger.written.len(), ledger.revisions.len(), gone.len());
+    eprintln!("0091 killed: {} answered, {} unanswered; {} items, {entries:?} entries by project and {} revisions to be there; {} forgotten words, {purges} purges", ledger.answered, ledger.unanswered, ledger.written.len(), ledger.revisions.len(), gone.len());
     eprintln!("0091 killed: refused {:?}", ledger.refused);
+    for (p, name) in ["A", "B"].iter().enumerate() {
+        let tally = lock(&w.tally);
+        let of: Vec<String> = tally.iter().filter(|(k, _)| k.0 == p).map(|((_, kind), [a, r, n, e])| format!("{kind} {a}/{r}/{n} ({e})")).collect();
+        eprintln!("0091 killed: calls of project {name}, answered/refused/no answer (answered with an effect): {}", of.join(", "));
+    }
     eprintln!("0091 killed: {during} calls before the drain");
     eprintln!("0091 killed: calls {how:?}, outcomes {outcomes:?}; {held_before} inputs held a word forgotten later or before");
     eprintln!("0091 killed: {} rows seen: by project {by_summary:?} summarized, {by_malformed:?} by two malformed answers, {by_forget:?} excused by a forget, {left_open:?} left open by the capture's limit; {} marks of the first project; drain {drained:?}, {:?} in all", rows.len(), marks.len(), t0.elapsed());
@@ -1218,6 +1312,31 @@ fn a_killed_daemon_loses_nothing_it_answered() {
     for p in [Place::Idle, Place::Hook, Place::Write, Place::Out, Place::Apply] {
         assert!(kills.contains_key(&p), "no kill counted as {p:?}: {kills:?}");
     }
-    assert!(outcomes.get("written").is_some_and(|&n| n >= 10) && by_summary.iter().sum::<usize>() >= 10 && !marks.is_empty() && gone.len() >= 5 && purges >= 1 && held_before >= 1 && entries >= 1, "too little was reached");
+    // what each project is to have reached. The first has no forget and no purge: every turn of it must end in a summary or two
+    // malformed answers.
+    let forgets = ledger.taking.iter().filter(|t| !t.purge && t.answered.is_some()).count();
+    let mut reached: Vec<(String, bool)> = [
+        ("10 summaries written", outcomes.get("written").is_some_and(|&n| n >= 10)),
+        ("10 rows seen and then summarized", by_summary.iter().sum::<usize>() >= 10),
+        ("a mark of project A", !marks.is_empty()),
+        ("5 forgotten words", gone.len() >= 5),
+        ("an answered forget of project B", forgets >= 1),
+        ("an answered purge of project B", purges >= 1),
+        ("a call that held a word forgotten later or before", held_before >= 1),
+    ]
+    .map(|(what, met)| (what.to_string(), met))
+    .into();
+    for (p, (name, sid)) in [("A", "a"), ("B", "b")].into_iter().enumerate() {
+        let of = [
+            ("an answered item", ledger.written.iter().any(|x| x.project == p)),
+            ("a handoff entry to be there", entries[p] >= 1),
+            ("an answered revision", ledger.revisions.iter().any(|r| r.0.starts_with(sid))),
+            ("a first malformed answer", malformed("malformed", sid) >= 1),
+            ("a second malformed answer", malformed("skipped_malformed", sid) >= 1),
+        ];
+        reached.extend(of.map(|(what, met)| (format!("{what} of project {name}"), met)));
+    }
+    let missed: Vec<String> = reached.into_iter().filter(|r| !r.1).map(|r| r.0).collect();
+    assert!(missed.is_empty(), "0091 killed, seed {seed}: not reached: {}", missed.join("; "));
     assert!(t0.elapsed() < Duration::from_secs(600), "{:?}", t0.elapsed());
 }
