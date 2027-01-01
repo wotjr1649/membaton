@@ -91,6 +91,8 @@ pub struct Ledger {
     pub purged: Vec<(usize, Vec<usize>)>,
     /// The works that the user ended, and when.
     pub ended: Vec<(i64, i64)>,
+    /// The sessions that a call of the current summary event summarized.
+    pub summarized: BTreeSet<usize>,
     log_seen: i64,
     /// Set while the drain runs: its start.
     drain: Option<i64>,
@@ -100,7 +102,7 @@ pub struct Ledger {
 
 impl Default for Ledger {
     fn default() -> Ledger {
-        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), log_seen: 0, drain: None, turns: 0, probes: 0 }
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), log_seen: 0, drain: None, turns: 0, probes: 0 }
     }
 }
 
@@ -142,7 +144,7 @@ impl Ledger {
                 let may = match self.mover {
                     Mover::Hook => row.work.is_none() && work.is_some(),
                     Mover::Edit(x) => x == s,
-                    Mover::Summary => true,
+                    Mover::Summary => self.summarized.contains(&s),
                     Mover::Prune => work.is_none(),
                     Mover::Fixed => false,
                 };
@@ -216,7 +218,10 @@ impl Ledger {
                     set.iter().all(|(k, t)| gone_keys.get(k) == Some(t)) && c.calls.iter().any(|x| x.outcome == Outcome::Malformed && !moved(x) && set.iter().all(|(_, t)| t.is_subset(&x.marks)) && x.marks.len() == set.iter().map(|(_, t)| t.len()).sum::<usize>())
                 });
             // only one whose close is strictly older than the interval; a stand-in close's time is known only to be no earlier than the capture
-            let old = r.closed_at.map(|at| if r.stood_in { r.captured_at } else { at }).is_some_and(|at| now - at > R_CHECKPOINT && self.drain.is_none_or(|start| start - at > R_CHECKPOINT - DRAIN));
+            // no turn goes by retention while a jump of the clock is pending or inside the hold after an accepted one
+            let old = r.closed_at.is_some_and(|at| now - at > R_CHECKPOINT && self.drain.is_none_or(|start| start - at > R_CHECKPOINT - DRAIN))
+                && now >= m.clock.hold_until
+                && !m.clock.pending();
             // prune of the user's ended work: the closed rows of it that were captured before the end, once its grace has passed
             let of_ended = c.pruned && self.ended.iter().any(|&(id, at)| r.work == Some(id) && r.captured_at < at && now >= at + GRACE);
             // both within one event, a check that looks more than once
@@ -338,7 +343,8 @@ pub fn after(run: &mut Run) {
     let project = turn % 3;
     let cwd = [0, 2, 3][project];
     probe_ask(run, project, cwd, turn);
-    probe_start(run, project, cwd, format!("fresh-{turn}"));    // the marked folder, as the project it is now
+    probe_start(run, project, cwd, format!("fresh-{turn}"));
+    // the marked folder, as the project it is now
     if run.w.grows().is_dir() {
         let project = run.w.project_of(GROWS);
         probe_ask(run, project, GROWS, turn);

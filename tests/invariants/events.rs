@@ -36,6 +36,8 @@ pub enum Ev {
     Prompt(u8, u8),
     More(u8),
     Answer(u8),
+    /// The host writes a record of the open turn to its transcript, and no hook runs.
+    Write(u8),
     Stop(u8, bool),
     /// A prompt whose Stop is handled before it is captured.
     StopFirst(u8),
@@ -374,6 +376,9 @@ impl Run {
             // a session whose host ended goes on in a new process
             self.w.start_host(s);
         }
+        if matches!(ev, Ev::Summ(..) | Ev::Kill(_)) {
+            self.l.summarized.clear();
+        }
         self.l.mover = match ev {
             Ev::Edit(s, ..) => Mover::Edit(*s as usize),
             Ev::Summ(..) | Ev::Kill(_) => Mover::Summary,
@@ -468,6 +473,13 @@ impl Run {
                 // the host records what was chosen, after the hook
                 self.w.typed(s, &format!("{} chosen", word(mark)));
                 self.after_hook(s, a);
+            }
+            Ev::Write(s) => {
+                let s = *s as usize;
+                if self.w.ses[s].turn.is_none() {
+                    return self.no("write: no open turn");
+                }
+                self.w.working(s);
             }
             Ev::AnswerAfterStop(s) => {
                 let s = *s as usize;
@@ -1537,6 +1549,8 @@ impl Run {
         }
         self.out.push((seen.clone(), answer));
         let held = marks(&turns);
+        let rows = self.l.rows.iter().filter(|(_, r)| !r.marks.is_empty() && r.marks.is_subset(&held));
+        self.l.summarized.extend(rows.map(|(k, _)| k.0));
         self.l.causes.calls.push(Call { marks: held, outcome, snapshot: self.snapshot.clone(), after_forget, new_work: say == Say::NewWork && !self.began.iter().any(|&b| b) });
         rep
     }

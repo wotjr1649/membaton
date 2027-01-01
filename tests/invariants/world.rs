@@ -368,6 +368,15 @@ impl World {
         self.record(s, &r);
     }
 
+    /// A record of a turn that goes on: nothing in it ends the turn.
+    pub fn working(&self, s: usize) {
+        let r = match self.ses[s].host {
+            Host::Claude => json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "still at work"}]}}),
+            Host::Codex => json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": "still at work"}], "phase": "commentary"}}}),
+        };
+        self.record(s, &[r]);
+    }
+
     /// The host records the injected block, as it does when the hook's output reached it.
     pub fn delivered(&self, s: usize, text: &str) {
         let r = match self.ses[s].host {

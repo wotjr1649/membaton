@@ -54,7 +54,21 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         // an entry written on day 80 that says an item's title still stands when the item is gone on day 90
         ("an expired item's words in a live entry", false, vec![Start(0, 0), Upsert(0, 0, 0), Later(3, 1), Later(2, 19), Edit(0, 2, 0), Later(2, 11), Start(1, 0)]),
         // a check that stands in three days later closes the turn at its last activity, so that its words are no recent turn then
-        ("a stand-in close days later", false, vec![Start(0, 0), Prompt(0, 0), Later(2, 2), Summ(Say::Fail, 0, vec![]), Start(1, 0)]),
+        // the host writes days into the turn, and the stand-in comes days after that: the close keeps the time of the record
+        (
+            "a stand-in close days later",
+            false,
+            vec![Start(0, 0), Prompt(0, 0), Later(2, 9), Write(0), Later(2, 2), Summ(Say::Fail, 0, vec![]), Start(1, 0), Backends(false), Later(2, 19), Prune, Later(1, 19), Later(1, 19), Prune],
+        ),
+        // retention counts from the close, not from the capture days before it
+        ("retention from a late close", false, vec![Start(0, 0), Prompt(0, 0), Later(2, 9), Stop(0, true), Backends(false), Later(2, 19), Prune, Later(1, 19), Later(1, 19), Prune]),
+        ("the turns of a session that read another project", false, vec![Start(0, 0), Host(0), Start(2, 0), Upsert(2, 0, 0), Prompt(0, 1), ReadOther(0), Prompt(0, 4), Stop(0, true), Forget(2, 0), Later(0, 10), Summ(Say::Write, 0, vec![])]),
+        (
+            "an expired item of another project",
+            false,
+            vec![Start(2, 0), Upsert(2, 0, 0), Later(2, 19), Later(2, 19), Upsert(2, 0, 0), Edge(0, 1), Start(0, 0), Host(0), Prompt(0, 1), ReadOther(0)],
+        ),
+        ("an expired goal", false, vec![Start(0, 0), Edit(0, 4, 0), Later(2, 19), Prune, Edit(0, 0, 0), Later(2, 8), Prune, Later(1, 11), Edge(0, 1), Start(0, 1)]),
         // a standing preference, whose words no turn holds, says them nowhere after a purge
         ("a standing preference purged", false, vec![Start(1, 0), Upsert(1, 3, 0), Purge(0, 0), Start(1, 3)]),
         ("an ended work restored", false, vec![Start(0, 0), Edit(0, 0, 0), HandoffEnd(0), HandoffRestore(0)]),
