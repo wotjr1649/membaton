@@ -4766,7 +4766,7 @@ fn the_key_of_a_stop_without_a_row_goes_with_memory_off_and_with_the_sessions_pr
 
 /// Runs `before` where the first capture is about to begin, then lets `message` register and holds it at its own capture until the returned
 /// closure is called, which is after the first capture.
-fn parked_message(lab: &Lab, host: Host, before: Vec<HookRequest>, message: HookRequest, w: i64) -> impl FnOnce() {
+fn parked_message(lab: &Lab, host: Host, before: Vec<HookRequest>, message: HookRequest, after: Vec<HookRequest>, w: i64) -> impl FnOnce() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::mpsc::channel;
     let ((parked_tx, parked_rx), (go_tx, go_rx)) = (channel::<()>(), channel::<()>());
@@ -4783,10 +4783,13 @@ fn parked_message(lab: &Lab, host: Host, before: Vec<HookRequest>, message: Hook
             for r in &before {
                 core.upgrade().unwrap().hook_at(host, r, w);
             }
-            let (core, message) = (core.upgrade().unwrap(), message.clone());
-            let h = std::thread::Builder::new().name("message".into()).spawn(move || drop(core.hook_at(host, &message, w))).unwrap();
+            let (held, message) = (core.upgrade().unwrap(), message.clone());
+            let h = std::thread::Builder::new().name("message".into()).spawn(move || drop(held.hook_at(host, &message, w))).unwrap();
             *slot.lock().unwrap() = Some(h);
             parked_rx.lock().unwrap().recv_timeout(wait).expect("the message reached its capture");
+            for r in &after {
+                core.upgrade().unwrap().hook_at(host, r, w);
+            }
         }
     }));
     move || {
@@ -4807,7 +4810,7 @@ fn a_message_registered_before_a_late_answers_capture_stays_open_until_its_stop(
     lab.start(Host::Claude, "A", &tp, t);
     lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 1000);
     let message = said_req(&lab, Host::Claude, "prompt", "A", &tp, "p1", "MARK-M2");
-    let release = parked_message(&lab, Host::Claude, vec![], message, t + 3000);
+    let release = parked_message(&lab, Host::Claude, vec![], message, vec![], t + 3000);
     lab.answer("A", &tp, "p1", json!([{"question": "MARK-Q", "answer": "MARK-CHOSEN", "options": []}]), t + 2000);
     release();
     assert_eq!(closed_of(&lab), [true, true, false], "{:?}", held_rows(&lab));
@@ -4823,10 +4826,25 @@ fn a_message_registered_after_the_stop_stays_open_when_an_overtaken_capture_clos
     lab.start(Host::Claude, "A", &tp, t);
     let stop = said_req(&lab, Host::Claude, "stop", "A", &tp, "p1", "MARK-A1");
     let message = said_req(&lab, Host::Claude, "prompt", "A", &tp, "p1", "MARK-M2");
-    let release = parked_message(&lab, Host::Claude, vec![stop], message, t + 2000);
+    let release = parked_message(&lab, Host::Claude, vec![stop], message, vec![], t + 2000);
     lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 1000);
     release();
     assert_eq!(closed_of(&lab), [true, false], "{:?}", held_rows(&lab));
+}
+
+/// Using an entry leaves a newer one of its identity: the Stop of a message that registered between the two is that one.
+#[test]
+fn using_an_entry_of_the_stop_key_keeps_the_newer_one_of_its_identity() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    let stop = || said_req(&lab, Host::Claude, "stop", "A", &tp, "p1", "MARK-A1");
+    let message = said_req(&lab, Host::Claude, "prompt", "A", &tp, "p1", "MARK-M2");
+    let release = parked_message(&lab, Host::Claude, vec![stop()], message, vec![stop()], t + 2000);
+    lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-M1", t + 1000);
+    release();
+    assert_eq!(closed_of(&lab), [true, true], "{:?}", held_rows(&lab));
+    assert_eq!(missed(&lab), 0, "the older entry went with the one used, the newer one when it was used");
 }
 
 /// A Stop that came before its turn's prompt registered says nothing of that prompt.

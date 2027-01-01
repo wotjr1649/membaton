@@ -5799,7 +5799,8 @@ fn the_background_work_records_memory_off_at_the_time_it_is_given() {
         ("stop_read_at", |c, w| summarizer::stop_read_at(c, Host::Claude, "A", w).unwrap()),
         ("restart_reads_at", |c, w| summarizer::restart_reads_at(c, w).unwrap()),
         ("check_session", |c, w| {
-            membaton::delivery::check_session(c, Host::Claude, "A", w, w).unwrap();
+            // the time of the Stop is another: the record takes the time of the check
+            membaton::delivery::check_session(c, Host::Claude, "A", w - 1000, w).unwrap();
         }),
     ];
     for (name, run) in runs {

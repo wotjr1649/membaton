@@ -690,14 +690,15 @@ fn open_row(core: &Core, host: Host, sid: &str, r: &HookRequest, of: Opened, w: 
     tx.execute("UPDATE session SET turn_gen=?3 WHERE host=?1 AND session_id=?2", params![host, sid, generation])?;
     // its turn's Stop can have come first (0091): it left the identity and its sequence where it matched no row, and else closed an earlier row
     // of the identity. A row that a later message or answer closed holds that one's generation, which is below this one
-    // `stopped` is that Stop's sequence, which the close takes; `left`, the key without the entry when it is the one that says so
+    // `stopped` is that Stop's sequence, which the close takes; `left`, the key without the entry that says so and the older ones of its identity
     let (mut stopped, mut left) = (None, None);
     if let Some(rid) = r.rid.as_deref() {
         let key = stop_misses(&tx, host, sid)?;
         let of = |e: &str| e.split_once(' ').filter(|x| x.0 == rid).and_then(|x| x.1.parse::<i64>().ok());
         stopped = key.lines().filter_map(of).find(|s| *s > generation);
-        if stopped.is_some() {
-            left = Some(key.lines().filter(|e| of(e).is_none()).collect::<Vec<_>>().join("\n"));
+        if let Some(used) = stopped {
+            // the older ones of the identity are spent with it; a newer one can still close a message that registered between the two
+            left = Some(key.lines().filter(|e| of(e).is_none_or(|s| s > used)).collect::<Vec<_>>().join("\n"));
         } else {
             stopped = tx.query_row("SELECT max(close_gen) FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3 AND close_gen>?4", params![host, sid, rid, generation], |x| x.get(0))?;
         }
