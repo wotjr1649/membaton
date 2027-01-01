@@ -337,8 +337,10 @@ fault(48, "R3", "handoff.rs",
 # 49: an open turn captured long ago, whose host lives, while retention drops another session's old turn
 fault(49, "R3", "summarizer/turn.rs",
       "Retention counts an open turn from its capture and drops it.",
-      "AND closed_ms IS NOT NULL AND closed_ms < ?4 ORDER BY",
-      "AND coalesce(closed_ms, captured_ms) < ?4 ORDER BY")
+      """rid, closed_ms, retry_unit FROM turn
+                  WHERE (host, session_id, turn) > (?1, ?2, ?3) AND closed_ms IS NOT NULL AND closed_ms < ?4 ORDER BY""",
+      """rid, coalesce(closed_ms, captured_ms), retry_unit FROM turn
+                  WHERE (host, session_id, turn) > (?1, ?2, ?3) AND coalesce(closed_ms, captured_ms) < ?4 ORDER BY""")
 
 
 ROOT = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=Path(__file__).resolve().parent,

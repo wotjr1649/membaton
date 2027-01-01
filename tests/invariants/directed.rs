@@ -101,7 +101,7 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         (
             "a waiting turn of an ended session holds an end up",
             false,
-            vec![Start(0, 0), Start(1, 0), Edit(0, 0, 0), Prompt(1, 0), Stop(1, true), Later(0, 5), Summ(Say::Fail, 0, vec![]), Later(0, 5), Summ(Say::Fail, 0, vec![]), Host(1), HostEnds(1), Prompt(0, 0), Stop(0, true), Later(0, 5), Summ(Say::Done, 0, vec![])],
+            vec![Start(0, 0), Start(1, 0), Edit(0, 0, 0), Prompt(1, 0), Stop(1, true), Later(0, 5), Summ(Say::Fail, 0, vec![]), Later(0, 5), Summ(Say::Fail, 0, vec![]), Prompt(1, 0), Host(1), Prompt(0, 0), Stop(0, true), Later(0, 5), Summ(Say::Done, 3, vec![HostEnds(1)])],
         ),
         // the drain ends the recorded host, and then its open turn holds the end up no more
         ("the drain ends a host that holds an end up", false, vec![Start(1, 2), Edit(1, 0, 0), Prompt(1, 0), Later(1, 1), Summ(Say::Done, 0, vec![]), Host(1), Prompt(1, 1)]),
@@ -110,7 +110,7 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         // a check that stands in past retention closes an open turn at its last activity and drops it in the same look
         ("an open turn that a stand-in closes past retention", false, vec![Start(2, 0), Prompt(0, 4), Inside(1), Later(3, 27), Edit(2, 0, 42), Edge(5, 0)]),
         // an open turn captured long ago whose host lives: no check stands in for it, and retention does not count from the capture
-        ("an open turn captured long ago stays", false, vec![Start(0, 0), Start(1, 0), Host(0), Prompt(0, 0), Prompt(1, 0), Stop(1, true), Backends(false), Later(2, 19), Prune, Later(2, 19), Prune, Later(1, 19), Later(1, 19), Tick]),
+        ("an open turn captured long ago stays", false, vec![Start(0, 0), Start(1, 0), Host(0), Prompt(0, 0), Prompt(1, 0), Stop(1, true), Backends(false), Later(2, 19), Prune, Later(2, 19), Prune, Later(1, 19), Recall(1, 0), Later(1, 19), Recall(1, 0), Summ(Say::Fail, 0, vec![])]),
         ("a clear of one work", false, vec![Start(0, 0), Start(1, 0), Edit(0, 4, 0), Edit(1, 4, 0), Prompt(0, 0), Stop(0, true), Prompt(1, 0), Stop(1, true), ClearWork(0, 0)]),
         // another project holds an item, and this session's user never typed its name
         ("a project whose name was never typed", false, vec![Start(3, 0), CliWrite(1, 89), ReadOther(3)]),
