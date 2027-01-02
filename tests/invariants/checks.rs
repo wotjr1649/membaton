@@ -148,6 +148,13 @@ impl Default for Ledger {
     }
 }
 
+/// Whether the transcript's last turn record marks an end.
+fn ends(path: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let last = |of: [&str; 2]| of.iter().filter_map(|p| text.rfind(p)).max();
+    last(["\"turn_duration\"", "\"task_complete\""]) > last(["\"type\":\"user\"", "\"UserMessage\""])
+}
+
 impl Ledger {
     /// Drops the turn's holds of those words that no row holds any more.
     fn unheld(&self, m: &mut Model, marks: &BTreeSet<usize>) {
@@ -229,6 +236,11 @@ impl Ledger {
                 };
                 row.closed_at = Some(at);
                 closed_now.push((key, at));
+                // a stand-in takes an open turn of a living recorded host only where the transcript marks an end (summarizer runs,
+                // paths and closure)
+                if self.hooked.is_none() && w.ses[s].proc.is_some() && !ends(&w.ses[s].transcript) {
+                    m.fail("R3", format!("the turn row {key:?} was closed for a stand-in although the host of its session lives and the transcript marks no end"));
+                }
             }
         }
         // an open turn with the same words keeps them
@@ -355,6 +367,10 @@ impl Ledger {
         for (k, r) in &gone {
             let (s, closed) = (k.0, r.closed);
             let held = |o: Outcome| c.calls.iter().any(|x| x.outcome == o && !r.marks.is_empty() && r.marks.is_subset(&x.marks));
+            // the same for an open turn that a stand-in closed and a call of the same check took
+            if !closed && self.hooked.is_none() && w.ses[s].proc.is_some() && !ends(&w.ses[s].transcript) && held(Outcome::Applied) {
+                m.fail("R3", format!("the turn row {k:?} was taken for a stand-in although the host of its session lives and the transcript marks no end"));
+            }
             let second = held(Outcome::Malformed)
                 && r.malformed.as_ref().is_some_and(|set| {
                     set.iter().all(|(k, t)| gone_keys.get(k) == Some(t)) && c.calls.iter().any(|x| x.outcome == Outcome::Malformed && !moved(x) && set.iter().all(|(_, t)| t.is_subset(&x.marks)) && x.marks.len() == set.iter().map(|(_, t)| t.len()).sum::<usize>())

@@ -139,7 +139,9 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("a turn closed after a purge in one call", false, vec![CliWrite(0, 1), Prompt(1, 0), Stop(1, true), Prompt(0, 0), Later(0, 10), Summ(Say::Write, 2, vec![Purge(0, 0), Stop(0, true)])]),
         ("a turn closed after a clear of one work in one call", false, vec![Edit(0, 4, 0), Prompt(1, 0), Stop(1, true), Prompt(0, 0), Later(0, 10), Summ(Say::Write, 2, vec![ClearWork(0, 0), Stop(0, true)])]),
         // a session that a line of another work told of an item has been given it
-        ("a forget of an item that a line of another work told", false, vec![Start(0, 0), CliWrite(0, 0), Edit(0, 1, 0), Edit(0, 4, 0), Start(1, 0), Prompt(1, 0), Stop(1, true), CliForget(0, 0)]),
+        // (twenty newer items, so that the start's list of titles does not name it too, and no work that counts, so that the start lists them)
+        ("a forget of an item that a line of another work told", false, [vec![Start(0, 0), CliWrite(0, 0), Edit(0, 1, 0), Edit(0, 4, 0), Edit(0, 4, 0), ClearWork(0, 2)], vec![CliWrite(0, 2); 20], vec![Start(1, 0), Prompt(1, 0), Stop(1, true), CliForget(0, 0)]].concat()),
+        ("a forget beside the waiting turn of a session that was not given the item", false, vec![Prompt(0, 0), Stop(0, true), CliWrite(0, 0), CliForget(0, 0)]),
         // two turns with the same words: one that goes, or closes, takes nothing of the other's
         ("two turns with the same words", false, vec![Start(1, 0), Upsert(1, 0, 97), Prompt(0, 5), CliForget(0, 169), Prompt(1, 3), Stop(1, true), Prompt(0, 3), Summ(Say::Done, 3, vec![Later(0, 39), Stop(1, true)])]),
         ("a purge beside another project's waiting turn", false, vec![CliWrite(0, 1), Prompt(2, 0), Stop(2, true), Prompt(0, 0), Stop(0, true), Purge(0, 0)]),
