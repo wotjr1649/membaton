@@ -32,7 +32,7 @@ The contract for how MemBaton is changed, checked, reviewed and released, and wh
 
 ## Checks
 
-Both must pass with no warnings once per change, after the steps are integrated and before the push. Before a step review and in a fix round, also one after that run, Clippy and the tests that the change affects pass, chosen by filter; a failed test is run again alone after its correction. Reviewers read those logs and rerun only what they need ([U276](decisions.md#u276), [U227](decisions.md#u227)). On a developer's computer every run has `RUST_TEST_THREADS=8` in its environment ([U326](decisions.md#u326)):
+Both must pass with no warnings once per change, after the steps are integrated and before the push. Before a step review and in a fix round, also one after that run, Clippy and the tests that the change affects pass, chosen by filter; a failed test is run again alone after its correction. Reviewers read those logs and rerun only what they need ([U276](decisions.md#u276), [U227](decisions.md#u227)). On a developer's computer, where other work goes on, builds and tests run one at a time under a cap of a quarter of the processor for all they start, with `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4` ([U374](decisions.md#u374)):
 
 ```text
 cargo test
@@ -49,7 +49,8 @@ The release workflow runs the tests on an English system, so before a version co
 
 Widen the checks when the change touches:
 
-- The daemon's database access, write paths or tick (`src/core.rs`, `src/db.rs`, `src/policy.rs`, `src/mcp.rs`, `src/scope.rs`, `src/git.rs`, `src/daemon.rs`, or any module that opens the database): `cargo test --test concurrency -- --ignored`, as a long job with a 3,600 s limit, once after integration. The load test program turns off Windows' slowing of background programs for its own process, since a slowed process can miss a bound of a second on any code.
+- What one of the [four rules](evaluation.md#rules-shown-by-random-orders) speaks of (capture and close of turns, summaries, forget and purge, project filters, expiry and the clock): `cargo test --test invariants` once more with 250 seeds of 80 events that no earlier run used. When its model or a check changes, the faults of `scripts/invariant_faults.py` that the change touches; the whole list once at the end only when the change is of the test itself.
+- The daemon's database access, write paths or tick (`src/core.rs`, `src/db.rs`, `src/policy.rs`, `src/mcp.rs`, `src/scope.rs`, `src/git.rs`, `src/daemon.rs`, or any module that opens the database): `cargo test --test concurrency -- --ignored`, as a long job with a 3,600 s limit, once after integration, without the cap and while nothing else works on the computer, since these tests measure times. One that misses its time is run again alone and, if it misses again, against the build before. The load test program turns off Windows' slowing of background programs for its own process, since a slowed process can miss a bound of a second on any code.
 - How the daemon or a helper process is started (`src/ensure.rs`, `src/hookcli.rs`, `src/relay.rs`, `src/setup.rs`, `src/upgrade.rs`): `python -I scripts/run_breakaway_tests.py` and host-check set c8 for both hosts, once after integration, from a terminal or job that allows `CREATE_BREAKAWAY_FROM_JOB` (the test job of an older Cargo refuses it, so those tests are `#[ignore]`d, [U24](decisions.md#u24)). Claude's part runs `spikes/host-check/claude-check.ps1` in a terminal where Claude Code is logged in; an agent shell without that login cannot.
 
 ## Real-host checks and evaluation
