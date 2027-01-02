@@ -132,6 +132,8 @@ struct StubState {
     second: [AtomicBool; 2],
     /// The last kill is placed.
     last_kill: AtomicBool,
+    /// By project: the drain has answered a first call of it malformed.
+    drain_malformed: [AtomicBool; 2],
 }
 
 /// The stub's listener; dropped, it takes no more calls and waits for those it took.
@@ -222,13 +224,19 @@ fn serve(mut s: TcpStream, (mut how, again): (Answering, bool), late: u64, delay
         let mut calls = lock(&state.calls);
         // so that two malformed answers to the same turns, which consume them, are met in every run
         let turns = words(part(&input, "turns"));
-        // half of the calls that send the turns of an earlier malformed answer again answer them so again. After the last kill, which
-        // no answer can then meet, every call of a project is answered malformed until it has had its second one stored. Never while
-        // kills are placed, which are to meet usable answers; and not in the drain, which is to consume what waits by summaries.
-        if !turns.is_empty() && !state.ok_only.load(SeqCst) {
+        // while kills are placed, which are to meet usable answers, half of the calls that send the turns of an earlier malformed
+        // answer again answer them so again. The drain sends every row that waits, again after a malformed answer, and no kill meets
+        // it: there, a project that has no second one stored gets a first call, and the calls that send such turns again, malformed.
+        // Beside a load that is its only sure way, as a unit is sent again only after every other session that waits.
+        if !turns.is_empty() {
             let project = usize::from(part(&input, "turns").contains("vineyard"));
             let sent_before = calls.iter().any(|c| c.how == Answering::Malformed && words(part(&c.input, "turns")) == turns);
-            if (state.last_kill.load(SeqCst) && !state.second[project].load(SeqCst)) || (again && sent_before) {
+            let malformed = if state.ok_only.load(SeqCst) {
+                !state.second[project].load(SeqCst) && (sent_before || !state.drain_malformed[project].swap(true, SeqCst))
+            } else {
+                again && sent_before
+            };
+            if malformed {
                 how = Answering::Malformed;
             }
         }
@@ -847,12 +855,10 @@ fn command_line(w: &World, seed: u64) {
 
 // ---- the run ----
 
-/// What the reached list holds that needs no kill and can still be lacking.
+/// What the reached list holds that needs no kill and only the clients can still bring.
 fn lacking(w: &World) -> Vec<&'static str> {
     let l = lock(&w.ledger);
     let met = [
-        ("a second malformed answer of project A", w.stub.second[0].load(SeqCst)),
-        ("a second malformed answer of project B", w.stub.second[1].load(SeqCst)),
         ("an answered purge of project B", l.taking.iter().any(|t| t.purge && t.answered.is_some())),
         ("a handoff entry to be there of project B", !w.purging.load(SeqCst) && l.entries.iter().any(|e| e.project == 1 && l.stands(e))),
     ];
@@ -1148,6 +1154,8 @@ fn a_killed_daemon_loses_nothing_it_answered() {
         eprintln!("0091 killed: the wait after the last kill took {:?}, still lacking {:?}", wait.elapsed(), lacking(w));
     });
 
+    let second: Vec<bool> = w.stub.second.iter().map(|s| s.load(SeqCst)).collect();
+    eprintln!("0091 killed: a second malformed answer stored before the drain, by project {second:?}");
     // the drain: idle time has passed and the stub answers
     w.stub.ok_only.store(true, SeqCst);
     {
