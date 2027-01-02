@@ -1,6 +1,6 @@
 # 0091 Four rules, shown: Status
 
-- State: **open**, 2027-01-01, the next in the owner's order ([U357](../../specs/decisions.md#u357)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- State: **closed** on 2027-01-02, final review ACCEPT; opened on 2027-01-01, the next in the owner's order ([U357](../../specs/decisions.md#u357)); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - P0: a design advice found two defects in the handling of turns by reading, both in spec 5, and a sentence of storage that its own table contradicts. The spec audit is **PASS** at fba81aa in its third round; its last two wordings are in.
 - P1: the clock is an argument of every entry point that a rule touches, and the two defects are corrected with what their reviews added (a unit whose work moves during a call; the last eight Stops without a row). Review ACCEPT at 8295010 in its second round.
 - P2, a defect that the test missed until its review, corrected here (spec 5.3): a next prompt and a start after `/clear` closed the turn before them no earlier than its capture, against [summarizer-runs](../../specs/summarizer-runs.md#paths-and-closure), which stamps such a close with `:now`. After the clock had gone back, that turn stayed among the recent turns and was kept by retention longer than the contract says.
@@ -11,4 +11,3 @@
 - P4, load tests, once: 17 of 18 pass. Memory off of 1,000 items took 1.23 s where 1 s is the bound; alone and by turns with the build before this change both take the same time, pass seven times of eight and miss the eighth together. Run again alone at the end it passes.
 - **Result.** 3,000 random sequences of 80 events on one commit, with the directed orders and the 480 windows beside each 250, 51 kinds of event and about 2,140 pairs of events that follow each other in each 250, all 56 named states and 18 exceptions of the rules reached: no rule was broken. 54 of 56 faults put in are caught, and the two others change nothing that a rule speaks of. The three defects above were found by reading and by review, not by these runs, and are corrected. It is no proof, and it is not said that no defect is left. The defects are in 0.34.0; no release belongs to this change.
 - P4, whole suite, once: 2,453 passed, 0 failed, 42 ignored. Clippy clean.
-- Next: final review, close.
