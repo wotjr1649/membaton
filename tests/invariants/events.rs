@@ -149,6 +149,8 @@ pub struct Run {
     defer: [bool; 4],
     waiting: [(bool, bool); 4],
     /// The rows' works as the call under way took them.
+    /// The rows that were closed at the last snapshot.
+    taken: std::collections::BTreeSet<(usize, i64)>,
     snapshot: BTreeMap<(usize, i64), Option<i64>>,
     /// The project of the last call.
     last_project: usize,
@@ -164,7 +166,7 @@ pub struct Run {
 
 impl Run {
     pub fn new(git: bool) -> Run {
-        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new(), defer: [false; 4], waiting: [(false, false); 4], snapshot: BTreeMap::new(), last_project: 0, began: [false; 4], reading: false, wide: false, copy: None }
+        Run { w: World::new(git), m: Model::default(), l: Ledger::default(), inside: None, latest: EPOCH, forgets: 0, forgot_at: [0; 5], out: Vec::new(), captured: Default::default(), stopped: [None; 4], sent: None, lost: Default::default(), of_turn: Default::default(), stored: Vec::new(), defer: [false; 4], waiting: [(false, false); 4], snapshot: BTreeMap::new(), taken: Default::default(), last_project: 0, began: [false; 4], reading: false, wide: false, copy: None }
     }
 
     /// An event that was refused or found nothing to do: counted, so that one which never takes effect is seen.
@@ -388,6 +390,16 @@ impl Run {
         Some(r)
     }
 
+    /// A prune ran: the clocks that it could go by.
+    fn pruned(&mut self) {
+        let look = self.look();
+        self.l.causes.prunes.push(look);
+    }
+
+    fn look(&self) -> crate::checks::Look {
+        crate::checks::Look { now: self.m.clock.now, hold_until: self.m.clock.hold_until, pending: self.m.clock.pending(), wall: self.w.w, last: std::array::from_fn(|i| self.w.ses[i].last.get()) }
+    }
+
     pub fn run(&mut self, ev: &Ev) {
         // a session whose host ended goes on in a new process with its next hook, and only with one that the event sends
         let back = match ev {
@@ -411,7 +423,7 @@ impl Run {
     fn event(&mut self, ev: &Ev) {
         self.read_clock();
         self.l.began_at = self.m.clock.now;
-        let look = crate::checks::Look { now: self.m.clock.now, hold_until: self.m.clock.hold_until, pending: self.m.clock.pending(), wall: self.w.w, last: std::array::from_fn(|i| self.w.ses[i].last.get()) };
+        let look = self.look();
         self.l.looks.push(look);
         // the session whose hook this is, if a hook: its closes are at this time
         let hooked = match ev {
@@ -708,6 +720,8 @@ impl Run {
                     let worktree = self.w.worktree(cwd);
                     let waiting: Vec<(usize, i64)> = self.l.rows.iter().filter(|(_, r)| r.closed && self.w.worktree(r.cwd) == worktree).map(|(k, _)| *k).collect();
                     self.l.causes.cleared.extend(waiting);
+                    // the user begins the content anew
+                    self.l.begun.retain(|_, x| x.2 != worktree);
                 }
             }
             Ev::ClearWork(cwd, pick) => {
@@ -722,6 +736,7 @@ impl Run {
                         let waiting: Vec<(usize, i64)> = self.l.rows.iter().filter(|(_, r)| r.closed && r.work_is(id)).map(|(k, _)| *k).collect();
                         self.l.causes.cleared_work.extend(waiting);
                         self.l.causes.cleared_one = true;
+                        self.l.begun.remove(&id);
                         return;
                     }
                 }
@@ -809,16 +824,16 @@ impl Run {
             Ev::Edge(pick, delta) => self.edge(*pick, *delta),
             Ev::Tick => {
                 let home = membaton::daemon::Home { dir: self.w.home.clone(), test: true };
-                self.l.causes.pruned = true;
                 self.w.core.tick(&home, self.w.w);
+                self.pruned();
             }
             Ev::Prune => {
-                self.l.causes.pruned = true;
                 // the command accepts a pending jump
                 if self.m.clock.pending() {
                     self.m.clock.accept(self.w.w);
                 }
                 self.admin("prune", 0, json!({}));
+                self.pruned();
             }
             Ev::Restart => self.w.restart(),
             Ev::Kill(point) => {
@@ -955,7 +970,10 @@ impl Run {
         let mut said = None;
         match flavor % 6 {
             // nothing that a summary could take: the row that it makes has no eligible text
-            5 => text = "[Request interrupted by user]".into(),
+            5 => {
+                // the word stands behind what makes the host's record an interrupt
+                text = format!("[Request interrupted by user] {text}");
+            }
             1 => {
                 text.push_str(" about beta today");
                 self.m.sessions[s].typed.insert("beta");
@@ -1449,11 +1467,22 @@ impl Run {
         }
         // the open turns of the session before, with their works
         let open = self.open_turns(s);
+        let there = self.w.works();
         // the answer holds the entry it just stored: held before it is judged
         self.m.hold(mark, p, if kind == Kind::Entry { Kind::Entry } else { Kind::Copy }, Some(now + R_CHECKPOINT), chain);
         let r = self.call_tool(s, "handoff_edit", None, Chan::Shown, move |c, ses, clock| mcp::handoff_edit_call(c, ses, serde_json::from_value(args).unwrap(), clock));
         match r {
-            Some(Ok(_)) => {
+            Some(Ok(t)) => {
+                // its content begins with the edit that makes the work, or with one that finds all of it expired
+                if let Some(work) = serde_json::from_str::<Value>(&t).ok().and_then(|v| v["work"].as_i64()) {
+                    if !there.contains(&work) || self.l.written.get(&work).is_some_and(|&until| until <= now) {
+                        let worktree = self.w.worktree(self.w.ses[s].cwd);
+                        self.l.begun.insert(work, (s, self.l.rows.keys().copied().collect(), worktree));
+                    }
+                    self.l.written.insert(work, now + R_CHECKPOINT);
+                } else {
+                    self.m.fail("driver", format!("handoff_edit names no work: {t}"));
+                }
                 if let Some(c) = chain {
                     self.m.chains[c].seen_by.insert(s);
                 }
@@ -1543,6 +1572,7 @@ impl Run {
                 // the rows as the call under way takes them
                 if p == "snapshot" {
                     self.snapshot = self.row_works();
+                    self.taken = self.closed_rows();
                 }
                 // the last check before the dispatch is behind: what the call holds is judged as it stood now
                 if p == "attempt" {
@@ -1612,7 +1642,9 @@ impl Run {
         let turns = if check { input.lines().filter(|l| l.contains("User: ")).collect::<Vec<_>>().join("\n") } else { part("turns") };
         // as the call was dispatched: a turn may be gone since
         let then = self.sent.as_ref().unwrap_or(&self.m.holds);
-        let project = marks(&turns).iter().find_map(|&m| then.get(m).and_then(|h| h.iter().find(|h| h.kind == Kind::Turn)).map(|h| h.project)).unwrap_or(self.last_project);
+        // a turn's own words alone say which turns the call holds: an item's words that a turn says once more stand in several
+        let held: std::collections::BTreeSet<usize> = marks(&turns).into_iter().filter(|m| self.l.own.contains(m)).collect();
+        let project = held.iter().find_map(|&m| then.get(m).and_then(|h| h.iter().find(|h| h.kind == Kind::Turn)).map(|h| h.project)).unwrap_or(self.last_project);
         self.last_project = project;
         // the check call sends the answer's own statements once more, which are not applied yet: only what the turns and the items gave it
         // is judged of those
@@ -1651,11 +1683,11 @@ impl Run {
                 Rep::Answer(Ok("not an object".into()))
             }
             Say::Skip => {
-                outcome = Outcome::Applied;
+                outcome = Outcome::Usable;
                 Rep::Answer(Ok(json!({"work": shown, "_rules": [{"quote": "", "state": "turn"}], "skip": true, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "conflicts": [], "items": []}).to_string()))
             }
             _ => {
-                outcome = Outcome::Applied;
+                outcome = Outcome::Usable;
                 let (entry, entry_text) = self.text("summed");
                 let (item, item_text) = self.text("learned");
                 let mut agreed = vec![];
@@ -1727,11 +1759,10 @@ impl Run {
             }
         }
         self.out.push((seen.clone(), answer));
-        let held = marks(&turns);
         let rows = self.l.rows.iter().filter(|(_, r)| !r.marks.is_empty() && r.marks.is_subset(&held));
         self.l.summarized.extend(rows.map(|(k, _)| k.0));
         let done = (say == Say::Done && shown != 0).then_some(shown);
-        self.l.causes.calls.push(Call { done, marks: held, outcome, snapshot: self.snapshot.clone(), after_forget, new_work: say == Say::NewWork && !self.began.iter().any(|&b| b) });
+        self.l.causes.calls.push(Call { done, marks: held, outcome, snapshot: self.snapshot.clone(), closed: self.taken.clone(), after_forget, new_work: say == Say::NewWork && !self.began.iter().any(|&b| b) });
         rep
     }
 
@@ -1739,6 +1770,7 @@ impl Run {
     pub fn turn_mark(&mut self, mark: usize, project: usize) {
         self.m.hold(mark, project, Kind::Turn, None, None);
         self.captured.insert(mark, self.forgets);
+        self.l.own.insert(mark);
     }
 }
 

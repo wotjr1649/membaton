@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
-    Applied,
+    /// An answer that a run could apply: what the daemon did with it is in its log.
+    Usable,
     Malformed,
     Other,
 }
@@ -21,6 +22,8 @@ pub struct Call {
     pub outcome: Outcome,
     /// The works of all held rows as the call took its own.
     pub snapshot: BTreeMap<Key, Option<i64>>,
+    /// The rows that were closed then: a summary's group is of these.
+    pub closed: BTreeSet<Key>,
     /// A forget came between the capture of one of its turns and its answer.
     pub after_forget: bool,
     /// Its answer begins a work, and no session began one of its own.
@@ -66,7 +69,10 @@ pub struct Look {
 
 #[derive(Clone)]
 pub struct RowM {
+    /// The words of its own that a summary can take: what tells which calls held it.
     pub marks: BTreeSet<usize>,
+    /// Every word that stands in it: its own and those of items that it says once more. What may be served.
+    texts: BTreeSet<usize>,
     pub closed: bool,
     closed_at: Option<i64>,
     /// The close time that the row holds: what a summary's position is made of.
@@ -99,7 +105,8 @@ pub struct Causes {
     /// The session that a prompt of this event is of.
     pub prompted: Option<usize>,
     pub off: BTreeSet<usize>,
-    pub pruned: bool,
+    /// The clocks as each prune of this event found them: a tick's or the command's.
+    pub prunes: Vec<Look>,
     /// (session, mark): a row of the session must hold the mark now.
     pub expect: Vec<(usize, usize)>,
 }
@@ -140,20 +147,30 @@ pub struct Ledger {
     drain: Option<i64>,
     turns: u64,
     probes: u64,
+    /// The words that the driver wrote as a turn's own, one to a text (spec 3.3).
+    pub own: BTreeSet<usize>,
+    /// Per work whose present content a session's `handoff_edit` began: that session, the turn rows held then, and its worktree.
+    pub begun: BTreeMap<i64, (usize, BTreeSet<Key>, usize)>,
+    /// When what those edits wrote has expired: the next one begins the content anew.
+    pub written: BTreeMap<i64, i64>,
 }
 
 impl Default for Ledger {
     fn default() -> Ledger {
-        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), mark_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], began_at: 0, looks: Vec::new(), stood_early: None, log_seen: BTreeSet::new(), drain: None, turns: 0, probes: 0 }
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), mark_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], began_at: 0, looks: Vec::new(), stood_early: None, log_seen: BTreeSet::new(), drain: None, turns: 0, probes: 0, own: BTreeSet::new(), begun: BTreeMap::new(), written: BTreeMap::new() }
     }
 }
 
 /// Whether the transcript's last turn record marks an end (paths and closure): an interrupt and an error of the API do too.
 fn ends(path: &std::path::Path) -> bool {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    text.lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find_map(|r| match (r["type"].as_str()?, r["payload"]["type"].as_str()) {
+    let interrupt = |t: &serde_json::Value| t.as_str().is_some_and(|t| t.starts_with("[Request interrupted by user"));
+    text.lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|r| r["isSidechain"] != true).find_map(|r| match (r["type"].as_str()?, r["payload"]["type"].as_str()) {
         ("assistant", _) => Some(r["isApiErrorMessage"] == true),
-        ("user", _) => Some(r["message"]["content"].as_str().is_some_and(|t| t.starts_with("[Request interrupted by user"))),
+        ("user", _) => (r["isMeta"] != true).then(|| {
+            let content = &r["message"]["content"];
+            interrupt(content) || content.as_array().into_iter().flatten().any(|b| b["type"] == "text" && interrupt(&b["text"]))
+        }),
         ("system", _) => (r["subtype"] == "turn_duration").then_some(true),
         ("event_msg", Some("task_started" | "item_completed")) => Some(false),
         ("event_msg", Some("task_complete" | "turn_aborted")) => Some(true),
@@ -165,7 +182,7 @@ impl Ledger {
     /// Drops the turn's holds of those words that no row holds any more.
     fn unheld(&self, m: &mut Model, marks: &BTreeSet<usize>) {
         for &mark in marks {
-            if !self.rows.values().any(|r| r.marks.contains(&mark)) {
+            if !self.rows.values().any(|r| r.texts.contains(&mark)) {
                 m.holds[mark].retain(|h| h.kind != Kind::Turn);
             }
         }
@@ -194,15 +211,20 @@ impl Ledger {
             seen.insert(key);
             let mut texts = marks(&prompt);
             texts.extend(marks(&answer));
+            // of an interrupt the product keeps nothing: such a row holds no word at all, and is told apart by its session and number alone
+            if !texts.is_empty() && texts.is_disjoint(&self.own) {
+                m.fail("driver", format!("the turn row {key:?} holds no word of its own: {prompt} {answer}"));
+            }
+            let named: BTreeSet<usize> = texts.iter().copied().filter(|n| self.own.contains(n)).collect();
             let row = self.rows.entry(key).or_insert_with(|| {
                 self.turns += 1;
-                RowM { marks: texts.clone(), closed: false, closed_at: None, stamp: 0, captured_at: m.clock.now, moved_at: m.clock.now, stood_in: false, work, cwd: w.ses[s].cwd, malformed: None }
+                RowM { marks: named.clone(), texts: texts.clone(), closed: false, closed_at: None, stamp: 0, captured_at: m.clock.now, moved_at: m.clock.now, stood_in: false, work, cwd: w.ses[s].cwd, malformed: None }
             });
-            if row.marks != texts {
+            if row.texts != texts {
                 if row.malformed.take().is_some() {
                     m.stats.add("state: a retry unit with a changed row");
                 }
-                row.marks = texts;
+                (row.marks, row.texts) = (named, texts);
             }
             if row.work != work {
                 if row.malformed.take().is_some() {
@@ -249,10 +271,10 @@ impl Ledger {
                 }
             }
         }
-        // an open turn with the same words keeps them
+        // an open turn that says the same item's words keeps them
         for (key, at) in closed_now {
-            for &mark in &self.rows[&key].marks {
-                if !self.rows.iter().any(|(k, r)| *k != key && !r.closed && r.marks.contains(&mark)) {
+            for &mark in &self.rows[&key].texts {
+                if !self.rows.iter().any(|(k, r)| *k != key && !r.closed && r.texts.contains(&mark)) {
                     crate::events::close_mark(m, mark, at);
                 }
             }
@@ -264,7 +286,7 @@ impl Ledger {
         for k in gone {
             let r = self.rows.remove(&k).unwrap();
             // its words stand in its row no more, also for what is sent later in the same event
-            self.unheld(m, &r.marks);
+            self.unheld(m, &r.texts);
             self.gone.push((k, r));
         }
     }
@@ -309,12 +331,12 @@ impl Ledger {
             st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))).unwrap().map(Result::unwrap).collect()
         };
         let mut said: BTreeMap<i64, Vec<(Option<i64>, i64)>> = BTreeMap::new();
-        for x in c.calls.iter().filter(|x| x.outcome == Outcome::Applied) {
+        for x in c.calls.iter().filter(|x| x.outcome == Outcome::Usable) {
             let Some(work) = x.done.filter(|id| marks.get(id).is_some_and(|new| self.mark_at.get(id) != Some(new))) else { continue };
             // the number and close time of the last turn of the group. A turn that a stand-in closed and the same look summarized was never
             // seen closed, and its time is not known
             let still = self.rows.iter().filter(|(_, r)| r.closed);
-            let held = || still.clone().chain(gone.iter().map(|(k, r)| (k, r))).filter(|(k, _)| applied(k.0) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale"));
+            let held = || still.clone().chain(gone.iter().map(|(k, r)| (k, r))).filter(|(k, _)| x.closed.contains(k) && applied(k.0) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale"));
             // a group's last turn may hold no words: it goes with the call that took the others of its session
             let sessions: BTreeSet<usize> = held().filter(|(_, r)| !r.marks.is_disjoint(&x.marks)).map(|(k, _)| k.0).collect();
             let last = held().filter(|(k, r)| !r.marks.is_disjoint(&x.marks) || r.marks.is_empty() && sessions.contains(&k.0)).map(|(k, r)| (k.1, r.closed.then_some(r.stamp))).max();
@@ -374,7 +396,7 @@ impl Ledger {
             let (s, closed) = (k.0, r.closed);
             let held = |o: Outcome| c.calls.iter().any(|x| x.outcome == o && !r.marks.is_empty() && r.marks.is_subset(&x.marks));
             // the same for an open turn that a stand-in closed and a call of the same check took
-            if !closed && self.hooked.is_none() && w.ses[s].proc.is_some() && !ends(&w.ses[s].transcript) && held(Outcome::Applied) {
+            if !closed && self.hooked.is_none() && w.ses[s].proc.is_some() && !ends(&w.ses[s].transcript) && held(Outcome::Usable) {
                 m.fail("R3", format!("the turn row {k:?} was taken for a stand-in although the host of its session lives and the transcript marks no end"));
             }
             let second = held(Outcome::Malformed)
@@ -396,17 +418,18 @@ impl Ledger {
                 let low = r.captured_at.max(r.moved_at);
                 l.wall - l.last[s] >= if self.dead[s] { IDLE } else { HOUR } && aged(l, l.last[s].clamp(low, l.now.max(low)))
             });
+            // nothing is deleted while a jump of the clock is pending or inside the hold after an accepted one (storage, lifetime rules)
+            let pruned = |due: i64| c.prunes.iter().any(|l| !l.pending && l.now >= l.hold_until && l.now >= due);
             // prune of the user's ended work: the closed rows of it that were captured before the end, once its grace has passed
-            let pruned_at = looks.iter().map(|l| l.now).chain([now]).max().unwrap();
-            let of_ended = c.pruned && self.ended.iter().any(|&(id, at)| r.work == Some(id) && r.captured_at < at && pruned_at >= at + GRACE);
+            let of_ended = self.ended.iter().any(|&(id, at)| r.work == Some(id) && r.captured_at < at && pruned(at + GRACE));
             // prune of a work that its summary ended: the rows closed at or before the position that the summary said
-            let of_summed = c.pruned && r.work.is_some_and(|id| summed.get(&id).is_some_and(|&at| pruned_at >= at + GRACE) && self.done_at.get(&id).is_some_and(|&p| (r.stamp, k.1) <= p));
+            let of_summed = r.work.is_some_and(|id| summed.get(&id).is_some_and(|&at| pruned(at + GRACE)) && self.done_at.get(&id).is_some_and(|&p| (r.stamp, k.1) <= p));
             // both within one event, a check that looks more than once
             let twice: Vec<&Call> = c.calls.iter().filter(|x| x.outcome != Outcome::Other && !r.marks.is_empty() && r.marks.is_subset(&x.marks)).collect();
             let second = second || twice.windows(2).any(|w| w.iter().all(|x| x.outcome == Outcome::Malformed && !moved(x)) && w[0].marks == w[1].marks);
             let cause = if c.off.contains(&s) {
                 "memory off"
-            } else if held(Outcome::Applied) && applied(s) {
+            } else if held(Outcome::Usable) && applied(s) {
                 "an applied answer"
             } else if second {
                 "a second malformed answer"
@@ -430,12 +453,12 @@ impl Ledger {
             } else if r.marks.is_empty() {
                 "no eligible text"
             } else {
-                m.fail("R3", format!("the turn row {k:?} with marks {:?} (closed: {closed}, closed at {:?}, now {now}) left without a cause that the contract names; calls: {:?}", words(&r.marks), r.closed_at, c.calls.iter().map(|x| (words(&x.marks), x.outcome)).collect::<Vec<_>>()));
+                m.fail("R3", format!("the turn row {k:?} with marks {:?} (closed: {closed}, closed at {:?}, now {now}) left without a cause that the contract names; calls held and their answers' kinds: {:?}; logged: {:?}", words(&r.marks), r.closed_at, c.calls.iter().map(|x| (words(&x.marks), x.outcome)).collect::<Vec<_>>(), log.iter().map(|(_, id, o)| (id, o)).collect::<Vec<_>>()));
                 continue;
             };
             m.stats.add(format!("turn removed: {cause}"));
             // the words of a turn that is gone stand in its rows no more
-            self.unheld(m, &r.marks);
+            self.unheld(m, &r.texts);
         }
         for k in c.must_consume {
             if self.rows.contains_key(&k) {
@@ -446,7 +469,7 @@ impl Ledger {
             if c.purged.contains(k) {
                 m.fail("R1", format!("a purge left the closed turn {k:?}"));
             }
-            if applied(k.0) && c.calls.iter().any(|x| x.outcome == Outcome::Applied && !r.marks.is_disjoint(&x.marks)) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale") {
+            if applied(k.0) && c.calls.iter().any(|x| x.outcome == Outcome::Usable && !r.marks.is_disjoint(&x.marks)) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale") {
                 m.fail("R3", format!("an applied answer held the turn row {k:?} and left it, so a second one can take it"));
             }
         }
@@ -468,23 +491,20 @@ impl Ledger {
         }
         self.before = self.rows.iter().map(|(k, r)| (*k, (r.closed, r.work))).collect();
         // a summary that begins a work takes the held turns of that session that have the work of the ones it summarized
-        for call in c.calls.iter().filter(|x| x.new_work && x.outcome == Outcome::Applied) {
+        for call in c.calls.iter().filter(|x| x.new_work && x.outcome == Outcome::Usable) {
             for (k, before) in &call.snapshot {
                 let written = log.iter().any(|(_, id, o)| *id == w.ses[k.0].id && o == "written");
                 // nothing moves when this session's agent began the work of the turns after the group's last turn (summarizer-runs)
                 let last = call.snapshot.keys().filter(|o| o.0 == k.0 && held_by(call, o)).map(|o| o.1).max();
-                // whose edit began the work's present content is in the revision at `base_rev` (storage)
-                let chosen_since = before.zip(last).is_some_and(|(id, last)| {
-                    let by: (i64, i64, &str, &str) = (id, last, w.ses[k.0].host.as_str(), &w.ses[k.0].id);
-                    w.core.conn().query_row("SELECT EXISTS(SELECT 1 FROM handoff h JOIN handoff_rev r ON r.work_id = h.id AND r.revision = h.base_rev WHERE h.id=?1 AND h.base_rev > ?2 AND r.actor = 'agent' AND r.host=?3 AND r.session_id=?4)", by, |r| r.get(0)).unwrap()
-                });
+                // the session's own edit began the work's present content after that turn: taken from the edits that the driver made
+                let chosen_since = before.zip(last).is_some_and(|(id, last)| self.begun.get(&id).is_some_and(|(s, rows, _)| *s == k.0 && rows.contains(&(k.0, last))));
                 let like_one_summarized = !chosen_since && call.snapshot.iter().any(|(o, work)| o.0 == k.0 && held_by(call, o) && work == before && self.rows.get(k).is_some_and(|r| w.worktree(r.cwd) == w.worktree(now_works[o].2)));
                 if written && like_one_summarized && self.rows.get(k).is_some_and(|r| &r.work == before) {
                     m.fail("work", format!("a summary began a work and left the turn row {k:?} of its session on {before:?}"));
                 }
             }
         }
-        for call in c.calls.iter().filter(|x| x.after_forget && x.outcome == Outcome::Applied) {
+        for call in c.calls.iter().filter(|x| x.after_forget && x.outcome == Outcome::Usable) {
             if call.snapshot.keys().any(|k| held_by(call, k) && applied(k.0)) {
                 m.stats.add("state: a summary applied after a forget elsewhere");
             }
@@ -498,7 +518,7 @@ impl Ledger {
                 }
             }
         }
-        for call in c.calls.iter().filter(|x| x.outcome == Outcome::Applied) {
+        for call in c.calls.iter().filter(|x| x.outcome == Outcome::Usable) {
             for r in self.rows.values_mut().filter(|r| r.marks.is_subset(&call.marks)) {
                 r.malformed = None;
             }

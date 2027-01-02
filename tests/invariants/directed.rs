@@ -145,6 +145,13 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         // two turns with the same words: one that goes, or closes, takes nothing of the other's
         ("two turns with the same words", false, vec![Start(1, 0), Upsert(1, 0, 97), Prompt(0, 5), CliForget(0, 169), Prompt(1, 3), Stop(1, true), Prompt(0, 3), Summ(Say::Done, 3, vec![Later(0, 39), Stop(1, true)])]),
         ("a purge beside another project's waiting turn", false, vec![CliWrite(0, 1), Prompt(2, 0), Stop(2, true), Prompt(0, 0), Stop(0, true), Purge(0, 0)]),
+        // two turns that say one item's title: a call takes the one and not the other
+        ("one item's title in two turns", false, vec![CliWrite(2, 74), Prompt(2, 3), Stop(2, true), Later(0, 10), Summ(Say::Malformed, 0, vec![Recall(3, 22), ClearWork(3, 190)]), Prompt(2, 3)]),
+        // the turn that closes while the call is out is of no group of it
+        ("an interrupt that closes while a call is out", false, vec![Edit(0, 4, 0), Prompt(0, 0), Stop(0, true), Later(0, 10), Summ(Say::Done, 0, vec![Prompt(0, 5), Prompt(0, 0)])]),
+        ("an interrupt under a living host", false, vec![Host(0), Prompt(0, 5), Later(0, 10), Summ(Say::Done, 0, vec![])]),
+        // nothing is pruned while a step of the clock is pending, nor in the day after it was accepted
+        ("a prune inside the hold after a step", false, vec![Start(0, 0), Start(2, 0), Edit(0, 0, 0), Prompt(0, 0), Stop(0, true), Backends(false), Later(0, 10), HandoffEnd(0), Later(2, 7), Tick, Prune, Tick]),
         // what seeds of the long runs showed: what the ledger read of the log, of a group's position, and of a host that ended
         ("a summary log number taken again after a prune of the log", false, vec![Prompt(3, 4), Stop(3, true), Summ(Say::Done, 0, vec![]), Edge(0, 1), Prune, Prompt(0, 4), Later(2, 240), Tick, Summ(Say::Done, 2, vec![Forget(0, 50), More(3)])]),
         ("a summary in the drain after old log rows went", false, vec![Prompt(0, 0), Prompt(2, 0), Later(1, 1), Summ(Say::Done, 0, vec![]), Edge(0, 1), Later(1, 0), Prompt(1, 5), Stop(1, true), Edge(3, 0), Tick]),

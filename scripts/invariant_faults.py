@@ -402,6 +402,15 @@ fault(59, "R1", "inject.rs",
       r'shown.extend(a.list.iter().flat_map(|l| l.sources()));',
       r'')
 
+# 60: written after the test too, for review 13 (L2)
+fault(60, "R3", "policy.rs",
+      "A prune takes the ended works and their turns also inside the hold after an accepted step of the clock.",
+      """tx.commit()?;
+        // accept_jump accepts""",
+      """crate::handoff::prune(&tx, n.now, ms(loaded.settings.retention_grace), ms(loaded.settings.retention_checkpoint))?;
+        tx.commit()?;
+        // accept_jump accepts""")
+
 
 def selected(only):
     if not only:
@@ -499,7 +508,7 @@ def run(faults, head, results, timeout, seeds=None):
             code, out = run_test(clone, env, timeout)
             first = judge(code, out)
             first["result"] = "passed" if first["result"] == "missed" else first["result"]
-            say(dict(first, n=0, head=head))
+            say(dict(first, n=0, head=head, seeds=seeds))
             if first["result"] != "passed":
                 print(out[-4000:])
                 return 1
