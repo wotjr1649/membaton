@@ -148,11 +148,17 @@ impl Default for Ledger {
     }
 }
 
-/// Whether the transcript's last turn record marks an end.
+/// Whether the transcript's last turn record marks an end (paths and closure): an interrupt and an error of the API do too.
 fn ends(path: &std::path::Path) -> bool {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let last = |of: [&str; 2]| of.iter().filter_map(|p| text.rfind(p)).max();
-    last(["\"turn_duration\"", "\"task_complete\""]) > last(["\"type\":\"user\"", "\"UserMessage\""])
+    text.lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find_map(|r| match (r["type"].as_str()?, r["payload"]["type"].as_str()) {
+        ("assistant", _) => Some(r["isApiErrorMessage"] == true),
+        ("user", _) => Some(r["message"]["content"].as_str().is_some_and(|t| t.starts_with("[Request interrupted by user"))),
+        ("system", _) => (r["subtype"] == "turn_duration").then_some(true),
+        ("event_msg", Some("task_started" | "item_completed")) => Some(false),
+        ("event_msg", Some("task_complete" | "turn_aborted")) => Some(true),
+        _ => None,
+    }) == Some(true)
 }
 
 impl Ledger {
