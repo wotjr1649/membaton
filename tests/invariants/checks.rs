@@ -129,6 +129,8 @@ pub struct Ledger {
     /// The works that are said to be done and not ended, and those that a summary ended, with when.
     marked: BTreeSet<i64>,
     summed: BTreeMap<i64, i64>,
+    /// The summary ends that the event under way has judged.
+    ends_judged: BTreeSet<(i64, i64)>,
     /// The rows after the last event: whether closed, and the work.
     before: BTreeMap<Key, (bool, Option<i64>)>,
     /// The sessions whose host process ended: their open turns may hold no end up.
@@ -157,7 +159,7 @@ pub struct Ledger {
 
 impl Default for Ledger {
     fn default() -> Ledger {
-        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), mark_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], began_at: 0, looks: Vec::new(), stood_early: None, log_seen: BTreeSet::new(), drain: None, turns: 0, probes: 0, own: BTreeSet::new(), begun: BTreeMap::new(), written: BTreeMap::new() }
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), mark_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], began_at: 0, looks: Vec::new(), stood_early: None, log_seen: BTreeSet::new(), drain: None, turns: 0, probes: 0, ends_judged: BTreeSet::new(), own: BTreeSet::new(), begun: BTreeMap::new(), written: BTreeMap::new() }
     }
 }
 
@@ -291,6 +293,41 @@ impl Ledger {
         }
     }
 
+    /// No end by a summary stands over a turn that holds it up. Judged as soon as it is seen: an event inside the check's call may bring
+    /// the host of such a session back after the end has come.
+    pub fn check_ends(&mut self, w: &World, m: &mut Model) {
+        let ends: Vec<(i64, i64)> = {
+            let conn = w.core.conn();
+            let mut st = conn.prepare("SELECT id, ended_ms FROM handoff WHERE ended_by = 'summarizer'").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        for (id, at) in ends {
+            if self.summed.contains_key(&id) || !self.ends_judged.insert((id, at)) {
+                continue;
+            }
+            m.stats.add("state: a work ended by its summary");
+            if self.marked.contains(&id) {
+                m.stats.add("state: a work ended at a later look");
+            }
+            // no session has an open or waiting turn on it in its worktree (storage, end and restore)
+            let on: Vec<(String, i64, bool)> = {
+                let conn = w.core.conn();
+                let mut st = conn.prepare("SELECT t.session_id, t.turn, t.closed_ms IS NOT NULL FROM turn t JOIN handoff h ON h.id = t.work_id AND h.worktree_id = coalesce(t.stop_worktree, t.worktree_id) WHERE h.id = ?1").unwrap();
+                st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+            };
+            for (sid, turn, closed) in on {
+                let Some(s) = w.ses.iter().position(|y| y.id == sid) else { continue };
+                // a session counts as ended by its process, or without one by twelve times the idle interval of silence, and only its
+                // open turn then holds nothing up
+                let live = w.ses[s].proc.is_some() || (!self.dead[s] && w.w - w.ses[s].last.get() < HOUR);
+                let holds = if closed { self.before.get(&(s, turn)).is_some_and(|b| b.0) } else { live };
+                if holds {
+                    m.fail("work", format!("a summary's end of work {id} (ended at {at}) came while the turn row {:?} (closed: {closed}) holds it up", (s, turn)));
+                }
+            }
+        }
+    }
+
     /// Every row that left since the last time had a cause, and every row that had to leave or to come did.
     pub fn judge(&mut self, w: &World, m: &mut Model) {
         self.note_rows(w, m);
@@ -364,28 +401,8 @@ impl Ledger {
         if !pruned_summed.is_empty() {
             m.stats.add("state: a work its summary ended pruned after its grace");
         }
-        for (&id, x) in works.iter().filter(|(id, x)| by_summary(x) && !self.summed.contains_key(id)) {
-            m.stats.add("state: a work ended by its summary");
-            if self.marked.contains(&id) {
-                m.stats.add("state: a work ended at a later look");
-            }
-            // no session has an open or waiting turn on it in its worktree (storage, end and restore)
-            let on: Vec<(String, i64, bool)> = {
-                let conn = w.core.conn();
-                let mut st = conn.prepare("SELECT t.session_id, t.turn, t.closed_ms IS NOT NULL FROM turn t JOIN handoff h ON h.id = t.work_id AND h.worktree_id = coalesce(t.stop_worktree, t.worktree_id) WHERE h.id = ?1").unwrap();
-                st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
-            };
-            for (sid, turn, closed) in on {
-                let Some(s) = w.ses.iter().position(|y| y.id == sid) else { continue };
-                // a session counts as ended by its process, or without one by twelve times the idle interval of silence, and only its
-                // open turn then holds nothing up
-                let live = w.ses[s].proc.is_some() || (!self.dead[s] && w.w - w.ses[s].last.get() < HOUR);
-                let holds = if closed { self.before.get(&(s, turn)).is_some_and(|b| b.0) } else { live };
-                if holds {
-                    m.fail("work", format!("a summary's end of work {id} (ended at {:?}) came while the turn row {:?} (closed: {closed}) holds it up", x.2, (s, turn)));
-                }
-            }
-        }
+        self.check_ends(w, m);
+        self.ends_judged.clear();
         self.marked = works.iter().filter(|(_, x)| x.0 && x.2.is_none()).map(|(&id, _)| id).collect();
         if self.rows.values().any(|r| r.work.is_some_and(|id| self.marked.contains(&id))) {
             m.stats.add("state: an end held up by a turn");

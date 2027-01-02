@@ -1620,6 +1620,7 @@ impl Run {
     fn nested(&mut self, e: &Ev) {
         // what the check did before this window is entered as its own
         self.l.note_rows(&self.w, &mut self.m);
+        self.l.check_ends(&self.w, &mut self.m);
         let (before, began) = (self.m.clock.now, self.l.began_at);
         let wide = self.wide;
         self.run(e);
