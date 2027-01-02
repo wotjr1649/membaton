@@ -39,7 +39,7 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(300);
 /// The kills pause once, and the clients go on after the last one, for at most this long each, until the reached list holds what needs
 /// no kill.
 const WAIT_LIMIT: Duration = Duration::from_secs(90);
-/// The whole run: 24 kills of at most 20 s each, the two waits, the drain, and half a minute for the start and the end checks.
+/// The whole run: 24 kills of about 20 s each at the slowest, the two waits, the drain, and half a minute for the start and the end checks.
 const RUN_LIMIT: Duration = Duration::from_secs(24 * 20 + 2 * WAIT_LIMIT.as_secs() + DRAIN_LIMIT.as_secs() + 30);
 /// How far the daemon's clock is moved for the drain: past the idle interval and every wait of the kill phase, short of a clock jump.
 const AHEAD: i64 = 3 * 3_600_000;
