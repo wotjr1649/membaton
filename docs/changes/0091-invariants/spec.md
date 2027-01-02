@@ -53,7 +53,7 @@ One test, `#[ignore]`d and run once with the load tests: a real daemon with a st
 
 ## 7. Runs and what may be said
 
-- The seeds of `cargo test`, the windows of 3.6 and the faults of 4 run once at the end; a long run by hand of 3,000 sequences of 80 events on one commit ([U373](../../specs/decisions.md#u373); 10,000 until then). A failure there is a defect or a fault of the test, and both are told.
+- The seeds of `cargo test`, the windows of 3.6 and the faults of 4 run once at the end, the faults then again only as far as a later correction of the test touches them ([U374](../../specs/decisions.md#u374)); a long run by hand of 3,000 sequences of 80 events on one commit ([U373](../../specs/decisions.md#u373); 10,000 until then). A failure there is a defect or a fault of the test, and both are told.
 - The result is one sentence with its numbers: sequences, events, named states and pairs reached, faults caught of those put in, defects found and corrected, and the exceptions beside it. It is not said that the rules are proven or that no defect is left.
 - The counts go into status; times, versions and logs stay in private evidence. What is published, and in which words, is asked at T5.
 
