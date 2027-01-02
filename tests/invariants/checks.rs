@@ -374,10 +374,12 @@ impl Ledger {
             // seen closed, and its time is not known
             let still = self.rows.iter().filter(|(_, r)| r.closed);
             let held = || still.clone().chain(gone.iter().map(|(k, r)| (k, r))).filter(|(k, _)| x.closed.contains(k) && applied(k.0) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale"));
-            // a group's last turn may hold no words: it goes with the call that took the others of its session
+            // a group's last turn may hold no words: it goes with the call that took the others of its session, or, where that call was of a
+            // retry unit made before it, stays out. Either is a position that the call can say
             let sessions: BTreeSet<usize> = held().filter(|(_, r)| !r.marks.is_disjoint(&x.marks)).map(|(k, _)| k.0).collect();
+            let worded = held().filter(|(_, r)| !r.marks.is_disjoint(&x.marks)).map(|(k, r)| (k.1, r.closed.then_some(r.stamp))).max();
             let last = held().filter(|(k, r)| !r.marks.is_disjoint(&x.marks) || r.marks.is_empty() && sessions.contains(&k.0)).map(|(k, r)| (k.1, r.closed.then_some(r.stamp))).max();
-            if let Some((turn, at)) = last {
+            for (turn, at) in worded.into_iter().chain(last) {
                 said.entry(work).or_default().push((at, turn));
             }
         }
