@@ -180,6 +180,8 @@ pub struct Ses {
     pub ended: bool,
     /// The time of its last hook or transcript record: its last activity.
     pub last: std::cell::Cell<i64>,
+    /// The hooks that registered it: an ack and an answer register nothing.
+    pub registered: std::cell::Cell<u64>,
 }
 
 pub struct World {
@@ -256,7 +258,7 @@ impl World {
             .enumerate()
             .map(|(i, &(host, cwd))| {
                 let transcript = dir.path().join(format!("s{i}.jsonl"));
-                Ses { host, id: format!("s{i}"), cwd, transcript, turn: None, prompts: 0, block: None, ack: None, proc: None, ended: false, last: std::cell::Cell::new(EPOCH) }
+                Ses { host, id: format!("s{i}"), cwd, transcript, turn: None, prompts: 0, block: None, ack: None, proc: None, ended: false, last: std::cell::Cell::new(EPOCH), registered: Default::default() }
             })
             .collect();
         World { home, _dir: dir, core, port, ses, w: EPOCH, git, grown: false, edits: 0 }
@@ -295,7 +297,13 @@ impl World {
     }
 
     pub fn hook(&self, s: usize, r: &HookRequest) -> HookResponse {
-        self.touch(s);
+        // an ack is the hook's own receipt: it registers nothing and is no activity of the session
+        if r.event != "ack" {
+            self.touch(s);
+            if r.event != "answer" {
+                self.ses[s].registered.set(self.ses[s].registered.get() + 1);
+            }
+        }
         self.core.hook_at(self.ses[s].host, r, self.w)
     }
 

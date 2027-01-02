@@ -389,6 +389,26 @@ impl Run {
     }
 
     pub fn run(&mut self, ev: &Ev) {
+        // a session whose host ended goes on in a new process with its next hook, and only with one that the event sends
+        let back = match ev {
+            Ev::Start(s, _) | Ev::Prompt(s, _) | Ev::More(s) | Ev::Stop(s, _) | Ev::StopFirst(s) | Ev::Overtaken(s) | Ev::AnswerAfterStop(s) | Ev::Move(s) | Ev::Foreign(s) | Ev::LateAnswer(s) | Ev::Off(s) | Ev::KillInHook(s) | Ev::Host(s) | Ev::HostEnds(s) if self.w.ses[*s as usize].ended => Some(*s as usize),
+            _ => None,
+        };
+        let revived = back.map(|s| {
+            self.w.ses[s].ended = false;
+            self.w.start_host(s);
+            let dead = std::mem::replace(&mut self.l.dead[s], false);
+            (s, dead, self.w.ses[s].registered.get())
+        });
+        self.event(ev);
+        if let Some((s, dead, before)) = revived
+            && self.w.ses[s].registered.get() == before
+        {
+            (self.w.ses[s].proc, self.w.ses[s].ended, self.l.dead[s]) = (None, true, dead);
+        }
+    }
+
+    fn event(&mut self, ev: &Ev) {
         self.read_clock();
         self.l.began_at = self.m.clock.now;
         let look = crate::checks::Look { now: self.m.clock.now, hold_until: self.m.clock.hold_until, pending: self.m.clock.pending(), wall: self.w.w, last: std::array::from_fn(|i| self.w.ses[i].last.get()) };
@@ -398,13 +418,6 @@ impl Run {
             Ev::Start(s, _) | Ev::Prompt(s, _) | Ev::More(s) | Ev::Answer(s) | Ev::Stop(s, _) | Ev::StopFirst(s) | Ev::Overtaken(s) | Ev::AnswerAfterStop(s) | Ev::Move(s) | Ev::Foreign(s) | Ev::LateAnswer(s) | Ev::Off(s) | Ev::KillInHook(s) | Ev::Host(s) | Ev::HostEnds(s) => Some(*s as usize),
             _ => None,
         };
-        if let Some(s) = hooked
-            && std::mem::take(&mut self.w.ses[s].ended)
-        {
-            // a session whose host ended goes on in a new process
-            self.w.start_host(s);
-            self.l.dead[s] = false;
-        }
         if let Ev::Prompt(s, _) = ev {
             self.l.causes.prompted = Some(*s as usize);
         }
@@ -1099,7 +1112,10 @@ impl Run {
         for (k, r) in self.l.rows.iter() {
             if k.0 == s && !r.closed {
                 for &mark in &r.marks {
-                    close_mark(&mut self.m, mark, now);
+                    // an open turn of another session with the same words keeps them
+                    if !self.l.rows.iter().any(|(o, x)| o.0 != s && !x.closed && x.marks.contains(&mark)) {
+                        close_mark(&mut self.m, mark, now);
+                    }
                 }
             }
         }
@@ -1727,7 +1743,8 @@ impl Run {
 }
 
 pub fn close_mark(m: &mut Model, mark: usize, at: i64) {
-    for h in m.holds[mark].iter_mut().filter(|h| h.kind == Kind::Turn && h.until.is_none()) {
-        h.until = Some(at + RECENT + 1);
+    // the words of two turns may be the same: the age counts from the later close
+    for h in m.holds[mark].iter_mut().filter(|h| h.kind == Kind::Turn) {
+        h.until = h.until.max(Some(at + RECENT + 1));
     }
 }

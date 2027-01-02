@@ -140,6 +140,17 @@ pub fn all() -> Vec<(&'static str, bool, Vec<Ev>)> {
         ("a turn closed after a clear of one work in one call", false, vec![Edit(0, 4, 0), Prompt(1, 0), Stop(1, true), Prompt(0, 0), Later(0, 10), Summ(Say::Write, 2, vec![ClearWork(0, 0), Stop(0, true)])]),
         // a session that a line of another work told of an item has been given it
         ("a forget of an item that a line of another work told", false, vec![Start(0, 0), CliWrite(0, 0), Edit(0, 1, 0), Edit(0, 4, 0), Start(1, 0), Prompt(1, 0), Stop(1, true), CliForget(0, 0)]),
+        // two turns with the same words: one that goes, or closes, takes nothing of the other's
+        ("two turns with the same words", false, vec![Start(1, 0), Upsert(1, 0, 97), Prompt(0, 5), CliForget(0, 169), Prompt(1, 3), Stop(1, true), Prompt(0, 3), Summ(Say::Done, 3, vec![Later(0, 39), Stop(1, true)])]),
+        ("a purge beside another project's waiting turn", false, vec![CliWrite(0, 1), Prompt(2, 0), Stop(2, true), Prompt(0, 0), Stop(0, true), Purge(0, 0)]),
+        // what seeds of the long runs showed: what the ledger read of the log, of a group's position, and of a host that ended
+        ("a summary log number taken again after a prune of the log", false, vec![Prompt(3, 4), Stop(3, true), Summ(Say::Done, 0, vec![]), Edge(0, 1), Prune, Prompt(0, 4), Later(2, 240), Tick, Summ(Say::Done, 2, vec![Forget(0, 50), More(3)])]),
+        ("a summary in the drain after old log rows went", false, vec![Prompt(0, 0), Prompt(2, 0), Later(1, 1), Summ(Say::Done, 0, vec![]), Edge(0, 1), Later(1, 0), Prompt(1, 5), Stop(1, true), Edge(3, 0), Tick]),
+        ("the last turn of a group holds no words", false, vec![StopFirst(2), Summ(Say::Done, 2, vec![Later(0, 12), Purge(0, 94)]), StopFirst(2), Prompt(2, 5), Later(1, 1), Summ(Say::Done, 0, vec![])]),
+        ("a stand-in in the drain after an ack", false, vec![Host(2), Edit(2, 4, 249), Prompt(3, 3), Prompt(1, 0), Stop(1, true), Defer(0), Summ(Say::Setup, 0, vec![Clear(2)]), Upsert(3, 0, 187), Overtaken(2), Edge(1, 0), Ack(2)]),
+        ("a Stop that sends no hook after a host ended", false, vec![Prompt(3, 0), Edit(3, 0, 0), Prompt(3, 0), Stop(3, true), ReadOther(0), Prompt(3, 1), HostEnds(3), Stop(3, false), Summ(Say::Done, 4, vec![HandoffEnd(2)]), Summ(Say::Setup, 2, vec![])]),
+        ("a summary logged under the number of a row that a prune took", false, vec![CliWrite(3, 4), Prompt(0, 4), Edge(1, 0), Summ(Say::OtherWork, 3, vec![Later(3, 248)]), Prune, Edge(5, 0), Tick, Prompt(1, 2)]),
+        ("another group whose last turn holds no words", false, vec![StopFirst(0), Recall(2, 63), Prompt(2, 5), Summ(Say::NewWork, 2, vec![Prompt(3, 2), ClearWork(0, 151)]), Later(2, 123), Summ(Say::Limit, 0, vec![Prompt(0, 3), Recall(3, 159)]), Prompt(0, 5), Later(1, 1), Summ(Say::Done, 0, vec![])]),
         ("a clear of one work", false, vec![Start(0, 0), Start(1, 0), Edit(0, 4, 0), Edit(1, 4, 0), Prompt(0, 0), Stop(0, true), Prompt(1, 0), Stop(1, true), ClearWork(0, 0)]),
         // another project holds an item, and this session's user never typed its name
         ("a project whose name was never typed", false, vec![Start(3, 0), CliWrite(1, 89), ReadOther(3)]),

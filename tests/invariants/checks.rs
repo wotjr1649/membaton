@@ -134,7 +134,8 @@ pub struct Ledger {
     pub stood_early: Option<BTreeSet<Key>>,
     /// The sessions that a call of the current summary event summarized.
     pub summarized: BTreeSet<usize>,
-    log_seen: i64,
+    /// The rows of the summary log as last read, by number and time: a prune of old rows lets their numbers be taken again.
+    log_seen: BTreeSet<(i64, i64)>,
     /// Set while the drain runs: its start.
     drain: Option<i64>,
     turns: u64,
@@ -143,11 +144,20 @@ pub struct Ledger {
 
 impl Default for Ledger {
     fn default() -> Ledger {
-        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), mark_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], began_at: 0, looks: Vec::new(), stood_early: None, log_seen: 0, drain: None, turns: 0, probes: 0 }
+        Ledger { rows: BTreeMap::new(), gone: Vec::new(), causes: Causes::default(), backends: true, hooked: None, mover: Mover::Fixed, purged: Vec::new(), ended: Vec::new(), summarized: BTreeSet::new(), done_at: BTreeMap::new(), mark_at: BTreeMap::new(), marked: BTreeSet::new(), summed: BTreeMap::new(), before: BTreeMap::new(), dead: [false; 4], began_at: 0, looks: Vec::new(), stood_early: None, log_seen: BTreeSet::new(), drain: None, turns: 0, probes: 0 }
     }
 }
 
 impl Ledger {
+    /// Drops the turn's holds of those words that no row holds any more.
+    fn unheld(&self, m: &mut Model, marks: &BTreeSet<usize>) {
+        for &mark in marks {
+            if !self.rows.values().any(|r| r.marks.contains(&mark)) {
+                m.holds[mark].retain(|h| h.kind != Kind::Turn);
+            }
+        }
+    }
+
     /// Reads the turn rows and keeps those that are gone for `judge`.
     pub fn note_rows(&mut self, w: &World, m: &mut Model) {
         let conn = w.core.conn();
@@ -155,6 +165,7 @@ impl Ledger {
         type Read = (String, i64, String, String, Option<i64>, Option<i64>, Option<i64>, bool, Option<i64>);
         let rows: Vec<Read> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))).unwrap().map(Result::unwrap).collect();
         let mut seen = BTreeSet::new();
+        let mut closed_now = Vec::new();
         let mut units: BTreeMap<i64, u32> = BTreeMap::new();
         for (id, turn, prompt, answer, stamp, work, unit, quiet, work_ms) in rows {
             let mut moved_now = false;
@@ -217,7 +228,13 @@ impl Ledger {
                     m.clock.now
                 };
                 row.closed_at = Some(at);
-                for &mark in &row.marks {
+                closed_now.push((key, at));
+            }
+        }
+        // an open turn with the same words keeps them
+        for (key, at) in closed_now {
+            for &mark in &self.rows[&key].marks {
+                if !self.rows.iter().any(|(k, r)| *k != key && !r.closed && r.marks.contains(&mark)) {
                     crate::events::close_mark(m, mark, at);
                 }
             }
@@ -229,9 +246,7 @@ impl Ledger {
         for k in gone {
             let r = self.rows.remove(&k).unwrap();
             // its words stand in its row no more, also for what is sent later in the same event
-            for &mark in &r.marks {
-                m.holds[mark].retain(|h| h.kind != Kind::Turn);
-            }
+            self.unheld(m, &r.marks);
             self.gone.push((k, r));
         }
     }
@@ -239,12 +254,13 @@ impl Ledger {
     /// Every row that left since the last time had a cause, and every row that had to leave or to come did.
     pub fn judge(&mut self, w: &World, m: &mut Model) {
         self.note_rows(w, m);
-        let log: Vec<(i64, String, String)> = {
+        let there: Vec<((i64, i64), String, String)> = {
             let conn = w.core.conn();
-            let mut st = conn.prepare("SELECT rowid, coalesce(session_id,''), outcome FROM summary_log WHERE rowid > ?1 ORDER BY rowid").unwrap();
-            st.query_map([self.log_seen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+            let mut st = conn.prepare("SELECT rowid, at_ms, coalesce(session_id,''), outcome FROM summary_log ORDER BY rowid").unwrap();
+            st.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
         };
-        self.log_seen = log.last().map_or(self.log_seen, |l| l.0);
+        let log: Vec<((i64, i64), String, String)> = there.iter().filter(|l| !self.log_seen.contains(&l.0)).cloned().collect();
+        self.log_seen = there.iter().map(|l| l.0).collect();
         for (_, _, o) in &log {
             m.stats.add(format!("outcome {o}"));
             if o == "stale" {
@@ -280,7 +296,10 @@ impl Ledger {
             // the number and close time of the last turn of the group. A turn that a stand-in closed and the same look summarized was never
             // seen closed, and its time is not known
             let still = self.rows.iter().filter(|(_, r)| r.closed);
-            let last = still.chain(gone.iter().map(|(k, r)| (k, r))).filter(|(k, r)| !r.marks.is_disjoint(&x.marks) && applied(k.0) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale")).map(|(k, r)| (k.1, r.closed.then_some(r.stamp))).max();
+            let held = || still.clone().chain(gone.iter().map(|(k, r)| (k, r))).filter(|(k, _)| applied(k.0) && log.iter().all(|(_, id, o)| *id != w.ses[k.0].id || o != "stale"));
+            // a group's last turn may hold no words: it goes with the call that took the others of its session
+            let sessions: BTreeSet<usize> = held().filter(|(_, r)| !r.marks.is_disjoint(&x.marks)).map(|(k, _)| k.0).collect();
+            let last = held().filter(|(k, r)| !r.marks.is_disjoint(&x.marks) || r.marks.is_empty() && sessions.contains(&k.0)).map(|(k, r)| (k.1, r.closed.then_some(r.stamp))).max();
             if let Some((turn, at)) = last {
                 said.entry(work).or_default().push((at, turn));
             }
@@ -394,9 +413,7 @@ impl Ledger {
             };
             m.stats.add(format!("turn removed: {cause}"));
             // the words of a turn that is gone stand in its rows no more
-            for &mark in &r.marks {
-                m.holds[mark].retain(|h| h.kind != Kind::Turn);
-            }
+            self.unheld(m, &r.marks);
         }
         for k in c.must_consume {
             if self.rows.contains_key(&k) {
